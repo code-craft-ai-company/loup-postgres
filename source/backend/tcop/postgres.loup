@@ -1,0 +1,301 @@
+@mode(host.native)
+
+# One client session: the startup handshake, then the frontend message loop.
+# Upstream: src/backend/tcop/backend_startup.c (ProcessStartupPacket), src/backend/utils/init/postinit.c
+# (InitPostgres checks), src/backend/tcop/postgres.c (PostgresMain, exec_simple_query).
+# Messages must match tests/compat/wire/reference-startup.txt.
+
+from backend.libpq.pqcomm import (PqConn, int32At);
+from backend.libpq.pqformat import (OutMsg, InMsg);
+from backend.utils.error.elog import (ErrorData, errorMessage, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_PROTOCOL_VIOLATION, ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION, ERRCODE_UNDEFINED_DATABASE,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.misc.guc import (GucSet, reportOrder);
+
+# Special startup-packet codes (src/include/libpq/pqcomm.h).
+const CANCEL_REQUEST_CODE: int = 80877102;
+const NEGOTIATE_SSL_CODE: int = 80877103;
+const NEGOTIATE_GSS_CODE: int = 80877104;
+const MAX_STARTUP_PACKET_LENGTH: int = 10000;
+const PG_PROTOCOL_LATEST_MINOR: int = 2;
+
+## What every session shares: the server-wide settings, the bootstrap superuser, the databases, and the
+## session table that cancel requests are matched against (virtual backend pids, fix A2).
+pub class ServerContext {
+    pub let settings: GucSet;
+    pub let superuser: string;
+    let pids: list[int];
+    let keys: list[bytes];
+    let nextPid: list[int];
+
+    pub func constructor(settings: GucSet, superuser: string, firstPid: int) {
+        self.settings = settings;
+        self.superuser = superuser;
+        self.pids = [];
+        self.keys = [];
+        self.nextPid = [firstPid];
+    }
+
+    pub func register(key: bytes): int {
+        let pid = self.nextPid[0];
+        self.nextPid[0] = pid + 1;
+        self.pids.push(pid);
+        self.keys.push(key);
+        return pid;
+    }
+
+    pub func unregister(pid: int): void {
+        var i = 0;
+        while (i < self.pids.length()) {
+            if (self.pids[i] == pid) {
+                self.pids[i] = 0 - 1;
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    pub func matches(pid: int, key: bytes): bool {
+        var i = 0;
+        while (i < self.pids.length()) {
+            if (self.pids[i] == pid and self.keys[i] == key) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+func fatal(sqlstate: string, message: string): ErrorData {
+    return ErrorData(severity = "FATAL", sqlstate = sqlstate, message = message);
+}
+
+func readyForQuery(status: string): bytes {
+    let m = OutMsg("Z");
+    m.byte1(status.byteAt(0));
+    return m.finish();
+}
+
+## Whether `sql` holds no statement: only whitespace, semicolons and comments give an EmptyQueryResponse.
+## (Comments are not stripped yet; the lexer, E02.1, will decide this properly.)
+func isEmptyQuery(sql: string): bool {
+    var i = 0;
+    let n = sql.byteLength();
+    while (i < n) {
+        let c = sql.byteAt(i);
+        if (c != 32 and c != 9 and c != 10 and c != 13 and c != 12 and c != 59) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+## Run one session to its end. Never throws: a failure ends this session only (fix A4).
+pub async func backendMain(conn: PqConn, ctx: ServerContext): Task[void] {
+    var pid = 0 - 1;
+    try {
+        pid = await session(conn, ctx);
+    } catch (Exception as e) {
+        printErr("LOG:  session ended by an internal error: " + e.message);
+    }
+    if (pid >= 0) { ctx.unregister(pid); }
+    conn.close();
+}
+
+# The session; returns the pid it registered, or -1 when it ended before registering.
+async func session(conn: PqConn, ctx: ServerContext): Task[int] {
+    # --- ProcessStartupPacket ---
+    var startup = InMsg("", []);
+    var gotStartup = false;
+    while (not gotStartup) {
+        let hdr = await conn.readExact(4);
+        if (hdr.length() < 4) {
+            return 0 - 1;
+        }
+        let len = int32At(hdr, 0);
+        if (len < 8 or len > MAX_STARTUP_PACKET_LENGTH) {
+            printErr("LOG:  invalid length of startup packet");
+            return 0 - 1;
+        }
+        let body = await conn.readExact(len - 4);
+        if (body.length() < len - 4) {
+            printErr("LOG:  incomplete startup packet");
+            return 0 - 1;
+        }
+        let code = int32At(body, 0);
+        if (code == CANCEL_REQUEST_CODE) {
+            if (body.length() >= 8) {
+                let target = int32At(body, 4);
+                let key = InMsg("", body);
+                let skip = key.take(8);
+                if (ctx.matches(target, key.take(body.length() - 8))) {
+                    # Nothing can be cancelled yet: no statement runs long enough (E01.4).
+                    printErr("LOG:  cancel request for backend " + target.to_string());
+                }
+            }
+            return 0 - 1;
+        }
+        if (code == NEGOTIATE_SSL_CODE or code == NEGOTIATE_GSS_CODE) {
+            # No TLS/GSS encryption yet (E01.12, E01.13): answer 'N', and the client continues in the clear.
+            await conn.send(bytesFromInts([78]));
+            continue;
+        }
+        startup = InMsg("", body);
+        gotStartup = true;
+    }
+
+    let version = startup.int32();
+    var major = version / 65536;
+    let minor = version % 65536;
+    if (major != 3) {
+        await conn.send(errorMessage(fatal(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "unsupported frontend protocol " + major.to_string() + "." + minor.to_string()
+            + ": server supports 3.0 to 3.2")));
+        return 0 - 1;
+    }
+
+    let gucs = ctx.settings.copy();
+    var user = "";
+    var database = "";
+    var unknownOptions: list[string] = [];
+    var done = false;
+    while (not done and startup.remaining() > 0) {
+        let name = startup.cstring();
+        if (name == "") {
+            done = true;
+        } else {
+            let value = startup.cstring();
+            if (name == "user") {
+                user = value;
+            } else if (name == "database") {
+                database = value;
+            } else if (name.startsWith("_pq_.")) {
+                unknownOptions.push(name);
+            } else if (name == "options" or name == "replication") {
+                # command-line options in the startup packet and replication connections: E01.2, E13.1
+            } else {
+                gucs.set(name, value);
+            }
+        }
+    }
+
+    var protocolMinor = minor;
+    if (minor > PG_PROTOCOL_LATEST_MINOR or unknownOptions.length() > 0) {
+        if (protocolMinor > PG_PROTOCOL_LATEST_MINOR) { protocolMinor = PG_PROTOCOL_LATEST_MINOR; }
+        let m = OutMsg("v");
+        m.int32(3 * 65536 + protocolMinor);
+        m.int32(unknownOptions.length());
+        for (o in unknownOptions) { m.cstring(o); }
+        await conn.send(m.finish());
+    }
+
+    if (user == "") {
+        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+            message = "no PostgreSQL user name specified in startup packet", file = "backend_startup.c", line = 890,
+            routine = "ProcessStartupPacket")));
+        return 0 - 1;
+    }
+    if (database == "") { database = user; }
+
+    # --- Authentication (trust; pg_hba and the other methods are E01.10, E01.11). Upstream authenticates
+    # before InitPostgres checks the role and the database, so AuthenticationOk precedes those FATALs. ---
+    let ok = OutMsg("R");
+    ok.int32(0);
+    await conn.send(ok.finish());
+
+    # --- InitPostgres (no catalogs yet: the bootstrap superuser and the initdb databases only) ---
+    if (user != ctx.superuser) {
+        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+            message = "role \"" + user + "\" does not exist", file = "miscinit.c", line = 752,
+            routine = "InitializeSessionUserId")));
+        return 0 - 1;
+    }
+    if (database == "template0") {
+        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "database \"template0\" is not currently accepting connections", file = "postinit.c", line = 377,
+            routine = "CheckMyDatabase")));
+        return 0 - 1;
+    }
+    if (database != "postgres" and database != "template1") {
+        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_UNDEFINED_DATABASE,
+            message = "database \"" + database + "\" does not exist", file = "postinit.c", line = 1038,
+            routine = "InitPostgres")));
+        return 0 - 1;
+    }
+
+    var out: list[bytes] = [];
+    gucs.set("session_authorization", user);
+    for (name in reportOrder()) {
+        let ps = OutMsg("S");
+        ps.cstring(name);
+        ps.cstring(gucs.get(name));
+        out.push(ps.finish());
+    }
+
+    var keyLength = 4;
+    if (protocolMinor >= 2) { keyLength = 32; }
+    let key = runtime.entropy().bytes(keyLength);
+    let pid = ctx.register(key);
+    let kd = OutMsg("K");
+    kd.int32(pid);
+    kd.raw(key);
+    out.push(kd.finish());
+    out.push(readyForQuery("I"));
+    for (b in out) { await conn.send(b); }
+
+    # --- PostgresMain: the frontend message loop ---
+    var skipToSync = false;
+    while (true) {
+        let t = await conn.readExact(1);
+        if (t.length() < 1) {
+            return pid;
+        }
+        let lenb = await conn.readExact(4);
+        if (lenb.length() < 4) {
+            return pid;
+        }
+        let len = int32At(lenb, 0);
+        if (len < 4) {
+            await conn.send(errorMessage(fatal(ERRCODE_PROTOCOL_VIOLATION, "invalid message length")));
+            return pid;
+        }
+        let body = await conn.readExact(len - 4);
+        if (body.length() < len - 4) {
+            return pid;
+        }
+        let kind = t[0];
+        if (kind == 88) {
+            # 'X' Terminate
+            return pid;
+        } else if (kind == 81) {
+            # 'Q' simple query
+            let q = InMsg("Q", body);
+            let sql = q.cstring();
+            if (isEmptyQuery(sql)) {
+                await conn.send(bytesFromInts([73, 0, 0, 0, 4]));
+            } else {
+                await conn.send(errorMessage(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                    message = "the Loup PostgreSQL server cannot execute SQL yet")));
+            }
+            await conn.send(readyForQuery("I"));
+        } else if (kind == 83) {
+            # 'S' Sync
+            skipToSync = false;
+            await conn.send(readyForQuery("I"));
+        } else if (kind == 72) {
+            # 'H' Flush: nothing is buffered
+        } else if (kind == 80 or kind == 66 or kind == 68 or kind == 69 or kind == 67 or kind == 70) {
+            # Parse/Bind/Describe/Execute/Close/FunctionCall: extended query protocol is E01.7
+            if (not skipToSync) {
+                await conn.send(errorMessage(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                    message = "the Loup PostgreSQL server cannot execute SQL yet")));
+                skipToSync = true;
+            }
+        } else if (kind == 100 or kind == 99 or kind == 102) {
+            # CopyData/CopyDone/CopyFail outside COPY: ignored, as upstream does
+        } else {
+            await conn.send(errorMessage(fatal(ERRCODE_PROTOCOL_VIOLATION,
+                "invalid frontend message type " + kind.to_string())));
+            return pid;
+        }
+    }
+    return pid;
+}

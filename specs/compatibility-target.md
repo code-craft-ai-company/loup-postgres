@@ -1,0 +1,49 @@
+# Compatibility target
+
+## Decisions (maintainer, 2026-12-05)
+
+1. **Target release: PostgreSQL 19.0.** Its source tree, tests and expected outputs are the spec.
+2. **Toolchain: Loup Lite 1.36.0**, installed from `code-craft-ai-company/loup-releases`.
+3. **Test driver: the upstream `pg_regress` + `psql`** (and `isolationtester`), built from the
+   PostgreSQL 19.0 source, run unchanged against the Loup server over the wire protocol.
+   Loup versions of the client tools come later and must pass the same suites.
+
+## What "compatible" means
+
+The client sees no difference: the frontend/backend protocol v3, SQL syntax and semantics, the
+system catalogs and `information_schema`, error codes (SQLSTATE), message text, `NOTICE`/`WARNING`
+output, `EXPLAIN` output, GUC names and defaults, and the output formats of every data type.
+The vendored upstream tests are the measure, and their expected output is never edited.
+
+## Upstream-to-Loup mapping
+
+| Upstream (`postgresql-19.0/`) | Here |
+| --- | --- |
+| `src/backend/<dir>` | `source/backend/<dir>` |
+| `src/common`, `src/port`, `src/fe_utils` | `source/common`, `source/port`, `source/fe_utils` |
+| `src/interfaces/libpq` | `source/interfaces/libpq` |
+| `src/pl/plpgsql` | `source/pl/plpgsql` |
+| `src/bin/<tool>` | `source/bin/<tool>` |
+| `contrib/<module>` | `contrib/<module>` |
+| every upstream test file (`src/test/**`, and `t/`, `sql/`, `expected/`, `specs/`, `input/`, `output/`, `data/`, `test/`, `tests/` directories under `src/` and `contrib/`, with their parent `Makefile`/`meson.build`) | `tests/upstream/<same relative path>`, e.g. `tests/upstream/src/test/regress/sql/int4.sql`, `tests/upstream/contrib/hstore/expected/hstore.out`; written by `tools/vendor_tests.py`, verified by its `--check` against `tests/upstream/MANIFEST` |
+
+## Reference material in this repository
+
+- [`docs/postgresql-19/`](../docs/postgresql-19/README.md): the PostgreSQL 19.0 manual as markdown
+  (user-visible behaviour: SQL reference, protocol, catalogs, configuration, functions).
+  Regenerate with `tools/docs/build-manual-md.sh`.
+- [`specs/upstream-design/`](upstream-design/README.md): upstream's internal design documents
+  (the `README` files beside the code: nbtree, MVCC, WAL, locking, planner, ...) and
+  [`errcodes.md`](upstream-design/errcodes.md), every SQLSTATE. Regenerate with
+  `tools/docs/convert_upstream_design.py`.
+- [`docs/external-specs.md`](../docs/external-specs.md): the outside standards (ISO SQL, RFCs,
+  Unicode, W3C) PostgreSQL follows, as links.
+- Where the manual and the code disagree, the code and the tests in `third_party/postgresql-19.0`
+  win: they are what the suites check.
+
+## Open questions
+
+- **On-disk and physical-replication compatibility.** Must a PostgreSQL 19.0 data directory and
+  WAL stream be readable (pg_upgrade from real PostgreSQL, a streaming standby of a real
+  primary)? The answer decides whether internal storage fixes, such as 64-bit transaction IDs,
+  are allowed. See `specs/postgresql-improvements.md`.

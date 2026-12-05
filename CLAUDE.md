@@ -1,0 +1,31 @@
+# CLAUDE.md
+
+loup-postgresql is a PostgreSQL 19.0 replacement written in Loup. 100% compatibility, measured by
+the unchanged upstream test suites.
+
+## Start here, every session
+
+Read `status/current-work.md`, then `specs/compatibility-target.md` (decisions, upstream→here
+mapping) and `specs/postgresql-improvements.md` (what we may change and what we may not).
+
+## Rules
+
+- `tests/upstream/` is vendored PostgreSQL 19.0, verbatim. Never edit it; fix the server.
+- `source/` mirrors upstream `src/`: code for upstream `src/backend/parser` goes in
+  `source/backend/parser`. Read the upstream file in `third_party/postgresql-19.0/` for the
+  behaviour to match.
+- Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
+  match upstream byte for byte. Improvements follow the classes in `specs/postgresql-improvements.md`.
+- Toolchain: Loup Lite 1.36.0 in `~/.loup` (installed with `--no-modify-path`); run `. tools/env.sh` first in every shell.
+  `loup-bootstrap init <name>` shows the 1.36.0 `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`, `loup test --strict tests/unit`.
+- Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.0 route that lowers both net.tcp and
+  runtime.entropy()). Run it: `build/postgres -p 54333`; it listens on 127.0.0.1 only (no Unix sockets in Loup yet). Modules import by path under `source/` (`from common.pg_version import (...)`);
+  `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.0 facts learned the hard way: `for (x in xs)` needs parentheses; lists use
+  `.length()`; `s.substring(start, end)`; native `args()` EXCLUDES the program name and `executablePath()` is symlink-resolved
+  (upstream's argv[0] progname is not available). `func` is a keyword. On the libOS lane `bytesFromInts(self.field)`
+  aliases the field's list (use-after-free when the object dies): copy into a fresh local list first. Verify user-visible text against upstream by compiling the upstream C
+  function in isolation and diffing (see how `--help` was checked in status/just-completed.md).
+- Roadmap: `tools/roadmap/roadmap_data.py` is the source; `build_roadmap.py --board|--link|--markdown`. Link-AI allows 120
+  requests/minute per bot (the monitor shares it) and links items only to segments of an ACCEPTED roadmap.
+- Link-AI: this project's lead bot is `loup-postgres:lead` (the `linkai` skill; workspace paired at this folder).
+- Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.

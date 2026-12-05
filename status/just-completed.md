@@ -1,0 +1,21 @@
+# Just completed — 2026-12-05
+
+- **E00.1** Loup Lite 1.36.0 installed in `~/.loup` (`--no-modify-path`, checksum verified against the release's SHA256SUMS);
+  `tools/env.sh` pins it and sets `LOUPPATH`. A scaffolded hello-world builds native and runs.
+- **E00.2** `loup-postgresql.lppkg` + `source/backend/main/main.lphc` + `source/common/pg_version.loup`; `tools/build.sh`
+  builds `build/postgres`. `postgres --version` / `-V` print `postgres (PostgreSQL) 19.0`. `postgres --help` is byte-identical
+  to upstream: checked by compiling upstream `help()` from `third_party/postgresql-19.0/src/backend/main/main.c` alone
+  (`_()` = identity, USE_SSL defined, PACKAGE_* from configure.ac) and diffing the outputs.
+  Known deviation: progname comes from the resolved executable path, not argv[0].
+- Link-AI roadmap: goal + 20 epics + 75 segments + 201 work items built from `tools/roadmap/roadmap_data.py`.
+- **E00.5** `tools/fetch-upstream.sh`: PostgreSQL 19.0 source fetched + sha256-verified into `third_party/postgresql-19.0`.
+- **E00.6** `tools/vendor_tests.py`: 3,196 upstream test files vendored verbatim into `tests/upstream/` at upstream paths
+  (243 regress tests in parallel_schedule, 139 isolation tests, 301 TAP scripts, 599 SQL files, 57 contrib modules);
+  `--check` verifies them against `tests/upstream/MANIFEST`.
+- **E00.7 / E00.8** `tools/build-reference.sh`: reference PostgreSQL 19.0 (server + all client tools + pg_regress,
+  isolationtester) built into `third_party/pg-ref` in ~4 min; bison/flex/m4 unpacked from Ubuntu .debs, no root.
+- **E00.9** `tests/harness/run_regress.py`: upstream pg_regress (installcheck mode) against any server; scoreboard JSON in
+  `tests/compat/`. Validated: reference 19.0 passes 243/243 in 20 s.
+- Docs: PostgreSQL 19.0 manual as 1,063 markdown pages in `docs/postgresql-19/`; 105 upstream design READMEs + errcodes in
+  `specs/upstream-design/`; `docs/external-specs.md` (links only).
+- Link-AI: roadmap proposed (rm_RQ350PHWXCFM), awaiting a person's acceptance; then `build_roadmap.py --link`.
