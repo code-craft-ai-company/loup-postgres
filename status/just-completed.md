@@ -73,3 +73,7 @@
   ProjectSet, ValuesScan, FunctionScan, SubqueryScan, Limit, Sort (PG19 radix/quick/bounded-heap order), Agg (plain,
   sorted), Append, SeqScan over the catalog store (`access/table/tableam.loup`), SubPlan/initplans, printtup. Runs the
   reference's PlannedStmts: 172/204 identical natively (`tests/harness/tools/diff_execute.py`). ~1 µs/row executor-only.
+- **E08 (core)** planner (`source/backend/optimizer/`): standard_planner → createplan → setrefs, eval_const_expressions
+  through fmgr, costsize/clausesel/selfuncs; 1,408/2,744 regress-corpus plans byte-identical incl. costs (all table-free;
+  `tests/harness/tools/diff_plan.py`). Not yet: joins, pathkeys/sort, aggregates, set ops, CTEs, sublinks, subquery
+  pull-up, ProjectSet, windows, catalog scans (need preprocess_relation_rtes + stats), EXPLAIN.
