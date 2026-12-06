@@ -1,0 +1,340 @@
+@mode(host.dual)
+
+# INSERT, UPDATE and DELETE on heap tables: the ModifyTable plan node, and the row-level routines COPY FROM
+# shares (ExecConstraints for NOT NULL, the failing-row description, inserting one row).
+# Upstream: src/backend/executor/nodeModifyTable.c (ExecInitModifyTable, ExecModifyTable, ExecInsert,
+# ExecUpdate / ExecGetUpdateNewTuple, ExecDelete, ExecProcessReturning), src/backend/executor/execMain.c
+# (ExecConstraints, ExecBuildSlotValueDescription), src/backend/executor/execJunk.c
+# (ExecFindJunkAttributeInTlist).
+#
+# One result relation (no inheritance or partitions), no triggers, CHECK constraints, indexes, ON CONFLICT
+# or MERGE yet. Rows updated or deleted concurrently by another session's open transaction need tuple locks
+# (E04.10 / E05.11): heap_update / heap_delete report them as not supported. A row this command already
+# changed is skipped (TM_SelfModified), one a later command of the transaction changed is an error, as
+# upstream.
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (listCells, listInts, list_nth);
+from backend.nodes.generated.plannodes import (ModifyTable, Plan);
+from backend.nodes.generated.primnodes import (TargetEntry);
+from backend.nodes.generated.parsenodes import (RangeTblEntry);
+from backend.nodes.generated.node_enums import (CMD_INSERT, CMD_UPDATE, CMD_DELETE);
+from backend.executor.execnodes import (PlanState, EState, TupleDesc, TupleTableSlot, ExprState, ExprContext,
+    ExecProcNode, slot_getallattrs, execError, execNotSupported);
+from backend.executor.execTypes import (nodeOf);
+from backend.executor.execScan import (buildContext, ExecTypeFromTL);
+from backend.executor.execExpr import (ExecBuildProjectionInfo);
+from backend.executor.execExprInterp import (ExecProject);
+from backend.access.common.heaptuple import (HeapDesc, HeapTuple, heap_form_tuple);
+from backend.access.common.printtup import (OutputFuncs);
+from backend.access.heap.heapam import (heap_insert, heap_update, heap_delete, heap_fetch, HeapSlotDeformer,
+    TM_FailureData);
+from backend.access.heap.hio import (BulkInsertState);
+from backend.access.heap.heapam_visibility import (TM_Ok, TM_SelfModified, TM_Updated, TM_Deleted, TM_Invisible);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.transam.xact import (GetCurrentCommandId);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.time.snapmgr import (GetActiveSnapshot);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_NOT_NULL_VIOLATION, ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
+    ERRCODE_INTERNAL_ERROR);
+
+# ---------------------------------------------------------------- row routines
+
+## The first `maxlen` bytes of `s`, cut at a character boundary (pg_mbcliplen).
+func clipBytes(s: string, maxlen: int): string {
+    if (s.byteLength() <= maxlen) { return s; }
+    var n = maxlen;
+    # back up over UTF-8 continuation bytes
+    while (n > 0 and (s.byteAt(n) & 192) == 128) { n = n - 1; }
+    return s.substring(0, n);
+}
+
+## ExecBuildSlotValueDescription: "(v1, v2, ...)" with each value cut to 64 bytes ("null" for NULL).
+pub safe func ExecBuildSlotValueDescription(desc: TupleDesc, values: list[int], refs: list[Datum],
+        nulls: list[bool]): string {
+    var slot = TupleTableSlot(desc);
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        slot.values[i] = values[i];
+        slot.refs[i] = refs[i];
+        slot.isnull[i] = nulls[i];
+    }
+    slot.storeVirtual();
+    var out = OutputFuncs(desc);
+    var s = "(";
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        if (i > 0) { s = s + ", "; }
+        if (nulls[i]) {
+            s = s + "null";
+        } else {
+            let v = out.output(i, edits: slot);
+            if (v.byteLength() <= 64) { s = s + v; } else { s = s + clipBytes(v, 64) + "..."; }
+        }
+    }
+    return s + ")";
+}
+
+## ExecConstraints for the NOT NULL columns.
+pub safe func ExecConstraints(rel: Relation, desc: TupleDesc, values: list[int], refs: list[Datum],
+        nulls: list[bool]): void {
+    let hd = rel.desc;
+    for (var i = 0; i < hd.natts; i = i + 1) {
+        if (hd.attnotnull[i] and nulls[i] and not hd.attisdropped[i]) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_NOT_NULL_VIOLATION,
+                message = "null value in column \"" + hd.attname[i] + "\" of relation \"" + rel.relname +
+                    "\" violates not-null constraint",
+                detail = "Failing row contains " + ExecBuildSlotValueDescription(desc, values, refs, nulls) + ".",
+                file = "execMain.c", line = 2090, routine = "ExecConstraints"));
+        }
+    }
+}
+
+## Form and insert one row (ExecInsert's heap part): returns the stored tuple (its ctid set).
+pub safe func ExecInsertRow(rel: Relation, desc: TupleDesc, values: list[int], refs: list[Datum], nulls: list[bool],
+        cid: int, bistate: Option[BulkInsertState]): HeapTuple {
+    ExecConstraints(rel, desc, values, refs, nulls);
+    let tup = heap_form_tuple(rel.desc, values, refs, nulls);
+    heap_insert(rel, tup, cid, 0, bistate);
+    return tup;
+}
+
+## The (block, offset) of a ctid datum (6 bytes: block high and low halves, offset; each little-endian).
+pub func ctidOf(d: Datum): list[int] {
+    match d {
+        Datum.Bytes(b) => {
+            let hi = b[0] | (b[1] << 8);
+            let lo = b[2] | (b[3] << 8);
+            return [(hi << 16) | lo, b[4] | (b[5] << 8)];
+        }
+        _ => { return [-1, 0]; }
+    }
+}
+
+func notExpected(what: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, what, "nodeModifyTable.c", 0, "ExecModifyTable"));
+}
+
+# ---------------------------------------------------------------- the ModifyTable node
+
+pub class ModifyTableState : PlanState {
+    var operation: int = 0;
+    var rel: Relation;
+    var desc: TupleDesc;
+    var subplan: PlanState;
+    var cid: int = 0;
+    var ctidCol: int = -1;
+    var updateColnos: list[int] = [];
+    ## RETURNING: the projection, evaluated with the changed row as the scan tuple and the subplan's row as
+    ## the outer tuple.
+    var hasReturning: bool = false;
+    var returning: ExprState;
+    var rowSlot: TupleTableSlot;
+    var oldSlot: TupleTableSlot;
+    var deformer: HeapSlotDeformer;
+    var bistate: Option[BulkInsertState] = None;
+    var done: bool = false;
+
+    pub func constructor(plan: Node?, estate: EState, rel: Relation, desc: TupleDesc, subplan: PlanState) {
+        super(plan, estate);
+        self.rel = rel;
+        self.desc = desc;
+        self.subplan = subplan;
+        self.returning = ExprState();
+        self.rowSlot = TupleTableSlot(desc);
+        self.oldSlot = TupleTableSlot(desc);
+        self.deformer = HeapSlotDeformer(rel.desc, rel.relid);
+    }
+
+    pub safe modifier func setup(operation: int, cid: int, ctidCol: int, updateColnos: list[int]): void {
+        self.operation = operation;
+        self.cid = cid;
+        self.ctidCol = ctidCol;
+        self.updateColnos = updateColnos;
+        self.oldSlot.setDeformer(self.deformer);
+    }
+
+    pub modifier func setReturning(st: ExprState): void {
+        self.returning = st;
+        self.hasReturning = true;
+    }
+
+    ## ExecModifyTable: process subplan rows until one produces a RETURNING row (or all are done).
+    override pub safe modifier func exec(): TupleTableSlot {
+        while (not self.done) {
+            let planSlot = ExecProcNode(self.subplan);
+            if (planSlot.empty) {
+                self.done = true;
+                break;
+            }
+            slot_getallattrs(edits: planSlot);
+            var changed = false;
+            if (self.operation == CMD_INSERT) {
+                changed = self.execInsert(planSlot);
+            } else if (self.operation == CMD_UPDATE) {
+                changed = self.execUpdate(planSlot);
+            } else {
+                changed = self.execDelete(planSlot);
+            }
+            if (changed) {
+                self.state.es_processed = self.state.es_processed + 1;
+                if (self.hasReturning) {
+                    self.ps_ExprContext.ecxt_outertuple = planSlot;
+                    return ExecProject(edits: self.returning, edits: self.ps_ExprContext);
+                }
+            }
+        }
+        self.ps_ResultTupleSlot.clear();
+        return self.ps_ResultTupleSlot;
+    }
+
+    ## ExecInsert: the subplan's row is the new row.
+    safe modifier func execInsert(planSlot: TupleTableSlot): bool {
+        let n = self.desc.natts;
+        var values: list[int] = [];
+        var refs: list[Datum] = [];
+        var nulls: list[bool] = [];
+        for (var i = 0; i < n; i = i + 1) {
+            values.push(planSlot.values[i]);
+            refs.push(planSlot.refs[i]);
+            nulls.push(planSlot.isnull[i]);
+        }
+        ExecInsertRow(self.rel, self.desc, values, refs, nulls, self.cid, self.bistate);
+        if (self.hasReturning) { self.storeRow(values, refs, nulls); }
+        return true;
+    }
+
+    safe modifier func storeRow(values: list[int], refs: list[Datum], nulls: list[bool]): void {
+        var s = self.rowSlot;
+        s.clear();
+        for (var i = 0; i < self.desc.natts; i = i + 1) {
+            s.values[i] = values[i];
+            s.refs[i] = refs[i];
+            s.isnull[i] = nulls[i];
+        }
+        s.storeVirtual();
+        self.ps_ExprContext.ecxt_scantuple = s;
+    }
+
+    ## The old row of `planSlot`'s ctid, deformed into oldSlot; false when it is gone.
+    safe modifier func fetchOld(planSlot: TupleTableSlot): list[int] {
+        if (self.ctidCol < 0 or planSlot.isnull[self.ctidCol]) {
+            throw notExpected("ctid is NULL");
+        }
+        let tid = ctidOf(planSlot.refs[self.ctidCol]);
+        var os = self.oldSlot;
+        os.clear();
+        if (not heap_fetch(self.rel, tid[0], tid[1], GetActiveSnapshot(), self.deformer, edits: os)) {
+            return [-1, 0];
+        }
+        slot_getallattrs(edits: os);
+        return tid;
+    }
+
+    ## The outcome of heap_update / heap_delete: whether the row was changed.
+    func checkResult(r: int, fd: TM_FailureData, what: string): bool {
+        if (r == TM_Ok) { return true; }
+        if (r == TM_SelfModified) {
+            if (fd.cmax != self.cid) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
+                    message = "tuple to be " + what + " was already modified by an operation triggered by the current command",
+                    hint = "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
+                    file = "nodeModifyTable.c", line = 1700, routine = "ExecDelete"));
+            }
+            return false;
+        }
+        if (r == TM_Invisible) { throw notExpected("attempted to " + what + " invisible tuple"); }
+        # TM_Updated / TM_Deleted only happen with a concurrent transaction (no tuple locks yet)
+        return false;
+    }
+
+    ## ExecUpdate: the old row with the subplan's new values for the updated columns.
+    safe modifier func execUpdate(planSlot: TupleTableSlot): bool {
+        let tid = self.fetchOld(planSlot);
+        if (tid[0] < 0) { return false; }
+        let n = self.desc.natts;
+        var values: list[int] = [];
+        var refs: list[Datum] = [];
+        var nulls: list[bool] = [];
+        for (var i = 0; i < n; i = i + 1) {
+            values.push(self.oldSlot.values[i]);
+            refs.push(self.oldSlot.refs[i]);
+            nulls.push(self.oldSlot.isnull[i]);
+        }
+        var k = 0;
+        for (attno in self.updateColnos) {
+            values[attno - 1] = planSlot.values[k];
+            refs[attno - 1] = planSlot.refs[k];
+            nulls[attno - 1] = planSlot.isnull[k];
+            k = k + 1;
+        }
+        ExecConstraints(self.rel, self.desc, values, refs, nulls);
+        let newtup = heap_form_tuple(self.rel.desc, values, refs, nulls);
+        var fd = TM_FailureData();
+        let r = heap_update(self.rel, tid[0], tid[1], newtup, self.cid, edits: fd);
+        if (not self.checkResult(r, fd, "updated")) { return false; }
+        if (self.hasReturning) { self.storeRow(values, refs, nulls); }
+        return true;
+    }
+
+    ## ExecDelete.
+    safe modifier func execDelete(planSlot: TupleTableSlot): bool {
+        var tid: list[int] = [];
+        if (self.hasReturning) {
+            tid = self.fetchOld(planSlot);
+            if (tid[0] < 0) { return false; }
+        } else {
+            if (self.ctidCol < 0 or planSlot.isnull[self.ctidCol]) { throw notExpected("ctid is NULL"); }
+            tid = ctidOf(planSlot.refs[self.ctidCol]);
+        }
+        var fd = TM_FailureData();
+        let r = heap_delete(self.rel, tid[0], tid[1], self.cid, edits: fd);
+        if (not self.checkResult(r, fd, "deleted")) { return false; }
+        if (self.hasReturning) { self.ps_ExprContext.ecxt_scantuple = self.oldSlot; }
+        return true;
+    }
+
+    override pub safe modifier func end(): void { self.subplan.end(); }
+}
+
+## ExecInitModifyTable.
+pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): PlanState {
+    let mt = node as ModifyTable;
+    let rels = listInts(mt.resultRelations);
+    if (rels.length() != 1) { throw execNotSupported("modifying more than one relation"); }
+    if (mt.onConflictAction != 0) { throw execNotSupported("INSERT ... ON CONFLICT"); }
+    let rte = nodeOf(list_nth(estate.es_range_table, rels[0] - 1)) as RangeTblEntry;
+    let rel = RelationIdGetRelation(estate.es_catalog, rte.relid);
+    if (rel.relkind != "r") { throw execNotSupported("modifying a relation of kind " + rel.relkind); }
+    let desc = heapTupleDesc(rel);
+    let p = node as Plan;
+    let sub = estate.initNode(p.lefttree, estate, eflags);
+    var mts = ModifyTableState(Some(node), estate, rel, desc, sub);
+    # the junk ctid of UPDATE / DELETE
+    var ctidCol = -1;
+    if (mt.operation != CMD_INSERT) {
+        let sp = nodeOf(p.lefttree) as Plan;
+        var i = 0;
+        for (c in listCells(sp.targetlist)) {
+            let tle = nodeOf(c) as TargetEntry;
+            match tle.resname {
+                Some(nm) => { if (tle.resjunk and nm == "ctid") { ctidCol = i; } }
+                None => {}
+            }
+            i = i + 1;
+        }
+        if (ctidCol < 0) { throw notExpected("could not find junk ctid column"); }
+    }
+    var colnos: list[int] = [];
+    if (mt.operation == CMD_UPDATE) { colnos = listInts(list_nth(mt.updateColnosLists, 0) as NodeList?); }
+    mts.setup(mt.operation, GetCurrentCommandId(true), ctidCol, colnos);
+    if (listLength(mt.returningLists) > 0) {
+        let rl = list_nth(mt.returningLists, 0) as NodeList?;
+        mts.setResultType(ExecTypeFromTL(rl));
+        let ctx = buildContext(mts);
+        mts.setReturning(ExecBuildProjectionInfo(rl, mts.ps_ResultTupleSlot, ctx, Some(desc), None, None));
+    } else {
+        mts.setResultType(TupleDesc());
+    }
+    return mts;
+}
