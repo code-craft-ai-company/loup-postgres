@@ -5,9 +5,12 @@
   Scoreboard: regress 0/243, isolation 0/139 (reference 243/243, 139/139).
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
-  - E02.1/E02.2 lexer + keyword table (in progress)
+  - E03.2/E03.4 in-memory catalog store + syscache (in progress)
+  - E02.3/E02.5 grammar tables + LR driver + syntax-error parity (in progress)
+  - E02.6 node types: gen_node_support port, nodeToString/stringToNode (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
   - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
+  - E02.1/E02.2 lexer + keywords: merged (all scan.l errors, 499 pg_get_keywords rows identical).
   - E03.1 genbki port: merged; all 70 genbki outputs byte-identical to upstream.
 - Link-AI: workspace paired (`tc-app-server:loup-postgresql`); bot `loup-postgres:lead` enrolled, lead of project
   `loup-postgres`, avatar dynamo. `#coordination` = ch_7Y75DKG7FX6Y, kickoff posted (msg_8R23S11SC813). Stop hook in
@@ -24,11 +27,12 @@
 3. Stage0 native build cannot lower net.tcp; the C-companion route of `loup build` cannot lower runtime.entropy().
 4. Native `args()` excludes argv[0]; only `executablePath()` (symlink-resolved) is available.
 5. `bnot` of INT64_MIN throws under `loup run` (Stage0 correct): status/loup-asks/bnot-int64-min.md.
+8. Module-level `let` initialised from an imported const sees None: status/loup-asks/module-let-imported-const.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 
 ## NEXT
 1. Merge lexer / catalog / float branches as they finish.
-2. E02.3 grammar (gram.y port) on the lexer's token stream; E03.2 catalog bootstrap from the generated data.
+2. Grammar semantic actions (gram.y → parse nodes) once tables + nodes land; then parse analysis E02.7/E02.8.
 3. E09.3 numeric, E09.4 text/varchar/char; E06 executor + E05 planner minimum to run `SELECT 1` → pg_regress past setup.
 4. E01.7 extended query protocol; E00.10 TAP runner; E00.11 scoreboard posting; E00.15 regress.so helpers.

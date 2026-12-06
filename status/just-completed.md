@@ -29,3 +29,7 @@
   system_fk_info.h, syscache_*.h, system_constraints.sql, 64 pg_*_d.h) byte-identical to upstream; 1,334 OID constants
   equal. Loup data in `source/backend/catalog/generated/` (95 modules, 10,812 bootstrap rows as one string per row,
   1.34 MB); `--check` detects stale files. The Loup data re-renders postgres.bki byte for byte.
+- **E02.1/E02.2** lexer (`source/backend/parser/scan.loup`, `parser.loup` lookahead filter), keyword table generated
+  from kwlist.h with bison token numbering (527 codes = reference gram.h), `pg_get_keywords()` identical (499 rows).
+  Every scan.l error checked against the reference (SQLSTATE, message, hint, position, location). All 244 regress .sql
+  files lex identically interpreted and native (780,771 tokens; native 0.9 s).
