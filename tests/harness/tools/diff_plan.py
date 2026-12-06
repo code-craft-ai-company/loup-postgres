@@ -138,13 +138,13 @@ def pair_entries(entries, label_prefix):
                 continue
             qs = []
             for q in split_queries(t[1:-1] if t.startswith('(') else t):
-                if ':commandType 7 ' in q[:40] or q.startswith('{QUERY :commandType 7'):
-                    # CMD_UTILITY: only EXPLAIN plans its inner Query
-                    m = q.find(':utilityStmt {EXPLAINSTMT :query ')
-                    if m >= 0:
-                        inner = extract_node(q, m + len(':utilityStmt {EXPLAINSTMT :query '))
-                        if inner and inner.startswith('{QUERY'):
-                            qs.append(inner)
+                if q.startswith('{QUERY :commandType 6 '):
+                    # CMD_UTILITY: EXPLAIN, CREATE TABLE AS and DECLARE CURSOR plan their inner Query (the
+                    # runner unwraps them); any other utility statement plans nothing of its own (the plans
+                    # logged while it runs are of internal queries, or of a prepared statement)
+                    if (':utilityStmt {EXPLAINSTMT ' in q or ':utilityStmt {CREATETABLEASSTMT ' in q or
+                            ':utilityStmt {DECLARECURSORSTMT ' in q):
+                        qs.append(q)
                     continue
                 qs.append(q)
             pending[pid] = [e.get('statement', ''), qs, 0]
@@ -214,10 +214,23 @@ def capture(a):
     env = dict(os.environ)
     env['PGOPTIONS'] = ('-c debug_print_rewritten=on -c debug_print_plan=on -c debug_pretty_print=off '
                         '-c log_min_error_statement=log')
+    # Catalog statistics after each test: the runner plans a test's records with the figures at its end
+    # (`set` sections of the stats file, named by the record labels). A catalog record that reads a catalog
+    # whose figures changed during its test saw other figures: it is classed `catalog-unstable`.
+    stats_sets = []
+    changed = {}
+    prev = read_stats(bindir, a.port, db) if a.stats else None
     for t in a.tests:
         path = t if t.endswith('.sql') else os.path.join(regress, 'sql', t + '.sql')
+        name = os.path.basename(path)[:-4]
         psql(bindir, a.port, db, ['-f', path, '-v', 'abs_srcdir=' + regress, '-v', 'abs_builddir=' + regress,
                                   '-v', 'libdir=' + os.path.abspath(libdir)], env=env, cwd=regress)
+        run_marker(bindir, a.port, db, name)
+        if a.stats:
+            cur = read_stats(bindir, a.port, db)
+            changed[name] = {int(x.split('\t')[1]) for x in set(cur) ^ set(prev)}
+            stats_sets.append((name, cur))
+            prev = cur
     time.sleep(1.0)
     entries = []
     for f in sorted(glob.glob(os.path.join(logdir, '*.json'))):
@@ -229,57 +242,138 @@ def capture(a):
                     entries.append(json.loads(line))
                 except ValueError:
                     continue
-    recs, skipped = pair_entries(entries, '')
+    # the entries of each test end at its marker line
+    groups = []
+    cur_entries = []
+    for e in entries:
+        msg = e.get('message', '')
+        if msg.startswith(MARKER):
+            groups.append((msg[len(MARKER):], cur_entries))
+            cur_entries = []
+        else:
+            cur_entries.append(e)
+    recs = []
+    skipped = 0
+    mispaired = 0
+    for name, es in groups:
+        r, sk = pair_entries(es, '')
+        skipped += sk
+        for stmt, q, exp in r:
+            if exp.startswith('PLAN\t') and not same_statement(q, exp[5:]):
+                mispaired += 1
+                continue
+            recs.append((name, stmt, q, exp))
     seen = set()
-    n = {'tablefree': 0, 'catalog': 0, 'user': 0}
+    n = {}
     out = []
-    for stmt, q, exp in recs:
+    for name, stmt, q, exp in recs:
         cls = classify(q)
-        n[cls] += 1
-        if cls == 'user':
+        if cls != 'user' and exp.startswith('PLAN\t') and \
+                q.count('{PARAM :paramkind 0 ') > exp.count('{PARAM :paramkind 0 '):
+            # a custom plan made with the parameter values, which the log does not show
+            cls = 'paramvalues'
+        if cls == 'catalog' and a.stats:
+            rels = {int(m.group(1)) for m in re.finditer(r':rtekind 0 :relid (\d+)', q)}
+            if rels & changed.get(name, set()):
+                cls = 'catalog-unstable'
+        n[cls] = n.get(cls, 0) + 1
+        if cls in ('user', 'paramvalues'):
             continue
         key = (q, exp)
         if key in seen:
             continue
         seen.add(key)
-        out.append((cls, stmt, q, exp))
+        out.append((name, cls, stmt, q, exp))
     mode = 'a' if a.append else 'w'
     with open(a.output, mode, encoding='utf-8', newline='') as f:
-        for i, (cls, stmt, q, exp) in enumerate(out):
+        for name, cls, stmt, q, exp in out:
             for v in (cls, stmt, q, exp):
                 if RS in v or US in v:
                     sys.exit('unexpected separator')
-            f.write(US.join([a.label, cls, stmt, q, exp]) + RS + '\n')
-    print('paired %d (tablefree %d, catalog %d, user %d), %d unwrap failures; wrote %d distinct' %
-          (len(recs), n['tablefree'], n['catalog'], n['user'], skipped, len(out)))
+            f.write(US.join([a.label + '/' + name, cls, stmt, q, exp]) + RS + '\n')
+    print('paired %d (%s), %d unwrap failures, %d mispaired dropped; wrote %d distinct' %
+          (len(recs), ', '.join('%s %d' % kv for kv in sorted(n.items())), skipped, mispaired, len(out)))
     if a.stats:
-        write_stats(bindir, a.port, db, a.stats)
+        # each section lists the lines that changed since the previous one (the first: all of them); the
+        # runner applies the sections in order up to the one a record names
+        with open(a.stats, 'a' if a.append else 'w', encoding='utf-8') as f:
+            last = {}
+            for name, st in stats_sets:
+                f.write('set\t%s/%s\n' % (a.label, name))
+                for line in st:
+                    fs = line.split('\t')
+                    key = tuple(fs[:2]) if fs[0] == 'rel' else tuple(fs[:4])
+                    if last.get(key) != line:
+                        f.write(line + '\n')
+                        last[key] = line
+
+
+MARKER = 'diff_plan: end of test '
+
+
+def run_marker(bindir, port, db, name):
+    """A LOG line in the server log after a test: the entries before it belong to that test."""
+    subprocess.run([os.path.join(bindir, 'psql'), '-X', '-h', '127.0.0.1', '-p', str(port), '-d', db, '-q', '-c',
+                    "do $m$ begin raise log '%s%s'; end $m$" % (MARKER, name.replace("'", ''))],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def stmt_bounds(text):
+    """(stmt_location, stmt_len) of a Query / PlannedStmt text (its last fields)."""
+    m = re.search(r':stmt_location (-?\d+) :stmt_len (\d+)\}$', text.rstrip())
+    return m.groups() if m else None
+
+
+def same_statement(q, plan):
+    """False when the logged plan cannot be the plan of the rewritten Query: another statement's, logged in
+    between (a SQL function run while planning, whose rewritten tree was logged before)."""
+    if q.startswith('{QUERY :commandType 6 '):
+        return True
+    a = stmt_bounds(q)
+    b = stmt_bounds(plan)
+    if a is not None and b is not None and a != b:
+        return False
+    qc = re.match(r'\{QUERY :commandType (\d+)', q)
+    pc = re.match(r'\{PLANNEDSTMT :commandType (\d+)', plan)
+    return not (qc and pc and qc.group(1) != pc.group(1))
 
 
 STATS_SQL = r"""
 select c.oid, c.relpages, c.reltuples, c.relallvisible, c.relallfrozen,
-       pg_relation_size(c.oid) / current_setting('block_size')::int as nblocks
+       pg_relation_size(c.oid) / current_setting('block_size')::int as nblocks,
+       case when c.relam = 403 and pg_relation_size(c.oid) > 0 then
+         (select get_byte(b, 44) + get_byte(b, 45) * 256 from pg_read_binary_file(pg_relation_filepath(c.oid), 0, 64) b)
+       else 0 end as btree_fastlevel
 from pg_class c where c.oid < 16384 and c.relkind in ('r', 'i', 't', 'm') order by c.oid;
 """
 
+# one att line: starelid, staattnum, stainherit, stawidth, stanullfrac, stadistinct, then the five slots
+# (stakind, staop, stacoll, stanumbers as float4[] text, stavalues as array text with backslash, newline and
+# tab escaped as \\, \n, \t)
 WIDTH_SQL = r"""
 select s.starelid, s.staattnum, s.stainherit, s.stawidth, s.stanullfrac, s.stadistinct
+""" + ''.join(r""", s.stakind%d, s.staop%d, s.stacoll%d, coalesce(s.stanumbers%d::text, ''),
+ coalesce(replace(replace(replace(s.stavalues%d::text, E'\\', E'\\\\'), E'\n', E'\\n'), E'\t', E'\\t'), '')
+""" % (k, k, k, k, k) for k in range(1, 6)) + r"""
 from pg_statistic s where s.starelid < 16384 order by 1, 2, 3;
 """
 
 
-def write_stats(bindir, port, db, path):
-    """Relation sizes and pg_statistic summaries of the catalogs, one line each (the runner's stats file)."""
+def read_stats(bindir, port, db):
+    """The stats-file lines (`rel\t...`, `att\t...`) of the catalogs of db."""
     def q(sql):
         r = subprocess.run([os.path.join(bindir, 'psql'), '-X', '-h', '127.0.0.1', '-p', str(port), '-d', db,
-                            '-At', '-F', '\t', '-c', 'set extra_float_digits = 3; ' + sql],
+                            '-At', '-F', '\t', '-c', 'checkpoint; set extra_float_digits = 3; ' + sql],
                            capture_output=True, text=True, check=True)
-        return [l for l in r.stdout.splitlines() if l and l != 'SET']
+        return [l for l in r.stdout.splitlines() if l and l not in ('SET', 'CHECKPOINT')]
+    return ['rel\t' + l for l in q(STATS_SQL)] + ['att\t' + l for l in q(WIDTH_SQL)]
+
+
+def write_stats(bindir, port, db, path):
+    """Relation sizes and pg_statistic summaries of the catalogs, one line each (the runner's stats file)."""
     with open(path, 'w', encoding='utf-8') as f:
-        for l in q(STATS_SQL):
-            f.write('rel\t' + l + '\n')
-        for l in q(WIDTH_SQL):
-            f.write('att\t' + l + '\n')
+        for l in read_stats(bindir, port, db):
+            f.write(l + '\n')
 
 
 def read_corpus(path):
@@ -329,6 +423,9 @@ def compare(a):
     os.makedirs(a.workdir, exist_ok=True)
     with open(inp, 'w', encoding='utf-8', newline='') as f:
         for label, cls, stmt, q, exp in recs:
+            # the stats section the runner plans the record with (that of its test)
+            if a.stats:
+                f.write('@stats ' + label + '\n')
             f.write(q + RS + '\n')
     cmd = [a.runner, inp]
     if a.stats:
