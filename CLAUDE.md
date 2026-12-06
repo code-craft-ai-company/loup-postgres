@@ -23,7 +23,10 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.0 facts learned the hard way: `for (x in xs)` needs parentheses; lists use
   `.length()`; `s.substring(start, end)`; native `args()` EXCLUDES the program name and `executablePath()` is symlink-resolved
   (upstream's argv[0] progname is not available). `func` is a keyword. On the libOS lane `bytesFromInts(self.field)`
-  aliases the field's list (use-after-free when the object dies): copy into a fresh local list first. Verify user-visible text against upstream by compiling the upstream C
+  aliases the field's list (use-after-free when the object dies): copy into a fresh local list first. A method that
+  writes a `var` field must be `modifier`, and calling one on anything but `self` needs `safe { }` (or a `safe func`;
+  a parameter it mutates is `edits p` / `f(edits: x)`). A module-level `let` initialised from an IMPORTED const sees
+  None (status/loup-asks/module-let-imported-const.md): build such tables lazily. Verify user-visible text against upstream by compiling the upstream C
   function in isolation and diffing (see how `--help` was checked in status/just-completed.md).
 - Module modes: logic shared by the server and unit tests is `@mode(host.dual)` (runs interpreted under `loup test` and
   compiles native); `portable` forbids lists/classes; only I/O glue (postmaster, pqcomm, main) is `host.native`.
