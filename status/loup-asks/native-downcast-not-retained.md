@@ -63,3 +63,22 @@ return `V`) is correct on every lane.
 
 Workaround used in `source/backend/parser/gram.loup`: the parser is generic over its semantic value type
 (`GramParser[V]`, `GramActions[V]`), so values are never held as `Any` or as a base class and narrowed.
+
+## Which forms are affected (libOS lane, measured with the raw-parse actions)
+
+A probe that stores the cast object, drops every other reference, churns the allocator and then reads the object
+back (`/mnt/data/myron/scratch/loup-postgresql/actions/castprobe/src/main.loup`, 1000 objects each):
+
+| form | freed early |
+| --- | --- |
+| `let x = src! as Sub;` (or `var x = ...`, also from a temporary `f()! as Sub`), then `Some(x)` stored | 0 |
+| `(src! as Sub).field` read, or `(src! as Sub).field = v` written | 0 |
+| `r = src! as Sub;` (assignment to an existing variable), then `Some(r)` stored | 1000 |
+| `h.node = Some(src! as Sub);` (the cast stored inline) | 1000 |
+
+In raw_parser, `TableFuncTypeName` had `result = copied! as TypeName;`: the freed TypeName's memory was reused, and
+releasing it again during the unwinding of a later syntax error freed the error message ("syntax error at or
+near" came out as garbage, e.g. for `CREATE FUNCTION f() RETURNS TABLE(a int) foo`).
+
+Workaround: bind every downcast whose object is kept to a `let` (`tools/gram/gen_actions.py` refuses to emit the
+other forms: `check_native_safe`).
