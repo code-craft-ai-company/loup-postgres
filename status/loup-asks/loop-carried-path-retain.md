@@ -51,3 +51,11 @@ safe func srfPathChain(root: PRoot, rel: RelOptInfo, path: Path, targets: SplitT
     return srfPathChain(root, rel, p2, targets, k + 1);
 }
 ```
+
+## Again on Loup 1.36.1 (2026-12-06)
+
+The same E_OWN_UNKNOWN_TYPE stopped the plan runner build in `build_setop_child_paths`
+(source/backend/optimizer/prep/prepunion.loup): `var subpath = sp;` (sp from `for (sp in pathCells(...))`,
+type inferred) later reassigned from `let s = create_sort_path(...)` (a SortPath) and
+`let s = create_incremental_sort_path(...)`, then `subpath.pathkeys` read (`getfield ... "pathkeys"` of unknown
+type). Workaround: write the types, `var subpath: Path = sp;` and `let s: Path = create_sort_path(...)`.
