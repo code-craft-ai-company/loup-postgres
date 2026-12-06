@@ -48,3 +48,27 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   requests/minute per bot (the monitor shares it) and links items only to segments of an ACCEPTED roadmap.
 - Link-AI: this project's lead bot is `loup-postgres:lead` (the `linkai` skill; workspace paired at this folder).
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+
+## Native leaks (libOS lane, Loup 1.36.0)
+
+The server runs for a long time, and these patterns make native code grow on every call. Check with
+`tools/leakcheck.sh` (tests/README.md); the repros are in `status/loup-asks/`.
+- Never pass a class's struct field straight to a method: `s.f(self.tok)` leaks every struct stored in that
+  field. Write `let t = self.tok; s.f(t)`.
+- Bind a call's result before using it: `let x = f()! as T`, `(f()! as T).x` and `for (t in f().items)` all
+  leak what f returned. Write `let v = f();` first.
+- Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
+  returns a heap value. Write `let ks = [k]; return g(a, ks);`.
+- No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
+  good. Use a closure-free sort (catcache's sortPositionsByKeys).
+- Do not replace a list element in place (`xs[i] = v` on a list of objects leaks the old element). Build a
+  new list.
+- No two top-level functions with the same name in different modules; callers can stop freeing what they
+  pass or get back. Give them distinct names (`tools/leakcheck/dupfuncs.py` lists the existing ones).
+- No function declared to return the node class `String` (`makeString` returns `Node`).
+- Natively, the server never frees the payload (a string or a struct) of a `Result` or of fmgr's `Datum`.
+  One function anywhere in the program is enough to turn that off for every value of the type, for example
+  one whose payload is a `not` or a string `!=` (`Ok(a != b)`), or one that keeps an extracted payload
+  (`Ok(n) => Datum.Numeric(n)`). This is why the numeric and datetime checks grow. So do not allocate a new
+  object per call just to return it in a `Result`: cache it as a class instance, as
+  `pg_newlocale_from_collation` does.
