@@ -20,8 +20,9 @@ An ADT function is taken when its name is the prosrc of an internal pg_proc entr
 maps onto that entry's SQL argument and result types (the table in ARG / RET below). A parameter named
 `collid` receives the call's collation, one named `dts` (a DateTimeSettings) the session's date/time
 settings, one named `sess` (an FmgrSession) the session's catalogs and search path, an int named `byteaOutput`
-the bytea_output setting; a trailing `list[Option[string]]` the VARIADIC "any" arguments as
-text. A function declared `(edits fc: FunctionCallInfo): int` is already in the fmgr convention (the
+the bytea_output setting, an int named `maxStackDepth` the max_stack_depth setting in kB (the json family's
+parsers); a trailing `list[Option[string]]` the VARIADIC "any" arguments as text. In BIND_BYTES_FAMILIES a
+`bytes` argument is bound by matching the argument in place (no copy of a large jsonb value). A function declared `(edits fc: FunctionCallInfo): int` is already in the fmgr convention (the
 set-returning functions are) and is used as is.
 
     python3 -I tools/fmgr/gen_fmgrtab.py              # rewrite the generated modules
@@ -63,13 +64,21 @@ FAMILIES = [
     ("regex", ["regexp", "like"]),
     # aggregate support functions (transition, final, inverse, combine)
     ("agg", ["float_agg", "numeric_agg", "aggstate"]),
+    # json and jsonb (E09.15)
+    ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs"]),
 ]
+
+# families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
+# datumBytes(): natively, a `bytes` value returned out of a match is copied (status/loup-asks/
+# native-bytes-copied-on-store.md), and a jsonb can be large
+BIND_BYTES_FAMILIES = {"json"}
 
 # family -> extra fmgrapi helpers its adapters call (parameter conventions below)
 FAMILY_FMGRAPI_EXTRA = {
     "datetime": ["fcDateTimeSettings"],
     "reg": ["fcSession"],
     "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
+    "json": ["fcMaxStackDepth", "fmgrInternalError"],
 }
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
@@ -107,11 +116,12 @@ RET = {
 }
 
 # SQL types a string / int-array / text-array Loup value stands for
-STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown"}
+STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json"}
 # (a plain list stands for an array only where NULL elements and dimensions cannot occur)
 # SQL types a `bytes` Loup value stands for: bytea; bit and varbit (upstream's VarBit without the varlena header:
-# the int32 bit length, little-endian, then the bits); uuid (its 16 bytes)
-BYTES_TYPES = {"bytea", "bit", "varbit", "uuid"}
+# the int32 bit length, little-endian, then the bits); uuid (its 16 bytes);
+# jsonb (upstream's Jsonb without the varlena header: the root container)
+BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
@@ -379,10 +389,11 @@ def compatible(loup_type, sqltype, types):
     return False
 
 
-def plan(proc, fn, types):
+def plan(proc, fn, types, family=None):
     """The adapter body for `proc` implemented by Loup function `fn` = (name, params, ret), or a reason
     string why the signature does not fit."""
     name, params, ret = fn
+    bound_bytes = []
     if len(params) == 1 and params[0] == ("edits fc", "FunctionCallInfo") and ret == "int":
         return ("native", None)
     if proc.retset:
@@ -405,6 +416,10 @@ def plan(proc, fn, types):
             # the bytea_output setting (byteaout)
             args.append("fcByteaOutput(fc)")
             continue
+        if pname == "maxStackDepth" and ptype == "int":
+            # the max_stack_depth setting in kB (the json parsers' check_stack_depth)
+            args.append("fcMaxStackDepth(fc)")
+            continue
         if ptype == "list[Option[string]]" and k == len(params) - 1:
             if proc.variadic != "any":
                 return "variadic list parameter but provariadic is %s" % proc.variadic
@@ -417,7 +432,11 @@ def plan(proc, fn, types):
             return "more parameters than pg_proc arguments"
         if not compatible(ptype, proc.argtypes[i], types):
             return "parameter %d: %s for SQL %s" % (i + 1, ptype, proc.argtypes[i])
-        args.append(ARG[ptype].format(i=i))
+        if ptype == "bytes" and family in BIND_BYTES_FAMILIES:
+            args.append("b{}".format(i))
+            bound_bytes.append(i)
+        else:
+            args.append(ARG[ptype].format(i=i))
         i += 1
     call = "{}({})".format(name, ", ".join(args))
     inner = result_inner(ret)
@@ -457,6 +476,12 @@ def plan(proc, fn, types):
                  "}"]
     else:
         body = emit_value(call, "")
+    if bound_bytes:
+        for k in reversed(bound_bytes):
+            body = (["match fc.argref[{}] {{".format(k), "    Datum.Bytes(b{}) => {{".format(k)]
+                    + ["        " + line for line in body] + ["    }", "    _ => {}", "}"])
+        body.append('throw fmgrInternalError("argument is not a bytes datum", "fmgrtab_{}.loup", 0, "{}");'.format(
+            family, proc.prosrc))
     return ("adapter", body)
 
 
@@ -657,7 +682,7 @@ def build():
             missing[p.oid] = "no Loup function"
             continue
         family, module, fn = defined[p.prosrc]
-        r = plan(p, fn, by_typname)
+        r = plan(p, fn, by_typname, family)
         if isinstance(r, str):
             missing[p.oid] = r
             continue
