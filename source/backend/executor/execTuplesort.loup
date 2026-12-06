@@ -1,0 +1,504 @@
+@mode(host.dual)
+
+# In-memory sorting of rows, with the same comparisons in the same order as upstream so rows that compare
+# equal come out in the same order.
+# Upstream: src/backend/utils/sort/tuplesort.c (tuplesort_puttupleslot's TSS_INITIAL / TSS_BOUNDED cases,
+# make_bounded_heap, sort_bounded_heap, tuplesort_heap_insert, tuplesort_heap_replace_top,
+# tuplesort_heap_delete_top, reversedirection), src/include/lib/sort_template.h (the quicksort every
+# tuplesort variant instantiates), src/include/utils/sortsupport.h (ApplySortComparator) and
+# tuplesortvariants.c (comparetup_heap). Spilling to tapes past work_mem is not done: every sort is in
+# memory, as upstream's sorts below work_mem are.
+#
+# Rows live in a Tuplestore; the sort permutes `memtuples`, a list of row numbers.
+#
+# tuplesort_sort_memtuples: 40 rows or more whose first key compares as an integer (the sort support of int4
+# and date: ssup_datum_int32_cmp; of int8, timestamp and timestamptz: ssup_datum_signed_cmp) are radix sorted
+# (radix_sort_tuple / radix_sort_recursive), others quicksorted. Abbreviated keys (text, name, bytea, uuid,
+# numeric, ...) are not made: such sorts are quicksorted on the full values, so rows whose keys are all equal
+# may come out in another order than upstream's when there are 40 rows or more.
+
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
+from backend.utils.cache.syscache import (SysCache);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from backend.executor.execCompare import (SortComparator, sortComparator);
+from backend.executor.execTuplestore import (Tuplestore);
+
+## Below this many rows quicksort is used rather than radix sort (QSORT_THRESHOLD).
+const QSORT_THRESHOLD: int = 40;
+
+func pow256(k: int): int {
+    var p = 1;
+    for (var i = 0; i < k; i = i + 1) { p = p * 256; }
+    return p;
+}
+
+pub class Tuplesort {
+    pub var store: Tuplestore;
+    pub var memtuples: list[int] = [];
+    pub var memtupcount: int = 0;
+    ## Sort keys: 0-based column, comparator call frame, direction, NULL placement, word comparison.
+    var keyCol: list[int] = [];
+    var keyFc: list[FunctionCallInfo] = [];
+    var keyReverse: list[bool] = [];
+    var keyNullsFirst: list[bool] = [];
+    var keyWord: list[bool] = [];
+    var keyByRef: list[bool] = [];
+    ## The radix kind of each key: 0 none, 1 ssup_datum_int32_cmp, 2 ssup_datum_signed_cmp.
+    var keyRadix: list[int] = [];
+    ## radix sort's per-tuple byte (SortTuple.curbyte), by row number.
+    var curbyte: list[int] = [];
+    var nkeys: int = 0;
+    ## reversedirection: every comparison's sign is flipped while the bounded heap is built.
+    var reversed: bool = false;
+    var bounded: bool = false;
+    var bound: int = 0;
+    var isBoundedHeap: bool = false;
+    var readpos: int = 0;
+
+    pub func constructor(desc: TupleDesc) { self.store = Tuplestore(desc); }
+
+    ## A sort key (PrepareSortSupportFromOrderingOp): `attno` is 1-based.
+    pub modifier func addKey(cache: SysCache, attno: int, sortOperator: int, collation: int, nullsFirst: bool,
+            byref: bool): void {
+        let sc = sortComparator(cache, sortOperator);
+        self.keyCol.push(attno - 1);
+        self.keyFc.push(FunctionCallInfo(sc.finfo, 2, collation, None, None));
+        self.keyReverse.push(sc.reverse);
+        self.keyNullsFirst.push(nullsFirst);
+        self.keyWord.push(sc.wordCompare);
+        self.keyByRef.push(byref);
+        var radix = 0;
+        let fname = sc.finfo.fn_name;
+        if (fname == "btint4cmp" or fname == "date_cmp") {
+            radix = 1;
+        } else if (fname == "btint8cmp" or fname == "timestamp_cmp") {
+            radix = 2;
+        }
+        self.keyRadix.push(radix);
+        self.nkeys = self.nkeys + 1;
+    }
+
+    ## tuplesort_set_bound.
+    pub modifier func setBound(n: int): void {
+        self.bounded = true;
+        self.bound = n;
+    }
+
+    ## comparetup_heap: ApplySortComparator over the keys.
+    safe modifier func compare(r1: int, r2: int): int {
+        let nc = self.store.ncols;
+        for (var k = 0; k < self.nkeys; k = k + 1) {
+            let col = self.keyCol[k];
+            let p1 = r1 * nc + col;
+            let p2 = r2 * nc + col;
+            let n1 = self.store.isnull[p1];
+            let n2 = self.store.isnull[p2];
+            var c = 0;
+            if (n1) {
+                if (n2) {
+                    c = 0;
+                } else if (self.keyNullsFirst[k]) {
+                    c = -1;
+                } else {
+                    c = 1;
+                }
+            } else if (n2) {
+                if (self.keyNullsFirst[k]) { c = 1; } else { c = -1; }
+            } else {
+                if (self.keyWord[k]) {
+                    let a = self.store.values[p1];
+                    let b = self.store.values[p2];
+                    if (a > b) { c = 1; } else if (a < b) { c = -1; }
+                } else {
+                    if (self.keyByRef[k]) {
+                        setArgRef(edits: self.keyFc[k], 0, self.store.refs[p1]);
+                        setArgRef(edits: self.keyFc[k], 1, self.store.refs[p2]);
+                    } else {
+                        setArg(edits: self.keyFc[k], 0, self.store.values[p1]);
+                        setArg(edits: self.keyFc[k], 1, self.store.values[p2]);
+                    }
+                    c = FunctionCallInvoke(edits: self.keyFc[k]);
+                }
+                if (self.keyReverse[k]) {
+                    if (c < 0) { c = 1; } else if (c > 0) { c = -1; }
+                }
+            }
+            if (c != 0) {
+                if (self.reversed) { return -c; }
+                return c;
+            }
+        }
+        return 0;
+    }
+
+    ## tuplesort_puttupleslot.
+    pub safe modifier func putSlot(edits slot: TupleTableSlot): void {
+        self.store.putSlot(edits: slot);
+        let row = self.store.nrows - 1;
+        if (self.isBoundedHeap) {
+            # TSS_BOUNDED: keep the row only if it sorts before the heap's top (the largest kept)
+            if (self.compare(row, self.memtuples[0]) <= 0) {
+                self.store.truncateLast();
+            } else {
+                self.heapReplaceTop(row);
+            }
+            return;
+        }
+        self.memtuples.push(row);
+        self.memtupcount = self.memtupcount + 1;
+        if (self.bounded and self.memtupcount > self.bound * 2) { self.makeBoundedHeap(); }
+    }
+
+    ## tuplesort_performsort (in memory).
+    pub safe modifier func performSort(): void {
+        if (self.isBoundedHeap) {
+            self.sortBoundedHeap();
+        } else if (self.memtupcount > 1) {
+            if (self.memtupcount >= QSORT_THRESHOLD and self.nkeys > 0 and self.keyRadix[0] != 0) {
+                self.radixSortTuple();
+            } else {
+                self.qsort(0, self.memtupcount);
+            }
+        }
+        self.readpos = 0;
+    }
+
+    ## tuplesort_gettupleslot (forward).
+    pub safe modifier func getSlot(edits slot: TupleTableSlot): bool {
+        if (self.readpos >= self.memtupcount) {
+            slot.clear();
+            return false;
+        }
+        self.store.storeRow(self.memtuples[self.readpos], edits: slot);
+        self.readpos = self.readpos + 1;
+        return true;
+    }
+
+    ## tuplesort_rescan.
+    pub modifier func rescan(): void { self.readpos = 0; }
+
+    # ------------------------------------------------------------ radix sort
+
+    ## current_byte(normalize_datum(datum1), level) of row `row`'s first key (not NULL).
+    func radixByte(row: int, level: int): int {
+        let w = self.store.values[row * self.store.ncols + self.keyCol[0]];
+        var b = 0;
+        if (self.keyRadix[0] == 1) {
+            # uint32 + PG_INT32_MAX + 1 in the low four bytes
+            if (level >= 4) {
+                var u = w % 4294967296;
+                if (u < 0) { u = u + 4294967296; }
+                u = (u + 2147483648) % 4294967296;
+                b = (u / pow256(7 - level)) % 256;
+            }
+        } else {
+            # the int64 + PG_INT64_MAX + 1: the two's complement bytes with the sign bit flipped
+            if (w < 0) {
+                let m = (w + 9223372036854775807) + 1;
+                b = (m / pow256(7 - level)) % 256;
+            } else {
+                b = (w / pow256(7 - level)) % 256;
+                if (level == 0) { b = b + 128; }
+            }
+        }
+        if (self.keyReverse[0]) { b = 255 - b; }
+        return b;
+    }
+
+    func key0Null(row: int): bool { return self.store.isnull[row * self.store.ncols + self.keyCol[0]]; }
+
+    ## radix_sort_recursive over memtuples[begin, begin + n).
+    safe modifier func radixSortRecursive(begin: int, n: int, level: int): void {
+        var count: list[int] = [];
+        var offset: list[int] = [];
+        var nextOffset: list[int] = [];
+        for (var i = 0; i < 256; i = i + 1) {
+            count.push(0);
+            offset.push(0);
+            nextOffset.push(0);
+        }
+        var remaining: list[int] = [];
+        let ref = self.memtuples[begin];
+        # the first level, after this one, where some datum's byte differs from the first's (common_upper_bits)
+        var firstDiff = 8;
+        for (var k = begin; k < begin + n; k = k + 1) {
+            let row = self.memtuples[k];
+            for (var l = 0; l < firstDiff; l = l + 1) {
+                if (self.radixByte(row, l) != self.radixByte(ref, l)) {
+                    firstDiff = l;
+                    break;
+                }
+            }
+            let p = self.radixByte(row, level);
+            self.curbyte[row] = p;
+            count[p] = count[p] + 1;
+        }
+        var total = 0;
+        for (var i = 0; i < 256; i = i + 1) {
+            if (count[i] != 0) {
+                offset[i] = total;
+                total = total + count[i];
+                remaining.push(i);
+            }
+            nextOffset[i] = total;
+        }
+        let numPartitions = remaining.length();
+        var numRemaining = numPartitions;
+        while (numRemaining > 1) {
+            numRemaining = numPartitions;
+            for (var i = 0; i < numPartitions; i = i + 1) {
+                let idx = remaining[i];
+                var st = begin + offset[idx];
+                while (st < begin + nextOffset[idx]) {
+                    let dest = self.curbyte[self.memtuples[st]];
+                    let off = offset[dest];
+                    offset[dest] = offset[dest] + 1;
+                    self.swap(st, begin + off);
+                    st = st + 1;
+                }
+                if (offset[idx] == nextOffset[idx]) { numRemaining = numRemaining - 1; }
+            }
+        }
+        var nextLevel = level + 1;
+        if (numPartitions == 1) { nextLevel = firstDiff; }
+        var startOffset = 0;
+        for (var r = 0; r < numPartitions; r = r + 1) {
+            let endOffset = nextOffset[remaining[r]];
+            let num = endOffset - startOffset;
+            if (num > 1) {
+                if (nextLevel < 8) {
+                    if (num < QSORT_THRESHOLD) {
+                        self.qsort(begin + startOffset, num);
+                    } else {
+                        self.radixSortRecursive(begin + startOffset, num, nextLevel);
+                    }
+                } else if (self.nkeys > 1) {
+                    # comparetup_tiebreak: the other keys (the first is equal)
+                    self.qsort(begin + startOffset, num);
+                }
+            }
+            startOffset = endOffset;
+        }
+    }
+
+    ## radix_sort_tuple: NULL first keys partitioned off (branchless cyclic permutation), then the rest
+    ## radix sorted.
+    safe modifier func radixSortTuple(): void {
+        while (self.curbyte.length() < self.store.nrows) { self.curbyte.push(0); }
+        let n = self.memtupcount;
+        let nullsFirst = self.keyNullsFirst[0] != self.reversed;
+        var d1 = 0;
+        while (d1 < n and self.key0Null(self.memtuples[d1]) == nullsFirst) { d1 = d1 + 1; }
+        if (d1 < n - 1) {
+            var i = d1;
+            var j = d1;
+            let tmp = self.memtuples[d1];
+            while (j < n - 1) {
+                self.memtuples[j] = self.memtuples[i];
+                j = j + 1;
+                self.memtuples[i] = self.memtuples[j];
+                if (self.key0Null(self.memtuples[i]) == nullsFirst) { i = i + 1; }
+            }
+            self.memtuples[j] = self.memtuples[i];
+            self.memtuples[i] = tmp;
+            if (self.key0Null(self.memtuples[i]) == nullsFirst) { i = i + 1; }
+            d1 = i;
+        }
+        let d2 = n - d1;
+        var nullStart = d1;
+        var nullCount = d2;
+        var notNullStart = 0;
+        var notNullCount = d1;
+        if (nullsFirst) {
+            nullStart = 0;
+            nullCount = d1;
+            notNullStart = d1;
+            notNullCount = d2;
+        }
+        if (self.nkeys > 1 and nullCount > 1) { self.qsort(nullStart, nullCount); }
+        if (notNullCount < QSORT_THRESHOLD) {
+            self.qsort(notNullStart, notNullCount);
+        } else {
+            var presorted = true;
+            for (var k = notNullStart + 1; k < notNullStart + notNullCount; k = k + 1) {
+                if (self.cmpAt(k - 1, k) > 0) {
+                    presorted = false;
+                    break;
+                }
+            }
+            if (not presorted) { self.radixSortRecursive(notNullStart, notNullCount, 0); }
+        }
+    }
+
+    # ------------------------------------------------------------ bounded heap
+
+    safe modifier func makeBoundedHeap(): void {
+        let tupcount = self.memtupcount;
+        self.reversed = not self.reversed;
+        self.memtupcount = 0;
+        for (var i = 0; i < tupcount; i = i + 1) {
+            let t = self.memtuples[i];
+            if (self.memtupcount < self.bound) {
+                self.heapInsert(t);
+            } else if (self.compare(t, self.memtuples[0]) > 0) {
+                self.heapReplaceTop(t);
+            }
+        }
+        self.isBoundedHeap = true;
+    }
+
+    safe modifier func sortBoundedHeap(): void {
+        let tupcount = self.memtupcount;
+        while (self.memtupcount > 1) {
+            let top = self.memtuples[0];
+            self.heapDeleteTop();
+            self.memtuples[self.memtupcount] = top;
+        }
+        self.memtupcount = tupcount;
+        self.reversed = not self.reversed;
+        self.isBoundedHeap = false;
+    }
+
+    safe modifier func heapInsert(t: int): void {
+        var j = self.memtupcount;
+        self.memtupcount = self.memtupcount + 1;
+        while (j > 0) {
+            let i = (j - 1) / 2;
+            if (self.compare(t, self.memtuples[i]) >= 0) { break; }
+            self.memtuples[j] = self.memtuples[i];
+            j = i;
+        }
+        self.memtuples[j] = t;
+    }
+
+    safe modifier func heapDeleteTop(): void {
+        self.memtupcount = self.memtupcount - 1;
+        if (self.memtupcount <= 0) { return; }
+        self.heapReplaceTop(self.memtuples[self.memtupcount]);
+    }
+
+    safe modifier func heapReplaceTop(t: int): void {
+        let n = self.memtupcount;
+        var i = 0;
+        while (true) {
+            var j = 2 * i + 1;
+            if (j >= n) { break; }
+            if (j + 1 < n and self.compare(self.memtuples[j], self.memtuples[j + 1]) > 0) { j = j + 1; }
+            if (self.compare(t, self.memtuples[j]) <= 0) { break; }
+            self.memtuples[i] = self.memtuples[j];
+            i = j;
+        }
+        self.memtuples[i] = t;
+    }
+
+    # ------------------------------------------------------------ sort_template.h
+
+    safe modifier func cmpAt(i: int, j: int): int { return self.compare(self.memtuples[i], self.memtuples[j]); }
+
+    modifier func swap(i: int, j: int): void {
+        let t = self.memtuples[i];
+        self.memtuples[i] = self.memtuples[j];
+        self.memtuples[j] = t;
+    }
+
+    modifier func swapn(i: int, j: int, n: int): void {
+        for (var k = 0; k < n; k = k + 1) { self.swap(i + k, j + k); }
+    }
+
+    safe modifier func med3(a: int, b: int, c: int): int {
+        if (self.cmpAt(a, b) < 0) {
+            if (self.cmpAt(b, c) < 0) { return b; }
+            if (self.cmpAt(a, c) < 0) { return c; }
+            return a;
+        }
+        if (self.cmpAt(b, c) > 0) { return b; }
+        if (self.cmpAt(a, c) < 0) { return a; }
+        return c;
+    }
+
+    ## ST_SORT over memtuples[a, a + n).
+    safe modifier func qsort(a0: int, n0: int): void {
+        var a = a0;
+        var n = n0;
+        while (true) {
+            if (n < 7) {
+                if (n < 2) { return; }
+                for (var pm = a + 1; pm < a + n; pm = pm + 1) {
+                    var pl = pm;
+                    while (pl > a and self.cmpAt(pl - 1, pl) > 0) {
+                        self.swap(pl, pl - 1);
+                        pl = pl - 1;
+                    }
+                }
+                return;
+            }
+            var presorted = true;
+            for (var pm = a + 1; pm < a + n; pm = pm + 1) {
+                if (self.cmpAt(pm - 1, pm) > 0) {
+                    presorted = false;
+                    break;
+                }
+            }
+            if (presorted) { return; }
+            var pm = a + n / 2;
+            if (n > 7) {
+                var pl = a;
+                var pn = a + n - 1;
+                if (n > 40) {
+                    let d = n / 8;
+                    pl = self.med3(pl, pl + d, pl + 2 * d);
+                    pm = self.med3(pm - d, pm, pm + d);
+                    pn = self.med3(pn - 2 * d, pn - d, pn);
+                }
+                pm = self.med3(pl, pm, pn);
+            }
+            self.swap(a, pm);
+            var pa = a + 1;
+            var pb = a + 1;
+            var pc = a + n - 1;
+            var pd = a + n - 1;
+            while (true) {
+                while (pb <= pc) {
+                    let r = self.cmpAt(pb, a);
+                    if (r > 0) { break; }
+                    if (r == 0) {
+                        self.swap(pa, pb);
+                        pa = pa + 1;
+                    }
+                    pb = pb + 1;
+                }
+                while (pb <= pc) {
+                    let r = self.cmpAt(pc, a);
+                    if (r < 0) { break; }
+                    if (r == 0) {
+                        self.swap(pc, pd);
+                        pd = pd - 1;
+                    }
+                    pc = pc - 1;
+                }
+                if (pb > pc) { break; }
+                self.swap(pb, pc);
+                pb = pb + 1;
+                pc = pc - 1;
+            }
+            let pn = a + n;
+            var d1 = pa - a;
+            if (pb - pa < d1) { d1 = pb - pa; }
+            self.swapn(a, pb - d1, d1);
+            d1 = pd - pc;
+            if (pn - pd - 1 < d1) { d1 = pn - pd - 1; }
+            self.swapn(pb, pn - d1, d1);
+            d1 = pb - pa;
+            let d2 = pd - pc;
+            if (d1 <= d2) {
+                self.qsort(a, d1);
+                a = pn - d2;
+                n = d2;
+            } else {
+                self.qsort(pn - d2, d2);
+                n = d1;
+            }
+        }
+    }
+}
