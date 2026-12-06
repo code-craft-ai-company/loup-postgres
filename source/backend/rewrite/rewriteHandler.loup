@@ -1,0 +1,643 @@
+@mode(host.dual)
+
+# The query rewriter's entry point: QueryRewrite and RewriteQuery for statements without rules or views.
+# Upstream: src/backend/rewrite/rewriteHandler.c (QueryRewrite, RewriteQuery, rewriteTargetListIU,
+# process_matched_tle, get_assignment_input, build_column_default, searchForDefault, findDefaultOnlyColumns,
+# rewriteValuesRTE).
+#
+# What INSERT / UPDATE need: the target list put in attribute order with each column's default where the
+# statement says DEFAULT or (INSERT) leaves the column out, and DEFAULT items of a multi-row VALUES list
+# replaced. SELECT and utility statements pass through unchanged (fireRIRrules has nothing to do without views,
+# rules or row-level security). Not here: rules (pg_rewrite), views as targets or in FROM (ApplyRetrieveRule,
+# rewriteTargetView), row-level security, identity columns' NextValueExpr defaults (refused), MERGE.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, isA, nodeTag, listLength);
+from backend.nodes.list import (lappend, listCells, makeList, listInts, makeScalarList);
+from backend.nodes.bitmapset import (bms_add_member, bms_del_member, bms_is_member, bms_is_empty);
+from backend.nodes.generated.nodetags import (T_SetToDefault, T_Var, T_CoerceToDomain, T_FieldStore,
+    T_SubscriptingRef, T_RangeTblRef, T_FromExpr, T_IntList);
+from backend.nodes.generated.node_enums import (CMD_SELECT, CMD_INSERT, CMD_UPDATE, CMD_DELETE, CMD_MERGE,
+    CMD_UTILITY, RTE_RELATION, RTE_VALUES, OVERRIDING_USER_VALUE, OVERRIDING_SYSTEM_VALUE, COERCION_ASSIGNMENT,
+    COERCE_IMPLICIT_CAST);
+from backend.nodes.generated.primnodes import (Var, TargetEntry, SetToDefault, CoerceToDomain, FieldStore,
+    SubscriptingRef, RangeTblRef, FromExpr);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, CommonTableExpr);
+from backend.nodes.makefuncs import (makeTargetEntry, flatCopyTargetEntry, makeNullConstLB);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.nodeFuncs import (exprType);
+from backend.nodes.readfuncs import (stringToNode);
+from backend.catalog.catstore import (Datum, CatTuple);
+from backend.catalog.generated.syscache_ids import (RELOID, ATTNUM, TYPEOID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relkind,
+    Anum_pg_class_relnatts);
+from backend.catalog.generated.pg_attribute_d import (Anum_pg_attribute_attname, Anum_pg_attribute_atttypid,
+    Anum_pg_attribute_atttypmod, Anum_pg_attribute_attcollation, Anum_pg_attribute_attlen,
+    Anum_pg_attribute_attbyval, Anum_pg_attribute_atthasdef, Anum_pg_attribute_attidentity,
+    Anum_pg_attribute_attgenerated, Anum_pg_attribute_attisdropped);
+from backend.catalog.generated.pg_attrdef_d import (AttrDefaultRelationId, Anum_pg_attrdef_adrelid,
+    Anum_pg_attrdef_adnum, Anum_pg_attrdef_adbin);
+from backend.catalog.generated.pg_type_d import (Anum_pg_type_typdefaultbin);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1, SearchSysCache2);
+from backend.utils.cache.lsyscache import (get_typlen, get_typbyval);
+from backend.utils.adt.format_type import (format_type_be);
+from backend.utils.error.elog import (PgError);
+from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GENERATED_ALWAYS,
+    ERRCODE_DATATYPE_MISMATCH);
+from backend.parser.parse_node import (ParseEnv, ParseState, make_parsestate, plainError, internalError);
+from backend.parser.parse_relation import (rt_fetch);
+from backend.parser.parse_coerce import (coerce_to_target_type, coerce_null_to_domain);
+
+const RELKIND_VIEW: int = 118;
+const ATTRIBUTE_IDENTITY_ALWAYS: int = 97;
+const ATTRIBUTE_IDENTITY_BY_DEFAULT: int = 100;
+
+func rwError(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return plainError(sqlstate, message, "rewriteHandler.c", line, routine, detail, hint);
+}
+
+# ---------------------------------------------------------------- the target relation
+
+## A target-relation column as the rewriter reads it (pg_attribute).
+pub class RwAttr {
+    pub var attname: string = "";
+    pub var atttypid: int = 0;
+    pub var atttypmod: int = -1;
+    pub var attcollation: int = 0;
+    pub var attlen: int = 0;
+    pub var attbyval: bool = false;
+    pub var atthasdef: bool = false;
+    ## attidentity / attgenerated as the char's code (0 when blank).
+    pub var attidentity: int = 0;
+    pub var attgenerated: int = 0;
+    pub var attisdropped: bool = false;
+    pub func constructor() {}
+}
+
+## The target relation: its OID, name, relkind and columns.
+pub class RwRelation {
+    pub var relid: int = 0;
+    pub var relname: string = "";
+    pub var relkind: int = 0;
+    pub var atts: list[RwAttr] = [];
+    pub func constructor() {}
+}
+
+func charCode(s: string): int {
+    if (s.byteLength() == 0) { return 0; }
+    return s.byteAt(0);
+}
+
+## relation_open(relid) for the rewriter.
+pub safe func rwOpenRelation(cache: SysCache, relid: int): RwRelation {
+    var rel = RwRelation();
+    rel.relid = relid;
+    match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+        None => {
+            throw internalError("could not open relation with OID " + relid.to_string(), "relation.c", 61,
+                "relation_open");
+        }
+        Some(t) => {
+            rel.relname = t.getText(Anum_pg_class_relname);
+            rel.relkind = charCode(t.getText(Anum_pg_class_relkind));
+            let natts = t.getInt(Anum_pg_class_relnatts);
+            var i = 1;
+            while (i <= natts) {
+                match (SearchSysCache2(cache, ATTNUM, Datum.Int(relid), Datum.Int(i))) {
+                    None => {
+                        throw internalError("cache lookup failed for attribute " + i.to_string() + " of relation " +
+                            relid.to_string(), "relcache.c", 0, "RelationBuildTupleDesc");
+                    }
+                    Some(a) => {
+                        var att = RwAttr();
+                        att.attname = a.getText(Anum_pg_attribute_attname);
+                        att.atttypid = a.getOid(Anum_pg_attribute_atttypid);
+                        att.atttypmod = a.getInt(Anum_pg_attribute_atttypmod);
+                        att.attcollation = a.getOid(Anum_pg_attribute_attcollation);
+                        att.attlen = a.getInt(Anum_pg_attribute_attlen);
+                        att.attbyval = a.getBool(Anum_pg_attribute_attbyval);
+                        att.atthasdef = a.getBool(Anum_pg_attribute_atthasdef);
+                        att.attidentity = charCode(a.getText(Anum_pg_attribute_attidentity));
+                        att.attgenerated = charCode(a.getText(Anum_pg_attribute_attgenerated));
+                        att.attisdropped = a.getBool(Anum_pg_attribute_attisdropped);
+                        rel.atts.push(att);
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return rel;
+}
+
+## The pg_attrdef row of (relid, attnum)'s adbin text, or None (a scan of pg_attrdef with the snapshot's own
+## changes applied; upstream reads it through the relcache's TupleConstr).
+func attrDefaultText(cache: SysCache, relid: int, attnum: int): string? {
+    let v = cache.version();
+    var found: string? = None;
+    if (v.hasRelation(AttrDefaultRelationId)) {
+        let rel = v.relation(AttrDefaultRelationId);
+        for (t in rel.tuples) {
+            if (t.getOid(Anum_pg_attrdef_adrelid) == relid and t.getInt(Anum_pg_attrdef_adnum) == attnum) {
+                var visible = true;
+                match (cache.snapshot.overlay) {
+                    Some(ov) => { visible = not ov.isDeleted(t); }
+                    None => {}
+                }
+                if (visible) { found = Some(t.getText(Anum_pg_attrdef_adbin)); }
+            }
+        }
+    }
+    match (cache.snapshot.overlay) {
+        Some(ov) => {
+            for (t in ov.inserted) {
+                if (t.relid == AttrDefaultRelationId and t.getOid(Anum_pg_attrdef_adrelid) == relid and
+                        t.getInt(Anum_pg_attrdef_adnum) == attnum) {
+                    found = Some(t.getText(Anum_pg_attrdef_adbin));
+                }
+            }
+        }
+        None => {}
+    }
+    return found;
+}
+
+## get_typdefault(typid): a type's (domain's) default expression, or None.
+func get_typdefault(cache: SysCache, typid: int): Node? {
+    match (SearchSysCache1(cache, TYPEOID, Datum.Int(typid))) {
+        None => { throw internalError("cache lookup failed for type " + typid.to_string(), "lsyscache.c", 0,
+            "get_typdefault"); }
+        Some(t) => {
+            if (t.isNull(Anum_pg_type_typdefaultbin)) { return None; }
+            return stringToNode(t.getText(Anum_pg_type_typdefaultbin));
+        }
+    }
+}
+
+## build_column_default(rel, attrno): the default expression of column `attrno`, coerced to the column's
+## type, or None when it has none (effectively NULL).
+pub safe func build_column_default(pstate: ParseState, rel: RwRelation, attrno: int): Node? {
+    let att = rel.atts[attrno - 1];
+    let atttype = att.atttypid;
+    let atttypmod = att.atttypmod;
+    if (att.attidentity != 0) {
+        throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "identity columns are not supported yet", 1287,
+            "build_column_default");
+    }
+    var expr: Node? = None;
+    if (att.atthasdef) {
+        match (attrDefaultText(pstate.cache(), rel.relid, attrno)) {
+            Some(txt) => { expr = stringToNode(txt); }
+            None => {}
+        }
+        if (expr == None) {
+            throw rwError("XX000", "default expression not found for attribute " + attrno.to_string() +
+                " of relation \"" + rel.relname + "\"", 1303, "build_column_default");
+        }
+    }
+    if (expr == None and att.attgenerated == 0) { expr = get_typdefault(pstate.cache(), atttype); }
+    if (expr == None) { return None; }
+    let exprtype = exprType(expr);
+    let coerced = coerce_to_target_type(pstate, expr, exprtype, atttype, atttypmod, COERCION_ASSIGNMENT,
+        COERCE_IMPLICIT_CAST, -1);
+    if (coerced == None) {
+        let env = pstate.env;
+        throw rwError(ERRCODE_DATATYPE_MISMATCH, "column \"" + att.attname + "\" is of type " +
+            format_type_be(env.cache, env.searchPath, atttype) + " but default expression is of type " +
+            format_type_be(env.cache, env.searchPath, exprtype), 1333, "build_column_default", "",
+            "You will need to rewrite or cast the expression.");
+    }
+    return coerced;
+}
+
+safe func nullForColumn(pstate: ParseState, att: RwAttr): Node? {
+    return coerce_null_to_domain(pstate, att.atttypid, att.atttypmod, att.attcollation, att.attlen, att.attbyval);
+}
+
+# ---------------------------------------------------------------- rewriteTargetListIU
+
+## rewriteTargetListIU's optional output: the VALUES columns no longer used.
+pub class UnusedValuesAttrnos {
+    pub var cols: Bitmapset? = None;
+    pub func constructor() {}
+}
+
+func isSetToDefault(n: Node?): bool { return isA(n, T_SetToDefault); }
+
+## rewriteTargetListIU: the target list of an INSERT / UPDATE in attribute order, defaults filled in.
+pub safe func rewriteTargetListIU(pstate: ParseState, targetList: NodeList?, commandType: int, override_: int,
+        rel: RwRelation, values_rte: RangeTblEntry?, values_rte_index: int,
+        unused_values_attrnos: UnusedValuesAttrnos?): NodeList? {
+    let numattrs = rel.atts.length();
+    var new_tles: list[TargetEntry?] = [];
+    var k = 0;
+    while (k < numattrs) {
+        new_tles.push(None);
+        k = k + 1;
+    }
+    var junk_tlist: list[Node?] = [];
+    var next_junk_attrno = numattrs + 1;
+    for (n in listCells(targetList)) {
+        let old_tle: TargetEntry = n! as TargetEntry;
+        if (not old_tle.resjunk) {
+            let attrno = old_tle.resno;
+            if (attrno < 1 or attrno > numattrs) {
+                throw rwError("XX000", "bogus resno " + attrno.to_string() + " in targetlist", 861,
+                    "rewriteTargetListIU");
+            }
+            let att = rel.atts[attrno - 1];
+            if (att.attisdropped) { continue; }
+            new_tles[attrno - 1] = Some(process_matched_tle(old_tle, new_tles[attrno - 1], att.attname));
+        } else {
+            var tle = old_tle;
+            if (tle.resno != next_junk_attrno) {
+                let c = flatCopyTargetEntry(old_tle);
+                c.resno = next_junk_attrno;
+                tle = c;
+            }
+            junk_tlist.push(Some(tle));
+            next_junk_attrno = next_junk_attrno + 1;
+        }
+    }
+    var default_only_cols: Bitmapset? = None;
+    var default_only_done = false;
+    var new_tlist: list[Node?] = [];
+    var attrno = 1;
+    while (attrno <= numattrs) {
+        var new_tle = new_tles[attrno - 1];
+        let att = rel.atts[attrno - 1];
+        if (att.attisdropped) {
+            attrno = attrno + 1;
+            continue;
+        }
+        var apply_default = false;
+        match (new_tle) {
+            None => { apply_default = commandType == CMD_INSERT; }
+            Some(t) => { apply_default = isSetToDefault(t.expr); }
+        }
+        if (commandType == CMD_INSERT) {
+            var values_attrno = 0;
+            match (values_rte) {
+                Some(_) => {
+                    match (new_tle) {
+                        Some(t) => {
+                            if (isA(t.expr, T_Var)) {
+                                let v: Var = t.expr! as Var;
+                                if (v.varno == values_rte_index) { values_attrno = v.varattno; }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            if (att.attidentity == ATTRIBUTE_IDENTITY_ALWAYS and not apply_default) {
+                if (override_ == OVERRIDING_USER_VALUE) {
+                    apply_default = true;
+                } else if (override_ != OVERRIDING_SYSTEM_VALUE) {
+                    if (values_attrno != 0) {
+                        if (not default_only_done) {
+                            default_only_cols = findDefaultOnlyColumns(values_rte!);
+                            default_only_done = true;
+                        }
+                        if (bms_is_member(values_attrno, default_only_cols)) { apply_default = true; }
+                    }
+                    if (not apply_default) {
+                        throw rwError(ERRCODE_GENERATED_ALWAYS, "cannot insert a non-DEFAULT value into column \"" +
+                            att.attname + "\"", 955, "rewriteTargetListIU", "Column \"" + att.attname +
+                            "\" is an identity column defined as GENERATED ALWAYS.",
+                            "Use OVERRIDING SYSTEM VALUE to override.");
+                    }
+                }
+            }
+            if (att.attidentity == ATTRIBUTE_IDENTITY_BY_DEFAULT and override_ == OVERRIDING_USER_VALUE) {
+                apply_default = true;
+            }
+            if (att.attgenerated != 0 and not apply_default) {
+                if (values_attrno != 0) {
+                    if (not default_only_done) {
+                        default_only_cols = findDefaultOnlyColumns(values_rte!);
+                        default_only_done = true;
+                    }
+                    if (bms_is_member(values_attrno, default_only_cols)) { apply_default = true; }
+                }
+                if (not apply_default) {
+                    throw rwError(ERRCODE_GENERATED_ALWAYS, "cannot insert a non-DEFAULT value into column \"" +
+                        att.attname + "\"", 995, "rewriteTargetListIU", "Column \"" + att.attname +
+                        "\" is a generated column.");
+                }
+            }
+            if (values_attrno != 0 and apply_default) {
+                match (unused_values_attrnos) {
+                    Some(u) => {
+                        var uu = u;
+                        uu.cols = Some(bms_add_member(uu.cols, values_attrno));
+                    }
+                    None => {}
+                }
+            }
+        }
+        if (commandType == CMD_UPDATE) {
+            if (att.attidentity == ATTRIBUTE_IDENTITY_ALWAYS and new_tle != None and not apply_default) {
+                throw rwError(ERRCODE_GENERATED_ALWAYS, "column \"" + att.attname + "\" can only be updated to DEFAULT",
+                    1022, "rewriteTargetListIU", "Column \"" + att.attname +
+                    "\" is an identity column defined as GENERATED ALWAYS.");
+            }
+            if (att.attgenerated != 0 and new_tle != None and not apply_default) {
+                throw rwError(ERRCODE_GENERATED_ALWAYS, "column \"" + att.attname + "\" can only be updated to DEFAULT",
+                    1030, "rewriteTargetListIU", "Column \"" + att.attname + "\" is a generated column.");
+            }
+        }
+        if (att.attgenerated != 0) {
+            new_tle = None;
+        } else if (apply_default) {
+            var new_expr = build_column_default(pstate, rel, attrno);
+            if (new_expr == None) {
+                if (commandType == CMD_INSERT) {
+                    new_tle = None;
+                } else {
+                    new_expr = nullForColumn(pstate, att);
+                }
+            }
+            if (new_expr != None) {
+                new_tle = Some(makeTargetEntry(new_expr, attrno, Some(att.attname), false));
+            }
+        }
+        match (new_tle) {
+            Some(t) => { new_tlist.push(Some(t)); }
+            None => {}
+        }
+        attrno = attrno + 1;
+    }
+    for (j in junk_tlist) { new_tlist.push(j); }
+    return makeList(new_tlist);
+}
+
+## process_matched_tle: merge a second assignment to the same column (subscript / field assignments).
+safe func process_matched_tle(src_tle: TargetEntry, prior_tle0: TargetEntry?, attrName: string): TargetEntry {
+    var prior_tle: TargetEntry = src_tle;
+    match (prior_tle0) {
+        None => { return src_tle; }
+        Some(p) => { prior_tle = p; }
+    }
+    var src_expr = src_tle.expr;
+    var prior_expr = prior_tle.expr;
+    var coerce_expr: CoerceToDomain? = None;
+    if (isA(src_expr, T_CoerceToDomain) and isA(prior_expr, T_CoerceToDomain)) {
+        let s: CoerceToDomain = src_expr! as CoerceToDomain;
+        let p: CoerceToDomain = prior_expr! as CoerceToDomain;
+        if (s.resulttype == p.resulttype) {
+            coerce_expr = Some(s);
+            src_expr = s.arg;
+            prior_expr = p.arg;
+        }
+    }
+    let src_input = get_assignment_input(src_expr);
+    let prior_input = get_assignment_input(prior_expr);
+    if (src_input == None or prior_input == None or exprType(src_expr) != exprType(prior_expr)) {
+        throw rwError(ERRCODE_SYNTAX_ERROR, "multiple assignments to same column \"" + attrName + "\"", 1166,
+            "process_matched_tle");
+    }
+    var priorbottom = prior_input;
+    while (true) {
+        let newbottom = get_assignment_input(priorbottom);
+        if (newbottom == None) { break; }
+        priorbottom = newbottom;
+    }
+    if (not equal(priorbottom, src_input)) {
+        throw rwError(ERRCODE_SYNTAX_ERROR, "multiple assignments to same column \"" + attrName + "\"", 1184,
+            "process_matched_tle");
+    }
+    var newexpr: Node? = None;
+    if (isA(src_expr, T_FieldStore)) {
+        let fstore = FieldStore();
+        let s: FieldStore = src_expr! as FieldStore;
+        if (isA(prior_expr, T_FieldStore)) {
+            let p: FieldStore = prior_expr! as FieldStore;
+            fstore.arg = p.arg;
+            fstore.resulttype = p.resulttype;
+            var vals: list[Node?] = listCells(p.newvals);
+            for (x in listCells(s.newvals)) { vals.push(x); }
+            fstore.newvals = makeList(vals);
+            fstore.fieldnums = concatIntLists(p.fieldnums, s.fieldnums);
+        } else {
+            fstore.arg = prior_expr;
+            fstore.newvals = s.newvals;
+            fstore.fieldnums = s.fieldnums;
+            fstore.resulttype = s.resulttype;
+        }
+        newexpr = Some(fstore);
+    } else if (isA(src_expr, T_SubscriptingRef)) {
+        let sbsref: SubscriptingRef = copyObject(src_expr)! as SubscriptingRef;
+        sbsref.refexpr = prior_expr;
+        newexpr = Some(sbsref);
+    } else {
+        throw rwError("XX000", "cannot happen", 1225, "process_matched_tle");
+    }
+    match (coerce_expr) {
+        Some(ce) => {
+            let nc: CoerceToDomain = copyObject(Some(ce))! as CoerceToDomain;
+            nc.arg = newexpr;
+            newexpr = Some(nc);
+        }
+        None => {}
+    }
+    let result = flatCopyTargetEntry(src_tle);
+    result.expr = newexpr;
+    return result;
+}
+
+func concatIntLists(a: NodeList?, b: NodeList?): NodeList? {
+    var out = listInts(a);
+    for (x in listInts(b)) { out.push(x); }
+    return makeScalarList(T_IntList, out);
+}
+
+## get_assignment_input: the input of a FieldStore / assignment SubscriptingRef, else None.
+func get_assignment_input(node: Node?): Node? {
+    if (node == None) { return None; }
+    if (isA(node, T_FieldStore)) {
+        let f: FieldStore = node! as FieldStore;
+        return f.arg;
+    }
+    if (isA(node, T_SubscriptingRef)) {
+        let s: SubscriptingRef = node! as SubscriptingRef;
+        if (s.refassgnexpr == None) { return None; }
+        return s.refexpr;
+    }
+    return None;
+}
+
+# ---------------------------------------------------------------- VALUES RTE
+
+func searchForDefault(rte: RangeTblEntry): bool {
+    for (sub in listCells(rte.values_lists)) {
+        let sublist: NodeList = sub! as NodeList;
+        for (col in sublist.elems) {
+            if (isSetToDefault(col)) { return true; }
+        }
+    }
+    return false;
+}
+
+## findDefaultOnlyColumns: the VALUES columns that hold DEFAULT in every row.
+func findDefaultOnlyColumns(rte: RangeTblEntry): Bitmapset? {
+    var cols: Bitmapset? = None;
+    for (sub in listCells(rte.values_lists)) {
+        let sublist: NodeList = sub! as NodeList;
+        if (cols == None) {
+            var i = 0;
+            for (col in sublist.elems) {
+                i = i + 1;
+                if (isSetToDefault(col)) { cols = Some(bms_add_member(cols, i)); }
+            }
+        } else {
+            var i = 0;
+            for (col in sublist.elems) {
+                i = i + 1;
+                if (not isSetToDefault(col)) { cols = bms_del_member(cols, i); }
+            }
+        }
+        if (bms_is_empty(cols)) { break; }
+    }
+    return cols;
+}
+
+## rewriteValuesRTE: replace the DEFAULT items of a multi-row VALUES list with the column defaults.
+## Returns whether every DEFAULT was replaced (always, without auto-updatable views).
+pub safe func rewriteValuesRTE(pstate: ParseState, parsetree: Query, rte0: RangeTblEntry, rti: int,
+        rel: RwRelation, unused_cols: Bitmapset?): bool {
+    var rte = rte0;
+    if (not searchForDefault(rte)) { return true; }
+    let firstRow: NodeList = rte.values_lists!.elems[0]! as NodeList;
+    let numattrs = firstRow.elems.length();
+    var attrnos: list[int] = [];
+    var k = 0;
+    while (k < numattrs) {
+        attrnos.push(0);
+        k = k + 1;
+    }
+    for (n in listCells(parsetree.targetList)) {
+        let tle: TargetEntry = n! as TargetEntry;
+        if (isA(tle.expr, T_Var)) {
+            let v: Var = tle.expr! as Var;
+            if (v.varno == rti) { attrnos[v.varattno - 1] = tle.resno; }
+        }
+    }
+    var newValues: list[Node?] = [];
+    for (sub in listCells(rte.values_lists)) {
+        let sublist: NodeList = sub! as NodeList;
+        var newList: list[Node?] = [];
+        var i = 0;
+        for (col in sublist.elems) {
+            let attrno = attrnos[i];
+            i = i + 1;
+            if (isSetToDefault(col)) {
+                if (bms_is_member(i, unused_cols)) {
+                    let def: SetToDefault = col! as SetToDefault;
+                    newList.push(Some(nullConstOfType(pstate, def.typeId, def.typeMod, def.collation)));
+                    continue;
+                }
+                if (attrno == 0) {
+                    throw rwError("XX000", "cannot set value in column " + i.to_string() + " to DEFAULT", 1592,
+                        "rewriteValuesRTE");
+                }
+                let att = rel.atts[attrno - 1];
+                var new_expr: Node? = None;
+                if (not att.attisdropped) { new_expr = build_column_default(pstate, rel, attrno); }
+                if (new_expr == None) { new_expr = nullForColumn(pstate, att); }
+                newList.push(new_expr);
+            } else {
+                newList.push(col);
+            }
+        }
+        newValues.push(makeList(newList));
+    }
+    rte.values_lists = makeList(newValues);
+    return true;
+}
+
+## makeNullConst(type, typmod, collation).
+func nullConstOfType(pstate: ParseState, typid: int, typmod: int, collation: int): Node {
+    let c: Node = makeNullConstLB(typid, typmod, collation, get_typlen(pstate.cache(), typid),
+        get_typbyval(pstate.cache(), typid));
+    return c;
+}
+
+# ---------------------------------------------------------------- RewriteQuery / QueryRewrite
+
+## RewriteQuery without rules: the data-modifying CTEs rewritten, then (INSERT / UPDATE) the target list.
+safe func RewriteQuery(pstate: ParseState, parsetree0: Query, orig_rt_length: int): list[Query] {
+    var parsetree = parsetree0;
+    for (c in listCells(parsetree.cteList)) {
+        var cte: CommonTableExpr = c! as CommonTableExpr;
+        let ctequery: Query = cte.ctequery! as Query;
+        if (ctequery.commandType == CMD_SELECT) { continue; }
+        let newstuff = RewriteQuery(pstate, ctequery, 0);
+        if (newstuff.length() == 1) {
+            cte.ctequery = Some(newstuff[0]);
+        }
+    }
+    let event = parsetree.commandType;
+    if (event != CMD_SELECT and event != CMD_UTILITY) {
+        let rt_entry = rt_fetch(parsetree.resultRelation, parsetree.rtable);
+        let rel = rwOpenRelation(pstate.cache(), rt_entry.relid);
+        if (rel.relkind == RELKIND_VIEW) {
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "views as the target of INSERT, UPDATE or DELETE are not " +
+                "supported yet", 0, "RewriteQuery");
+        }
+        if (event == CMD_INSERT) {
+            var values_rte: RangeTblEntry? = None;
+            var values_rte_index = 0;
+            let jt: FromExpr = parsetree.jointree! as FromExpr;
+            for (n in listCells(jt.fromlist)) {
+                if (isA(n, T_RangeTblRef)) {
+                    let rtr: RangeTblRef = n! as RangeTblRef;
+                    if (rtr.rtindex > orig_rt_length) {
+                        let rte = rt_fetch(rtr.rtindex, parsetree.rtable);
+                        if (rte.rtekind == RTE_VALUES) {
+                            if (values_rte != None) {
+                                throw rwError("XX000", "more than one VALUES RTE found", 4110, "RewriteQuery");
+                            }
+                            values_rte = Some(rte);
+                            values_rte_index = rtr.rtindex;
+                        }
+                    }
+                }
+            }
+            match (values_rte) {
+                Some(vr) => {
+                    let unused = UnusedValuesAttrnos();
+                    parsetree.targetList = rewriteTargetListIU(pstate, parsetree.targetList, event,
+                        parsetree.override_, rel, Some(vr), values_rte_index, Some(unused));
+                    rewriteValuesRTE(pstate, parsetree, vr, values_rte_index, rel, unused.cols);
+                }
+                None => {
+                    parsetree.targetList = rewriteTargetListIU(pstate, parsetree.targetList, event,
+                        parsetree.override_, rel, None, 0, None);
+                }
+            }
+        } else if (event == CMD_UPDATE) {
+            parsetree.targetList = rewriteTargetListIU(pstate, parsetree.targetList, event, parsetree.override_, rel,
+                None, 0, None);
+        } else if (event == CMD_MERGE) {
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "MERGE is not supported yet", 0, "RewriteQuery");
+        }
+    }
+    return [parsetree];
+}
+
+## QueryRewrite: the queries a parsed query becomes (one, without rules).
+pub safe func QueryRewrite(env: ParseEnv, parsetree: Query): list[Query] {
+    let input_query_id = parsetree.queryId;
+    let pstate = make_parsestate(None, env);
+    let querylist = RewriteQuery(pstate, parsetree, 0);
+    var results: list[Query] = [];
+    for (q in querylist) {
+        var query = q;
+        query.queryId = input_query_id;
+        results.push(query);
+    }
+    return results;
+}
