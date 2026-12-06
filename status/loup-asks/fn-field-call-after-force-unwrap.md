@@ -46,3 +46,6 @@ error: [E-CODEGEN-UNHANDLED-METHOD] loup-llvm has no lowering for 1 method(s): `
 
 Workaround in loup-postgresql: read the field into a local first (`let g = e.invoke; g(21)`), or use
 `callScalar` / `callInput` / `callOutput` from source/backend/utils/fmgr/builtins_int.loup, which do so.
+
+(Since E12.1 the builtins_* tables are gone; `FunctionCallInvoke` in source/backend/utils/fmgr/fmgrapi.loup
+reads `flinfo.fn_addr` into a local before calling it, for the same reason.)
