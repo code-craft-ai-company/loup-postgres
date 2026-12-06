@@ -33,15 +33,16 @@ class Symbol:
 
 
 class Rule:
-    __slots__ = ("number", "lhs", "rhs", "prec", "line", "action")
+    __slots__ = ("number", "lhs", "rhs", "prec", "line", "action", "action_line")
 
-    def __init__(self, number, lhs, rhs, prec, line, action):
+    def __init__(self, number, lhs, rhs, prec, line, action, action_line=None):
         self.number = number    # bison's rule number (0 = $accept)
         self.lhs = lhs          # Symbol
         self.rhs = rhs          # [Symbol]
         self.prec = prec        # Symbol or None
         self.line = line        # source line of the rule's first rhs element (bison's yyrline)
         self.action = action    # action text or None
+        self.action_line = action_line  # source line of the action's '{' (None without an action)
 
 
 class Grammar:
@@ -270,15 +271,17 @@ def read_grammar(path):
             L.order = lhs_off
         rhs = []
         action = None
+        action_line = None
         for idx, (k, v, o) in enumerate(items):
             if k == "code":
                 if idx == len(items) - 1:
                     action = v
+                    action_line = line_of(o)
                     continue
                 midrule += 1
                 M = Symbol("$@%d" % midrule, False, o)
                 by_name[M.name] = M
-                rules.append(Rule(-1, M, [], None, line_of(o), v))
+                rules.append(Rule(-1, M, [], None, line_of(o), v, line_of(o)))
                 rhs.append(M)
                 continue
             s = by_name.get(v)
@@ -290,7 +293,7 @@ def read_grammar(path):
                     s.code = _char_code(v)
                 by_name[v] = s
             rhs.append(s)
-        rules.append(Rule(-1, L, rhs, by_name[prec] if prec else None, line_of(first_off), action))
+        rules.append(Rule(-1, L, rhs, by_name[prec] if prec else None, line_of(first_off), action, action_line))
     start = by_name[g.start]
     rules[0] = Rule(0, acc, [start, end], None, 0, None)
     for k, r in enumerate(rules):
