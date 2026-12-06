@@ -43,3 +43,8 @@ Effect on loup-postgresql: `source/port/libm.loup` routes every math call throug
   and pass. Built natively, `generated_float_math_test` shows 734 mismatches out of 4,316, all in these
   functions or in musl ports that call `exp`/`log`. None are in `sqrt` or integer-exponent `pow`. The other generated float tests (input, output, operators, casts, regress bit patterns)
   pass natively with 0 mismatches.
+- numeric (E09.3) uses float `log10` only for estimates that upstream truncates to int (result weights, the
+  working precision of ln/log/power). Natively `log10(10)` is 0.9999999999999998 and `log10(100)`
+  1.9999999999999996, which truncate one too low: 125 of the 27,657 native numeric cases printed one digit
+  too many. numeric.loup now takes those estimates exactly (`ilog10` on integer digits, `log10_est` exact at
+  powers of ten); the native numeric check (`tools/numeric_native_check.sh`) passes all cases.

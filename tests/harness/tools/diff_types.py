@@ -15,8 +15,8 @@ location (file, line, routine).
     python3 -I tests/harness/tools/diff_types.py --port 55100 --numeric --quiet --emit-loup tests/unit/adt \
         --emit-native tests/native/numeric
 
-The generated unit tests call the Loup functions through source/backend/utils/fmgr/builtins_int.loup
-(by prosrc name) and the vector functions directly, and compare value, SQLSTATE, message, file, line
+The generated unit tests call the Loup functions through the function manager (fmgr_info by the pg_proc
+OID of the prosrc; source/backend/utils/fmgr/fmgr.loup), and compare value, SQLSTATE, message, file, line
 and routine. The server must trust the connecting user (initdb -A trust).
 """
 import argparse
@@ -159,10 +159,22 @@ def upstream_dir():
     return os.path.join(os.path.dirname(common), "third_party", "postgresql-19.0")
 
 
+def fmgrtab_prosrcs(family):
+    """The prosrcs the generated fmgrtab_<family>.loup implements, in table order, without the
+    set-returning, input/output and vector functions (which have their own cases)."""
+    text = open(os.path.join(ROOT, "source", "backend", "utils", "fmgr", "fmgrtab_{}.loup".format(family)),
+                encoding="utf-8").read()
+    skip = re.compile(r"^generate_series|^(bool|int2|int4|int8|oid|float4|float8)(in|out)$|vector|text$")
+    return [p for p in re.findall(r'FmgrAdapter\(prosrc = "(\w+)"', text) if not skip.search(p)]
+
+
+# int8.c's float casts are tested with the float functions (their results are float bit patterns).
+INT8_FLOAT_CASTS = ("dtoi8", "ftoi8", "i8tod", "i8tof")
+
+
 def table_prosrcs():
-    """The scalar functions of builtins_int.loup, in table order."""
-    text = open(os.path.join(ROOT, "source", "backend", "utils", "fmgr", "builtins_int.loup"), encoding="utf-8").read()
-    return re.findall(r'ScalarBuiltin\(prosrc = "(\w+)"', text)
+    """The scalar int functions (bool, int2/int4/int8, oid) the function manager implements."""
+    return [p for p in fmgrtab_prosrcs("int") if p not in INT8_FLOAT_CASTS]
 
 
 def pg_proc_entries():
@@ -313,15 +325,14 @@ LOUP_HEADER = """@mode(host.scripted)
 # results of {what}. Regenerate; do not edit.
 # Case: kind|name|args|ok|value  or  kind|name|args|err|sqlstate|file|line|routine|message, with kind
 # `in` (input then output function of type `name`), `vin` (vector input/output) or `fn` (the function
-# with prosrc `name` on comma-separated int Datums, through builtins_int.loup).
+# with prosrc `name` on comma-separated int Datums). Every call goes through the function manager:
+# fmgr_info by the pg_proc OID of the prosrc, a FunctionCallInfo, FunctionCallInvoke.
 
 from debug.assert import (expectEq);
-from backend.utils.error.elog import (ErrorData);
-from backend.utils.fmgr.builtins_int import (ScalarBuiltin, InputBuiltin, OutputBuiltin, intScalarBuiltins,
-    intInputBuiltins, intOutputBuiltins, findScalarBuiltin, findInputBuiltin, findOutputBuiltin, callScalar,
-    callInput, callOutput);
-from backend.utils.adt.int import (int2vectorin, int2vectorout);
-from backend.utils.adt.oid import (oidvectorin, oidvectorout);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, InitFunctionCallInfoData, FunctionCallInvoke,
+    setArg, InputFunctionCall, OutputFunctionCallDatum);
+from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_internal_function);
 
 func ioNames(typ: string): list[string] {{
     if (typ == "bool") {{ return ["boolin", "boolout"]; }}
@@ -342,48 +353,50 @@ func joinFrom(parts: list[string], start: int): string {{
     return out;
 }}
 
-func actualFor(parts: list[string], scalars: list[ScalarBuiltin], inputs: list[InputBuiltin],
-        outputs: list[OutputBuiltin]): string {{
-    let kind = parts[0];
-    let name = parts[1];
-    if (kind == "vin") {{
-        if (name == "int2vector") {{
-            match int2vectorin(parts[2]) {{
-                Ok(v) => {{ return "ok|" + int2vectorout(v); }}
-                Err(e) => {{ return "err|" + errText(e); }}
-            }}
-        }}
-        match oidvectorin(parts[2]) {{
-            Ok(v) => {{ return "ok|" + oidvectorout(v); }}
-            Err(e) => {{ return "err|" + errText(e); }}
-        }}
-    }}
-    if (kind == "in") {{
-        let names = ioNames(name);
-        let inF = findInputBuiltin(inputs, names[0])!;
-        let outF = findOutputBuiltin(outputs, names[1])!;
-        match callInput(inF, parts[2]) {{
-            Ok(d) => {{ return "ok|" + callOutput(outF, d); }}
-            Err(e) => {{ return "err|" + errText(e); }}
-        }}
-    }}
-    let f = findScalarBuiltin(scalars, name)!;
-    var args: list[int] = [];
-    for (a in parts[2].split(",")) {{ args.push(int.parse(a)); }}
-    while (args.length() < f.nargs) {{ args.push(0); }}
-    match callScalar(f, args) {{
-        Ok(d) => {{ return "ok|" + d.to_string(); }}
-        Err(e) => {{ return "err|" + errText(e); }}
+func builtin(prosrc: string): FmgrInfo {{
+    return fmgr_info(fmgr_internal_function(prosrc));
+}}
+
+## The input function of `names[0]` on `s`, then the output function `names[1]` on its result.
+func ioText(names: list[string], s: string): string {{
+    let inF = builtin(names[0]);
+    let outF = builtin(names[1]);
+    try {{
+        let v = InputFunctionCall(inF, Some(s), 0, -1);
+        return "ok|" + OutputFunctionCallDatum(outF, v.value);
+    }} catch (PgError as e) {{
+        return "err|" + errText(e.edata);
     }}
 }}
 
+## The function with prosrc `name` on the int Datums `args` (comma-separated; missing ones are 0).
+func callText(name: string, args: string): string {{
+    let f = builtin(name);
+    var fc = InitFunctionCallInfoData(f, f.fn_nargs, 0, None, None);
+    var given: list[string] = [];
+    if (args != "") {{ given = args.split(","); }}
+    for (var i = 0; i < f.fn_nargs; i = i + 1) {{
+        if (i < given.length()) {{ setArg(edits: fc, i, int.parse(given[i])); }} else {{ setArg(edits: fc, i, 0); }}
+    }}
+    try {{
+        let d = FunctionCallInvoke(edits: fc);
+        return "ok|" + d.to_string();
+    }} catch (PgError as e) {{
+        return "err|" + errText(e.edata);
+    }}
+}}
+
+func actualFor(parts: list[string]): string {{
+    let kind = parts[0];
+    let name = parts[1];
+    if (kind == "vin" or kind == "in") {{ return ioText(ioNames(name), parts[2]); }}
+    return callText(name, parts[2]);
+}}
+
 func checkCases(cases: list[string]) {{
-    let scalars = intScalarBuiltins();
-    let inputs = intInputBuiltins();
-    let outputs = intOutputBuiltins();
     for (c in cases) {{
         let parts = c.split("|");
-        expectEq(actualFor(parts, scalars, inputs, outputs), joinFrom(parts, 3), c);
+        expectEq(actualFor(parts), joinFrom(parts, 3), c);
     }}
 }}
 """
@@ -425,7 +438,7 @@ def emit_loup(results, outdir):
 
 # ---------------------------------------------------------------- float4 / float8 (roadmap E09.2)
 #
-# Datums of the generated float tests are bit patterns (see builtins_float.loup); every float argument
+# Datums of the generated float tests are bit patterns (see source/backend/utils/fmgr/datum.loup); every float argument
 # and result is fetched from the server as float4send/float8send bytes, never converted in Python.
 
 FLOAT8_VALUES = ["0", "-0", "1", "-1", "0.5", "-0.5", "2", "3", "10", "27", "144", "-2.5", "0.1", "0.45", "1.1",
@@ -496,9 +509,7 @@ FLOAT_QUOTE = ("float4", "float8", "abs", "mod", "int2", "int4", "int8")
 
 
 def float_table_prosrcs():
-    text = open(os.path.join(ROOT, "source", "backend", "utils", "fmgr", "builtins_float.loup"),
-                encoding="utf-8").read()
-    return re.findall(r'ScalarBuiltin\(prosrc = "(\w+)"', text)
+    return fmgrtab_prosrcs("float") + [p for p in fmgrtab_prosrcs("int") if p in INT8_FLOAT_CASTS]
 
 
 def send_bits(conn, typ, text):
@@ -683,17 +694,18 @@ FLOAT_LOUP_HEADER = """@mode(host.scripted)
 # Case: kind|name|...|ok|value  or  ...|err|sqlstate|file|line|routine|message. Kinds:
 #   in|type|extra_float_digits|input        the input function, then the output function
 #   out|type|extra_float_digits|datum       the output function
-#   fn|prosrc|datums                        the function through builtins_float.loup; float Datums are
-#                                           bit patterns (float8: int64, float4: uint32), bool 0/1
+#   fn|prosrc|datums                        the function through the function manager (fmgr_info by the
+#                                           prosrc's pg_proc OID); float Datums are bit patterns
+#                                           (float8: int64, float4: uint32), bool 0/1
 # `approx|datum|ulps` accepts a float result within `ulps` units in the last place (functions whose
 # glibc 2.43 implementation is correctly rounded and ours is musl's; see source/port/libm.loup).
 # `nan8` / `nan4`: the result is a float8 / float4 NaN (any sign or payload).
 
 from debug.assert import (expectEq);
-from backend.utils.error.elog import (ErrorData);
-from backend.utils.fmgr.builtins_int import (ScalarBuiltin, InputBuiltin, OutputBuiltin, findScalarBuiltin,
-    findInputBuiltin, findOutputBuiltin, callScalar, callInput, callOutput);
-from backend.utils.fmgr.builtins_float import (floatScalarBuiltins, floatInputBuiltins, floatOutputBuiltins);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, InitFunctionCallInfoData, FunctionCallInvoke,
+    setArg, InputFunctionCall, OutputFunctionCall, OutputFunctionCallDatum);
+from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_internal_function);
 from backend.utils.adt.float import (set_extra_float_digits);
 
 func errText(e: ErrorData): string {{
@@ -721,54 +733,62 @@ func ulpDistance(a: int, b: int): int {{
     return b - a;
 }}
 
-func checkCase(c: string, scalars: list[ScalarBuiltin], inputs: list[InputBuiltin], outputs: list[OutputBuiltin]) {{
+func builtin(prosrc: string): FmgrInfo {{
+    return fmgr_info(fmgr_internal_function(prosrc));
+}}
+
+func ioText(kind: string, name: string, arg: string): string {{
+    let outF = builtin(name + "out");
+    if (kind == "out") {{ return "ok|" + OutputFunctionCall(outF, int.parse(arg)); }}
+    try {{
+        let v = InputFunctionCall(builtin(name + "in"), Some(arg), 0, -1);
+        return "ok|" + OutputFunctionCallDatum(outF, v.value);
+    }} catch (PgError as e) {{
+        return "err|" + errText(e.edata);
+    }}
+}}
+
+func checkCase(c: string) {{
     let parts = c.split("|");
     let kind = parts[0];
     let name = parts[1];
     if (kind == "in" or kind == "out") {{
         set_extra_float_digits(int.parse(parts[2]));
-        let outF = findOutputBuiltin(outputs, name + "out")!;
-        var actual = "";
-        if (kind == "out") {{
-            actual = "ok|" + callOutput(outF, int.parse(parts[3]));
-        }} else {{
-            let inF = findInputBuiltin(inputs, name + "in")!;
-            match callInput(inF, parts[3]) {{
-                Ok(d) => {{ actual = "ok|" + callOutput(outF, d); }}
-                Err(e) => {{ actual = "err|" + errText(e); }}
-            }}
-        }}
+        let actual = ioText(kind, name, parts[3]);
         set_extra_float_digits(1);
         expectEq(actual, joinFrom(parts, 4), c);
         return;
     }}
-    let f = findScalarBuiltin(scalars, name)!;
-    var args: list[int] = [];
+    let f = builtin(name);
+    var fc = InitFunctionCallInfoData(f, f.fn_nargs, 0, None, None);
     if (parts[2] != "") {{
-        for (a in parts[2].split(",")) {{ args.push(int.parse(a)); }}
-    }}
-    match callScalar(f, args) {{
-        Ok(d) => {{
-            if (parts[3] == "nan8" or parts[3] == "nan4") {{
-                expect(isNanDatum(d, parts[3] == "nan4"), c + " got " + d.to_string());
-                return;
-            }}
-            if (parts[3] == "approx") {{
-                let ok = ulpDistance(d, int.parse(parts[4])) <= int.parse(parts[5]);
-                expect(ok, c + " got " + d.to_string());
-                return;
-            }}
-            expectEq("ok|" + d.to_string(), joinFrom(parts, 3), c);
+        var i = 0;
+        for (a in parts[2].split(",")) {{
+            setArg(edits: fc, i, int.parse(a));
+            i = i + 1;
         }}
-        Err(e) => {{ expectEq("err|" + errText(e), joinFrom(parts, 3), c); }}
     }}
+    var d = 0;
+    try {{
+        d = FunctionCallInvoke(edits: fc);
+    }} catch (PgError as e) {{
+        expectEq("err|" + errText(e.edata), joinFrom(parts, 3), c);
+        return;
+    }}
+    if (parts[3] == "nan8" or parts[3] == "nan4") {{
+        expect(isNanDatum(d, parts[3] == "nan4"), c + " got " + d.to_string());
+        return;
+    }}
+    if (parts[3] == "approx") {{
+        let ok = ulpDistance(d, int.parse(parts[4])) <= int.parse(parts[5]);
+        expect(ok, c + " got " + d.to_string());
+        return;
+    }}
+    expectEq("ok|" + d.to_string(), joinFrom(parts, 3), c);
 }}
 
 func checkCases(cases: list[string]) {{
-    let scalars = floatScalarBuiltins();
-    let inputs = floatInputBuiltins();
-    let outputs = floatOutputBuiltins();
-    for (c in cases) {{ checkCase(c, scalars, inputs, outputs); }}
+    for (c in cases) {{ checkCase(c); }}
 }}
 """
 
@@ -813,7 +833,7 @@ def emit_float_loup(groups, outdir):
 
 # ---------------------------------------------------------------- numeric / money (roadmap E09.3)
 #
-# Cases call the functions of builtins_numeric.loup by prosrc. Each argument is encoded for the Loup
+# Cases call the built-in functions by prosrc through the function manager (fmgrtab_numeric.loup). Each argument is encoded for the Loup
 # side as `N:text` (a numeric, read with numeric_in), `W:int` (a by-value Datum: integers, bool 0/1,
 # money as its int64, float8/float4 as bit patterns), `S:text` (cstring) or `Z:` (NULL). A plain string
 # argument is sent to the server as the literal 'text'::type, so the server's value is the one the Loup
@@ -934,9 +954,10 @@ NUM_LSN = ["0", "1", "-1", "18446744073709551615", "18446744073709551616", "1844
 
 
 def numeric_table_prosrcs():
-    text = open(os.path.join(ROOT, "source", "backend", "utils", "fmgr", "builtins_numeric.loup"),
+    """The prosrcs of the numeric family's fmgr adapters (numeric.loup, cash.loup)."""
+    text = open(os.path.join(ROOT, "source", "backend", "utils", "fmgr", "fmgrtab_numeric.loup"),
                 encoding="utf-8").read()
-    return re.findall(r'NumericBuiltin\(prosrc = "(\w+)"', text)
+    return re.findall(r'FmgrAdapter\(prosrc = "(\w+)"', text)
 
 
 def make_typmod(p, s):
@@ -1295,14 +1316,18 @@ NUMERIC_LOUP_HEADER = """@mode(host.scripted)
 # GENERATED by tests/harness/tools/diff_types.py --numeric from a PostgreSQL 19.0 reference server:
 # expected results of {what}. Regenerate; do not edit.
 # Case: prosrc|R|args|ok|value  or  prosrc|R|args|err|sqlstate|file|line|routine|message[|detail]: the
-# function with that prosrc through builtins_numeric.loup. Arguments are `~`-separated: N:text (numeric
-# read by numeric_in), W:int (int, bool 0/1, money, float bit pattern), S:text (cstring), Z: (NULL).
-# R says how to show the result: N numeric_out, M cash_out, W the word, S the string; NULL is `null`.
+# built-in with that prosrc, called through the function manager (fmgr_info by the prosrc's pg_proc OID,
+# FunctionCallInvoke; a strict function given a NULL argument is not called). Arguments are `~`-separated:
+# N:text (a numeric read by numeric_in), W:int (a by-value word: int, bool 0/1, money, float bit pattern),
+# S:text (cstring), Z: (NULL). R says how to show the result: N numeric_out, M cash_out, W the word,
+# S the string; a NULL result is `null`.
 
 from debug.assert import (expectEq);
-from backend.utils.error.elog import (ErrorData);
-from backend.utils.fmgr.builtins_numeric import (NumDatum, NumericBuiltin, numericBuiltins, findNumericBuiltin,
-    callNumeric);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.fmgr.datum import (Datum, datumText, datumNumeric);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, InitFunctionCallInfoData, FunctionCallInvoke,
+    setArg, setArgRef, setArgNull);
+from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_internal_function);
 from backend.utils.adt.numeric import (numeric_in, numeric_out);
 from backend.utils.adt.cash import (cash_out);
 
@@ -1321,47 +1346,57 @@ func joinFrom(parts: list[string], start: int): string {{
     return out;
 }}
 
-func argOf(a: string): NumDatum {{
+## Put the encoded argument `a` into argument `i` of `fc`; returns whether it is NULL.
+func setEncodedArg(edits fc: FunctionCallInfo, i: int, a: string): bool {{
     let t = a.substring(0, 1);
     let v = a.substring(2, a.length());
     if (t == "N") {{
         match numeric_in(v, 0, -1) {{
-            Ok(n) => {{ return NumDatum.Num(n); }}
-            Err(e) => {{ return NumDatum.Str("bad numeric argument " + v); }}
+            Ok(n) => {{ setArgRef(edits: fc, i, Datum.Numeric(n)); }}
+            Err(e) => {{ setArgRef(edits: fc, i, Datum.Text("bad numeric argument " + v)); }}
         }}
+        return false;
     }}
-    if (t == "W") {{ return NumDatum.Word(int.parse(v)); }}
-    if (t == "S") {{ return NumDatum.Str(v); }}
-    return NumDatum.Null;
+    if (t == "W") {{
+        setArg(edits: fc, i, int.parse(v));
+        return false;
+    }}
+    if (t == "S") {{
+        setArgRef(edits: fc, i, Datum.Text(v));
+        return false;
+    }}
+    setArgNull(edits: fc, i);
+    return true;
 }}
 
-func shown(d: NumDatum, r: string): string {{
-    match d {{
-        NumDatum.Null => {{ return "null"; }}
-        NumDatum.Word(v) => {{
-            if (r == "M") {{ return cash_out(v); }}
-            return v.to_string();
-        }}
-        NumDatum.Str(v) => {{ return v; }}
-        NumDatum.Num(v) => {{ return numeric_out(v); }}
+## The result of the case's call, as the corpus writes it (`ok|value` or `err|...`).
+func actualFor(parts: list[string]): string {{
+    let f = fmgr_info(fmgr_internal_function(parts[0]));
+    var given: list[string] = [];
+    if (parts[2] != "") {{ given = parts[2].split("~"); }}
+    var fc = InitFunctionCallInfoData(f, given.length(), 0, None, None);
+    var anyNull = false;
+    for (var i = 0; i < given.length(); i = i + 1) {{
+        if (setEncodedArg(edits: fc, i, given[i])) {{ anyNull = true; }}
+    }}
+    if (anyNull and f.fn_strict) {{ return "ok|null"; }}
+    let r = parts[1];
+    try {{
+        let w = FunctionCallInvoke(edits: fc);
+        if (fc.isnull) {{ return "ok|null"; }}
+        if (r == "N") {{ return "ok|" + numeric_out(datumNumeric(fc.result)); }}
+        if (r == "M") {{ return "ok|" + cash_out(w); }}
+        if (r == "S") {{ return "ok|" + datumText(fc.result); }}
+        return "ok|" + w.to_string();
+    }} catch (PgError as ex) {{
+        return "err|" + errText(ex.edata);
     }}
 }}
 
 func checkCases(cases: list[string]) {{
-    let table = numericBuiltins();
     for (c in cases) {{
         let parts = c.split("|");
-        let f = findNumericBuiltin(table, parts[0])!;
-        var args: list[NumDatum] = [];
-        if (parts[2] != "") {{
-            for (a in parts[2].split("~")) {{ args.push(argOf(a)); }}
-        }}
-        var actual = "";
-        match callNumeric(f, args) {{
-            Ok(d) => {{ actual = "ok|" + shown(d, parts[1]); }}
-            Err(e) => {{ actual = "err|" + errText(e); }}
-        }}
-        expectEq(actual, joinFrom(parts, 3), c);
+        expectEq(actualFor(parts), joinFrom(parts, 3), c);
     }}
 }}
 """
@@ -1471,24 +1506,11 @@ def emit_numeric_native(groups, outdir):
         out.append("}")
         out.append("")
     out.append("""# Checks one chunk; returns the number of failures.
-func checkChunk(table: list[NumericBuiltin], cases: list[string]): int {
+func checkChunk(cases: list[string]): int {
     var failed = 0;
     for (c in cases) {
         let parts = c.split("|");
-        var actual = "";
-        match findNumericBuiltin(table, parts[0]) {
-            Some(f) => {
-                var args: list[NumDatum] = [];
-                if (parts[2] != "") {
-                    for (a in parts[2].split("~")) { args.push(argOf(a)); }
-                }
-                match callNumeric(f, args) {
-                    Ok(d) => { actual = "ok|" + shown(d, parts[1]); }
-                    Err(e) => { actual = "err|" + errText(e); }
-                }
-            }
-            None => { actual = "no builtin " + parts[0]; }
-        }
+        let actual = actualFor(parts);
         if (actual != joinFrom(parts, 3)) {
             failed = failed + 1;
             println("FAIL " + c);
@@ -1499,13 +1521,12 @@ func checkChunk(table: list[NumericBuiltin], cases: list[string]): int {
 }
 
 func main() {
-    let table = numericBuiltins();
     var failed = 0;
     var total = 0;""")
     for n in range(nchunks):
         out.append("    let c{0} = cases{0}();".format(n))
         out.append("    total = total + c{0}.length();".format(n))
-        out.append("    failed = failed + checkChunk(table, c{0});".format(n))
+        out.append("    failed = failed + checkChunk(c{0});".format(n))
     out.append("""    println("numeric native check: " + total.to_string() + " cases, " + failed.to_string() + " failed");
     if (failed > 0) { exit(1); }
 }""")
@@ -1533,6 +1554,9 @@ def main():
     ap.add_argument("--emit-native", metavar="DIR",
                     help="with --numeric: write the whole corpus as a native check program into DIR "
                          "(tests/native/numeric; run by tools/numeric_native_check.sh)")
+    ap.add_argument("--text", action="store_true",
+                    help="run the character-string corpus (E09.4, tests/harness/tools/diff_text.py) instead; "
+                         "--emit-loup writes generated_text_*_test.lpscr")
     opts = ap.parse_args()
 
     conn = Conn(opts.host, opts.port, opts.user, opts.database)
@@ -1549,6 +1573,18 @@ def main():
         if opts.emit_native:
             path, n = emit_numeric_native(groups, opts.emit_native)
             print("wrote {} ({} cases)".format(os.path.relpath(path, ROOT), n), file=sys.stderr)
+        return 0
+    if opts.text:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import diff_text
+        results = diff_text.run_text(conn)
+        if not opts.quiet:
+            for c, status, value in results:
+                print(diff_text.describe(c, status, value))
+        print("{} cases".format(len(results)), file=sys.stderr)
+        if opts.emit_loup:
+            for path, n in diff_text.emit_text_loup(results, opts.emit_loup):
+                print("wrote {} ({} cases)".format(os.path.relpath(path, ROOT), n), file=sys.stderr)
         return 0
     if opts.float:
         groups = run_float(conn)

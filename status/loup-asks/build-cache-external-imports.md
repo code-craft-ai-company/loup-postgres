@@ -7,3 +7,8 @@ package directory are detected.
 Repro: package A with `LOUPPATH=<dir outside A>`; A imports `m` from that dir; build; edit `m`; build again → cached.
 
 Impact here: none today (`LOUPPATH=source` is inside this package). Found during E03.1.
+
+Impact since E09.3: `tools/numeric_native_check.sh` builds a package under `build/numeric_native_check/`
+that imports numeric.loup through `LOUPPATH=source`, outside the package: an edit to numeric.loup left the
+stale binary ("up to date (cached)"). The script deletes the build fingerprint (`*.loupbuild.fp`) so every
+run rebuilds.
