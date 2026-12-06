@@ -1,0 +1,285 @@
+@mode(host.dual)
+
+# estimate_num_groups: the number of distinct groups of a GROUP BY / DISTINCT / set-operation key list, from
+# the ndistinct of each grouping variable, clamped per relation. Extended (multivariate) statistics are not
+# built by this server: a relation with any is a planner gap (estimate_multivariate_ndistinct).
+#
+# Upstream: src/backend/utils/adt/selfuncs.c (estimate_num_groups, add_unique_group_var),
+# src/backend/optimizer/path/equivclass.c (exprs_known_equal), src/backend/rewrite/rewriteManip.c
+# (remove_nulling_relids).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.generated.nodetags import (T_Var, T_PlaceHolderVar, T_Query);
+from backend.nodes.generated.primnodes import (Var);
+from backend.nodes.generated.pathnodes import (RelOptInfo, PlaceHolderVar, EquivalenceClass, EquivalenceMember);
+from backend.catalog.generated.pg_type_d import (BOOLOID);
+from backend.optimizer.util.optnodes import (ExprMutator, expression_tree_mutator, exprType, notYet,
+    bms_difference, bms_is_empty, bms_overlap);
+from backend.nodes.bitmapset import (bms_equal);
+from backend.optimizer.util.plancore import (PRoot);
+from backend.optimizer.util.vars import (pull_var_clause, PVC_RECURSE_AGGREGATES, PVC_RECURSE_WINDOWFUNCS,
+    PVC_RECURSE_PLACEHOLDERS);
+from backend.optimizer.util.clauses import (expression_returns_set_rows, contain_volatile_functions);
+from port.libm import (pow, ceil);
+from backend.utils.adt.selfuncs_stats import (VarStat, examine_variable, get_variable_numdistinct, hasStats,
+    clampRowEst);
+
+## SELFLAG_USED_DEFAULT of EstimationInfo.flags.
+pub const SELFLAG_USED_DEFAULT: int = 1;
+
+## GroupVarInfo.
+class GroupVarInfo {
+    pub var v: Node? = None;
+    pub var rel: RelOptInfo? = None;
+    pub var ndistinct: float = 0.0;
+    pub var isdefault: bool = false;
+
+    pub func constructor() { }
+}
+
+# ---------------------------------------------------------------- remove_nulling_relids
+
+class NullingRemover : ExprMutator {
+    pub var removable: Bitmapset? = None;
+    pub var sublevels_up: int = 0;
+
+    pub func constructor(removable: Bitmapset?) {
+        super();
+        self.removable = removable;
+    }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        var me = self;
+        if (n!.tag == T_Var) {
+            let v: Var = n! as Var;
+            if (v.varlevelsup == self.sublevels_up and bms_overlap(v.varnullingrels, self.removable)) {
+                let cp: Var = copyObject(n)! as Var;
+                safe { cp.varnullingrels = bms_difference(v.varnullingrels, self.removable); }
+                return Some(cp);
+            }
+            return n;
+        }
+        if (n!.tag == T_PlaceHolderVar) {
+            let phv: PlaceHolderVar = n! as PlaceHolderVar;
+            if (phv.phlevelsup == self.sublevels_up) {
+                var mutated: Node? = None;
+                safe { mutated = expression_tree_mutator(n, edits: me); }
+                let src: PlaceHolderVar = mutated! as PlaceHolderVar;
+                let cp: PlaceHolderVar = copyObject(Some(src))! as PlaceHolderVar;
+                safe {
+                    cp.phnullingrels = bms_difference(cp.phnullingrels, self.removable);
+                    cp.phrels = bms_difference(cp.phrels, self.removable);
+                }
+                return Some(cp);
+            }
+        }
+        if (n!.tag == T_Query) {
+            throw notYet("remove_nulling_relids inside a sublink");
+        }
+        safe { return expression_tree_mutator(n, edits: me); }
+    }
+}
+
+## remove_nulling_relids(node, removable_relids, NULL).
+safe func remove_nulling_relids(node: Node?, removable: Bitmapset?): Node? {
+    if (bms_is_empty(removable)) { return node; }
+    var m = NullingRemover(removable);
+    return m.mutate(node);
+}
+
+# ---------------------------------------------------------------- equivalence classes
+
+## exprs_known_equal(root, item1, item2, InvalidOid).
+pub func exprs_known_equal(root: PRoot, item1: Node?, item2: Node?): bool {
+    for (n in listCells(root.eq_classes)) {
+        let ec: EquivalenceClass = n! as EquivalenceClass;
+        if (ec.ec_has_volatile) { continue; }
+        var item1member = false;
+        var item2member = false;
+        for (m in listCells(ec.ec_members)) {
+            let em: EquivalenceMember = m! as EquivalenceMember;
+            if (equal(item1, em.em_expr)) { item1member = true; }
+            else if (equal(item2, em.em_expr)) { item2member = true; }
+            if (item1member and item2member) { return true; }
+        }
+    }
+    return false;
+}
+
+## Pointer equality of two (optional) relations: the same RelOptInfo has the same relids.
+func sameRel(a: RelOptInfo?, b: RelOptInfo?): bool {
+    if (a == None and b == None) { return true; }
+    if (a == None or b == None) { return false; }
+    return bms_equal(a!.relids, b!.relids);
+}
+
+## The kept entries followed by varinfos[from..] (the list as it stands when upstream returns mid-loop).
+func withRest(kept: list[GroupVarInfo], varinfos: list[GroupVarInfo], start: int): list[GroupVarInfo] {
+    var out: list[GroupVarInfo] = [];
+    for (x in kept) { out.push(x); }
+    var i = start;
+    while (i < varinfos.length()) {
+        out.push(varinfos[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+## add_unique_group_var(root, varinfos, var, vardata).
+safe func add_unique_group_var(root: PRoot, varinfos: list[GroupVarInfo], var0: Node?, vd: VarStat): list[GroupVarInfo] {
+    let nd = get_variable_numdistinct(vd);
+    let ndistinct = nd[0];
+    let isdefault = nd[1] != 0.0;
+    let v = remove_nulling_relids(var0, root.outer_join_rels);
+    var out: list[GroupVarInfo] = [];
+    var i = 0;
+    while (i < varinfos.length()) {
+        let vi = varinfos[i];
+        if (equal(v, vi.v)) { return withRest(out, varinfos, i); }
+        if (not sameRel(vd.rel, vi.rel) and exprs_known_equal(root, v, vi.v)) {
+            if (vi.ndistinct <= ndistinct) { return withRest(out, varinfos, i); }
+            # drop the older entry (foreach_delete_current)
+            i = i + 1;
+            continue;
+        }
+        out.push(vi);
+        i = i + 1;
+    }
+    var gv = GroupVarInfo();
+    gv.v = v;
+    gv.rel = vd.rel;
+    gv.ndistinct = ndistinct;
+    gv.isdefault = isdefault;
+    out.push(gv);
+    return out;
+}
+
+## estimate_multivariate_ndistinct: never estimates without extended statistics.
+func multivariateNdistinct(rel: RelOptInfo?): bool {
+    match (rel) {
+        Some(r) => {
+            if (r.statlist != None and list_length(r.statlist) > 0) {
+                throw notYet("estimate_num_groups with extended statistics");
+            }
+        }
+        None => { }
+    }
+    return false;
+}
+
+## estimate_num_groups(root, groupExprs, input_rows, pgset, estinfo): [numgroups, estinfo.flags].
+## `pgset` None for no grouping set (else the indexes of the expressions in it).
+pub safe func estimate_num_groups_flags(root: PRoot, groupExprs: NodeList?, input_rows0: float,
+    pgset: list[int]?): list[float] {
+    var flags = 0;
+    let input_rows = clampRowEst(input_rows0);
+    if (list_length(groupExprs) == 0) { return [1.0, 0.0]; }
+    match (pgset) {
+        Some(p) => {
+            if (p.length() == 0) { return [1.0, 0.0]; }
+        }
+        None => { }
+    }
+    var varinfos: list[GroupVarInfo] = [];
+    var srf_multiplier = 1.0;
+    var numdistinct = 1.0;
+    var i = 0;
+    for (groupexpr in listCells(groupExprs)) {
+        let idx = i;
+        i = i + 1;
+        match (pgset) {
+            Some(p) => {
+                var member = false;
+                for (x in p) {
+                    if (x == idx) { member = true; }
+                }
+                if (not member) { continue; }
+            }
+            None => { }
+        }
+        let this_srf_multiplier = expression_returns_set_rows(root.env, Some(root), groupexpr);
+        if (srf_multiplier < this_srf_multiplier) { srf_multiplier = this_srf_multiplier; }
+        if (exprType(groupexpr) == BOOLOID) {
+            numdistinct = numdistinct * 2.0;
+            continue;
+        }
+        let vd = examine_variable(root, groupexpr, 0);
+        if (hasStats(vd) or vd.isunique) {
+            varinfos = add_unique_group_var(root, varinfos, groupexpr, vd);
+            continue;
+        }
+        let varshere = pull_var_clause(groupexpr, PVC_RECURSE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS
+            | PVC_RECURSE_PLACEHOLDERS);
+        if (varshere.length() == 0) {
+            if (contain_volatile_functions(root.env, groupexpr)) { return [input_rows, flags as float]; }
+            continue;
+        }
+        for (v in varshere) {
+            let vd2 = examine_variable(root, v, 0);
+            varinfos = add_unique_group_var(root, varinfos, v, vd2);
+        }
+    }
+    if (varinfos.length() == 0) {
+        numdistinct = numdistinct * srf_multiplier;
+        numdistinct = ceil(numdistinct);
+        if (numdistinct > input_rows) { numdistinct = input_rows; }
+        if (numdistinct < 1.0) { numdistinct = 1.0; }
+        return [numdistinct, flags as float];
+    }
+    while (varinfos.length() > 0) {
+        let varinfo1 = varinfos[0];
+        let rel = varinfo1.rel;
+        var reldistinct = 1.0;
+        var relmaxndistinct = reldistinct;
+        var relvarcount = 0;
+        var newvarinfos: list[GroupVarInfo] = [];
+        var relvarinfos: list[GroupVarInfo] = [varinfo1];
+        var k = 1;
+        while (k < varinfos.length()) {
+            let varinfo2 = varinfos[k];
+            if (sameRel(varinfo2.rel, varinfo1.rel)) { relvarinfos.push(varinfo2); }
+            else { newvarinfos.push(varinfo2); }
+            k = k + 1;
+        }
+        if (not multivariateNdistinct(rel)) {
+            for (varinfo2 in relvarinfos) {
+                reldistinct = reldistinct * varinfo2.ndistinct;
+                if (relmaxndistinct < varinfo2.ndistinct) { relmaxndistinct = varinfo2.ndistinct; }
+                relvarcount = relvarcount + 1;
+                if (varinfo2.isdefault) { flags = flags | SELFLAG_USED_DEFAULT; }
+            }
+        }
+        let r: RelOptInfo = rel!;
+        if (r.tuples > 0.0) {
+            var clamp = r.tuples;
+            if (relvarcount > 1) {
+                clamp = clamp * 0.1;
+                if (clamp < relmaxndistinct) {
+                    clamp = relmaxndistinct;
+                    if (clamp > r.tuples) { clamp = r.tuples; }
+                }
+            }
+            if (reldistinct > clamp) { reldistinct = clamp; }
+            if (reldistinct > 0.0 and r.rows < r.tuples) {
+                reldistinct = reldistinct * (1.0 - pow((r.tuples - r.rows) / r.tuples, r.tuples / reldistinct));
+            }
+            reldistinct = clampRowEst(reldistinct);
+            numdistinct = numdistinct * reldistinct;
+        }
+        varinfos = newvarinfos;
+    }
+    numdistinct = numdistinct * srf_multiplier;
+    numdistinct = ceil(numdistinct);
+    if (numdistinct > input_rows) { numdistinct = input_rows; }
+    if (numdistinct < 1.0) { numdistinct = 1.0; }
+    return [numdistinct, flags as float];
+}
+
+## estimate_num_groups(root, groupExprs, input_rows, pgset, NULL).
+pub safe func estimate_num_groups(root: PRoot, groupExprs: NodeList?, input_rows: float, pgset: list[int]?): float {
+    return estimate_num_groups_flags(root, groupExprs, input_rows, pgset)[0];
+}

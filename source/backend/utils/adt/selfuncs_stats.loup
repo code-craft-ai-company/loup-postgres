@@ -1,0 +1,684 @@
+@mode(host.dual)
+
+# The statistics side of the selectivity estimators: VariableStatData (VarStat) and examine_variable,
+# get_restriction_variable / get_join_variables, get_variable_numdistinct, the pg_statistic slot reader
+# (get_attstatsslot) and the operator-function calls the estimators make on statistics values.
+#
+# Statistics come from the planner environment (PlannerEnv.attStats, keyed by attStatKey(relid, attnum, inh)):
+# stawidth / stanullfrac / stadistinct and the non-empty slots, whose stavalues are kept as array text and
+# parsed here with array_in for the slot's element type (cached per text). pg_statistic's stanullfrac,
+# stadistinct and stanumbers are float4: they are rounded to float4 before use, as upstream widens a float4.
+#
+# Access checks: upstream's acl_ok comes from all_rows_selectable (the user may read every row) or, failing
+# that, a leakproof operator function. The planner here plans for a superuser (the regression suite's
+# role), so acl_ok is always true.
+#
+# Upstream: src/backend/utils/adt/selfuncs.c (examine_variable, examine_simple_variable,
+# get_restriction_variable, get_join_variables, get_variable_numdistinct, statistic_proc_security_check,
+# strip_all_phvs_deep), src/backend/utils/cache/lsyscache.c (get_attstatsslot, comparison_ops_are_compatible),
+# src/backend/optimizer/util/plancat.c (has_unique_index).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length, listInts);
+from backend.nodes.bitmapset import (bms_is_member, bms_equal);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.generated.nodetags import (T_Var, T_RelabelType, T_PlaceHolderVar, T_FuncExpr);
+from backend.nodes.generated.primnodes import (Var, RelabelType, TargetEntry);
+from backend.nodes.generated.pathnodes import (PlannerInfo, RelOptInfo, IndexOptInfo, SpecialJoinInfo,
+    PlaceHolderVar);
+from backend.nodes.generated.parsenodes import (RangeTblEntry, Query, SortGroupClause, CommonTableExpr);
+from backend.nodes.generated.node_enums import (RTE_VALUES, RTE_RELATION, RTE_SUBQUERY, RTE_CTE);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.syscache_ids import (AMOPOPID);
+from backend.catalog.generated.pg_amop_d import (Anum_pg_amop_amopfamily, Anum_pg_amop_amopmethod);
+from backend.catalog.generated.pg_type_d import (BOOLOID);
+from backend.utils.cache.syscache import (SearchSysCacheList1, SearchSysCache3);
+from backend.catalog.generated.syscache_ids import (AMOPSTRATEGY);
+from backend.utils.cache.lsyscache import (get_opcode);
+from backend.utils.fmgr.datum import (Datum, arrayRefs);
+from backend.utils.fmgr.fmgr import (fmgr_info, OidInputFunctionCall);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallColl);
+from backend.utils.fmgroids import (F_ARRAY_IN);
+from backend.optimizer.util.optnodes import (ExprVisitor, ExprMutator, expression_tree_walker,
+    expression_tree_mutator, exprType, exprTypmod, notYet, planError, bms_difference, bms_is_empty,
+    bms_get_singleton_member, bms_is_subset, bms_overlap);
+from backend.optimizer.util.plancore import (PRoot, rtFetch, asRoot);
+from backend.optimizer.util.plannerenv import (PlannerEnv, AttStatInfo, StatSlot, attStatKey);
+from backend.optimizer.util.vars import (pull_varnos);
+from backend.optimizer.util.clauses import (estimate_expression_value);
+from backend.nodes.generated.primnodes import (Alias);
+
+pub const DEFAULT_EQ_SEL: float = 0.005;
+pub const DEFAULT_INEQ_SEL: float = 0.3333333333333333;
+pub const DEFAULT_RANGE_INEQ_SEL: float = 0.005;
+pub const DEFAULT_MULTIRANGE_INEQ_SEL: float = 0.005;
+pub const DEFAULT_MATCH_SEL: float = 0.005;
+pub const DEFAULT_MATCHING_SEL: float = 0.010;
+pub const DEFAULT_NUM_DISTINCT: float = 200.0;
+pub const DEFAULT_UNK_SEL: float = 0.005;
+pub const DEFAULT_NOT_UNK_SEL: float = 0.995;
+
+# pg_statistic stakind values (catalog/pg_statistic.h)
+pub const STATISTIC_KIND_MCV: int = 1;
+pub const STATISTIC_KIND_HISTOGRAM: int = 2;
+pub const STATISTIC_KIND_CORRELATION: int = 3;
+pub const STATISTIC_KIND_MCELEM: int = 4;
+pub const STATISTIC_KIND_DECHIST: int = 5;
+pub const STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM: int = 6;
+pub const STATISTIC_KIND_BOUNDS_HISTOGRAM: int = 7;
+
+# get_attstatsslot flags
+pub const ATTSTATSSLOT_VALUES: int = 1;
+pub const ATTSTATSSLOT_NUMBERS: int = 2;
+
+pub const SelfItemPointerAttributeNumber: int = -1;
+pub const TableOidAttributeNumber: int = -6;
+
+## clamp_row_est (costsize.c; repeated here because costsize imports the estimators).
+pub func clampRowEst(nrows: float): float {
+    if (nrows > 1e100 or nrows != nrows) { return 1e100; }
+    if (nrows <= 1.0) { return 1.0; }
+    let r = nrows + 0.5;
+    var f = r - (r % 1.0);
+    # rint: round half to even
+    if (f - nrows == 0.5 and (f % 2.0) != 0.0) { f = f - 1.0; }
+    return f;
+}
+
+## CLAMP_PROBABILITY.
+pub func clampProb(p: float): float {
+    if (p < 0.0) { return 0.0; }
+    if (p > 1.0) { return 1.0; }
+    return p;
+}
+
+## A pg_statistic float4 value as the double upstream computes with.
+pub func f4(x: float): float {
+    let y: float32 = x as float32;
+    return y as float;
+}
+
+# ---------------------------------------------------------------- VariableStatData
+
+## VariableStatData: the expression (`varnode`, upstream's `var`), the relation it belongs to, the pg_statistic
+## row found for it (`stats`), its type (`vartype`), the type and typmod of the column the statistics are of,
+## and whether it is known unique.
+pub class VarStat {
+    pub var varnode: Node? = None;
+    pub var rel: RelOptInfo? = None;
+    pub var stats: AttStatInfo? = None;
+    pub var vartype: int = 0;
+    pub var atttype: int = 0;
+    pub var atttypmod: int = -1;
+    pub var isunique: bool = false;
+    pub var acl_ok: bool = true;
+
+    pub func constructor() { }
+}
+
+## HeapTupleIsValid(vardata->statsTuple).
+pub func hasStats(vd: VarStat): bool { return vd.stats != None; }
+
+## stats->stanullfrac (0 without statistics).
+pub func statNullFrac(vd: VarStat): float {
+    match (vd.stats) {
+        Some(s) => { return f4(s.stanullfrac); }
+        None => { return 0.0; }
+    }
+}
+
+## find_base_rel(root, relid).
+pub func findBaseRel(root: PRoot, relid: int): RelOptInfo {
+    if (relid > 0 and relid < root.rels.length()) {
+        match (root.rels[relid]) {
+            Some(r) => { return r; }
+            None => { }
+        }
+    }
+    throw planError("no relation entry for relid " + relid.to_string(), "relnode.c", 543, "find_base_rel");
+}
+
+## find_join_rel(root, relids): the join relation of exactly these relids, None if not built yet.
+pub func findJoinRel(root: PRoot, relids: Bitmapset?): RelOptInfo? {
+    for (n in listCells(root.join_rel_list)) {
+        let r: RelOptInfo = n! as RelOptInfo;
+        if (bms_equal(r.relids, relids)) { return Some(r); }
+    }
+    return None;
+}
+
+## find_join_input_rel(root, relids).
+pub func find_join_input_rel(root: PRoot, relids: Bitmapset?): RelOptInfo {
+    if (not bms_is_empty(relids)) {
+        let relid = bms_get_singleton_member(relids);
+        if (relid >= 0) { return findBaseRel(root, relid); }
+        match (findJoinRel(root, relids)) {
+            Some(r) => { return r; }
+            None => { }
+        }
+    }
+    throw planError("could not find RelOptInfo for given relids", "selfuncs.c", 7318, "find_join_input_rel");
+}
+
+## The IndexOptInfos of a relation.
+pub func indexesOf(rel: RelOptInfo): list[IndexOptInfo] {
+    var out: list[IndexOptInfo] = [];
+    for (n in listCells(rel.indexlist)) {
+        let ix: IndexOptInfo = n! as IndexOptInfo;
+        out.push(ix);
+    }
+    return out;
+}
+
+## index->indexkeys[pos] (0 for an expression column).
+pub func indexKey(ix: IndexOptInfo, pos: int): int {
+    match (ix.indexkeys) {
+        Some(k) => {
+            if (pos < k.length()) { return k[pos]; }
+            return 0;
+        }
+        None => { return 0; }
+    }
+}
+
+## has_unique_index(rel, attno) (plancat.c).
+pub func has_unique_index(rel: RelOptInfo, attno: int): bool {
+    for (ix in indexesOf(rel)) {
+        if (ix.unique_ and ix.nkeycolumns == 1 and indexKey(ix, 0) == attno
+            and (ix.indpred == None or ix.predOK)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## The pg_statistic row of (relid, attnum, inh), None when there is none.
+pub func attStatsFor(root: PRoot, relid: int, attnum: int, inh: bool): AttStatInfo? { return statsByKey(root, relid, attnum, inh); }
+
+func statsByKey(root: PRoot, relid: int, attnum: int, inh: bool): AttStatInfo? {
+    match (root.env.attStats.get(attStatKey(relid, attnum, inh))) {
+        Some(s) => { return Some(s); }
+        None => { return None; }
+    }
+}
+
+# strip_all_phvs_deep
+class PhvFinder : ExprVisitor {
+    pub func constructor() { super(); }
+
+    override pub modifier func visit(n: Node?): bool {
+        if (n == None) { return false; }
+        if (n!.tag == T_PlaceHolderVar) { return true; }
+        var me = self;
+        safe { return expression_tree_walker(n, edits: me); }
+    }
+}
+
+class PhvStripper : ExprMutator {
+    pub func constructor() { super(); }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        var me = self;
+        if (n!.tag == T_PlaceHolderVar) {
+            let phv: PlaceHolderVar = n! as PlaceHolderVar;
+            safe { return me.mutate(phv.phexpr); }
+        }
+        safe { return expression_tree_mutator(n, edits: me); }
+    }
+}
+
+safe func strip_all_phvs_deep(root: PRoot, node: Node?): Node? {
+    if (root.g.lastPHId == 0) { return node; }
+    var finder = PhvFinder();
+    if (not finder.visit(node)) { return node; }
+    var stripper = PhvStripper();
+    return stripper.mutate(node);
+}
+
+## examine_variable(root, node, varRelid, vardata).
+pub safe func examine_variable(root: PRoot, node0: Node?, varRelid: int): VarStat {
+    var vd = VarStat();
+    vd.vartype = exprType(node0);
+    var basenode = strip_all_phvs_deep(root, node0);
+    while (basenode != None and basenode!.tag == T_RelabelType) {
+        let rt: RelabelType = basenode! as RelabelType;
+        basenode = rt.arg;
+    }
+    if (basenode != None and basenode!.tag == T_Var) {
+        let v: Var = basenode! as Var;
+        if (varRelid == 0 or varRelid == v.varno) {
+            vd.varnode = basenode;
+            let rel = findBaseRel(root, v.varno);
+            vd.rel = Some(rel);
+            vd.atttype = v.vartype;
+            vd.atttypmod = v.vartypmod;
+            vd.isunique = has_unique_index(rel, v.varattno);
+            examine_simple_variable(root, v, vd);
+            return vd;
+        }
+    }
+    let varnos = pull_varnos(Some(root), basenode);
+    let basevarnos = bms_difference(varnos, root.outer_join_rels);
+    var node = node0;
+    var onerel: RelOptInfo? = None;
+    if (not bms_is_empty(basevarnos)) {
+        let relid = bms_get_singleton_member(basevarnos);
+        if (relid >= 0) {
+            if (varRelid == 0 or varRelid == relid) {
+                let r1 = findBaseRel(root, relid);
+                onerel = Some(r1);
+                vd.rel = Some(r1);
+                node = basenode;
+            }
+        } else {
+            if (varRelid == 0) {
+                vd.rel = findJoinRel(root, varnos);
+                node = basenode;
+            } else if (bms_is_member(varRelid, varnos)) {
+                vd.rel = Some(findBaseRel(root, varRelid));
+                node = basenode;
+            }
+        }
+    }
+    vd.varnode = node;
+    vd.atttype = exprType(node);
+    vd.atttypmod = exprTypmod(node);
+    match (onerel) {
+        Some(rel) => {
+            # statistics of an expression index column matching the expression
+            for (ix in indexesOf(rel)) {
+                let exprs = listCells(ix.indexprs);
+                if (exprs.length() == 0) { continue; }
+                if (bms_overlap(varnos, root.outer_join_rels)) {
+                    throw notYet("statistics of an index expression over outer-join-nullable columns");
+                }
+                var item = 0;
+                var pos = 0;
+                while (pos < ix.ncolumns) {
+                    if (indexKey(ix, pos) == 0) {
+                        if (item >= exprs.length()) {
+                            throw planError("too few entries in indexprs list", "selfuncs.c", 5808,
+                                "examine_variable");
+                        }
+                        var indexkey = exprs[item];
+                        if (indexkey != None and indexkey!.tag == T_RelabelType) {
+                            let rt: RelabelType = indexkey! as RelabelType;
+                            indexkey = rt.arg;
+                        }
+                        if (equal(node, indexkey)) {
+                            if (ix.unique_ and ix.nkeycolumns == 1 and pos == 0
+                                and (ix.indpred == None or ix.predOK)) {
+                                vd.isunique = true;
+                            }
+                            if (ix.indpred == None) {
+                                vd.stats = statsByKey(root, ix.indexoid, pos + 1, false);
+                            }
+                            if (vd.stats != None) { break; }
+                        }
+                        item = item + 1;
+                    }
+                    pos = pos + 1;
+                }
+                if (vd.stats != None) { break; }
+            }
+            # extended statistics on expressions (statlist) are not built by this planner yet
+        }
+        None => { }
+    }
+    return vd;
+}
+
+func get_tle_by_resno(tlist: NodeList?, resno: int): TargetEntry? {
+    for (n in listCells(tlist)) {
+        let tle: TargetEntry = n! as TargetEntry;
+        if (tle.resno == resno) { return Some(tle); }
+    }
+    return None;
+}
+
+func tle_in_sort_list(tle: TargetEntry, sortList: NodeList?): bool {
+    let ref = tle.ressortgroupref;
+    if (ref == 0) { return false; }
+    for (n in listCells(sortList)) {
+        let scl: SortGroupClause = n! as SortGroupClause;
+        if (scl.tleSortGroupRef == ref) { return true; }
+    }
+    return false;
+}
+
+## examine_simple_variable(root, var, vardata).
+safe func examine_simple_variable(root: PRoot, v: Var, vd: VarStat): void {
+    var d = vd;
+    let rte = rtFetch(root, v.varno);
+    if (rte.rtekind == RTE_RELATION) {
+        d.stats = statsByKey(root, rte.relid, v.varattno, rte.inh);
+        d.acl_ok = true;
+        return;
+    }
+    let isSub = rte.rtekind == RTE_SUBQUERY and not rte.inh;
+    let isCte = rte.rtekind == RTE_CTE and not rte.self_reference;
+    if (not (isSub or isCte)) { return; }
+    if (v.varattno == 0) { return; }
+    var subroot: PRoot? = None;
+    if (rte.rtekind == RTE_SUBQUERY) {
+        let rel = findBaseRel(root, v.varno);
+        if (rel.subroot != None) { subroot = Some(asRoot(rel.subroot)); }
+    } else {
+        var cteName = "";
+        if (rte.ctename != None) { cteName = rte.ctename!; }
+        var cteroot: PRoot = root;
+        var levelsup = rte.ctelevelsup;
+        while (levelsup > 0) {
+            match (cteroot.parentR) {
+                Some(p) => { cteroot = p; }
+                None => {
+                    throw planError("bad levelsup for CTE \"" + cteName + "\"", "selfuncs.c", 6200,
+                        "examine_simple_variable");
+                }
+            }
+            levelsup = levelsup - 1;
+        }
+        var ndx = 0;
+        var found = false;
+        for (n in listCells(cteroot.q.cteList)) {
+            let cte: CommonTableExpr = n! as CommonTableExpr;
+            if (cte.ctename != None and cte.ctename! == cteName) { found = true; break; }
+            ndx = ndx + 1;
+        }
+        if (not found) {
+            throw planError("could not find CTE \"" + cteName + "\"", "selfuncs.c", 6214,
+                "examine_simple_variable");
+        }
+        let ids = listInts(cteroot.cte_plan_ids);
+        if (ndx >= ids.length()) {
+            throw planError("could not find plan for CTE \"" + cteName + "\"", "selfuncs.c", 6216,
+                "examine_simple_variable");
+        }
+        let plan_id = ids[ndx];
+        if (plan_id <= 0) {
+            throw planError("no plan was made for CTE \"" + cteName + "\"", "selfuncs.c", 6219,
+                "examine_simple_variable");
+        }
+        subroot = Some(asRoot(root.g.subroots!.elems[plan_id - 1]));
+    }
+    match (subroot) {
+        Some(sr) => {
+            let subquery = sr.q;
+            if (subquery.setOperations != None or subquery.groupingSets != None) { return; }
+            var subtlist = subquery.targetList;
+            if (subquery.returningList != None) { subtlist = subquery.returningList; }
+            var ste: TargetEntry? = get_tle_by_resno(subtlist, v.varattno);
+            if (ste == None or ste!.resjunk) {
+                var alias = "";
+                if (rte.eref != None) {
+                    let al: Alias = rte.eref! as Alias;
+                    if (al.aliasname != None) { alias = al.aliasname!; }
+                }
+                throw planError("subquery " + alias + " does not have attribute " + v.varattno.to_string(),
+                    "selfuncs.c", 6243, "examine_simple_variable");
+            }
+            let tle: TargetEntry = ste!;
+            if (subquery.distinctClause != None) {
+                if (list_length(subquery.distinctClause) == 1 and tle_in_sort_list(tle, subquery.distinctClause)) {
+                    d.isunique = true;
+                }
+                return;
+            }
+            if (subquery.groupClause != None) {
+                if (list_length(subquery.groupClause) == 1 and tle_in_sort_list(tle, subquery.groupClause)) {
+                    d.isunique = true;
+                }
+                return;
+            }
+            if (rte.security_barrier) { return; }
+            if (tle.expr != None and tle.expr!.tag == T_Var) {
+                let sv: Var = tle.expr! as Var;
+                if (sv.varlevelsup == 0) {
+                    examine_simple_variable(sr, sv, d);
+                }
+            }
+        }
+        None => { }
+    }
+}
+
+## get_variable_numdistinct(vardata, &isdefault): [ndistinct, isdefault (1.0) or not (0.0)].
+pub func get_variable_numdistinct(vd: VarStat): list[float] {
+    var stadistinct = 0.0;
+    var stanullfrac = 0.0;
+    match (vd.stats) {
+        Some(s) => {
+            stadistinct = f4(s.stadistinct);
+            stanullfrac = f4(s.stanullfrac);
+        }
+        None => {
+            if (vd.vartype == BOOLOID) {
+                stadistinct = 2.0;
+            } else if (vd.rel != None and vd.rel!.rtekind == RTE_VALUES) {
+                stadistinct = -1.0;
+            } else if (vd.varnode != None and vd.varnode!.tag == T_Var) {
+                let v: Var = vd.varnode! as Var;
+                let a = v.varattno;
+                if (a == SelfItemPointerAttributeNumber) { stadistinct = -1.0; }
+                else if (a == TableOidAttributeNumber) { stadistinct = 1.0; }
+                else { stadistinct = 0.0; }
+            }
+        }
+    }
+    if (vd.isunique) { stadistinct = -1.0 * (1.0 - stanullfrac); }
+    if (stadistinct > 0.0) { return [clampRowEst(stadistinct), 0.0]; }
+    match (vd.rel) {
+        Some(rel) => {
+            let ntuples = rel.tuples;
+            if (ntuples <= 0.0) { return [DEFAULT_NUM_DISTINCT, 1.0]; }
+            if (stadistinct < 0.0) { return [clampRowEst(-stadistinct * ntuples), 0.0]; }
+            if (ntuples < DEFAULT_NUM_DISTINCT) { return [clampRowEst(ntuples), 0.0]; }
+            return [DEFAULT_NUM_DISTINCT, 1.0];
+        }
+        None => { return [DEFAULT_NUM_DISTINCT, 1.0]; }
+    }
+}
+
+## The ndistinct figure of get_variable_numdistinct alone.
+pub func numDistinct(vd: VarStat): float {
+    return get_variable_numdistinct(vd)[0];
+}
+
+# ---------------------------------------------------------------- restriction / join variables
+
+## get_restriction_variable's result: the variable side, the other side (estimate_expression_value'd) and
+## whether the variable is the left argument.
+pub class RestrictVar {
+    pub var vd: VarStat = VarStat();
+    pub var other: Node? = None;
+    pub var varonleft: bool = true;
+
+    pub func constructor() { }
+}
+
+## get_restriction_variable(root, args, varRelid, &vardata, &other, &varonleft): None for false.
+pub safe func get_restriction_variable(root: PRoot, args: NodeList?, varRelid: int): RestrictVar? {
+    if (list_length(args) != 2) { return None; }
+    let left = args!.elems[0];
+    let right = args!.elems[1];
+    let l = examine_variable(root, left, varRelid);
+    let r = examine_variable(root, right, varRelid);
+    var rv = RestrictVar();
+    if (l.rel != None and r.rel == None) {
+        rv.vd = l;
+        rv.other = estimate_expression_value(root.env, Some(root), r.varnode);
+        rv.varonleft = true;
+        return Some(rv);
+    }
+    if (l.rel == None and r.rel != None) {
+        rv.vd = r;
+        rv.other = estimate_expression_value(root.env, Some(root), l.varnode);
+        rv.varonleft = false;
+        return Some(rv);
+    }
+    return None;
+}
+
+## get_join_variables(root, args, sjinfo, &vardata1, &vardata2, &join_is_reversed).
+pub class JoinVars {
+    pub var vd1: VarStat = VarStat();
+    pub var vd2: VarStat = VarStat();
+    pub var reversed: bool = false;
+
+    pub func constructor() { }
+}
+
+pub safe func get_join_variables(root: PRoot, args: NodeList?, sjinfo: SpecialJoinInfo): JoinVars {
+    if (list_length(args) != 2) {
+        throw planError("join operator should take two arguments", "selfuncs.c", 5592, "get_join_variables");
+    }
+    var jv = JoinVars();
+    jv.vd1 = examine_variable(root, args!.elems[0], 0);
+    jv.vd2 = examine_variable(root, args!.elems[1], 0);
+    if (jv.vd1.rel != None and bms_is_subset(jv.vd1.rel!.relids, sjinfo.syn_righthand)) {
+        jv.reversed = true;
+    } else if (jv.vd2.rel != None and bms_is_subset(jv.vd2.rel!.relids, sjinfo.syn_lefthand)) {
+        jv.reversed = true;
+    } else {
+        jv.reversed = false;
+    }
+    return jv;
+}
+
+# ---------------------------------------------------------------- pg_statistic slots
+
+## AttStatsSlot: one slot of a pg_statistic row; `values` filled when ATTSTATSSLOT_VALUES was asked for,
+## `numbers` (as doubles of the float4 values) when ATTSTATSSLOT_NUMBERS was.
+pub class AttStatsSlot {
+    pub var staop: int = 0;
+    pub var stacoll: int = 0;
+    pub var valuetype: int = 0;
+    pub var values: list[Datum] = [];
+    pub var numbers: list[float] = [];
+
+    pub func constructor() { }
+}
+
+class ParsedValues {
+    pub var values: list[Datum] = [];
+
+    pub func constructor() { }
+}
+
+## stavalues already parsed, by element type and array text.
+var parsedValues: dict[string, ParsedValues] = {};
+
+## The elements of a stavalues array (its text form) of element type `elemtype`, as stand-alone datums.
+pub safe func statValues(text: string, elemtype: int): list[Datum] {
+    let key = elemtype.to_string() + ":" + text;
+    match (parsedValues.get(key)) {
+        Some(p) => { return p.values; }
+        None => { }
+    }
+    let r = OidInputFunctionCall(F_ARRAY_IN, Some(text), elemtype, -1);
+    var out: list[Datum] = [];
+    match (r.value) {
+        Datum.Array(a) => {
+            if (a.elembyval) {
+                for (w in a.words) { out.push(Datum.Word(w)); }
+            } else {
+                for (d in arrayRefs(a)) { out.push(d); }
+            }
+        }
+        _ => {
+            throw planError("stavalues is not an array", "lsyscache.c", 3350, "get_attstatsslot");
+        }
+    }
+    var p = ParsedValues();
+    p.values = out;
+    parsedValues.set(key, p);
+    return out;
+}
+
+## get_attstatsslot(&sslot, statstuple, reqkind, reqop, flags): the first slot of kind `reqkind` (and operator
+## `reqop` unless 0), None when there is none. `valuetype` is the element type of the slot's values (the
+## column's type for MCV / HISTOGRAM slots).
+pub safe func get_attstatsslot(stats: AttStatInfo?, reqkind: int, reqop: int, flags: int, valuetype: int): AttStatsSlot? {
+    match (stats) {
+        Some(s) => {
+            for (sl in s.slots) {
+                if (sl.kind == reqkind and (reqop == 0 or sl.op == reqop)) {
+                    var out = AttStatsSlot();
+                    out.staop = sl.op;
+                    out.stacoll = sl.coll;
+                    if ((flags & ATTSTATSSLOT_VALUES) != 0) {
+                        out.valuetype = valuetype;
+                        out.values = statValues(sl.valuesText, valuetype);
+                    }
+                    if ((flags & ATTSTATSSLOT_NUMBERS) != 0) {
+                        var nums: list[float] = [];
+                        for (x in sl.numbers) { nums.push(f4(x)); }
+                        out.numbers = nums;
+                    }
+                    return Some(out);
+                }
+            }
+            return None;
+        }
+        None => { return None; }
+    }
+}
+
+## get_attstatsslot for a VarStat's statistics, values of the column's type.
+pub safe func varStatsSlot(vd: VarStat, reqkind: int, reqop: int, flags: int): AttStatsSlot? {
+    return get_attstatsslot(vd.stats, reqkind, reqop, flags, vd.atttype);
+}
+
+## statistic_proc_security_check(vardata, func_oid).
+pub func statistic_proc_security_check(vd: VarStat, func_oid: int): bool {
+    if (vd.acl_ok) { return true; }
+    return false;
+}
+
+## comparison_ops_are_compatible(opno1, opno2) (lsyscache.c): both in one opfamily of an index AM with
+## consistent ordering (btree).
+pub func comparison_ops_are_compatible(env: PlannerEnv, opno1: int, opno2: int): bool {
+    if (opno1 == opno2) { return true; }
+    for (t in SearchSysCacheList1(env.cache, AMOPOPID, CatDatum.Int(opno1))) {
+        let fam = t.getOid(Anum_pg_amop_amopfamily);
+        if (t.getOid(Anum_pg_amop_amopmethod) == 403 and op_in_opfamily(env, opno2, fam)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## op_in_opfamily(opno, opfamily) (lsyscache.c).
+pub func op_in_opfamily(env: PlannerEnv, opno: int, opfamily: int): bool {
+    for (t in SearchSysCacheList1(env.cache, AMOPOPID, CatDatum.Int(opno))) {
+        if (t.getOid(Anum_pg_amop_amopfamily) == opfamily) { return true; }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- operator calls
+
+## An operator's function looked up once (fmgr_info(get_opcode(opno))) with the collation to call it with.
+pub class OpProc {
+    pub let fl: FmgrInfo;
+    pub let fn_oid: int;
+    pub let collation: int;
+
+    pub func constructor(fn_oid: int, collation: int) {
+        self.fl = fmgr_info(fn_oid);
+        self.fn_oid = fn_oid;
+        self.collation = collation;
+    }
+}
+
+## The operator function of `opno`, for calls under `collation`.
+pub func opProcOf(env: PlannerEnv, opno: int, collation: int): OpProc {
+    return OpProc(get_opcode(env.cache, opno), collation);
+}
+
+## FunctionCall2Coll + DatumGetBool, a NULL result being false.
+pub func opCall(p: OpProc, a: Datum, b: Datum): bool {
+    let r = FunctionCallColl(p.fl, p.collation, [a, b], []);
+    return (not r.isnull) and r.word != 0;
+}

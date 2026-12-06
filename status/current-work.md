@@ -46,6 +46,8 @@
    native-struct-field-method-arg-leak.md, native-downcast-call-result-leak.md, native-for-over-call-result-field-leak.md,
    native-returned-call-list-literal-leak.md, native-closure-capture-leak.md, native-list-element-store-leak.md,
    native-reassign-some-upcast.md, native-untyped-let-cast-reassigned.md.
+18. Native ICE E_OWN_UNKNOWN_TYPE on a Path carried across loop iterations (planner adjust_paths_for_srfs; worked
+   around with a recursive helper): status/loup-asks/loop-carried-path-retain.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 

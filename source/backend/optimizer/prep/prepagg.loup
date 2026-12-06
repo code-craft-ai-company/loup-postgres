@@ -1,0 +1,274 @@
+@mode(host.dual)
+
+# Aggregate preprocessing: AggInfo / AggTransInfo for every Aggref of the target list and HAVING (sharing
+# identical aggregates and transition states), and the aggregates' execution costs.
+# Upstream: src/backend/optimizer/prep/prepagg.c.
+#
+# Transition-state sharing compares initial values by their pg_aggregate.agginitval text (upstream compares the
+# input-converted datums; the catalog's init values are canonical, so the answer is the same).
+
+from backend.nodes.nodes import (Node, NodeList, QualCost);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.nodeFuncs import (TreeWalker, expression_tree_walker, exprType, exprTypmod);
+from backend.nodes.generated.nodetags import (T_Aggref, T_SubLink);
+from backend.nodes.generated.primnodes import (Aggref, TargetEntry);
+from backend.nodes.generated.pathnodes import (AggInfo, AggTransInfo, PlannerInfo);
+from backend.catalog.catstore import (Datum);
+from backend.catalog.generated.syscache_ids import (AGGFNOID);
+from backend.catalog.generated.pg_aggregate_d import (Anum_pg_aggregate_aggtransfn, Anum_pg_aggregate_aggfinalfn,
+    Anum_pg_aggregate_aggcombinefn, Anum_pg_aggregate_aggserialfn, Anum_pg_aggregate_aggdeserialfn,
+    Anum_pg_aggregate_aggtranstype, Anum_pg_aggregate_aggtransspace, Anum_pg_aggregate_aggfinalmodify,
+    Anum_pg_aggregate_agginitval, Anum_pg_aggregate_aggsortop);
+from backend.catalog.generated.pg_type_d import (INTERNALOID);
+from backend.utils.cache.syscache import (SearchSysCache1);
+from backend.utils.cache.lsyscache import (get_typlen, get_typbyval);
+from backend.utils.fmgroids import (F_ARRAY_APPEND, F_ARRAY_AGG_SERIALIZE, F_ARRAY_AGG_DESERIALIZE);
+from backend.optimizer.util.optnodes import (notYet, planError, nodeList);
+from backend.optimizer.util.plancore import (PRoot);
+from backend.optimizer.util.clauses import (contain_volatile_functions);
+from backend.optimizer.util.plancat import (get_typavgwidth);
+from backend.optimizer.path.equivclass import (IsPolymorphicType);
+from backend.optimizer.path.costsize import (AggClauseCosts, add_function_cost, cost_qual_eval_node);
+
+## Text init values of the transition states, parallel to root.aggtransinfos (None: SQL NULL).
+class TransInit {
+    pub var values: list[string?] = [];
+
+    pub func constructor() { }
+}
+
+func maxalign(n: int): int { return (n + 7) / 8 * 8; }
+
+## preprocess_aggref(aggref, root).
+safe func preprocess_aggref(root: PRoot, inits: TransInit, aggref0: Aggref): void {
+    var aggref = aggref0;
+    var r = root;
+    if (aggref.agglevelsup != 0) { throw notYet("outer-level aggregates"); }
+    let t = match SearchSysCache1(root.env.cache, AGGFNOID, Datum.Int(aggref.aggfnoid)) {
+        Some(x) => x,
+        None => throw planError("cache lookup failed for aggregate " + aggref.aggfnoid.to_string(), "prepagg.c",
+            150, "preprocess_aggref")
+    };
+    let aggtransfn = t.getOid(Anum_pg_aggregate_aggtransfn);
+    let aggfinalfn = t.getOid(Anum_pg_aggregate_aggfinalfn);
+    let aggcombinefn = t.getOid(Anum_pg_aggregate_aggcombinefn);
+    let aggserialfn = t.getOid(Anum_pg_aggregate_aggserialfn);
+    let aggdeserialfn = t.getOid(Anum_pg_aggregate_aggdeserialfn);
+    let aggtranstype = t.getOid(Anum_pg_aggregate_aggtranstype);
+    let aggtransspace = t.getInt(Anum_pg_aggregate_aggtransspace);
+    if (IsPolymorphicType(aggtranstype)) { throw notYet("polymorphic aggregate transition types"); }
+    aggref.aggtranstype = aggtranstype;
+    var aggtranstypmod = -1;
+    let args = listCells(aggref.args);
+    if (args.length() > 0) {
+        let tle: TargetEntry = args[0]! as TargetEntry;
+        if (aggtranstype == exprType(tle.expr)) { aggtranstypmod = exprTypmod(tle.expr); }
+    }
+    let shareable = t.getText(Anum_pg_aggregate_aggfinalmodify) != "w";
+    var initValue: string? = None;
+    if (not t.isNull(Anum_pg_aggregate_agginitval)) { initValue = Some(t.getText(Anum_pg_aggregate_agginitval)); }
+
+    # find_compatible_agg
+    var same_input_transnos: list[int] = [];
+    var aggno = -1;
+    if (not contain_volatile_functions(root.env, Some(aggref))) {
+        var i = 0;
+        for (e in listCells(root.agginfos)) {
+            let agginfo: AggInfo = e! as AggInfo;
+            let existing: Aggref = agginfo.aggrefs!.elems[0]! as Aggref;
+            if (aggref.inputcollid == existing.inputcollid and aggref.aggtranstype == existing.aggtranstype
+                and aggref.aggstar == existing.aggstar and aggref.aggvariadic == existing.aggvariadic
+                and aggref.aggkind == existing.aggkind and equal(lnode(aggref.args), lnode(existing.args))
+                and equal(lnode(aggref.aggorder), lnode(existing.aggorder))
+                and equal(lnode(aggref.aggdistinct), lnode(existing.aggdistinct))
+                and equal(aggref.aggfilter, existing.aggfilter)) {
+                if (aggref.aggfnoid == existing.aggfnoid and aggref.aggtype == existing.aggtype
+                    and aggref.aggcollid == existing.aggcollid
+                    and equal(lnode(aggref.aggdirectargs), lnode(existing.aggdirectargs))) {
+                    aggno = i;
+                    same_input_transnos = [];
+                    break;
+                }
+                if (agginfo.shareable) { same_input_transnos.push(agginfo.transno); }
+            }
+            i = i + 1;
+        }
+    }
+    var transno = -1;
+    if (aggno != -1) {
+        var agginfo: AggInfo = root.agginfos!.elems[aggno]! as AggInfo;
+        var l = listCells(agginfo.aggrefs);
+        l.push(Some(aggref));
+        agginfo.aggrefs = nodeList(l);
+        transno = agginfo.transno;
+    } else {
+        var agginfo = AggInfo();
+        agginfo.finalfn_oid = aggfinalfn;
+        agginfo.aggrefs = nodeList([Some(aggref)]);
+        agginfo.shareable = shareable;
+        aggno = list_length(root.agginfos);
+        var ai = listCells(root.agginfos);
+        ai.push(Some(agginfo));
+        r.agginfos = nodeList(ai);
+        if (aggref.aggorder != None or aggref.aggdistinct != None) {
+            r.numOrderedAggs = r.numOrderedAggs + 1;
+            r.hasNonPartialAggs = true;
+        }
+        let transtypeLen = get_typlen(root.env.cache, aggtranstype);
+        let transtypeByVal = get_typbyval(root.env.cache, aggtranstype);
+        # find_compatible_trans
+        if (shareable) {
+            for (tn in same_input_transnos) {
+                let pertrans: AggTransInfo = root.aggtransinfos!.elems[tn]! as AggTransInfo;
+                if (aggtransfn != pertrans.transfn_oid or aggtranstype != pertrans.aggtranstype) { continue; }
+                if (aggserialfn != pertrans.serialfn_oid or aggdeserialfn != pertrans.deserialfn_oid) { continue; }
+                if (aggcombinefn != pertrans.combinefn_oid) { continue; }
+                let other = inits.values[tn];
+                if (initValue == None and other == None) { transno = tn; break; }
+                if (initValue != None and other != None and initValue! == other!) { transno = tn; break; }
+            }
+        }
+        if (transno == -1) {
+            var ti = AggTransInfo();
+            ti.args = aggref.args;
+            ti.aggfilter = aggref.aggfilter;
+            ti.transfn_oid = aggtransfn;
+            ti.combinefn_oid = aggcombinefn;
+            ti.serialfn_oid = aggserialfn;
+            ti.deserialfn_oid = aggdeserialfn;
+            ti.aggtranstype = aggtranstype;
+            ti.aggtranstypmod = aggtranstypmod;
+            ti.transtypeLen = transtypeLen;
+            ti.transtypeByVal = transtypeByVal;
+            ti.aggtransspace = aggtransspace;
+            ti.initValueIsNull = initValue == None;
+            transno = list_length(root.aggtransinfos);
+            var tl = listCells(root.aggtransinfos);
+            tl.push(Some(ti));
+            r.aggtransinfos = nodeList(tl);
+            var ii = inits;
+            var iv = ii.values;
+            iv.push(initValue);
+            ii.values = iv;
+            if (not r.hasNonPartialAggs) {
+                if (aggcombinefn == 0) {
+                    r.hasNonPartialAggs = true;
+                } else if (aggtranstype == INTERNALOID) {
+                    if (aggserialfn == 0 or aggdeserialfn == 0) { r.hasNonSerialAggs = true; }
+                    if (aggserialfn == F_ARRAY_AGG_SERIALIZE or aggdeserialfn == F_ARRAY_AGG_DESERIALIZE) {
+                        throw notYet("agg_args_support_sendreceive");
+                    }
+                }
+            }
+        }
+        agginfo.transno = transno;
+    }
+    aggref.aggno = aggno;
+    aggref.aggtransno = transno;
+}
+
+func lnode(l: NodeList?): Node? {
+    match (l) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+class AggrefWalker : TreeWalker {
+    pub let root: PRoot;
+    pub let inits: TransInit;
+
+    pub func constructor(root: PRoot, inits: TransInit) {
+        super();
+        self.root = root;
+        self.inits = inits;
+    }
+
+    override pub modifier func visit(node: Node?): bool {
+        if (node == None) { return false; }
+        let n: Node = node!;
+        if (n.tag == T_Aggref) {
+            let a: Aggref = n as Aggref;
+            safe { preprocess_aggref(self.root, self.inits, a); }
+            return false;
+        }
+        if (n.tag == T_SubLink) { throw notYet("sub-selects in aggregate queries"); }
+        var res = false;
+        safe { res = expression_tree_walker(node, edits: self); }
+        return res;
+    }
+}
+
+## preprocess_aggrefs(root, clause) over the target list and then HAVING (one TransInit for both calls).
+pub safe func preprocess_aggrefs(root: PRoot, tlist: Node?, having: Node?): void {
+    let inits = TransInit();
+    var w = AggrefWalker(root, inits);
+    w.visit(tlist);
+    w.visit(having);
+}
+
+func addCost(a: QualCost, b: QualCost): QualCost {
+    var c = QualCost();
+    c.startup = a.startup + b.startup;
+    c.per_tuple = a.per_tuple + b.per_tuple;
+    return c;
+}
+
+## get_agg_clause_costs(root, AGGSPLIT_SIMPLE, costs).
+pub safe func get_agg_clause_costs(root: PRoot): AggClauseCosts {
+    var costs = AggClauseCosts();
+    let env = root.env;
+    let pi: PlannerInfo = root;
+    for (e in listCells(root.aggtransinfos)) {
+        let ti: AggTransInfo = e! as AggTransInfo;
+        costs.transCost = add_function_cost(Some(pi), env, ti.transfn_oid, None, costs.transCost);
+        let argcosts = cost_qual_eval_node(env, Some(pi), lnode(ti.args));
+        costs.transCost = addCost(costs.transCost, argcosts);
+        if (ti.aggfilter != None) {
+            let fc = cost_qual_eval_node(env, Some(pi), ti.aggfilter);
+            costs.transCost = addCost(costs.transCost, fc);
+        }
+        if (not ti.transtypeByVal) {
+            var avgwidth = 0;
+            if (ti.aggtransspace > 0) {
+                avgwidth = ti.aggtransspace;
+            } else if (ti.transfn_oid == F_ARRAY_APPEND) {
+                avgwidth = 1024;
+            } else {
+                avgwidth = get_typavgwidth(env, ti.aggtranstype, ti.aggtranstypmod);
+            }
+            avgwidth = maxalign(avgwidth);
+            costs.transitionSpace = costs.transitionSpace + avgwidth + 16;
+        } else if (ti.aggtranstype == INTERNALOID) {
+            if (ti.aggtransspace > 0) {
+                costs.transitionSpace = costs.transitionSpace + ti.aggtransspace;
+            } else {
+                costs.transitionSpace = costs.transitionSpace + 8192;
+            }
+        }
+    }
+    for (e in listCells(root.agginfos)) {
+        let ai: AggInfo = e! as AggInfo;
+        let aggref: Aggref = ai.aggrefs!.elems[0]! as Aggref;
+        if (ai.finalfn_oid != 0) {
+            costs.finalCost = add_function_cost(Some(pi), env, ai.finalfn_oid, None, costs.finalCost);
+        }
+        if (aggref.aggdirectargs != None) {
+            let dc = cost_qual_eval_node(env, Some(pi), lnode(aggref.aggdirectargs));
+            costs.finalCost = addCost(costs.finalCost, dc);
+        }
+    }
+    return costs;
+}
+
+## fetch_agg_sort_op(aggfnoid): pg_aggregate.aggsortop.
+pub func fetch_agg_sort_op(root: PRoot, aggfnoid: int): int {
+    match (SearchSysCache1(root.env.cache, AGGFNOID, Datum.Int(aggfnoid))) {
+        Some(t) => { return t.getOid(Anum_pg_aggregate_aggsortop); }
+        None => { return 0; }
+    }
+}
