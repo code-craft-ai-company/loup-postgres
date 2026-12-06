@@ -1,0 +1,508 @@
+@mode(host.dual)
+
+# The Agg node: plain aggregation (one group) and sorted grouping (GROUP BY over input sorted on the grouping
+# columns), for aggregates whose transition and final functions are in the function table.
+# Upstream: src/backend/executor/nodeAgg.c (ExecInitAgg, ExecAgg, agg_retrieve_direct, initialize_aggregates,
+# advance_aggregates, finalize_aggregates, finalize_aggregate, project_aggregates, GetAggInitVal), the
+# transition steps of execExprInterp.c (EEOP_AGG_STRICT_INPUT_CHECK_*, EEOP_AGG_PLAIN_TRANS_INIT_STRICT_*,
+# EEOP_AGG_PLAIN_TRANS_STRICT_*, ExecAggInitGroup) and execGrouping.c (execTuplesMatchPrepare,
+# ExecBuildGroupingEqual). Hashed and mixed strategies, grouping sets, DISTINCT / ORDER BY inside an
+# aggregate and partial aggregation are not supported yet.
+
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef,
+    setArgNull);
+from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_info_expr, getTypeInputInfo, OidInputFunctionCall);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.catalog.catstore import (CatTuple);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.syscache_ids import (AGGFNOID, OPEROID);
+from backend.catalog.generated.pg_aggregate_d import (Anum_pg_aggregate_aggtransfn, Anum_pg_aggregate_aggfinalfn,
+    Anum_pg_aggregate_aggfinalextra, Anum_pg_aggregate_aggtranstype, Anum_pg_aggregate_agginitval);
+from backend.catalog.generated.pg_operator_d import (Anum_pg_operator_oprcode);
+from backend.nodes.nodes import (Node, NodeList, NodeWalker, listLength);
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.nodetags import (T_Aggref, T_List);
+from backend.nodes.generated.primnodes import (Aggref, TargetEntry);
+from backend.nodes.generated.plannodes import (Agg);
+from backend.nodes.generated.node_enums import (AGG_PLAIN, AGG_SORTED, AGGSPLIT_SIMPLE);
+from backend.executor.execnodes import (PlanState, EState, ExprState, ExprContext, TupleTableSlot, TupleDesc,
+    ExecCopySlot, slot_getsomeattrs, execError, execNotSupported);
+from backend.executor.execTypes import (exprType, typByVal, nodeOf);
+from backend.executor.execExpr import (ExecInitExpr, ExecInitQual);
+from backend.executor.execExprInterp import (ExecEvalExpr, ExecQual, ExecProject);
+from backend.executor.execScan import (buildContext, childOf, ExecInitResultTupleSlotTL, ExecAssignProjectionInfo,
+    ExecInitPlanQual);
+
+## The Aggrefs of the target list and qual (not looking inside an Aggref: its arguments hold no Aggref).
+class AggrefFinder : NodeWalker {
+    pub var aggs: list[Aggref] = [];
+
+    pub func constructor() { super(); }
+
+    override pub modifier func nodeF(label: string, v: Node?, flags: int): Node? {
+        self.visit(v);
+        return v;
+    }
+
+    override pub modifier func listF(label: string, v: NodeList?, flags: int): NodeList? {
+        match v {
+            Some(l) => {
+                if (l.tag == T_List) {
+                    for (var i = 0; i < l.elems.length(); i = i + 1) { self.visit(l.elems[i]); }
+                }
+            }
+            None => {}
+        }
+        return v;
+    }
+
+    pub modifier func visit(v: Node?): void {
+        match v {
+            Some(n) => {
+                if (n.tag == T_Aggref) {
+                    let a = n as Aggref;
+                    self.aggs.push(a);
+                    return;
+                }
+                if (n.tag == T_List) {
+                    let l = n as NodeList;
+                    for (var i = 0; i < l.elems.length(); i = i + 1) { self.visit(l.elems[i]); }
+                    return;
+                }
+                var m = n;
+                safe { m.walk(edits: self); }
+            }
+            None => {}
+        }
+    }
+}
+
+func catOid(t: CatTuple, attnum: int): int {
+    if (t.isNull(attnum)) { return 0; }
+    return t.getOid(attnum);
+}
+
+pub class AggState : PlanState {
+    var aggstrategy: int = AGG_PLAIN;
+    var agg_done: bool = false;
+    var input_done: bool = false;
+    var numaggs: int = 0;
+    var numtrans: int = 0;
+    ## Per transition state (pertrans).
+    var transFc: list[FunctionCallInfo] = [];
+    var transStrict: list[bool] = [];
+    var transByRef: list[bool] = [];
+    var initWord: list[int] = [];
+    var initRef: list[Datum] = [];
+    var initNull: list[bool] = [];
+    var numInputs: list[int] = [];
+    var argFirst: list[int] = [];
+    var argExprs: list[ExprState] = [];
+    var hasFilter: list[bool] = [];
+    var filters: list[ExprState] = [];
+    var transDefined: list[bool] = [];
+    ## The current group's transition values (pergroup).
+    var transValue: list[int] = [];
+    var transRef: list[Datum] = [];
+    var transNull: list[bool] = [];
+    var noTransValue: list[bool] = [];
+    ## Per aggregate (peragg).
+    var aggTransno: list[int] = [];
+    var finalFc: list[FunctionCallInfo] = [];
+    var hasFinal: list[bool] = [];
+    var numFinalArgs: list[int] = [];
+    var resultByRef: list[bool] = [];
+    var aggDefined: list[bool] = [];
+    ## Grouping (AGG_SORTED): 0-based columns and equality functions, compared last column first.
+    var grpCol: list[int] = [];
+    var grpEq: list[FunctionCallInfo] = [];
+    var grpByRef: list[bool] = [];
+    ## The input row evaluation context (tmpcontext) and the group's first row (grp_firstTuple).
+    var tmpcontext: ExprContext;
+    var grp_firstTuple: TupleTableSlot;
+    var haveFirstTuple: bool = false;
+
+    pub func constructor(plan: Node?, estate: EState) {
+        super(plan, estate);
+        self.tmpcontext = ExprContext(estate);
+        self.grp_firstTuple = TupleTableSlot(TupleDesc());
+    }
+
+    pub modifier func setStrategy(s: int): void { self.aggstrategy = s; }
+
+    pub modifier func setInputType(desc: TupleDesc): void { self.grp_firstTuple = TupleTableSlot(desc); }
+
+    pub safe modifier func allocate(numaggs: int, numtrans: int): void {
+        self.numaggs = numaggs;
+        self.numtrans = numtrans;
+        let dummy = FunctionCallInfo(fmgr_info(1242), 0, 0, None, None);
+        for (var i = 0; i < numtrans; i = i + 1) {
+            self.transFc.push(dummy);
+            self.transStrict.push(false);
+            self.transByRef.push(false);
+            self.initWord.push(0);
+            self.initRef.push(noRef());
+            self.initNull.push(true);
+            self.numInputs.push(0);
+            self.argFirst.push(0);
+            self.hasFilter.push(false);
+            self.filters.push(ExprState());
+            self.transDefined.push(false);
+            self.transValue.push(0);
+            self.transRef.push(noRef());
+            self.transNull.push(true);
+            self.noTransValue.push(true);
+        }
+        for (var i = 0; i < numaggs; i = i + 1) {
+            self.aggTransno.push(0);
+            self.finalFc.push(dummy);
+            self.hasFinal.push(false);
+            self.numFinalArgs.push(0);
+            self.resultByRef.push(false);
+            self.aggDefined.push(false);
+        }
+        self.ps_ExprContext.initAggLanes(numaggs);
+    }
+
+    ## The transition state of one Aggref (shared by Aggrefs with the same aggtransno).
+    pub safe modifier func defineTrans(a: Aggref, cache: SysCache): void {
+        let t = a.aggtransno;
+        if (self.transDefined[t]) { return; }
+        let aggTuple = match SearchSysCache1(cache, AGGFNOID, CatDatum.Int(a.aggfnoid)) {
+            Some(x) => x,
+            None => throw execError("cache lookup failed for aggregate " + a.aggfnoid.to_string(), "nodeAgg.c",
+                3812, "ExecInitAgg")
+        };
+        let transfnOid = catOid(aggTuple, Anum_pg_aggregate_aggtransfn);
+        let transtype = a.aggtranstype;
+        var inputTypes: list[int] = [transtype];
+        let args = listCells(a.args);
+        self.argFirst[t] = self.argExprs.length();
+        for (c in args) {
+            let te = nodeOf(c) as TargetEntry;
+            inputTypes.push(exprType(te.expr));
+            self.argExprs.push(ExecInitExpr(te.expr, buildContext(self)));
+        }
+        self.numInputs[t] = args.length();
+        let flinfo = fmgr_info_expr(transfnOid, inputTypes, a.aggvariadic);
+        self.transFc[t] = FunctionCallInfo(flinfo, args.length() + 1, a.inputcollid, None, None);
+        self.transStrict[t] = flinfo.fn_strict;
+        self.transByRef[t] = not typByVal(transtype);
+        if (not aggTuple.isNull(Anum_pg_aggregate_agginitval)) {
+            let io = getTypeInputInfo(transtype);
+            let r = OidInputFunctionCall(io.procOid, Some(aggTuple.getText(Anum_pg_aggregate_agginitval)),
+                io.typioparam, -1);
+            self.initWord[t] = r.word;
+            self.initRef[t] = r.value;
+            self.initNull[t] = r.isnull;
+        }
+        match a.aggfilter {
+            Some(f) => {
+                self.hasFilter[t] = true;
+                self.filters[t] = ExecInitExpr(Some(f), buildContext(self));
+            }
+            None => {}
+        }
+        self.transDefined[t] = true;
+    }
+
+    ## The final step of one Aggref.
+    pub safe modifier func defineAgg(a: Aggref, cache: SysCache): void {
+        let k = a.aggno;
+        if (self.aggDefined[k]) { return; }
+        let aggTuple = SearchSysCache1(cache, AGGFNOID, CatDatum.Int(a.aggfnoid))!;
+        self.aggTransno[k] = a.aggtransno;
+        let finalfnOid = catOid(aggTuple, Anum_pg_aggregate_aggfinalfn);
+        if (finalfnOid != 0) {
+            var nfinal = 1;
+            var finalTypes: list[int] = [a.aggtranstype];
+            if (aggTuple.getBool(Anum_pg_aggregate_aggfinalextra)) {
+                for (t in listCells(a.args)) {
+                    let te = nodeOf(t) as TargetEntry;
+                    finalTypes.push(exprType(te.expr));
+                    nfinal = nfinal + 1;
+                }
+            }
+            let flinfo = fmgr_info_expr(finalfnOid, finalTypes, false);
+            self.finalFc[k] = FunctionCallInfo(flinfo, nfinal, a.inputcollid, None, None);
+            self.hasFinal[k] = true;
+            self.numFinalArgs[k] = nfinal;
+        }
+        self.resultByRef[k] = not typByVal(a.aggtype);
+        self.aggDefined[k] = true;
+    }
+
+    pub safe modifier func addGroupCol(attno: int, eqOp: int, collation: int, byref: bool): void {
+        let t = SearchSysCache1(self.state.es_catalog, OPEROID, CatDatum.Int(eqOp))!;
+        let fnoid = t.getOid(Anum_pg_operator_oprcode);
+        self.grpCol.push(attno - 1);
+        self.grpEq.push(FunctionCallInfo(fmgr_info(fnoid), 2, collation, None, None));
+        self.grpByRef.push(byref);
+    }
+
+    ## initialize_aggregates.
+    safe modifier func initializeAggregates(): void {
+        for (var t = 0; t < self.numtrans; t = t + 1) {
+            self.transValue[t] = self.initWord[t];
+            self.transRef[t] = self.initRef[t];
+            self.transNull[t] = self.initNull[t];
+            self.noTransValue[t] = self.initNull[t];
+        }
+    }
+
+    ## advance_aggregates: the input row in tmpcontext.ecxt_outertuple.
+    safe modifier func advanceAggregates(): void {
+        for (var t = 0; t < self.numtrans; t = t + 1) {
+            if (self.hasFilter[t]) {
+                let ok = ExecEvalExpr(edits: self.filters[t], edits: self.tmpcontext);
+                if (self.filters[t].regnull[0] or ok == 0) { continue; }
+            }
+            let n = self.numInputs[t];
+            let first = self.argFirst[t];
+            var anynull = false;
+            for (var i = 0; i < n; i = i + 1) {
+                let w = ExecEvalExpr(edits: self.argExprs[first + i], edits: self.tmpcontext);
+                if (self.argExprs[first + i].regnull[0]) {
+                    self.transFc[t].argnull[i + 1] = true;
+                    anynull = true;
+                } else {
+                    self.transFc[t].argnull[i + 1] = false;
+                    self.transFc[t].args[i + 1] = w;
+                    if (self.argExprs[first + i].resultByRef) {
+                        self.transFc[t].argref[i + 1] = self.argExprs[first + i].regref[0];
+                    }
+                }
+            }
+            if (self.transStrict[t]) {
+                # EEOP_AGG_STRICT_INPUT_CHECK_ARGS
+                if (anynull) { continue; }
+                # EEOP_AGG_PLAIN_TRANS_INIT_STRICT_*: the first input becomes the transition value
+                if (self.noTransValue[t]) {
+                    if (n > 0) {
+                        self.transValue[t] = self.transFc[t].args[1];
+                        self.transRef[t] = self.transFc[t].argref[1];
+                    }
+                    self.transNull[t] = false;
+                    self.noTransValue[t] = false;
+                    continue;
+                }
+                # EEOP_AGG_PLAIN_TRANS_STRICT_*: a NULL transition value stays NULL
+                if (self.transNull[t]) { continue; }
+            }
+            if (self.transNull[t]) {
+                self.transFc[t].argnull[0] = true;
+            } else {
+                self.transFc[t].argnull[0] = false;
+                self.transFc[t].args[0] = self.transValue[t];
+                if (self.transByRef[t]) { self.transFc[t].argref[0] = self.transRef[t]; }
+            }
+            let r = FunctionCallInvoke(edits: self.transFc[t]);
+            self.transValue[t] = r;
+            self.transNull[t] = self.transFc[t].isnull;
+            if (self.transByRef[t]) { self.transRef[t] = self.transFc[t].result; }
+        }
+    }
+
+    ## finalize_aggregates into the projection context's aggregate lanes.
+    safe modifier func finalizeAggregates(): void {
+        for (var k = 0; k < self.numaggs; k = k + 1) {
+            let t = self.aggTransno[k];
+            if (self.hasFinal[k]) {
+                var anynull = self.transNull[t];
+                if (self.transNull[t]) {
+                    self.finalFc[k].argnull[0] = true;
+                } else {
+                    self.finalFc[k].argnull[0] = false;
+                    self.finalFc[k].args[0] = self.transValue[t];
+                    if (self.transByRef[t]) { self.finalFc[k].argref[0] = self.transRef[t]; }
+                }
+                for (var i = 1; i < self.numFinalArgs[k]; i = i + 1) {
+                    self.finalFc[k].argnull[i] = true;
+                    anynull = true;
+                }
+                if (self.finalFc[k].flinfo.fn_strict and anynull) {
+                    self.ps_ExprContext.ecxt_aggvalues[k] = 0;
+                    self.ps_ExprContext.ecxt_aggnulls[k] = true;
+                } else {
+                    let r = FunctionCallInvoke(edits: self.finalFc[k]);
+                    self.ps_ExprContext.ecxt_aggvalues[k] = r;
+                    self.ps_ExprContext.ecxt_aggnulls[k] = self.finalFc[k].isnull;
+                    if (self.resultByRef[k]) { self.ps_ExprContext.ecxt_aggrefs[k] = self.finalFc[k].result; }
+                }
+            } else {
+                self.ps_ExprContext.ecxt_aggvalues[k] = self.transValue[t];
+                self.ps_ExprContext.ecxt_aggnulls[k] = self.transNull[t];
+                if (self.resultByRef[k]) { self.ps_ExprContext.ecxt_aggrefs[k] = self.transRef[t]; }
+            }
+        }
+    }
+
+    ## The grouping columns of `slot` equal those of grp_firstTuple (NULLs equal each other).
+    safe modifier func sameGroup(edits slot: TupleTableSlot): bool {
+        var natt = self.grpCol.length() - 1;
+        while (natt >= 0) {
+            let c = self.grpCol[natt];
+            let n1 = self.grp_firstTuple.isnull[c];
+            let n2 = slot.isnull[c];
+            if (n1 != n2) { return false; }
+            if (not n1) {
+                if (self.grpByRef[natt]) {
+                    setArgRef(edits: self.grpEq[natt], 0, self.grp_firstTuple.refs[c]);
+                    setArgRef(edits: self.grpEq[natt], 1, slot.refs[c]);
+                } else {
+                    setArg(edits: self.grpEq[natt], 0, self.grp_firstTuple.values[c]);
+                    setArg(edits: self.grpEq[natt], 1, slot.values[c]);
+                }
+                let eq = FunctionCallInvoke(edits: self.grpEq[natt]);
+                if (self.grpEq[natt].isnull or eq == 0) { return false; }
+            }
+            natt = natt - 1;
+        }
+        return true;
+    }
+
+    ## ExecAgg / agg_retrieve_direct for AGG_PLAIN and AGG_SORTED.
+    override pub safe modifier func exec(): TupleTableSlot {
+        let outer = childOf(self, true);
+        while (not self.agg_done) {
+            if (self.aggstrategy == AGG_SORTED and not self.haveFirstTuple) {
+                if (self.input_done) {
+                    self.agg_done = true;
+                    break;
+                }
+                let first = outer.exec();
+                if (first.empty) {
+                    self.agg_done = true;
+                    break;
+                }
+                ExecCopySlot(edits: self.grp_firstTuple, edits: first);
+                self.haveFirstTuple = true;
+            }
+            self.initializeAggregates();
+            if (self.aggstrategy == AGG_PLAIN) {
+                var gotFirst = false;
+                while (true) {
+                    let slot = outer.exec();
+                    if (slot.empty) { break; }
+                    if (not gotFirst) {
+                        ExecCopySlot(edits: self.grp_firstTuple, edits: slot);
+                        gotFirst = true;
+                    }
+                    self.tmpcontext.ecxt_outertuple = slot;
+                    self.advanceAggregates();
+                }
+                self.agg_done = true;
+                if (not gotFirst) {
+                    # ExecStoreAllNullTuple
+                    for (var i = 0; i < self.grp_firstTuple.natts; i = i + 1) {
+                        self.grp_firstTuple.isnull[i] = true;
+                    }
+                    self.grp_firstTuple.storeVirtual();
+                }
+            } else {
+                # the group's first row, then rows while the grouping columns match
+                self.tmpcontext.ecxt_outertuple = self.grp_firstTuple;
+                self.advanceAggregates();
+                var nextIsFirst = false;
+                while (true) {
+                    let slot = outer.exec();
+                    if (slot.empty) {
+                        self.input_done = true;
+                        break;
+                    }
+                    slot_getsomeattrs(edits: slot, slot.natts);
+                    if (not self.sameGroup(edits: slot)) {
+                        # finalize this group with its first row, then start the next from `slot`
+                        self.finalizeAggregates();
+                        self.ps_ExprContext.ecxt_outertuple = self.grp_firstTuple;
+                        let keep = self.checkAndProject();
+                        ExecCopySlot(edits: self.grp_firstTuple, edits: slot);
+                        nextIsFirst = true;
+                        if (keep) { return self.ps_ResultTupleSlot; }
+                        break;
+                    }
+                    self.tmpcontext.ecxt_outertuple = slot;
+                    self.advanceAggregates();
+                }
+                if (nextIsFirst) { continue; }
+                self.haveFirstTuple = false;
+            }
+            self.finalizeAggregates();
+            self.ps_ExprContext.ecxt_outertuple = self.grp_firstTuple;
+            if (self.checkAndProject()) { return self.ps_ResultTupleSlot; }
+        }
+        self.ps_ResultTupleSlot.clear();
+        return self.ps_ResultTupleSlot;
+    }
+
+    ## project_aggregates: the HAVING qual, then the projection; false when the qual rejects the group.
+    safe modifier func checkAndProject(): bool {
+        if (self.hasQual and not ExecQual(edits: self.qual, edits: self.ps_ExprContext)) { return false; }
+        ExecProject(edits: self.ps_ProjInfo, edits: self.ps_ExprContext);
+        return true;
+    }
+
+    override pub safe modifier func rescan(): void {
+        self.agg_done = false;
+        self.input_done = false;
+        self.haveFirstTuple = false;
+        let outer = childOf(self, true);
+        outer.rescan();
+    }
+
+    override pub safe modifier func end(): void {
+        let outer = childOf(self, true);
+        outer.end();
+    }
+}
+
+## ExecInitAgg.
+pub safe func ExecInitAgg(node: Node, estate: EState, eflags: int): PlanState {
+    let a = node as Agg;
+    if (a.aggstrategy != AGG_PLAIN and a.aggstrategy != AGG_SORTED) {
+        throw execNotSupported("hashed aggregation");
+    }
+    if (listLength(a.groupingSets) > 0) { throw execNotSupported("grouping sets"); }
+    if (a.aggsplit != AGGSPLIT_SIMPLE) { throw execNotSupported("partial aggregation"); }
+    var st = AggState(Some(node), estate);
+    st.setStrategy(a.aggstrategy);
+    let f = estate.initNode;
+    st.setLeft(f(a.lefttree, estate, eflags));
+    let outer = childOf(st, true);
+    st.setInputType(outer.ps_ResultTupleDesc);
+    var finder = AggrefFinder();
+    finder.listF("targetlist", a.targetlist, 0);
+    finder.listF("qual", a.qual, 0);
+    var numaggs = 0;
+    var numtrans = 0;
+    for (r in finder.aggs) {
+        if (r.agglevelsup != 0) {
+            throw execError("aggregate function found at the wrong level", "nodeAgg.c", 0, "ExecInitAgg");
+        }
+        if ((listLength(r.aggorder) > 0 or listLength(r.aggdistinct) > 0) and not r.aggpresorted) {
+            throw execNotSupported("DISTINCT or ORDER BY inside an aggregate");
+        }
+        if (listLength(r.aggdirectargs) > 0) { throw execNotSupported("ordered-set aggregates"); }
+        if (r.aggno + 1 > numaggs) { numaggs = r.aggno + 1; }
+        if (r.aggtransno + 1 > numtrans) { numtrans = r.aggtransno + 1; }
+    }
+    st.allocate(numaggs, numtrans);
+    for (r in finder.aggs) {
+        st.defineTrans(r, estate.es_catalog);
+        st.defineAgg(r, estate.es_catalog);
+    }
+    if (a.aggstrategy == AGG_SORTED) {
+        let cols = a.grpColIdx!;
+        let ops = a.grpOperators!;
+        let colls = a.grpCollations!;
+        for (var i = 0; i < a.numCols; i = i + 1) {
+            st.addGroupCol(cols[i], ops[i], colls[i], not outer.ps_ResultTupleDesc.attbyval[cols[i] - 1]);
+        }
+    }
+    ExecInitResultTupleSlotTL(edits: st);
+    ExecAssignProjectionInfo(edits: st, None, Some(outer.ps_ResultTupleDesc));
+    ExecInitPlanQual(edits: st);
+    return st;
+}
