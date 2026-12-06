@@ -98,19 +98,53 @@ def esc(s):
     return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
 
 
+UNITS_KB = {"kB": 1, "MB": 1024, "GB": 1024 * 1024, "TB": 1024 * 1024 * 1024}
+
+
+def is_setting(line):
+    """A corpus line that changes a session setting (sent to the reference, not a case)."""
+    w = line.strip().split(None, 1)
+    return bool(w) and w[0].upper() in ("SET", "RESET")
+
+
+def show(conn, name):
+    for kind, msg in conn.query("SHOW " + name):
+        if kind == b"D":
+            ln = struct.unpack("!i", msg[7:11])[0]
+            return msg[11:11 + ln].decode()
+    raise RuntimeError("SHOW %s returned no row" % name)
+
+
+def memory_settings(conn):
+    """work_mem in kB and hash_mem_multiplier, as the runner's "S" line wants them."""
+    wm = show(conn, "work_mem")
+    num = wm.rstrip("kMGTB")
+    unit = wm[len(num):] or "kB"
+    return "%d %s" % (int(num) * UNITS_KB[unit], show(conn, "hash_mem_multiplier"))
+
+
 def capture(args):
     conn = Conn(args.port, args.user, args.db)
     for s in SESSION_SETTINGS + ["SET debug_print_plan = on", "SET debug_pretty_print = off",
                                  "SET client_min_messages = log"]:
         conn.query(s)
-    queries = []
+    lines_in = []
     for line in open(args.corpus, encoding="utf-8"):
         line = line.rstrip("\n")
         if not line.strip() or line.lstrip().startswith("--"):
             continue
-        queries.append(line)
+        lines_in.append(line)
+    settings = memory_settings(conn)
+    n = 0
     with open(args.out, "w", encoding="utf-8") as f:
-        for n, q in enumerate(queries, 1):
+        for q in lines_in:
+            if is_setting(q):
+                for kind, msg in conn.query(q):
+                    if kind == b"E":
+                        raise RuntimeError("setting failed: %s: %r" % (q, fields(msg)))
+                settings = memory_settings(conn)
+                continue
+            n += 1
             resp = conn.query(q)
             plan = None
             lines = []
@@ -129,10 +163,11 @@ def capture(args):
                     lines.append("E %s\t%s\t%s:%s\t%s" % (d.get("C"), esc(d.get("M", "")), d.get("F"), d.get("L"),
                                                           d.get("R")))
             f.write("### %d %s\n" % (n, esc(q)))
+            f.write("S %s\n" % settings)
             f.write("P %s\n" % (plan if plan is not None else "-"))
             for l in lines:
                 f.write(l + "\n")
-    print("captured %d queries into %s" % (len(queries), args.out))
+    print("captured %d queries into %s" % (n, args.out))
 
 
 def read_cases(path):
@@ -142,8 +177,10 @@ def read_cases(path):
         line = line.rstrip("\n")
         if line.startswith("### "):
             num, _, q = line[4:].partition(" ")
-            cur = {"n": num, "query": q, "plan": None, "lines": []}
+            cur = {"n": num, "query": q, "plan": None, "lines": [], "settings": None}
             cases.append(cur)
+        elif line.startswith("S ") and cur is not None and cur["plan"] is None:
+            cur["settings"] = line[2:]
         elif line.startswith("P ") and cur is not None and cur["plan"] is None:
             cur["plan"] = line[2:]
         elif cur is not None:
@@ -156,7 +193,10 @@ def run(args):
     plans_path = args.out + ".plans"
     with open(plans_path, "w", encoding="utf-8") as f:
         for c in cases:
-            f.write("### %s\n%s\n" % (c["n"], c["plan"] if c["plan"] else "-"))
+            f.write("### %s\n" % c["n"])
+            if c.get("settings"):
+                f.write("S %s\n" % c["settings"])
+            f.write("%s\n" % (c["plan"] if c["plan"] else "-"))
     with open(args.out, "w", encoding="utf-8") as out:
         subprocess.run([args.runner, plans_path, "--user", args.user], stdout=out, check=False)
     print("ran %d plans into %s" % (len(cases), args.out))
