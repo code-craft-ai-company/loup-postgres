@@ -84,3 +84,11 @@
   var.c port became `optimizer/util/vars_parser.loup` (over nodeFuncs' walkers) — unify the walker families later.
 - **Native memory**: parser leaks fixed (flat over 5 passes of 3,000 statements), PgLocale cached per collation (texteq
   0 B/call), catcache/syscache lookups 0 B/call; `tools/leakcheck.sh [parse backend numeric datetime float]`; 10 Loup asks.
+- **E09.10 arrays**: Datum.Array (two lanes, boxed ref lane for a Loup bug), array I/O over any element type, operators,
+  functions, array_agg, executor ScalarArrayOp/ArrayExpr/ArrayCoerce/SubscriptingRef; 176/176 reference cases.
+- **E09.14 / E09.5**: reg* types (search-path lookups, to_reg*), bytea (hex/escape, encode/decode, sha2), bit/varbit,
+  uuid; 8,196/8,196 reference cases (`tools/bytea/check.sh`); diff_analyze 26,194 → 27,857 identical.
+- **E01.6 server query path** (`source/backend/tcop/simple_query.loup`, `utility.loup`, `access/transam/xact.loup`,
+  `utils/misc/guc*.loup` generated from guc_parameters.dat): exec_simple_query semantics, implicit blocks, TBLOCK
+  states, SET/SHOW/RESET/DISCARD, catalog bootstrapped once per postmaster (~2.1 s) and shared; wall clock from
+  `system.time.realtimeNs()`; responses sent in one write (avoids a 40 ms delayed-ACK stall per query).

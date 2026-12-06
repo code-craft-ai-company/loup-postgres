@@ -1,28 +1,22 @@
 # Current work — 2026-12-05
 
 ## NOW
-- Committed on main. Server: protocol v3 startup matches reference 19.0; psql connects; every query is lexed and
-  parsed: lexical/syntax errors and scanner NOTICEs match the reference byte for byte
-  (`tests/harness/diff_psql.sh tests/compat/wire/syntax-errors.cases`); valid statements return 0A000.
-  Scoreboard: regress 0/243, isolation 0/139 (reference 243/243, 139/139).
+- Committed on main. The server runs table-free SQL end to end (parse → analyze → plan → execute) over the wire,
+  byte-identical to the reference on tests/compat/wire/{select-basics (1,633), types-session (23), syntax-errors (21)}.cases
+  (`tests/harness/diff_psql.sh`). Transaction blocks, savepoints, SET/SHOW/RESET over 426 generated GUCs.
+  Scoreboard: regress 0/243 (pg_regress stops at DROP DATABASE: needs storage), isolation 0/139.
+  SELECT 1: 0.60 ms/query (reference 0.19); server RSS grows ~33 KB/query (Loup Result-payload release, below).
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
-  --no-ff, runs `tools/test.sh` + `tools/build.sh` (+ native checks) on main, resolves the Link-AI item, removes the worktree.
-  Running (wave 3, each verified against the reference's debug_print_parse / debug_print_plan / results):
-  - E09.10 arrays (ADT + executor ScalarArrayOp/ArrayExpr/subscripting)
-  - E01.6 server query path: raw_parser → analysis → planner → executor in exec_simple_query, xact block states,
-    SET/SHOW/GUC table, catalog bootstrapped once per postmaster; tests/compat/wire/select-basics.cases
-  - E09.14 reg* types + E09.5 bytea/bit/varbit/uuid (input functions that stop ~1,500 analysis queries)
-  RAM: 15 GB total; native builds peak 5-6 GB → at most 3 agents, each waits for 7 GB available before building.
-  Merged so far: parse analysis (E02.7/E02.8: 81.9% of 31,999 regress queries give the reference's Query tree or
-  error natively; most of the rest need type input functions: jsonb, regclass, arrays, json, bytea, tsvector...; SQL/JSON
-  not ported; system views missing; var.c for the parser is optimizer/util/vars_parser.loup, the planner's is vars.loup),
-  native memory fixes (parse flat, texteq 0 B/call, catcache lookups 0 B/call; `tools/leakcheck.sh`; numeric/datetime/
-  float/bootstrap still grow: Loup disables Result payload release program-wide — native-result-payload-release-disabled.md),
-  planner core (1,408/2,744 regress plans identical incl. costs; native = interpreted after the
-  typed-unwrap workaround; native runner build peaks at 4.9 GB — watch the server build), executor (E07.1/E07.2: 172/204 reference plans identical natively; rest = missing catalog rows,
-  functions, arrays, joins, Unique), lexer, grammar (tables + all actions: raw trees identical), node types, catalog generator + store,
-  errcodes, fmgr (one Datum, fmgrtab by OID), types: bool/int/oid, float4/8 (+ pure-Loup libm), text family,
-  numeric/money, date/time + time zones.
+  --no-ff, runs `tools/test.sh` + `tools/build.sh` + the wire corpora (+ native checks) on main, resolves the board
+  item, removes the worktree. RAM: 15 GB; server build peaks 6.2 GB → at most 3 agents, each waits for 7 GB available.
+  Merged: lexer, grammar (raw trees identical), nodes, catalogs, errcodes, fmgr (1,033/3,149 builtins), types
+  (bool/int/oid, float + libm, text family, numeric/money, date/time + zones, arrays, reg*, bytea/bit/varbit/uuid),
+  parse analysis (87% of 31,999 regress queries identical natively), planner core (table-free + function/VALUES scans,
+  identical costs), executor (Result/ProjectSet/Values/Function/Subquery scans, Limit, Sort, Agg plain+sorted, Append,
+  SeqScan over catalogs, SubPlans, array steps), server query path, native memory fixes (`tools/leakcheck.sh`).
+- Session state for functions: date/time settings and FmgrSession (catalogs, search_path, bytea_output) live in
+  "running session" slots installed per statement (statements don't yield). Revisit if statement execution ever awaits.
+- Waiting on the user: on-disk/WAL compatibility (blocks E04 storage, CREATE TABLE, pg_regress); filing Loup asks.
 
 ## Loup asks to file (Loup → `loup` repo issues / Link-AI liaison with loup:lead)
 1. libOS lane use-after-free: `bytesFromInts(self.data)` returns bytes sharing a class field's list; when the object is
