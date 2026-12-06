@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Differential corpus for the built-in types bool, int2, int4, int8, oid (roadmap E09.1).
+Differential corpus for the built-in types bool, int2, int4, int8, oid (roadmap E09.1) and, with
+--float, float4 and float8 (E09.2).
 
 Runs every case of a corpus -- type input strings, and calls of the types' built-in functions on
 boundary values -- through a reference PostgreSQL 19.0 server over the wire protocol, and prints the
@@ -10,6 +11,7 @@ location (file, line, routine).
     python3 -I tests/harness/tools/diff_types.py --port 55020                 # print the expectations
     python3 -I tests/harness/tools/diff_types.py --port 55020 --emit-loup tests/unit/adt
                                                      # also write tests/unit/adt/generated_*_test.lpscr
+    python3 -I tests/harness/tools/diff_types.py --port 55040 --float --quiet --emit-loup tests/unit/adt
 
 The generated unit tests call the Loup functions through source/backend/utils/fmgr/builtins_int.loup
 (by prosrc name) and the vector functions directly, and compare value, SQLSTATE, message, file, line
@@ -418,6 +420,394 @@ def emit_loup(results, outdir):
     return written
 
 
+
+# ---------------------------------------------------------------- float4 / float8 (roadmap E09.2)
+#
+# Datums of the generated float tests are bit patterns (see builtins_float.loup); every float argument
+# and result is fetched from the server as float4send/float8send bytes, never converted in Python.
+
+FLOAT8_VALUES = ["0", "-0", "1", "-1", "0.5", "-0.5", "2", "3", "10", "27", "144", "-2.5", "0.1", "0.45", "1.1",
+                 "-34.84", "1004.3", "1.2345678901234e+200", "1.2345678901234e-200", "1e308",
+                 "1.7976931348623157e308", "2.2250738585072014e-308", "5e-324", "-5e-324", "3.141592653589793",
+                 "1e-10", "1e10", "123456.789", "30", "45", "60", "90", "120", "135", "150", "180", "210", "225",
+                 "240", "270", "300", "315", "330", "360", "-90", "-1000", "720.5", "1e17", "Infinity",
+                 "-Infinity", "NaN", "0.999999", "1.5", "2.5", "-1.5", "4503599627370497", "1e15", "1e16", "1e22",
+                 "1e23", "700", "710", "-740", "-745.2", "-1000.5", "0.5e-308", "171.6", "171.7", "-170.5",
+                 "-184.5", "1000", "1e-300", "-28", "6", "28", "1.2e-9", "-2.1", "2147483647.4",
+                 "2147483647.6", "-2147483648.5", "-2147483648.6", "32767.4", "32767.6", "-32768.4",
+                 "-32768.6", "9223372036854773760", "9223372036854775807", "-9223372036854775808.5",
+                 "-9223372036854780000"]
+FLOAT8_BINARY = ["0", "-0", "1", "-1", "0.5", "2", "3", "-2.5", "0.1", "1004.3", "1e308", "1e-308", "5e-324",
+                 "1e200", "-1e-200", "Infinity", "-Infinity", "NaN", "1.5", "-3"]
+FLOAT4_VALUES = ["0", "-0", "1", "-1", "0.5", "2", "-2.5", "0.1", "1004.3", "-34.84", "1.2345679e+20",
+                 "1.2345679e-20", "3.4028235e+38", "-3.4028235e+38", "1.1754944e-38", "1e-45", "Infinity",
+                 "-Infinity", "NaN", "32767.4", "32767.6", "-32768.4", "-32768.6", "2147483520", "2147483647",
+                 "-2147483648.5", "-2147483900", "9223369837831520256", "9223372036854775807",
+                 "-9.223372e+18", "-9223380000000000000", "16777217", "3", "1e10"]
+FLOAT4_BINARY = ["0", "-0", "1", "-1", "0.5", "3", "0.1", "1004.3", "3.4028235e+38", "1e-38", "1e-45", "1e20",
+                 "Infinity", "-Infinity", "NaN", "-2.5"]
+FLOAT_INT_VALUES = {"int2": ["0", "1", "-1", "32767", "-32768"],
+                    "int4": ["0", "1", "-1", "16777217", "16777219", "2147483647", "-2147483648"],
+                    "int8": ["0", "-1", "16777217", "9007199254740993", "9007199791611905", "9223372036854775807",
+                             "-9223372036854775808", "4611686018427388416"]}
+WIDTH_BUCKET = [["5.5", "0", "10", "7"], ["-1", "0", "10", "7"], ["10", "0", "10", "7"], ["NaN", "0", "10", "7"],
+                ["0", "0", "10", "7"], ["9.999999999999998", "0", "10", "10"], ["5", "10", "0", "4"],
+                ["10", "10", "0", "4"], ["0", "10", "0", "4"], ["11", "10", "0", "4"], ["NaN", "10", "0", "4"],
+                ["1", "0", "10", "0"], ["1", "0", "10", "-1"], ["1", "NaN", "10", "3"], ["1", "0", "Infinity", "3"],
+                ["1", "5", "5", "3"], ["10", "0", "10", "2147483647"], ["0", "10", "0", "2147483647"],
+                ["1e308", "-1.7e308", "1.7e308", "100"], ["-1e308", "1.7e308", "-1.7e308", "100"],
+                ["Infinity", "0", "10", "5"], ["-Infinity", "0", "10", "5"], ["3.3", "1.1", "5.5", "4"]]
+IN_RANGE_FLOAT = {"val": ["0", "-5", "NaN", "Infinity"], "base": ["-5", "NaN", "Infinity", "-Infinity", "1e308"],
+                  "offset": ["0", "3", "-1", "NaN", "Infinity", "1e308"]}
+FLOAT_INPUTS = {
+    "float8": ["    0.0   ", "1004.30  ", "   -34.84", "1.2345678901234e+200", "1.2345678901234e-200", "10e400",
+               "-10e400", "10e-400", "-10e-400", "2.2250738585072014E-308", "", "     ", "xyz", "5.0.0", "5 . 0",
+               "5.   0", "    - 3", "123           5", "34.5", "1e4000", "NaN", "nan", "   NAN  ", "infinity",
+               "          -INFINiTY   ", "N A N", "NaN x", " INFINITY    x", "Infinity", "-Infinity", "inf",
+               "-inf", "+inf", "+Infinity", "INF x", "infinit", "nan(123)", "-nan", "nan(", "0x1p-1074",
+               "0x1.8p1", "0X1P3", "0x", "0x.p1", "1e", "1e+", ".5", "5.", "-.5e1", ".", "-", "+", "1_000",
+               "1,5", "1e23", "0.1", "-0", "-0.0", "5e-324", "4.9e-324", "2e-324", "3e-324",
+               "2.4703282292062328e-324", "1.7976931348623157e308", "1.7976931348623158e308",
+               "1.7976931348623159e308", "9007199254740993", "123456789012345678901234567890",
+               "0.000000000000000000000000000000000000000000001", "1" + "0" * 330, "1" + "0" * 400 + "e-400",
+               "2.2250738585072011e-308", "\t\n 1.5 \r\x0b\x0c", "1.5é", "é1", "1e999999999999",
+               "0e999999999999", "1e-999999999999", "4.35", "0.30000000000000004", "1e-5", "100000000000000",
+               "1e15", "123456789012345.6", "8.98846567431158e307"],
+    "float4": ["    0.0", "1004.30   ", "     -34.84    ", "1.2345678901234e+20", "1.2345678901234e-20", "10e70",
+               "-10e70", "10e-70", "-10e-70", "10e400", "-10e400", "10e-400", "-10e-400", "", "       ", "xyz",
+               "5.0.0", "5 . 0", "5.   0", "     - 3.0", "123            5", "34.5", "1e400", "NaN", "nan",
+               "   NAN  ", "infinity", "          -INFINiTY   ", "N A N", "NaN x", " INFINITY    x",
+               "7.038531e-26", "1.00000005960464477539062499", "1.000000059604644775390625",
+               "1.00000005960464477539062501", "3.4028235e38", "3.4028236e38", "3.40282356779733661637539395458142568448e38",
+               "3.40282356779733661637539395458142568449e38", "1.4e-45", "7e-46", "7.1e-46", "1e-45",
+               "1.17549435e-38", "0x1p-149", "0x1.fffffep127", "0x1.ffffffp127", "16777217", "8.589973e9",
+               "1.18e-38", "5e-39", "-0", "0.1", "2147483647", "9223372036854775807", "1e-5", "100000",
+               "1000000", "1.5e", "inf", "-inf", "1e39", "é", "1" + "0" * 50]}
+FLOAT_OUT_EFD = ["1", "0", "-15", "3", "-1", "-5"]
+FLOAT8_OUT_VALUES = FLOAT8_VALUES + ["1e-4", "9.99999e-5", "0.0001234", "999999.5", "9999995", "123456.5",
+                                     "0.30000000000000004", "1e100", "1152921504606846976", "4.35", "2.675",
+                                     "1.0000000000000002", "0.9999999999999999", "8.98846567431158e307"]
+FLOAT4_OUT_VALUES = FLOAT4_VALUES + ["1e-4", "9.99999e-5", "0.0001234", "999999.5", "1234567", "123456.5", "4.35",
+                                     "1.0000001", "0.99999994", "7.038531e-26", "1e-40", "100000", "1000000"]
+APPROX_ULPS = {"dasinh": 1, "dacosh": 1, "datanh": 1, "derf": 1, "derfc": 2, "dlgamma": 128, "dgamma": 32}
+FLOAT_QUOTE = ("float4", "float8", "abs", "mod", "int2", "int4", "int8")
+
+
+def float_table_prosrcs():
+    text = open(os.path.join(ROOT, "source", "backend", "utils", "fmgr", "builtins_float.loup"),
+                encoding="utf-8").read()
+    return re.findall(r'ScalarBuiltin\(prosrc = "(\w+)"', text)
+
+
+def send_bits(conn, typ, text):
+    """The Datum (bit pattern) of `text` read as float4/float8, from the server."""
+    status, value = conn.query("SELECT {}send({}::{})".format(typ, sql_literal(text), typ))
+    assert status == "ok", (typ, text, value)
+    v = int(value[2:], 16)
+    if typ == "float8" and v >= 1 << 63:
+        v -= 1 << 64
+    return str(v)
+
+
+def float_arg_lists(prosrc, argtypes):
+    if prosrc == "width_bucket_float8":
+        return WIDTH_BUCKET
+    if prosrc.startswith("in_range_"):
+        out = []
+        for v in IN_RANGE_FLOAT["val"]:
+            for b in IN_RANGE_FLOAT["base"]:
+                if argtypes[1] == "float4" and b == "1e308":
+                    continue
+                for o in IN_RANGE_FLOAT["offset"]:
+                    for sub in ["t", "f"]:
+                        for less in ["t", "f"]:
+                            out.append([v, b, o, sub, less])
+        return out
+    if len(argtypes) == 0:
+        return [[]]
+
+    def pool(t, binary):
+        if t == "float8":
+            return FLOAT8_BINARY if binary else FLOAT8_VALUES
+        if t == "float4":
+            return FLOAT4_BINARY if binary else FLOAT4_VALUES
+        return FLOAT_INT_VALUES[t]
+    if len(argtypes) == 1:
+        return [[a] for a in pool(argtypes[0], False)]
+    return [[a, b] for a in pool(argtypes[0], True) for b in pool(argtypes[1], True)]
+
+
+def float_family(prosrc, argtypes, rettype):
+    types = set(argtypes + [rettype])
+    if prosrc in APPROX_ULPS or prosrc.startswith("d") and prosrc not in ("dtof", "dtoi2", "dtoi4", "dtoi8"):
+        return "float_math"
+    if types <= {"float8", "bool", "int4"} and prosrc not in ("i4tod",):
+        return "float8"
+    if types <= {"float4", "bool", "int4"} and prosrc not in ("i4tof",):
+        return "float4"
+    return "float_cross"
+
+
+class FloatDatums:
+    def __init__(self, conn):
+        self.conn = conn
+        self.cache = {}
+
+    def get(self, typ, text):
+        if typ not in ("float4", "float8"):
+            return {"t": "1", "f": "0"}.get(text, text) if typ == "bool" else text
+        key = (typ, text)
+        if key not in self.cache:
+            self.cache[key] = send_bits(self.conn, typ, text)
+        return self.cache[key]
+
+
+def regress_float_corpus():
+    """From the vendored regress float4.sql / float8.sql: the bit patterns of their shortest-output tests
+    (x'...' literals) and the strings they read as float4 / float8."""
+    sqldir = os.path.join(ROOT, "tests", "upstream", "src", "test", "regress", "sql")
+    bits = {"float4": [], "float8": []}
+    strings = {"float4": [], "float8": []}
+    for typ in ("float4", "float8"):
+        text = open(os.path.join(sqldir, typ + ".sql"), encoding="utf-8").read()
+        width = 8 if typ == "float4" else 16
+        for h in re.findall(r"x'([0-9a-fA-F]+)'", text):
+            if len(h) == width and h not in bits[typ]:
+                bits[typ].append(h)
+        for pat in (r"VALUES \('([^']*)'\)", r"'([^']*)'::" + typ, typ + r" '([^']*)'"):
+            for lit in re.findall(pat, text):
+                if lit not in strings[typ] and lit not in FLOAT_INPUTS[typ]:
+                    strings[typ].append(lit)
+    return bits, strings
+
+
+def bits_datum(typ, h):
+    v = int(h, 16)
+    if typ == "float8" and v >= 1 << 63:
+        v -= 1 << 64
+    return v
+
+
+def bits_literal(typ, h):
+    """A decimal string the server reads back to exactly these bits (NaN/Infinity by name)."""
+    if typ == "float8":
+        f = struct.unpack(">d", bytes.fromhex(h))[0]
+    else:
+        f = struct.unpack(">f", bytes.fromhex(h))[0]
+    if f != f:
+        return "NaN"
+    return repr(f).replace("inf", "Infinity")
+
+
+def run_float(conn):
+    """Float corpus: returns case lines (without the Loup quoting), grouped by family."""
+    datums = FloatDatums(conn)
+    procs = pg_proc_entries()
+    groups = {}
+    regress_bits, regress_strings = regress_float_corpus()
+    conn.query("SET extra_float_digits = 1")
+    # Input then output, at each extra_float_digits setting.
+    for efd in FLOAT_OUT_EFD:
+        conn.query("SET extra_float_digits = {}".format(efd))
+        for typ, strings in FLOAT_INPUTS.items():
+            for s in strings:
+                if efd not in ("1", "0") and "e4" not in s and len(s) > 40:
+                    continue
+                status, value = conn.query("SELECT {}::{}".format(sql_literal(s), typ))
+                line = ["in", typ, efd, s]
+                line += ["ok", value] if status == "ok" else ["err", value["C"], value["F"], value["L"], value["R"],
+                                                             value["M"]]
+                groups.setdefault("float_input", []).append(line)
+        for typ, values in (("float8", FLOAT8_OUT_VALUES), ("float4", FLOAT4_OUT_VALUES)):
+            for v in values:
+                status, value = conn.query("SELECT {}::{}".format(sql_literal(v), typ))
+                if status != "ok":
+                    continue
+                groups.setdefault("float_output", []).append(["out", typ, efd, datums.get(typ, v), "ok", value])
+        for typ, hexes in regress_bits.items():
+            for h in hexes:
+                lit = bits_literal(typ, h)
+                status, value = conn.query("SELECT {}::{}".format(sql_literal(lit), typ))
+                if status != "ok" or (lit != "NaN" and int(datums.get(typ, lit)) != bits_datum(typ, h)):
+                    continue
+                groups.setdefault("float_regress", []).append(["out", typ, efd, str(bits_datum(typ, h)), "ok",
+                                                               value])
+        for typ, lits in regress_strings.items():
+            for lit in lits:
+                status, value = conn.query("SELECT {}::{}".format(sql_literal(lit), typ))
+                line = ["in", typ, efd, lit]
+                line += ["ok", value] if status == "ok" else ["err", value["C"], value["F"], value["L"], value["R"],
+                                                             value["M"]]
+                groups.setdefault("float_regress", []).append(line)
+    conn.query("SET extra_float_digits = 1")
+    # Functions on boundary values; float results compared as bit patterns.
+    for prosrc in float_table_prosrcs():
+        proname, argtypes, rettype = procs[prosrc]
+        family = float_family(prosrc, argtypes, rettype)
+        for args in float_arg_lists(prosrc, argtypes):
+            sqlargs = ["{}::{}".format(sql_literal(a), t) for a, t in zip(args, argtypes)]
+            name = '"' + proname + '"' if proname in FLOAT_QUOTE else proname
+            call = "{}({})".format(name, ", ".join(sqlargs))
+            if rettype in ("float4", "float8"):
+                call = "{}send({})".format(rettype, call)
+            status, value = conn.query("SELECT " + call)
+            line = ["fn", prosrc, ",".join(datums.get(t, a) for a, t in zip(args, argtypes))]
+            if status == "ok":
+                if rettype in ("float4", "float8"):
+                    v = int(value[2:], 16)
+                    if rettype == "float8" and v >= 1 << 63:
+                        v -= 1 << 64
+                    value = str(v)
+                elif rettype == "bool":
+                    value = {"t": "1", "f": "0"}[value]
+                if rettype == "float8" and (int(value) & (2**63 - 1)) > 0x7FF0000000000000:
+                    line += ["nan8"]
+                elif rettype == "float4" and (int(value) & 0x7FFFFFFF) > 0x7F800000:
+                    line += ["nan4"]
+                elif prosrc in APPROX_ULPS:
+                    line += ["approx", value, str(APPROX_ULPS[prosrc])]
+                else:
+                    line += ["ok", value]
+            else:
+                line += ["err", value["C"], value["F"], value["L"], value["R"], value["M"]]
+            groups.setdefault(family, []).append(line)
+    return groups
+
+
+FLOAT_LOUP_HEADER = """@mode(host.scripted)
+
+# GENERATED by tests/harness/tools/diff_types.py from a PostgreSQL 19.0 reference server: expected
+# results of {what}. Regenerate; do not edit.
+# Case: kind|name|...|ok|value  or  ...|err|sqlstate|file|line|routine|message. Kinds:
+#   in|type|extra_float_digits|input        the input function, then the output function
+#   out|type|extra_float_digits|datum       the output function
+#   fn|prosrc|datums                        the function through builtins_float.loup; float Datums are
+#                                           bit patterns (float8: int64, float4: uint32), bool 0/1
+# `approx|datum|ulps` accepts a float result within `ulps` units in the last place (functions whose
+# glibc 2.43 implementation is correctly rounded and ours is musl's; see source/port/libm.loup).
+# `nan8` / `nan4`: the result is a float8 / float4 NaN (any sign or payload).
+
+from debug.assert import (expectEq);
+from backend.utils.error.elog import (ErrorData);
+from backend.utils.fmgr.builtins_int import (ScalarBuiltin, InputBuiltin, OutputBuiltin, findScalarBuiltin,
+    findInputBuiltin, findOutputBuiltin, callScalar, callInput, callOutput);
+from backend.utils.fmgr.builtins_float import (floatScalarBuiltins, floatInputBuiltins, floatOutputBuiltins);
+from backend.utils.adt.float import (set_extra_float_digits);
+
+func errText(e: ErrorData): string {{
+    return e.sqlstate + "|" + e.file + "|" + e.line.to_string() + "|" + e.routine + "|" + e.message;
+}}
+
+func joinFrom(parts: list[string], start: int): string {{
+    var out = "";
+    for (var i = start; i < parts.length(); i = i + 1) {{
+        if (i > start) {{ out = out + "|"; }}
+        out = out + parts[i];
+    }}
+    return out;
+}}
+
+# NaN bit patterns: float8 (as int64) and float4 (as uint32).
+func isNanDatum(d: int, f4: bool): bool {{
+    if (f4) {{ return (d & 2147483647) > 2139095040; }}
+    return (d & 9223372036854775807) > 9218868437227405312;
+}}
+
+func ulpDistance(a: int, b: int): int {{
+    if ((a < 0) != (b < 0)) {{ return 9223372036854775807; }}
+    if (a > b) {{ return a - b; }}
+    return b - a;
+}}
+
+func checkCase(c: string, scalars: list[ScalarBuiltin], inputs: list[InputBuiltin], outputs: list[OutputBuiltin]) {{
+    let parts = c.split("|");
+    let kind = parts[0];
+    let name = parts[1];
+    if (kind == "in" or kind == "out") {{
+        set_extra_float_digits(int.parse(parts[2]));
+        let outF = findOutputBuiltin(outputs, name + "out")!;
+        var actual = "";
+        if (kind == "out") {{
+            actual = "ok|" + callOutput(outF, int.parse(parts[3]));
+        }} else {{
+            let inF = findInputBuiltin(inputs, name + "in")!;
+            match callInput(inF, parts[3]) {{
+                Ok(d) => {{ actual = "ok|" + callOutput(outF, d); }}
+                Err(e) => {{ actual = "err|" + errText(e); }}
+            }}
+        }}
+        set_extra_float_digits(1);
+        expectEq(actual, joinFrom(parts, 4), c);
+        return;
+    }}
+    let f = findScalarBuiltin(scalars, name)!;
+    var args: list[int] = [];
+    if (parts[2] != "") {{
+        for (a in parts[2].split(",")) {{ args.push(int.parse(a)); }}
+    }}
+    match callScalar(f, args) {{
+        Ok(d) => {{
+            if (parts[3] == "nan8" or parts[3] == "nan4") {{
+                expect(isNanDatum(d, parts[3] == "nan4"), c + " got " + d.to_string());
+                return;
+            }}
+            if (parts[3] == "approx") {{
+                let ok = ulpDistance(d, int.parse(parts[4])) <= int.parse(parts[5]);
+                expect(ok, c + " got " + d.to_string());
+                return;
+            }}
+            expectEq("ok|" + d.to_string(), joinFrom(parts, 3), c);
+        }}
+        Err(e) => {{ expectEq("err|" + errText(e), joinFrom(parts, 3), c); }}
+    }}
+}}
+
+func checkCases(cases: list[string]) {{
+    let scalars = floatScalarBuiltins();
+    let inputs = floatInputBuiltins();
+    let outputs = floatOutputBuiltins();
+    for (c in cases) {{ checkCase(c, scalars, inputs, outputs); }}
+}}
+"""
+
+
+def emit_float_loup(groups, outdir):
+    written = []
+    for family, lines in sorted(groups.items()):
+        what = {"float_input": "float4in/float8in then float4out/float8out on a corpus of input strings, at "
+                               "several extra_float_digits settings",
+                "float_output": "float4out/float8out at several extra_float_digits settings",
+                "float_regress": "float4out/float8out on the bit patterns of regress float4.sql/float8.sql, and "
+                                 "float4in/float8in on the strings those files read, at several extra_float_digits "
+                                 "settings",
+                "float_math": "the float8 math functions (roots, powers, logarithms, trigonometric, "
+                              "hyperbolic, error and gamma functions, rounding) on boundary values",
+                "float_cross": "the float casts and mixed float4/float8 operators on boundary values"}.get(
+            family, "the {} functions on boundary values".format(family))
+        out = [FLOAT_LOUP_HEADER.format(what=what).replace("from debug.assert import (expectEq);",
+                                                           "from debug.assert import (expectEq, expect);")]
+        chunk = 400
+        for i in range(0, len(lines), chunk):
+            n = i // chunk
+            out.append("func cases{}(): list[string] {{".format(n))
+            out.append("    return [")
+            part = lines[i:i + chunk]
+            for j, line in enumerate(part):
+                out.append("        " + loup_string("|".join(line)) + ("," if j < len(part) - 1 else ""))
+            out.append("    ];")
+            out.append("}")
+            out.append("")
+            out.append("func test_{}_{}() {{".format(family, n))
+            out.append("    checkCases(cases{}());".format(n))
+            out.append("}")
+            out.append("")
+        path = os.path.join(outdir, "generated_{}_test.lpscr".format(family))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(out))
+        written.append((path, len(lines)))
+    return written
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--host", default="127.0.0.1")
@@ -426,9 +816,22 @@ def main():
     ap.add_argument("--database", default="postgres")
     ap.add_argument("--emit-loup", metavar="DIR", help="write generated_<family>_test.lpscr files into DIR")
     ap.add_argument("--quiet", action="store_true", help="do not print each case")
+    ap.add_argument("--float", action="store_true",
+                    help="run the float4/float8 corpus (E09.2) instead; --emit-loup writes generated_float_*_test.lpscr")
     opts = ap.parse_args()
 
     conn = Conn(opts.host, opts.port, opts.user, opts.database)
+    if opts.float:
+        groups = run_float(conn)
+        if not opts.quiet:
+            for lines in groups.values():
+                for line in lines:
+                    print("|".join(line))
+        print("{} cases".format(sum(len(v) for v in groups.values())), file=sys.stderr)
+        if opts.emit_loup:
+            for path, n in emit_float_loup(groups, opts.emit_loup):
+                print("wrote {} ({} cases)".format(os.path.relpath(path, ROOT), n), file=sys.stderr)
+        return 0
     results = run(conn, build_cases())
     if not opts.quiet:
         for case, status, value in results:
