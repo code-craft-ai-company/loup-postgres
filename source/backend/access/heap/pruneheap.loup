@@ -1,0 +1,233 @@
+@mode(host.dual)
+
+# Heap page pruning on access: dead tuples and dead HOT chain members are removed from a page when it is
+# short of space, line pointers become LP_DEAD / LP_UNUSED / LP_REDIRECT, and the page is defragmented.
+# Upstream: src/backend/access/heap/pruneheap.c (heap_page_prune_opt, heap_page_prune_and_freeze with
+# PRUNE_ON_ACCESS: prune_freeze_plan, heap_prune_chain, heap_prune_record_*, heap_page_prune_execute).
+#
+# Not here yet: freezing (only VACUUM freezes; VACUUM is E04.6) and the visibility map (the all-visible bit an
+# on-access prune of a read-only query may set in PostgreSQL 19: no visibility map fork exists yet, so the
+# page never becomes PD_ALL_VISIBLE here; specs/storage.md).
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageGetPruneXid, PageSetPruneXidRaw,
+    PageIsFull, PageClearFull, PageGetHeapFreeSpace, ItemIdIsUsed, ItemIdIsDead, ItemIdIsRedirected,
+    ItemIdIsNormal, ItemIdGetOffset, ItemIdGetRedirect, ItemIdSetRedirect, ItemIdSetDead, ItemIdSetUnused,
+    PageRepairFragmentation, BLCKSZ);
+from backend.storage.buffer.bufmgr import (BufferGetPage, ConditionalLockBufferForCleanup, MarkBufferDirty,
+    RecordPageWithFreeSpace, BufferGetBlockNumber);
+from backend.access.common.heaptuple import (HEAP_ONLY_TUPLE, HEAP_HOT_UPDATED, htXmin, htRawXmax, htCtidPos,
+    htInfomask2);
+from backend.access.heap.heapam_visibility import (HtsvResult, HeapTupleSatisfiesVacuumHorizon, HEAPTUPLE_DEAD,
+    HEAPTUPLE_LIVE, HEAPTUPLE_RECENTLY_DEAD, HEAPTUPLE_INSERT_IN_PROGRESS, HEAPTUPLE_DELETE_IN_PROGRESS);
+from backend.access.transam.transam import (InvalidTransactionId, TransactionIdIsValid, TransactionIdPrecedes);
+from backend.utils.time.snapmgr import (GlobalVisIsRemovableXid);
+from backend.utils.cache.relcache import (Relation, RelationGetTargetPageFreeSpace);
+
+## What pruning decided (PruneState).
+class PruneState {
+    pub var newPruneXid: int = 0;
+    pub var processed: list[bool] = [];
+    pub var htsv: list[int] = [];
+    pub var redirected: list[int] = [];
+    pub var nowdead: list[int] = [];
+    pub var nowunused: list[int] = [];
+    pub var ndeleted: int = 0;
+    pub let dbid: int;
+    pub let temp: bool;
+
+    pub func constructor(maxoff: int, dbid: int, temp: bool) {
+        for (var i = 0; i <= maxoff; i = i + 1) {
+            self.processed.push(false);
+            self.htsv.push(-1);
+        }
+        self.dbid = dbid;
+        self.temp = temp;
+    }
+}
+
+func isHeapOnly(p: PageData, off: int): bool { return (htInfomask2(p, off) & HEAP_ONLY_TUPLE) != 0; }
+func isHotUpdated(p: PageData, off: int): bool { return (htInfomask2(p, off) & HEAP_HOT_UPDATED) != 0; }
+
+safe func recordPrunable(edits st: PruneState, xid: int): void {
+    if (not TransactionIdIsValid(st.newPruneXid) or TransactionIdPrecedes(xid, st.newPruneXid)) {
+        st.newPruneXid = xid;
+    }
+}
+
+safe func recordUnchangedNormal(edits st: PruneState, p: PageData, offnum: int): void {
+    st.processed[offnum] = true;
+    let off = ItemIdGetOffset(p, offnum);
+    let h = st.htsv[offnum];
+    if (h == HEAPTUPLE_RECENTLY_DEAD or h == HEAPTUPLE_DELETE_IN_PROGRESS) {
+        recordPrunable(edits: st, htRawXmax(p, off));
+    } else if (h == HEAPTUPLE_INSERT_IN_PROGRESS) {
+        recordPrunable(edits: st, htXmin(p, off));
+    }
+}
+
+safe func recordUnused(edits st: PruneState, offnum: int, wasNormal: bool): void {
+    st.processed[offnum] = true;
+    st.nowunused.push(offnum);
+    if (wasNormal) { st.ndeleted = st.ndeleted + 1; }
+}
+
+safe func recordDead(edits st: PruneState, offnum: int, wasNormal: bool): void {
+    st.processed[offnum] = true;
+    st.nowdead.push(offnum);
+    if (wasNormal) { st.ndeleted = st.ndeleted + 1; }
+}
+
+safe func recordRedirect(edits st: PruneState, offnum: int, rdoffnum: int, wasNormal: bool): void {
+    st.processed[offnum] = true;
+    st.redirected.push(offnum);
+    st.redirected.push(rdoffnum);
+    if (wasNormal) { st.ndeleted = st.ndeleted + 1; }
+}
+
+## heap_prune_satisfies_vacuum.
+safe func pruneSatisfiesVacuum(edits p: PageData, off: int, st: PruneState): int {
+    let r = HtsvResult();
+    HeapTupleSatisfiesVacuumHorizon(edits: p, off, r);
+    if (r.result != HEAPTUPLE_RECENTLY_DEAD) { return r.result; }
+    if (GlobalVisIsRemovableXid(st.dbid, st.temp, r.deadAfter)) { return HEAPTUPLE_DEAD; }
+    return r.result;
+}
+
+## heap_prune_chain.
+safe func pruneChain(p: PageData, maxoff: int, rootoffnum: int, edits st: PruneState): void {
+    var priorXmax = InvalidTransactionId;
+    let rootRedirected = ItemIdIsRedirected(p, rootoffnum);
+    let rootNormal = ItemIdIsNormal(p, rootoffnum);
+    var chain: list[int] = [];
+    var ndeadchain = 0;
+    var offnum = rootoffnum;
+    var complete = true;
+    while (true) {
+        if (offnum < 1 or offnum > maxoff) { break; }
+        if (st.processed[offnum]) { break; }
+        if (ItemIdIsRedirected(p, offnum)) {
+            if (chain.length() > 0) { break; }
+            chain.push(offnum);
+            offnum = ItemIdGetRedirect(p, rootoffnum);
+            continue;
+        }
+        if (not ItemIdIsNormal(p, offnum)) { break; }
+        let off = ItemIdGetOffset(p, offnum);
+        if (TransactionIdIsValid(priorXmax) and htXmin(p, off) != priorXmax) { break; }
+        chain.push(offnum);
+        let h = st.htsv[offnum];
+        if (h == HEAPTUPLE_DEAD) {
+            ndeadchain = chain.length();
+        } else if (h == HEAPTUPLE_RECENTLY_DEAD) {
+            # keep following
+        } else {
+            complete = false;
+            break;
+        }
+        if (not isHotUpdated(p, off)) {
+            complete = false;
+            break;
+        }
+        offnum = htCtidPos(p, off);
+        priorXmax = htRawXmax(p, off);
+    }
+    if (complete and rootRedirected and chain.length() < 2) {
+        recordDead(edits: st, rootoffnum, false);
+        return;
+    }
+    let nchain = chain.length();
+    if (ndeadchain == 0) {
+        var i = 0;
+        if (rootRedirected) {
+            st.processed[rootoffnum] = true;
+            i = 1;
+        }
+        while (i < nchain) {
+            recordUnchangedNormal(edits: st, p, chain[i]);
+            i = i + 1;
+        }
+    } else if (ndeadchain == nchain) {
+        recordDead(edits: st, rootoffnum, rootNormal);
+        for (var i = 1; i < nchain; i = i + 1) { recordUnused(edits: st, chain[i], true); }
+    } else {
+        recordRedirect(edits: st, rootoffnum, chain[ndeadchain], rootNormal);
+        for (var i = 1; i < ndeadchain; i = i + 1) { recordUnused(edits: st, chain[i], true); }
+        for (var i = ndeadchain; i < nchain; i = i + 1) { recordUnchangedNormal(edits: st, p, chain[i]); }
+    }
+}
+
+## heap_page_prune_and_freeze for PRUNE_ON_ACCESS (no freezing, no visibility map). Returns the number of
+## tuples removed.
+pub safe func heap_page_prune(rel: Relation, buf: int): int {
+    var p = BufferGetPage(buf);
+    let maxoff = PageGetMaxOffsetNumber(p);
+    var st = PruneState(maxoff, rel.dbOid, rel.isTemp());
+    var roots: list[int] = [];
+    var heaponly: list[int] = [];
+    var offnum = maxoff;
+    while (offnum >= 1) {
+        if (not ItemIdIsUsed(p, offnum)) {
+            st.processed[offnum] = true;
+        } else if (ItemIdIsDead(p, offnum)) {
+            st.processed[offnum] = true;
+        } else if (ItemIdIsRedirected(p, offnum)) {
+            roots.push(offnum);
+        } else {
+            let off = ItemIdGetOffset(p, offnum);
+            st.htsv[offnum] = pruneSatisfiesVacuum(edits: p, off, st);
+            if (not isHeapOnly(p, off)) { roots.push(offnum); } else { heaponly.push(offnum); }
+        }
+        offnum = offnum - 1;
+    }
+    var i = roots.length() - 1;
+    while (i >= 0) {
+        let o = roots[i];
+        if (not st.processed[o]) { pruneChain(p, maxoff, o, edits: st); }
+        i = i - 1;
+    }
+    i = heaponly.length() - 1;
+    while (i >= 0) {
+        let o = heaponly[i];
+        if (not st.processed[o]) {
+            if (st.htsv[o] == HEAPTUPLE_DEAD) {
+                recordUnused(edits: st, o, true);
+            } else {
+                recordUnchangedNormal(edits: st, p, o);
+            }
+        }
+        i = i - 1;
+    }
+    let doPrune = st.redirected.length() > 0 or st.nowdead.length() > 0 or st.nowunused.length() > 0;
+    let doHintPrune = PageGetPruneXid(p) != st.newPruneXid or PageIsFull(p);
+    if (doHintPrune) {
+        PageSetPruneXidRaw(edits: p, st.newPruneXid);
+        PageClearFull(edits: p);
+        MarkBufferDirty(buf);
+    }
+    if (doPrune) {
+        var k = 0;
+        while (k + 1 < st.redirected.length()) {
+            ItemIdSetRedirect(edits: p, st.redirected[k], st.redirected[k + 1]);
+            k = k + 2;
+        }
+        for (o in st.nowdead) { ItemIdSetDead(edits: p, o); }
+        for (o in st.nowunused) { ItemIdSetUnused(edits: p, o); }
+        PageRepairFragmentation(edits: p);
+        MarkBufferDirty(buf);
+    }
+    return st.ndeleted;
+}
+
+## heap_page_prune_opt: prune the page if it might have something to remove and is short of space.
+pub safe func heap_page_prune_opt(rel: Relation, buf: int): void {
+    let p = BufferGetPage(buf);
+    let pruneXid = PageGetPruneXid(p);
+    if (not TransactionIdIsValid(pruneXid)) { return; }
+    if (not GlobalVisIsRemovableXid(rel.dbOid, rel.isTemp(), pruneXid)) { return; }
+    var minfree = RelationGetTargetPageFreeSpace(rel);
+    if (minfree < BLCKSZ / 10) { minfree = BLCKSZ / 10; }
+    if (PageIsFull(p) or PageGetHeapFreeSpace(p) < minfree) {
+        if (not ConditionalLockBufferForCleanup(buf)) { return; }
+        heap_page_prune(rel, buf);
+    }
+}

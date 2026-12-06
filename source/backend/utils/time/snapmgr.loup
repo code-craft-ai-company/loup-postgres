@@ -1,0 +1,321 @@
+@mode(host.dual)
+
+# Snapshots, the per-backend transaction state the visibility rules read, and the process array that
+# snapshots are taken from: PGPROC (xid, xmin, running subxids), GetSnapshotData, TransactionIdIsInProgress,
+# TransactionIdIsCurrentTransactionId, the removal horizons (ComputeXidHorizons / GlobalVisTestIsRemovableXid)
+# used by on-access pruning, the active-snapshot stack, and combo command IDs.
+# Upstream: src/include/utils/snapshot.h, src/backend/utils/time/snapmgr.c (GetTransactionSnapshot,
+# PushActiveSnapshot, XidInMVCCSnapshot), src/backend/storage/ipc/procarray.c (GetSnapshotData,
+# TransactionIdIsInProgress, ComputeXidHorizons, GlobalVisTestFor, GlobalVisTestIsRemovableXid,
+# ProcArrayEndTransaction, XidCacheRemoveRunningXids), src/backend/utils/time/combocid.c,
+# src/backend/access/transam/xact.c (TransactionIdIsCurrentTransactionId).
+#
+# Sessions are tasks of one process (fix A2) and statements run to completion without yielding, so the
+# process array is a plain list of PGPROC objects and "MyProc" is the PGPROC of the session whose statement is
+# running (set by the transaction code at each StartTransactionCommand). A PGPROC's `subxids` holds the XIDs of
+# its live subtransactions (committed ones until the top level ends, never aborted ones), so it is also what
+# TransactionIdIsCurrentTransactionId checks; it never overflows (upstream's 64-entry cache overflow changes
+# only how the same answers are found).
+
+from backend.access.transam.transam import (InvalidTransactionId, TransactionIdIsValid, TransactionIdIsNormal,
+    TransactionIdPrecedes, TransactionIdFollowsOrEquals, TransactionIdOlder, latestCompletedXid,
+    TransactionIdAdvance, transam, SubTransGetTopmostTransaction);
+
+# SnapshotType
+pub const SNAPSHOT_MVCC: int = 0;
+pub const SNAPSHOT_SELF: int = 1;
+pub const SNAPSHOT_ANY: int = 2;
+pub const SNAPSHOT_TOAST: int = 3;
+pub const SNAPSHOT_DIRTY: int = 4;
+pub const SNAPSHOT_HISTORIC_MVCC: int = 5;
+pub const SNAPSHOT_NON_VACUUMABLE: int = 6;
+
+pub const InvalidCommandId: int = 4294967295;
+pub const FirstCommandId: int = 0;
+
+## SnapshotData.
+pub class Snapshot {
+    pub var snapshotType: int;
+    pub var xmin: int = 0;
+    pub var xmax: int = 0;
+    pub var xip: list[int] = [];
+    pub var subxip: list[int] = [];
+    pub var suboverflowed: bool = false;
+    pub var curcid: int = 0;
+    ## SNAPSHOT_DIRTY outputs (the in-progress inserter / deleter seen).
+    pub var dirtyXmin: int = 0;
+    pub var dirtyXmax: int = 0;
+
+    pub func constructor(snapshotType: int) { self.snapshotType = snapshotType; }
+}
+
+## CopySnapshot.
+pub safe func CopySnapshot(s: Snapshot): Snapshot {
+    var c = Snapshot(s.snapshotType);
+    c.xmin = s.xmin;
+    c.xmax = s.xmax;
+    var xs: list[int] = [];
+    for (x in s.xip) { xs.push(x); }
+    c.xip = xs;
+    var ss: list[int] = [];
+    for (x in s.subxip) { ss.push(x); }
+    c.subxip = ss;
+    c.suboverflowed = s.suboverflowed;
+    c.curcid = s.curcid;
+    return c;
+}
+
+## A backend's entry in the process array (the parts of PGPROC / PGXACT the storage code reads).
+pub class PGPROC {
+    pub var pid: int = 0;
+    pub var databaseId: int = 0;
+    ## Top-level XID, or 0 while none is assigned.
+    pub var xid: int = 0;
+    ## The oldest XID this backend's snapshots may still need (0: none held).
+    pub var xmin: int = 0;
+    ## XIDs of live subtransactions (assigned, not aborted), in assignment order.
+    pub var subxids: list[int] = [];
+    pub var statusFlags: int = 0;
+    ## Combo command IDs of the current transaction (combocid.c): pairs by combo id, and the lookup key.
+    pub var comboCmin: list[int] = [];
+    pub var comboCmax: list[int] = [];
+    pub var comboKeys: dict[string, int] = {};
+    pub var registered: bool = false;
+
+    pub func constructor(pid: int, databaseId: int) {
+        self.pid = pid;
+        self.databaseId = databaseId;
+    }
+}
+
+## The process array (allProcs of the running backends) and the session whose statement is running.
+class ProcArray {
+    pub var procs: list[PGPROC] = [];
+    pub var mine: list[PGPROC] = [];
+
+    pub func constructor() { }
+}
+
+var PROCARRAY: list[ProcArray] = [];
+
+safe func procArray(): ProcArray {
+    if (PROCARRAY.length() == 0) { PROCARRAY.push(ProcArray()); }
+    return PROCARRAY[0];
+}
+
+## ProcArrayAdd.
+pub safe func ProcArrayAdd(p: PGPROC): void {
+    var pa = procArray();
+    if (not p.registered) {
+        pa.procs.push(p);
+        var q = p;
+        q.registered = true;
+    }
+}
+
+## ProcArrayRemove.
+pub safe func ProcArrayRemove(p: PGPROC): void {
+    var pa = procArray();
+    var keep: list[PGPROC] = [];
+    for (q in pa.procs) { if (q.pid != p.pid) { keep.push(q); } }
+    pa.procs = keep;
+    var q = p;
+    q.registered = false;
+}
+
+## CountOtherDBBackends: the other backends connected to database `dbid`.
+pub safe func CountOtherDBBackends(dbid: int): int {
+    let pa = procArray();
+    let me = MyProc().pid;
+    var n = 0;
+    for (p in pa.procs) { if (p.databaseId == dbid and p.pid != me) { n = n + 1; } }
+    return n;
+}
+
+## Make `p` MyProc (the session whose statement runs now).
+pub safe func setMyProc(p: PGPROC): void {
+    var pa = procArray();
+    if (pa.mine.length() == 0) { pa.mine.push(p); } else { pa.mine[0] = p; }
+}
+
+## MyProc; a placeholder backend (pid 0) when no session runs (unit tests that do not set one).
+pub safe func MyProc(): PGPROC {
+    var pa = procArray();
+    if (pa.mine.length() == 0) {
+        let p = PGPROC(0, 0);
+        pa.mine.push(p);
+        ProcArrayAdd(p);
+    }
+    return pa.mine[0];
+}
+
+## Reset the process array (tests).
+pub safe func resetProcArray(): void {
+    PROCARRAY = [];
+    ACTIVE = [];
+}
+
+## TransactionIdIsCurrentTransactionId.
+pub safe func TransactionIdIsCurrentTransactionId(xid: int): bool {
+    if (not TransactionIdIsNormal(xid)) { return false; }
+    let me = MyProc();
+    if (xid == me.xid) { return true; }
+    for (s in me.subxids) { if (s == xid) { return true; } }
+    return false;
+}
+
+## TransactionIdIsInProgress.
+pub safe func TransactionIdIsInProgress(xid: int): bool {
+    if (not TransactionIdIsNormal(xid)) { return false; }
+    if (TransactionIdIsCurrentTransactionId(xid)) { return true; }
+    if (TransactionIdFollowsOrEquals(xid, TransactionIdAdvance(latestCompletedXid()))) { return true; }
+    let pa = procArray();
+    for (p in pa.procs) {
+        if (p.xid == xid) { return true; }
+        for (s in p.subxids) { if (s == xid) { return true; } }
+    }
+    return false;
+}
+
+## GetSnapshotData: the running transactions as of now; sets MyProc's xmin when it has none.
+pub safe func GetSnapshotData(curcid: int): Snapshot {
+    var snap = Snapshot(SNAPSHOT_MVCC);
+    let xmax = TransactionIdAdvance(latestCompletedXid());
+    var xmin = xmax;
+    let pa = procArray();
+    let me = MyProc();
+    for (p in pa.procs) {
+        if (p.pid == me.pid) { continue; }
+        let xid = p.xid;
+        if (not TransactionIdIsNormal(xid)) { continue; }
+        if (TransactionIdFollowsOrEquals(xid, xmax)) { continue; }
+        if (TransactionIdPrecedes(xid, xmin)) { xmin = xid; }
+        snap.xip.push(xid);
+        for (s in p.subxids) { snap.subxip.push(s); }
+    }
+    var m = me;
+    if (not TransactionIdIsValid(m.xmin)) { m.xmin = xmin; }
+    snap.xmin = xmin;
+    snap.xmax = xmax;
+    snap.curcid = curcid;
+    return snap;
+}
+
+## XidInMVCCSnapshot: whether `xid` counts as still running for `snapshot`.
+pub func XidInMVCCSnapshot(xid0: int, snapshot: Snapshot): bool {
+    var xid = xid0;
+    if (TransactionIdPrecedes(xid, snapshot.xmin)) { return false; }
+    if (TransactionIdFollowsOrEquals(xid, snapshot.xmax)) { return true; }
+    if (not snapshot.suboverflowed) {
+        for (s in snapshot.subxip) { if (s == xid) { return true; } }
+    } else {
+        xid = SubTransGetTopmostTransaction(xid);
+        if (TransactionIdPrecedes(xid, snapshot.xmin)) { return false; }
+    }
+    for (x in snapshot.xip) { if (x == xid) { return true; } }
+    return false;
+}
+
+## ProcArrayEndTransaction: the backend's transaction ended (its XIDs, if any, are already in the CLOG).
+pub safe func ProcArrayEndTransaction(p: PGPROC): void {
+    var q = p;
+    q.xid = InvalidTransactionId;
+    q.xmin = InvalidTransactionId;
+    q.subxids = [];
+    q.comboCmin = [];
+    q.comboCmax = [];
+    q.comboKeys = {};
+}
+
+## XidCacheRemoveRunningXids: an aborted subtransaction's XIDs leave the backend's subxid list.
+pub safe func XidCacheRemoveRunningXids(p: PGPROC, xids: list[int]): void {
+    var keep: list[int] = [];
+    for (s in p.subxids) {
+        var gone = false;
+        for (x in xids) { if (x == s) { gone = true; } }
+        if (not gone) { keep.push(s); }
+    }
+    var q = p;
+    q.subxids = keep;
+}
+
+# ---------------------------------------------------------------- removal horizons
+
+## The oldest XID that may still be needed by some snapshot for relations of database `dbid`
+## (ComputeXidHorizons' data_oldest_nonremovable; shared relations pass 0 and see every database), or for a
+## temporary relation of this backend (temp_oldest_nonremovable) when `temp`.
+pub safe func OldestNonRemovableXid(dbid: int, temp: bool): int {
+    let me = MyProc();
+    if (temp) {
+        if (TransactionIdIsValid(me.xid)) { return me.xid; }
+        return TransactionIdAdvance(latestCompletedXid());
+    }
+    var oldest = TransactionIdAdvance(latestCompletedXid());
+    let pa = procArray();
+    for (p in pa.procs) {
+        let xm = TransactionIdOlder(p.xmin, p.xid);
+        if (not TransactionIdIsValid(xm)) { continue; }
+        if (dbid == 0 or p.databaseId == dbid or p.databaseId == 0) { oldest = TransactionIdOlder(oldest, xm); }
+    }
+    return oldest;
+}
+
+## GlobalVisTestIsRemovableXid: whether rows deleted by `xid` are dead to every snapshot.
+pub safe func GlobalVisIsRemovableXid(dbid: int, temp: bool, xid: int): bool {
+    return TransactionIdPrecedes(xid, OldestNonRemovableXid(dbid, temp));
+}
+
+# ---------------------------------------------------------------- the active snapshot
+
+var ACTIVE: list[Snapshot] = [];
+
+## PushActiveSnapshot (the snapshot is used as given).
+pub safe func PushActiveSnapshot(s: Snapshot): void { ACTIVE.push(s); }
+
+## PopActiveSnapshot.
+pub safe func PopActiveSnapshot(): void { if (ACTIVE.length() > 0) { ACTIVE.pop(); } }
+
+pub safe func ActiveSnapshotSet(): bool { return ACTIVE.length() > 0; }
+
+## GetActiveSnapshot (a fresh snapshot when none is active, for callers outside a statement).
+pub safe func GetActiveSnapshot(): Snapshot {
+    if (ACTIVE.length() == 0) { return GetSnapshotData(0); }
+    return ACTIVE[ACTIVE.length() - 1];
+}
+
+## Drop every active snapshot (end of statement / error recovery).
+pub safe func ClearActiveSnapshots(): void { ACTIVE = []; }
+
+## SnapshotSetCommandId for the active snapshots of the running statement.
+pub safe func UpdateActiveSnapshotCommandId(cid: int): void {
+    if (ACTIVE.length() > 0) {
+        var s = ACTIVE[ACTIVE.length() - 1];
+        s.curcid = cid;
+    }
+}
+
+# ---------------------------------------------------------------- combo command IDs (combocid.c)
+
+## GetComboCommandId: the combo id standing for (cmin, cmax) in the running transaction.
+pub safe func GetComboCommandId(cmin: int, cmax: int): int {
+    var me = MyProc();
+    let key = cmin.to_string() + "/" + cmax.to_string();
+    if (me.comboKeys.contains(key)) { return me.comboKeys[key]; }
+    let id = me.comboCmin.length();
+    me.comboCmin.push(cmin);
+    me.comboCmax.push(cmax);
+    me.comboKeys[key] = id;
+    return id;
+}
+
+pub safe func GetRealCmin(combo: int): int {
+    let me = MyProc();
+    if (combo < 0 or combo >= me.comboCmin.length()) { return combo; }
+    return me.comboCmin[combo];
+}
+
+pub safe func GetRealCmax(combo: int): int {
+    let me = MyProc();
+    if (combo < 0 or combo >= me.comboCmax.length()) { return combo; }
+    return me.comboCmax[combo];
+}

@@ -1,0 +1,590 @@
+@mode(host.dual)
+
+# COPY table [(columns)] FROM STDIN / a server file, and COPY table [(columns)] TO STDOUT, text format.
+# Upstream: src/backend/commands/copy.c (DoCopy, ProcessCopyOptions, CopyGetAttnums), copyfrom.c (CopyFrom,
+# CopyFromErrorCallback, limit_printout_length), copyfromparse.c (NextCopyFrom, CopyReadLine,
+# CopyReadAttributesText), copyto.c (DoCopyTo, CopyAttributeOutText).
+#
+# The client protocol (CopyInResponse / CopyData / CopyDone / CopyFail, CopyOutResponse) is the session's
+# (tcop/simple_query.loup); COPY FROM gets the data as complete lines. Not yet: CSV and binary formats,
+# COPY (query) TO, COPY TO a file or program, FROM PROGRAM, WHERE, FREEZE, FORCE_* and ON_ERROR options.
+
+from backend.nodes.nodes import (Node, NodeList, nodeTag, listLength);
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.nodetags import (T_String, T_Integer, T_Boolean);
+from backend.nodes.generated.parsenodes import (CopyStmt, DefElem);
+from backend.nodes.generated.primnodes import (RangeVar);
+from backend.nodes.generated.value import (String, Integer, Boolean);
+from backend.nodes.readfuncs import (stringToNode);
+from backend.parser.parse_node import (ParseEnv);
+from backend.catalog.catstore import (CatTuple);
+from backend.catalog.relnames import (RangeVarGetRelid);
+from backend.catalog.heap import (catalogTuples, AttrDefaultRelationId);
+from backend.access.table.tableam import (heapTupleDesc, isCatalogStoreRelation);
+from backend.access.heap.heapam import (HeapScan);
+from backend.access.heap.hio import (BulkInsertState);
+from backend.access.common.printtup import (OutputFuncs, MessageSink);
+from backend.access.transam.xact import (GetCurrentCommandId);
+from backend.executor.execnodes import (EState, TupleDesc, TupleTableSlot, ExprState, ExprContext,
+    slot_getallattrs);
+from backend.executor.execExpr import (ExecInitExpr, ExprBuildContext);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.executor.nodeModifyTable import (ExecInsertRow);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.time.snapmgr import (GetActiveSnapshot);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgr import (fmgr_info, getTypeInputInfo);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, InputFunctionCall);
+from backend.libpq.pqformat import (OutMsg);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_TABLE, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_DUPLICATE_COLUMN, ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_SYNTAX_ERROR, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_UNDEFINED_FILE, ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_FEATURE_NOT_SUPPORTED);
+
+func notSupported(what: string): PgError {
+    return PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, what + " is not supported by the Loup PostgreSQL server yet",
+        "copy.c", 0, "DoCopy"));
+}
+
+func strOf(s: string?): string {
+    match (s) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+
+## The options of a COPY (text format).
+pub class CopyOptions {
+    pub var delim: string = "\t";
+    pub var nullPrint: string = "\\N";
+    pub var header: bool = false;
+    pub var headerMatch: bool = false;
+
+    pub func constructor() { }
+}
+
+## defGetString for an option value.
+func optString(d: DefElem): string {
+    match (d.arg) {
+        Some(a) => {
+            if (a.tag == T_String) {
+                let s: String = a as String;
+                return strOf(s.sval);
+            }
+            if (a.tag == T_Integer) {
+                let i: Integer = a as Integer;
+                return i.ival.to_string();
+            }
+            if (a.tag == T_Boolean) {
+                let b: Boolean = a as Boolean;
+                if (b.boolval) { return "true"; }
+                return "false";
+            }
+            return "";
+        }
+        None => { return ""; }
+    }
+}
+
+## ProcessCopyOptions for the text format.
+pub safe func ProcessCopyOptions(options: NodeList?, isFrom: bool): CopyOptions {
+    var o = CopyOptions();
+    for (c in listCells(options)) {
+        let d: DefElem = c! as DefElem;
+        let name = strOf(d.defname);
+        if (name == "format") {
+            let f = optString(d);
+            if (f != "text") { throw notSupported("COPY format \"" + f + "\""); }
+        } else if (name == "delimiter") {
+            o.delim = optString(d);
+            if (o.delim.byteLength() != 1) {
+                throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "COPY delimiter must be a single one-byte character", "copy.c", 852, "ProcessCopyOptionsInternal"));
+            }
+        } else if (name == "null") {
+            o.nullPrint = optString(d);
+        } else if (name == "header") {
+            match (d.arg) {
+                None => { o.header = true; }
+                Some(a) => {
+                    let v = optString(d).toLowerCase();
+                    if (v == "match") {
+                        o.header = true;
+                        o.headerMatch = true;
+                    } else {
+                        o.header = v == "true" or v == "on" or v == "1";
+                    }
+                }
+            }
+        } else if (name == "encoding") {
+            # the only encoding is the database's (UTF8)
+        } else if (name == "freeze") {
+            # no effect without VACUUM's visibility map
+        } else {
+            throw notSupported("COPY option \"" + name + "\"");
+        }
+    }
+    return o;
+}
+
+## The relation and columns of a COPY.
+pub class CopyTarget {
+    pub let rel: Relation;
+    pub let desc: TupleDesc;
+    ## The copied columns, by 0-based attribute index, in COPY order.
+    pub let cols: list[int];
+
+    pub func constructor(rel: Relation, desc: TupleDesc, cols: list[int]) {
+        self.rel = rel;
+        self.desc = desc;
+        self.cols = cols;
+    }
+}
+
+## The relation and the attribute list of `stmt` (CopyGetAttnums).
+pub safe func BeginCopy(env: ParseEnv, stmt: CopyStmt): CopyTarget {
+    match (stmt.query) { Some(q) => { throw notSupported("COPY (query) TO"); } None => {} }
+    match (stmt.whereClause) { Some(w) => { throw notSupported("COPY FROM ... WHERE"); } None => {} }
+    if (stmt.is_program) { throw notSupported("COPY ... PROGRAM"); }
+    let rv: RangeVar = stmt.relation! as RangeVar;
+    let relname = strOf(rv.relname);
+    let relid = RangeVarGetRelid(env.cache, env.searchPath, env.dbname, rv.catalogname, rv.schemaname, relname,
+        false);
+    if (relid == 0) {
+        var shown = relname;
+        match (rv.schemaname) { Some(s) => { shown = s + "." + relname; } None => {} }
+        throw PgError(makeError(ERRCODE_UNDEFINED_TABLE, "relation \"" + shown + "\" does not exist", "namespace.c",
+            431, "RangeVarGetRelidExtended"));
+    }
+    if (isCatalogStoreRelation(env.cache, relid)) {
+        if (stmt.is_from) { throw notSupported("COPY FROM into a system catalog"); }
+        throw notSupported("COPY of a system catalog");
+    }
+    let rel = RelationIdGetRelation(env.cache, relid);
+    if (rel.relkind != "r") {
+        if (rel.relkind == "v") {
+            if (stmt.is_from) {
+                throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "cannot copy to view \"" + rel.relname + "\"",
+                    "copyfrom.c", 925, "CopyFrom"));
+            }
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_WRONG_OBJECT_TYPE,
+                message = "cannot copy from view \"" + rel.relname + "\"",
+                hint = "Try the COPY (SELECT ...) TO variant.", file = "copyto.c", line = 403, routine = "BeginCopyTo"));
+        }
+        throw notSupported("COPY of a relation of kind " + rel.relkind);
+    }
+    let desc = heapTupleDesc(rel);
+    var cols: list[int] = [];
+    if (listLength(stmt.attlist) == 0) {
+        for (var i = 0; i < rel.desc.natts; i = i + 1) {
+            if (not rel.desc.attisdropped[i]) { cols.push(i); }
+        }
+    } else {
+        for (c in listCells(stmt.attlist)) {
+            let s: String = c! as String;
+            let name = strOf(s.sval);
+            var found = -1;
+            for (var i = 0; i < rel.desc.natts; i = i + 1) {
+                if (not rel.desc.attisdropped[i] and rel.desc.attname[i] == name) { found = i; }
+            }
+            if (found < 0) {
+                throw PgError(makeError(ERRCODE_UNDEFINED_COLUMN, "column \"" + name + "\" of relation \"" +
+                    rel.relname + "\" does not exist", "copy.c", 1011, "CopyGetAttnums"));
+            }
+            for (x in cols) {
+                if (x == found) {
+                    throw PgError(makeError(ERRCODE_DUPLICATE_COLUMN, "column \"" + name + "\" specified more than once",
+                        "copy.c", 1017, "CopyGetAttnums"));
+                }
+            }
+            cols.push(found);
+        }
+    }
+    return CopyTarget(rel, desc, cols);
+}
+
+## A COPY FROM STDIN waiting for the client's data.
+pub class PendingCopyIn {
+    pub let env: ParseEnv;
+    pub let target: CopyTarget;
+    pub let options: CopyOptions;
+    pub var buffer: CopyInBuffer;
+
+    pub func constructor(env: ParseEnv, target: CopyTarget, options: CopyOptions) {
+        self.env = env;
+        self.target = target;
+        self.options = options;
+        self.buffer = CopyInBuffer();
+    }
+}
+
+# ---------------------------------------------------------------- COPY TO
+
+## CopyAttributeOutText.
+func escapeText(s: string, delim: int): string {
+    var needs = false;
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i);
+        if (c < 32 or c == 92 or c == delim) {
+            needs = true;
+            break;
+        }
+    }
+    if (not needs) { return s; }
+    var out: list[int] = [];
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i);
+        if (c < 32) {
+            var e = -1;
+            if (c == 8) { e = 98; }
+            if (c == 12) { e = 102; }
+            if (c == 10) { e = 110; }
+            if (c == 13) { e = 114; }
+            if (c == 9) { e = 116; }
+            if (c == 11) { e = 118; }
+            if (e >= 0) {
+                out.push(92);
+                out.push(e);
+            } else if (c == delim) {
+                out.push(92);
+                out.push(c);
+            } else {
+                out.push(c);
+            }
+        } else if (c == 92 or c == delim) {
+            out.push(92);
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    return bytesFromInts(out).toString();
+}
+
+## A CopyData message of `line`.
+func copyData(line: string): bytes {
+    let m = OutMsg("d");
+    for (var i = 0; i < line.byteLength(); i = i + 1) { m.byte1(line.byteAt(i)); }
+    return m.finish();
+}
+
+## The CopyOutResponse / CopyInResponse of `ncols` text columns.
+pub func copyResponse(kind: string, ncols: int): bytes {
+    let m = OutMsg(kind);
+    m.byte1(0);
+    m.int16(ncols);
+    for (var i = 0; i < ncols; i = i + 1) { m.int16(0); }
+    return m.finish();
+}
+
+## DoCopyTo to the client: CopyOutResponse, a CopyData per row, CopyDone. Returns the number of rows.
+pub safe func CopyToClient(t: CopyTarget, o: CopyOptions, sink: MessageSink): int {
+    sink(copyResponse("H", t.cols.length()));
+    let delim = o.delim.byteAt(0);
+    if (o.header) {
+        var h = "";
+        var first = true;
+        for (c in t.cols) {
+            if (not first) { h = h + o.delim; }
+            first = false;
+            h = h + escapeText(t.desc.attname[c], delim);
+        }
+        sink(copyData(h + "\n"));
+    }
+    var out = OutputFuncs(t.desc);
+    var scan = HeapScan(t.rel, GetActiveSnapshot());
+    var slot = TupleTableSlot(t.desc);
+    slot.setDeformer(scan.deformer);
+    var n = 0;
+    while (scan.next(edits: slot)) {
+        slot_getallattrs(edits: slot);
+        var line = "";
+        var first = true;
+        for (c in t.cols) {
+            if (not first) { line = line + o.delim; }
+            first = false;
+            if (slot.isnull[c]) {
+                line = line + o.nullPrint;
+            } else {
+                line = line + escapeText(out.output(c, edits: slot), delim);
+            }
+        }
+        sink(copyData(line + "\n"));
+        n = n + 1;
+    }
+    scan.end();
+    let done = OutMsg("c");
+    sink(done.finish());
+    return n;
+}
+
+# ---------------------------------------------------------------- COPY FROM
+
+## The COPY FROM input as lines (without their line ends), fed in chunks.
+pub class CopyInBuffer {
+    pub var lines: list[string] = [];
+    var partial: list[int] = [];
+    pub var ended: bool = false;
+
+    pub func constructor() { }
+
+    ## Add raw input bytes.
+    pub modifier func feed(b: bytes): void {
+        if (self.ended) { return; }
+        var start = 0;
+        for (var i = 0; i < b.length(); i = i + 1) {
+            if (b[i] == 10) {
+                var chunk: list[int] = [];
+                for (x in self.partial) { chunk.push(x); }
+                for (var j = start; j < i; j = j + 1) { chunk.push(b[j]); }
+                self.partial = [];
+                let line = bytesFromInts(chunk).toString();
+                if (line == "\\." or line == "\\.\r") {
+                    self.ended = true;
+                    return;
+                }
+                self.lines.push(line);
+                start = i + 1;
+            }
+        }
+        for (var j = start; j < b.length(); j = j + 1) { self.partial.push(b[j]); }
+    }
+
+    ## The input ended: a last line without a line end counts.
+    pub modifier func finish(): void {
+        if (not self.ended and self.partial.length() > 0) {
+            let line = bytesFromInts(self.partial).toString();
+            if (line != "\\.") { self.lines.push(line); }
+        }
+        self.partial = [];
+        self.ended = true;
+    }
+}
+
+## Read a server file for COPY FROM.
+pub safe func readCopyFile(path: string, buf: CopyInBuffer): void {
+    if (not path.startsWith("/")) {
+        throw notSupported("COPY FROM a relative path");
+    }
+    var data: bytes = bytesFromInts([]);
+    var ok = true;
+    try {
+        data = runtime.fs().read(path);
+    } catch (Exception as e) {
+        ok = false;
+    }
+    if (not ok) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_UNDEFINED_FILE,
+            message = "could not open file \"" + path + "\" for reading: No such file or directory",
+            hint = "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy.",
+            file = "copyfrom.c", line = 1749, routine = "BeginCopyFrom"));
+    }
+    var b = buf;
+    b.feed(data);
+    b.finish();
+}
+
+## limit_printout_length: at most 100 bytes, then "...".
+func limitPrintout(s: string): string {
+    if (s.byteLength() <= 100) { return s; }
+    var n = 100;
+    while (n > 0 and (s.byteAt(n) & 192) == 128) { n = n - 1; }
+    return s.substring(0, n) + "...";
+}
+
+## CopyReadAttributesText: the raw fields of a line (None for the NULL marker), de-escaped.
+func readAttributesText(line: string, o: CopyOptions): list[string?] {
+    let delim = o.delim.byteAt(0);
+    var out: list[string?] = [];
+    var i = 0;
+    let n = line.byteLength();
+    while (true) {
+        var field: list[int] = [];
+        let start = i;
+        var sawNonAscii = false;
+        while (i < n) {
+            let c = line.byteAt(i);
+            if (c == delim) { break; }
+            if (c == 92 and i + 1 < n) {
+                i = i + 1;
+                let e = line.byteAt(i);
+                if (e >= 48 and e <= 55) {
+                    var v = e - 48;
+                    if (i + 1 < n and line.byteAt(i + 1) >= 48 and line.byteAt(i + 1) <= 55) {
+                        i = i + 1;
+                        v = (v << 3) + line.byteAt(i) - 48;
+                        if (i + 1 < n and line.byteAt(i + 1) >= 48 and line.byteAt(i + 1) <= 55) {
+                            i = i + 1;
+                            v = (v << 3) + line.byteAt(i) - 48;
+                        }
+                    }
+                    field.push(v & 255);
+                    if (v > 127) { sawNonAscii = true; }
+                } else if (e == 120 and i + 1 < n and isHex(line.byteAt(i + 1))) {
+                    i = i + 1;
+                    var v = hexVal(line.byteAt(i));
+                    if (i + 1 < n and isHex(line.byteAt(i + 1))) {
+                        i = i + 1;
+                        v = (v << 4) + hexVal(line.byteAt(i));
+                    }
+                    field.push(v);
+                } else if (e == 98) { field.push(8);
+                } else if (e == 102) { field.push(12);
+                } else if (e == 110) { field.push(10);
+                } else if (e == 114) { field.push(13);
+                } else if (e == 116) { field.push(9);
+                } else if (e == 118) { field.push(11);
+                } else { field.push(e); }
+                i = i + 1;
+            } else {
+                field.push(c);
+                i = i + 1;
+            }
+        }
+        let raw = line.substring(start, i);
+        if (raw == o.nullPrint) {
+            out.push(None);
+        } else {
+            out.push(Some(bytesFromInts(field).toString()));
+        }
+        if (i >= n) { break; }
+        i = i + 1;
+    }
+    return out;
+}
+
+func isHex(c: int): bool { return (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70); }
+
+func hexVal(c: int): int {
+    if (c >= 48 and c <= 57) { return c - 48; }
+    if (c >= 97 and c <= 102) { return c - 87; }
+    return c - 55;
+}
+
+## An error with COPY's context line added.
+func withContext(e: ErrorData, context: string): PgError {
+    return PgError(ErrorData(severity = e.severity, sqlstate = e.sqlstate, message = e.message, detail = e.detail,
+        hint = e.hint, position = e.position, context = context, file = e.file, line = e.line, routine = e.routine));
+}
+
+func badFormat(message: string, line: int): PgError {
+    return PgError(makeError(ERRCODE_BAD_COPY_FILE_FORMAT, message, "copyfromparse.c", line, "NextCopyFrom"));
+}
+
+## CopyFrom: insert the rows of `lines`; returns the number inserted.
+pub safe func CopyFromLines(env: ParseEnv, t: CopyTarget, o: CopyOptions, lines: list[string]): int {
+    let rel = t.rel;
+    let natts = t.desc.natts;
+    # input functions of the copied columns
+    var inFns: list[FmgrInfo] = [];
+    var ioParams: list[int] = [];
+    for (c in t.cols) {
+        let io = getTypeInputInfo(t.desc.atttypid[c]);
+        inFns.push(fmgr_info(io.procOid));
+        ioParams.push(io.typioparam);
+    }
+    # the defaults of the other columns
+    var estate = EState(env.cache);
+    var econtext = ExprContext(estate);
+    var hasDefault: list[bool] = [];
+    var defaults: list[ExprState] = [];
+    for (var i = 0; i < natts; i = i + 1) {
+        hasDefault.push(false);
+        defaults.push(ExprState());
+    }
+    var copied: list[bool] = [];
+    for (var i = 0; i < natts; i = i + 1) { copied.push(false); }
+    for (c in t.cols) { copied[c] = true; }
+    for (d in catalogTuples(env.cache, AttrDefaultRelationId)) {
+        if (d.getOid(2) == rel.relid) {
+            let attnum = d.getInt(3);
+            if (attnum >= 1 and attnum <= natts and not copied[attnum - 1]) {
+                let expr = stringToNode(d.getText(4));
+                defaults[attnum - 1] = ExecInitExpr(expr, ExprBuildContext(estate, false));
+                hasDefault[attnum - 1] = true;
+            }
+        }
+    }
+    let cid = GetCurrentCommandId(true);
+    let bistate = Some(BulkInsertState());
+    var lineno = 0;
+    var n = 0;
+    var first = true;
+    var crlf = false;
+    for (line0 in lines) {
+        lineno = lineno + 1;
+        var line = line0;
+        if (first) {
+            crlf = line.byteLength() > 0 and line.byteAt(line.byteLength() - 1) == 13;
+        }
+        if (crlf and line.byteLength() > 0 and line.byteAt(line.byteLength() - 1) == 13) {
+            line = line.substring(0, line.byteLength() - 1);
+        }
+        let ctxLine = "COPY " + rel.relname + ", line " + lineno.to_string() + ": \"" + limitPrintout(line) + "\"";
+        if (first and o.header) {
+            first = false;
+            if (o.headerMatch) {
+                let names = readAttributesText(line, o);
+                if (names.length() != t.cols.length()) {
+                    throw withContext(makeError(ERRCODE_BAD_COPY_FILE_FORMAT, "wrong number of fields in header line: got " +
+                        names.length().to_string() + ", expected " + t.cols.length().to_string(), "copyfromparse.c", 819,
+                        "CopyReadHeaderLine"), ctxLine);
+                }
+            }
+            continue;
+        }
+        first = false;
+        var values: list[int] = [];
+        var refs: list[Datum] = [];
+        var nulls: list[bool] = [];
+        for (var i = 0; i < natts; i = i + 1) {
+            values.push(0);
+            refs.push(noRef());
+            nulls.push(true);
+        }
+        let fields = readAttributesText(line, o);
+        if (fields.length() > t.cols.length()) {
+            throw withContext(badFormat("extra data after last expected column", 935).edata, ctxLine);
+        }
+        var k = 0;
+        for (c in t.cols) {
+            if (k >= fields.length()) {
+                throw withContext(badFormat("missing data for column \"" + t.desc.attname[c] + "\"", 951).edata, ctxLine);
+            }
+            let f = fields[k];
+            try {
+                let r = InputFunctionCall(inFns[k], f, ioParams[k], t.desc.atttypmod[c]);
+                values[c] = r.word;
+                refs[c] = r.value;
+                nulls[c] = r.isnull;
+            } catch (PgError as e) {
+                match (f) {
+                    Some(v) => {
+                        throw withContext(e.edata, "COPY " + rel.relname + ", line " + lineno.to_string() + ", column " +
+                            t.desc.attname[c] + ": \"" + limitPrintout(v) + "\"");
+                    }
+                    None => {
+                        throw withContext(e.edata, "COPY " + rel.relname + ", line " + lineno.to_string() + ", column " +
+                            t.desc.attname[c] + ": null input");
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        for (var i = 0; i < natts; i = i + 1) {
+            if (hasDefault[i]) {
+                let w = ExecEvalExpr(edits: defaults[i], edits: econtext);
+                values[i] = w;
+                refs[i] = defaults[i].regref[0];
+                nulls[i] = defaults[i].regnull[0];
+            }
+        }
+        try {
+            ExecInsertRow(rel, t.desc, values, refs, nulls, cid, bistate);
+        } catch (PgError as e) {
+            throw withContext(e.edata, ctxLine);
+        }
+        n = n + 1;
+    }
+    return n;
+}

@@ -15,6 +15,12 @@ from backend.utils.error.elog import (PgError);
 from backend.catalog.catstore import (CatalogVersion);
 from backend.utils.cache.syscache import (SysCache, sysCacheFor);
 from backend.tcop.simple_query import (BackendSession, takeOutput, parameterStatus);
+from backend.catalog.catxact import (installCatalogStore, hasCatalogStore, catalogStore);
+from backend.commands.dbcommands import (databaseSettings);
+from backend.utils.misc.guc import (PGC_SUSET, PGC_S_DATABASE, GUC_ACTION_SET);
+from backend.catalog.catstore import (Datum);
+from backend.catalog.generated.pg_database_d import (Anum_pg_database_oid, Anum_pg_database_datname,
+    Anum_pg_database_datallowconn);
 
 # Special startup-packet codes (src/include/libpq/pqcomm.h).
 const CANCEL_REQUEST_CODE: int = 80877102;
@@ -70,6 +76,31 @@ pub class ServerContext {
         }
         return false;
     }
+}
+
+## The initdb databases (template1 1, template0 4, postgres 5) start with the initdb catalogs.
+safe func ensureCatalogStores(base: CatalogVersion): void {
+    if (hasCatalogStore(1)) { return; }
+    installCatalogStore(1, base);
+    installCatalogStore(4, base);
+    installCatalogStore(5, base);
+}
+
+struct DatabaseRow {
+    pub let oid: int;
+    pub let allowConn: bool;
+}
+
+## The pg_database row named `name` (oid 0 when there is none), from the shared catalog.
+safe func lookupDatabase(name: string): DatabaseRow {
+    let v = catalogStore(1).current;
+    for (t in v.relation(1262).tuples) {
+        if (t.getText(Anum_pg_database_datname) == name) {
+            return DatabaseRow(oid = t.getOid(Anum_pg_database_oid),
+                allowConn = t.getBool(Anum_pg_database_datallowconn));
+        }
+    }
+    return DatabaseRow(oid = 0, allowConn = false);
 }
 
 func fatal(sqlstate: string, message: string): ErrorData {
@@ -205,13 +236,16 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
             routine = "InitializeSessionUserId")));
         return 0 - 1;
     }
-    if (database == "template0") {
+    ensureCatalogStores(ctx.catalog);
+    let dbRow = lookupDatabase(database);
+    let dbOid = dbRow.oid;
+    if (dbOid != 0 and not dbRow.allowConn) {
         await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            message = "database \"template0\" is not currently accepting connections", file = "postinit.c", line = 377,
+            message = "database \"" + database + "\" is not currently accepting connections", file = "postinit.c", line = 377,
             routine = "CheckMyDatabase")));
         return 0 - 1;
     }
-    if (database != "postgres" and database != "template1") {
+    if (dbOid == 0) {
         await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_UNDEFINED_DATABASE,
             message = "database \"" + database + "\" does not exist", file = "postinit.c", line = 1038,
             routine = "InitPostgres")));
@@ -236,8 +270,25 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
         g.setInternal("session_authorization", user);
         g.setInternal("is_superuser", "on");
     }
+    # process_settings: the database's ALTER DATABASE ... SET values (PGC_S_DATABASE; a bad one is a WARNING)
+    var settings: list[string] = [];
+    safe { settings = databaseSettings(sysCacheFor(catalogStore(dbOid).current), dbOid); }
+    var startupWarnings: list[bytes] = [];
+    for (item in settings) {
+        let eq = item.indexOf("=");
+        if (eq <= 0) { continue; }
+        try {
+            safe { g.setConfigOption(item.substring(0, eq), Some(item.substring(eq + 1, item.byteLength())), PGC_SUSET,
+                PGC_S_DATABASE, GUC_ACTION_SET); }
+        } catch (PgError as e) {
+            let d = e.edata;
+            startupWarnings.push(errorMessage(ErrorData(severity = "WARNING", sqlstate = d.sqlstate, message = d.message,
+                detail = d.detail, hint = d.hint, file = d.file, line = d.line, routine = d.routine)));
+        }
+    }
 
     var out: list[bytes] = [];
+    for (w in startupWarnings) { out.push(w); }
     var reports: list[string] = [];
     safe { reports = g.startupReports(); }
     var r = 0;
@@ -258,32 +309,45 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     await conn.sendAll(out);
     # drain any ParameterStatus already pending from the startup settings
     safe { g.takeChangedReports(); }
-    var sess = BackendSession(sysCacheFor(ctx.catalog), g, user, database);
+    var sess = BackendSession(sysCacheFor(catalogStore(dbOid).current), g, user, database);
+    safe { sess.attach(pid, dbOid); }
+    try {
+        await messageLoop(conn, sess);
+    } catch (Exception as x) {
+        safe { sess.endSession(); }
+        throw x;
+    }
+    safe { sess.endSession(); }
+    return pid;
+}
 
+## PostgresMain's frontend message loop; returns when the client terminates or the connection breaks.
+async func messageLoop(conn: PqConn, sess0: BackendSession): Task[void] {
+    var sess = sess0;
     # --- PostgresMain: the frontend message loop ---
     var skipToSync = false;
     while (true) {
         let t = await conn.readExact(1);
         if (t.length() < 1) {
-            return pid;
+            return;
         }
         let lenb = await conn.readExact(4);
         if (lenb.length() < 4) {
-            return pid;
+            return;
         }
         let len = int32At(lenb, 0);
         if (len < 4) {
             await conn.send(errorMessage(fatal(ERRCODE_PROTOCOL_VIOLATION, "invalid message length")));
-            return pid;
+            return;
         }
         let body = await conn.readExact(len - 4);
         if (body.length() < len - 4) {
-            return pid;
+            return;
         }
         let kind = t[0];
         if (kind == 88) {
             # 'X' Terminate
-            return pid;
+            return;
         } else if (kind == 81) {
             # 'Q' simple query
             let q = InMsg("Q", body);
@@ -304,13 +368,25 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
                     message = "the Loup PostgreSQL server cannot execute SQL yet")));
                 skipToSync = true;
             }
+        } else if ((kind == 100 or kind == 99 or kind == 102) and sess.inCopyIn()) {
+            # the COPY FROM STDIN sub-protocol
+            if (kind == 100) {
+                safe { sess.copyData(bytesFromInts(body)); }
+            } else if (kind == 99) {
+                safe { sess.copyDone(); }
+                await conn.sendAll(takeOutput());
+            } else {
+                let fm = InMsg("f", body);
+                let reason = fm.cstring();
+                safe { sess.copyFail(reason); }
+                await conn.sendAll(takeOutput());
+            }
         } else if (kind == 100 or kind == 99 or kind == 102) {
             # CopyData/CopyDone/CopyFail outside COPY: ignored, as upstream does
         } else {
             await conn.send(errorMessage(fatal(ERRCODE_PROTOCOL_VIOLATION,
                 "invalid frontend message type " + kind.to_string())));
-            return pid;
+            return;
         }
     }
-    return pid;
 }

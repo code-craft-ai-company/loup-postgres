@@ -1,0 +1,409 @@
+@mode(host.dual)
+
+# The heap access method: inserting, deleting and updating tuples (HOT when the new version fits on the same
+# page and no index is affected), fetching by tid, and the page-at-a-time sequential scan with on-access
+# pruning.
+# Upstream: src/backend/access/heap/heapam.c (heap_prepare_insert, heap_insert, heap_delete, heap_update,
+# compute_new_xmax_infomask for the single-locker cases, heap_fetch, initscan, heap_prepare_pagescan,
+# page_collect_tuples, heapgettup_pagemode), src/backend/utils/time/combocid.c (HeapTupleHeaderAdjustCmax),
+# src/backend/access/heap/heapam_handler.c (heapam_tuple_insert / delete / update and the slot callbacks).
+#
+# Row locks between sessions (MultiXacts, waiting for a concurrent updater: E04.10 / E05.11) are not here: a
+# tuple being modified by another open transaction raises an error instead of waiting (no statement can block
+# yet). Nothing is TOASTed yet (E04.11): a row is stored inline up to MaxHeapTupleSize.
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageGetPruneXid, PageSetPruneXidRaw,
+    PageIsAllVisible, PageSetFull, PageGetHeapFreeSpace, ItemIdIsNormal, ItemIdGetOffset, ItemIdGetLength,
+    MAXALIGN, getU16, setU16, getU32);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty, InvalidBuffer, InvalidBlockNumber);
+from backend.access.common.heaptuple import (HeapTuple, HeapDesc, heap_form_tuple, heap_deform_into,
+    htXmin, htRawXmax, htRawCid, htInfomask, htInfomask2, htSetXmin, htSetXmax, htSetCid, htSetCtid,
+    htSetInfomask, htSetInfomask2, htCtidBlock, htCtidPos, HEAP_XACT_MASK, HEAP2_XACT_MASK, HEAP_XMAX_INVALID,
+    HEAP_XMIN_FROZEN, HEAP_XMIN_COMMITTED, HEAP_XMAX_BITS, HEAP_MOVED, HEAP_KEYS_UPDATED, HEAP_HOT_UPDATED,
+    HEAP_ONLY_TUPLE, HEAP_UPDATED, HEAP_COMBOCID, HEAP_XMAX_LOCK_ONLY, HEAP_XMAX_EXCL_LOCK);
+from backend.access.heap.heapam_visibility import (HeapTupleSatisfiesUpdate, HeapTupleSatisfiesVisibility,
+    HeapTupleHeaderGetCmin, HeapTupleHeaderGetCmax, TM_Ok, TM_Invisible, TM_SelfModified, TM_Updated,
+    TM_Deleted, TM_BeingModified);
+from backend.access.heap.hio import (RelationGetBufferForTuple, RelationPutHeapTuple, BulkInsertState,
+    HEAP_INSERT_FROZEN);
+from backend.access.heap.pruneheap import (heap_page_prune_opt);
+from backend.access.transam.transam import (TransactionIdIsValid, TransactionIdIsNormal, TransactionIdPrecedes,
+    InvalidTransactionId);
+from backend.access.transam.xact import (GetCurrentTransactionId);
+from backend.utils.time.snapmgr import (Snapshot, TransactionIdIsCurrentTransactionId, GetComboCommandId,
+    InvalidCommandId);
+from backend.utils.cache.relcache import (Relation);
+from backend.executor.execnodes import (TupleTableSlot, SlotDeformer);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_T_R_SERIALIZATION_FAILURE,
+    ERRCODE_FEATURE_NOT_SUPPORTED);
+
+## What a failed delete / update found (TM_FailureData).
+pub class TM_FailureData {
+    pub var ctidBlk: int = 0;
+    pub var ctidPos: int = 0;
+    pub var xmax: int = 0;
+    pub var cmax: int = 0;
+
+    pub func constructor() { }
+}
+
+## PageSetPrunable.
+pub func PageSetPrunable(edits p: PageData, xid: int): void {
+    let cur = PageGetPruneXid(p);
+    if (not TransactionIdIsValid(cur) or TransactionIdPrecedes(xid, cur)) { PageSetPruneXidRaw(edits: p, xid); }
+}
+
+## HeapTupleHeaderSetCmin.
+func setCmin(edits p: PageData, off: int, cid: int): void {
+    htSetCid(edits: p, off, cid);
+    htSetInfomask(edits: p, off, htInfomask(p, off) & (65535 - HEAP_COMBOCID));
+}
+
+## HeapTupleHeaderSetCmax.
+func setCmax(edits p: PageData, off: int, cid: int, iscombo: bool): void {
+    htSetCid(edits: p, off, cid);
+    if (iscombo) {
+        htSetInfomask(edits: p, off, htInfomask(p, off) | HEAP_COMBOCID);
+    } else {
+        htSetInfomask(edits: p, off, htInfomask(p, off) & (65535 - HEAP_COMBOCID));
+    }
+}
+
+## HeapTupleHeaderAdjustCmax: the command ID to store as cmax (a combo ID when the tuple was inserted by this
+## transaction); returns the cid, `combo[0]` says whether it is a combo ID.
+safe func adjustCmax(p: PageData, off: int, cid: int, edits combo: list[bool]): int {
+    if ((htInfomask(p, off) & HEAP_XMIN_COMMITTED) == 0 and TransactionIdIsCurrentTransactionId(htXmin(p, off))) {
+        let cmin = HeapTupleHeaderGetCmin(p, off);
+        combo[0] = true;
+        return GetComboCommandId(cmin, cid);
+    }
+    combo[0] = false;
+    return cid;
+}
+
+func heapError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "heapam.c", line, routine));
+}
+
+func beingModified(): PgError {
+    return heapError(ERRCODE_FEATURE_NOT_SUPPORTED,
+        "the row is being modified by another open transaction (waiting for row locks is not supported yet)", 0,
+        "heap_lock_tuple");
+}
+
+## heap_form_tuple for a relation's row.
+pub func heapFormTuple(rel: Relation, values: list[int], refs: list[Datum], isnull: list[bool]): HeapTuple {
+    return heap_form_tuple(rel.desc, values, refs, isnull);
+}
+
+## heap_insert: the tuple gets xmin = this transaction, cmin = `cid`; returns with tup.blk / tup.posid set.
+pub safe func heap_insert(rel: Relation, tup: HeapTuple, cid: int, options: int,
+        bistate: Option[BulkInsertState]): void {
+    let xid = GetCurrentTransactionId();
+    var tb = tup.buf;
+    let o = tup.off;
+    # heap_prepare_insert
+    htSetInfomask(edits: tb, o, (htInfomask(tb, o) & (65535 - HEAP_XACT_MASK)) | HEAP_XMAX_INVALID);
+    htSetInfomask2(edits: tb, o, htInfomask2(tb, o) & (65535 - HEAP2_XACT_MASK));
+    htSetXmin(edits: tb, o, xid);
+    if ((options & HEAP_INSERT_FROZEN) != 0) { htSetInfomask(edits: tb, o, htInfomask(tb, o) | HEAP_XMIN_FROZEN); }
+    setCmin(edits: tb, o, cid);
+    htSetXmax(edits: tb, o, 0);
+    var t = tup;
+    t.tableOid = rel.relid;
+    let buffer = RelationGetBufferForTuple(rel, tup.len, InvalidBuffer, options, bistate, 0);
+    RelationPutHeapTuple(rel, buffer, tup);
+    var page = BufferGetPage(buffer);
+    if (TransactionIdIsNormal(xid) and (options & HEAP_INSERT_FROZEN) == 0) { PageSetPrunable(edits: page, xid); }
+    MarkBufferDirty(buffer);
+    ReleaseBuffer(buffer);
+}
+
+## heap_delete: TM_Ok, or why the tuple could not be deleted (`tmfd` says more).
+pub safe func heap_delete(rel: Relation, blk: int, pos: int, cid: int, edits tmfd: TM_FailureData): int {
+    let xid = GetCurrentTransactionId();
+    let buffer = ReadBuffer(rel.br, blk);
+    var page = BufferGetPage(buffer);
+    if (not ItemIdIsNormal(page, pos)) {
+        ReleaseBuffer(buffer);
+        tmfd.ctidBlk = blk;
+        tmfd.ctidPos = pos;
+        tmfd.xmax = InvalidTransactionId;
+        tmfd.cmax = InvalidCommandId;
+        return TM_Deleted;
+    }
+    let off = ItemIdGetOffset(page, pos);
+    let result = HeapTupleSatisfiesUpdate(edits: page, off, blk, pos, cid);
+    if (result == TM_Invisible) {
+        ReleaseBuffer(buffer);
+        throw heapError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "attempted to delete invisible tuple", 2853,
+            "heap_delete");
+    }
+    if (result == TM_BeingModified) {
+        ReleaseBuffer(buffer);
+        throw beingModified();
+    }
+    if (result != TM_Ok) {
+        tmfd.ctidBlk = htCtidBlock(page, off);
+        tmfd.ctidPos = htCtidPos(page, off);
+        tmfd.xmax = htRawXmax(page, off);
+        if (result == TM_SelfModified) { tmfd.cmax = HeapTupleHeaderGetCmax(page, off); } else { tmfd.cmax = InvalidCommandId; }
+        ReleaseBuffer(buffer);
+        return result;
+    }
+    var combo: list[bool] = [false];
+    let cmax = adjustCmax(page, off, cid, edits: combo);
+    PageSetPrunable(edits: page, xid);
+    # compute_new_xmax_infomask(LockTupleExclusive, is_update): xmax = xid, HEAP_KEYS_UPDATED
+    htSetInfomask(edits: page, off, htInfomask(page, off) & (65535 - HEAP_XMAX_BITS - HEAP_MOVED));
+    htSetInfomask2(edits: page, off, (htInfomask2(page, off) & (65535 - HEAP_KEYS_UPDATED - HEAP_HOT_UPDATED))
+        | HEAP_KEYS_UPDATED);
+    htSetXmax(edits: page, off, xid);
+    setCmax(edits: page, off, cmax, combo[0]);
+    htSetCtid(edits: page, off, blk, pos);
+    MarkBufferDirty(buffer);
+    ReleaseBuffer(buffer);
+    return TM_Ok;
+}
+
+## heap_update: the tuple at (blk, pos) is replaced by `newtup` (whose t_self is set). No index exists yet, so
+## no column blocks a HOT update: the new version is heap-only whenever it fits on the old page.
+pub safe func heap_update(rel: Relation, blk: int, pos: int, newtup: HeapTuple, cid: int,
+        edits tmfd: TM_FailureData): int {
+    let xid = GetCurrentTransactionId();
+    let buffer = ReadBuffer(rel.br, blk);
+    var page = BufferGetPage(buffer);
+    if (not ItemIdIsNormal(page, pos)) {
+        ReleaseBuffer(buffer);
+        tmfd.ctidBlk = blk;
+        tmfd.ctidPos = pos;
+        tmfd.xmax = InvalidTransactionId;
+        tmfd.cmax = InvalidCommandId;
+        return TM_Deleted;
+    }
+    let off = ItemIdGetOffset(page, pos);
+    var nt = newtup;
+    nt.tableOid = rel.relid;
+    let result = HeapTupleSatisfiesUpdate(edits: page, off, blk, pos, cid);
+    if (result == TM_Invisible) {
+        ReleaseBuffer(buffer);
+        throw heapError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "attempted to update invisible tuple", 3427,
+            "heap_update");
+    }
+    if (result == TM_BeingModified) {
+        ReleaseBuffer(buffer);
+        throw beingModified();
+    }
+    if (result != TM_Ok) {
+        tmfd.ctidBlk = htCtidBlock(page, off);
+        tmfd.ctidPos = htCtidPos(page, off);
+        tmfd.xmax = htRawXmax(page, off);
+        if (result == TM_SelfModified) { tmfd.cmax = HeapTupleHeaderGetCmax(page, off); } else { tmfd.cmax = InvalidCommandId; }
+        ReleaseBuffer(buffer);
+        return result;
+    }
+    # the new tuple: no previous locker remains, so its xmax is invalid
+    var nb = newtup.buf;
+    let no = newtup.off;
+    htSetInfomask(edits: nb, no, (htInfomask(nb, no) & (65535 - HEAP_XACT_MASK)) | HEAP_UPDATED | HEAP_XMAX_INVALID);
+    htSetInfomask2(edits: nb, no, htInfomask2(nb, no) & (65535 - HEAP2_XACT_MASK));
+    htSetXmin(edits: nb, no, xid);
+    setCmin(edits: nb, no, cid);
+    htSetXmax(edits: nb, no, 0);
+    var combo: list[bool] = [false];
+    let cmax = adjustCmax(page, off, cid, edits: combo);
+    var pagefree = PageGetHeapFreeSpace(page);
+    let newtupsize = MAXALIGN(newtup.len);
+    var newbuf = buffer;
+    if (newtupsize > pagefree) {
+        # lock the old tuple while another page is found (compute_new_xmax_infomask, not an update)
+        htSetInfomask(edits: page, off, (htInfomask(page, off) & (65535 - HEAP_XMAX_BITS - HEAP_MOVED))
+            | HEAP_XMAX_LOCK_ONLY | HEAP_XMAX_EXCL_LOCK);
+        htSetInfomask2(edits: page, off, htInfomask2(page, off) & (65535 - HEAP_KEYS_UPDATED - HEAP_HOT_UPDATED));
+        htSetXmax(edits: page, off, xid);
+        setCmax(edits: page, off, cmax, combo[0]);
+        htSetCtid(edits: page, off, blk, pos);
+        MarkBufferDirty(buffer);
+        newbuf = RelationGetBufferForTuple(rel, newtup.len, buffer, 0, None, 0);
+    }
+    var newpage = BufferGetPage(newbuf);
+    let useHot = newbuf == buffer;
+    if (not useHot) { PageSetFull(edits: page); }
+    PageSetPrunable(edits: page, xid);
+    if (newbuf != buffer) { PageSetPrunable(edits: newpage, xid); }
+    if (useHot) {
+        htSetInfomask2(edits: page, off, htInfomask2(page, off) | HEAP_HOT_UPDATED);
+        htSetInfomask2(edits: nb, no, htInfomask2(nb, no) | HEAP_ONLY_TUPLE);
+    } else {
+        htSetInfomask2(edits: page, off, htInfomask2(page, off) & (65535 - HEAP_HOT_UPDATED));
+        htSetInfomask2(edits: nb, no, htInfomask2(nb, no) & (65535 - HEAP_ONLY_TUPLE));
+    }
+    RelationPutHeapTuple(rel, newbuf, newtup);
+    # the old tuple: xmax = this transaction (LockTupleNoKeyExclusive update: no infomask bits)
+    htSetInfomask(edits: page, off, htInfomask(page, off) & (65535 - HEAP_XMAX_BITS - HEAP_MOVED));
+    htSetInfomask2(edits: page, off, htInfomask2(page, off) & (65535 - HEAP_KEYS_UPDATED));
+    htSetXmax(edits: page, off, xid);
+    setCmax(edits: page, off, cmax, combo[0]);
+    htSetCtid(edits: page, off, newtup.blk, newtup.posid);
+    if (newbuf != buffer) {
+        MarkBufferDirty(newbuf);
+        ReleaseBuffer(newbuf);
+    }
+    MarkBufferDirty(buffer);
+    ReleaseBuffer(buffer);
+    return TM_Ok;
+}
+
+# ---------------------------------------------------------------- reading tuples into slots
+
+## The heap's slot callbacks (BufferHeapTupleTableSlot): the current tuple is the item at `off` on `page`.
+pub class HeapSlotDeformer : SlotDeformer {
+    pub let desc: HeapDesc;
+    pub var page: PageData;
+    pub var off: int = 0;
+    pub var dataOff: int = 0;
+    pub var blk: int = 0;
+    pub var posid: int = 0;
+    pub let tableOid: int;
+
+    pub func constructor(desc: HeapDesc, tableOid: int) {
+        super();
+        self.desc = desc;
+        self.page = PageData(0);
+        self.tableOid = tableOid;
+    }
+
+    pub modifier func setTuple(page: PageData, off: int, blk: int, posid: int): void {
+        self.page = page;
+        self.off = off;
+        self.blk = blk;
+        self.posid = posid;
+        self.dataOff = 0;
+    }
+
+    override pub modifier func deform(edits slot: TupleTableSlot, natts: int): void {
+        if (slot.nvalid == 0) { self.dataOff = 0; }
+        self.dataOff = heap_deform_into(self.desc, self.page, self.off, edits: slot, natts, self.dataOff);
+    }
+
+    override pub func tid(): int { return self.blk * 65536 + self.posid; }
+
+    override pub func sysattr(attnum: int): int {
+        if (attnum == -2) { return htXmin(self.page, self.off); }
+        if (attnum == -4) { return htRawXmax(self.page, self.off); }
+        if (attnum == -3 or attnum == -5) { return htRawCid(self.page, self.off); }
+        if (attnum == -6) { return self.tableOid; }
+        return 0;
+    }
+}
+
+## A sequential scan in page-at-a-time mode (HeapScanDescData with SO_ALLOW_PAGEMODE).
+pub class HeapScan {
+    pub let rel: Relation;
+    pub let snapshot: Snapshot;
+    pub var nblocks: int;
+    pub var block: int = -1;
+    pub var buf: int = 0;
+    pub var visible: list[int] = [];
+    pub var idx: int = 0;
+    pub var deformer: HeapSlotDeformer;
+    pub var done: bool = false;
+
+    pub func constructor(rel: Relation, snapshot: Snapshot) {
+        self.rel = rel;
+        self.snapshot = snapshot;
+        self.nblocks = rel.br.nblocks;
+        self.deformer = HeapSlotDeformer(rel.desc, rel.relid);
+    }
+
+    ## heap_prepare_pagescan: prune the page if worthwhile, then collect its visible tuples.
+    safe modifier func preparePage(): void {
+        if (self.buf != InvalidBuffer) { ReleaseBuffer(self.buf); }
+        self.buf = ReadBuffer(self.rel.br, self.block);
+        heap_page_prune_opt(self.rel, self.buf);
+        var page = BufferGetPage(self.buf);
+        let maxoff = PageGetMaxOffsetNumber(page);
+        var vis: list[int] = [];
+        let allVisible = PageIsAllVisible(page);
+        for (var lineoff = 1; lineoff <= maxoff; lineoff = lineoff + 1) {
+            if (not ItemIdIsNormal(page, lineoff)) { continue; }
+            if (allVisible or HeapTupleSatisfiesVisibility(edits: page, ItemIdGetOffset(page, lineoff), self.snapshot)) {
+                vis.push(lineoff);
+            }
+        }
+        self.visible = vis;
+        self.idx = 0;
+    }
+
+    ## heapgettup_pagemode + the slot store: the next visible tuple into `slot`; false at the end.
+    pub safe modifier func next(edits slot: TupleTableSlot): bool {
+        while (not self.done) {
+            if (self.block >= 0 and self.idx < self.visible.length()) {
+                let lineoff = self.visible[self.idx];
+                self.idx = self.idx + 1;
+                let page = BufferGetPage(self.buf);
+                var d = self.deformer;
+                d.setTuple(page, ItemIdGetOffset(page, lineoff), self.block, lineoff);
+                slot.storeDeformable();
+                return true;
+            }
+            if (self.block + 1 >= self.nblocks) {
+                self.done = true;
+                break;
+            }
+            self.block = self.block + 1;
+            self.preparePage();
+        }
+        if (self.buf != InvalidBuffer) {
+            ReleaseBuffer(self.buf);
+            self.buf = InvalidBuffer;
+        }
+        slot.clear();
+        return false;
+    }
+
+    ## heap_rescan.
+    pub safe modifier func rescan(): void {
+        if (self.buf != InvalidBuffer) {
+            ReleaseBuffer(self.buf);
+            self.buf = InvalidBuffer;
+        }
+        self.nblocks = self.rel.br.nblocks;
+        self.block = -1;
+        self.visible = [];
+        self.idx = 0;
+        self.done = false;
+    }
+
+    ## heap_endscan.
+    pub safe modifier func end(): void {
+        if (self.buf != InvalidBuffer) {
+            ReleaseBuffer(self.buf);
+            self.buf = InvalidBuffer;
+        }
+    }
+}
+
+## heap_fetch: the tuple at (blk, pos) if `snapshot` sees it, stored into the deformer (and `slot`).
+pub safe func heap_fetch(rel: Relation, blk: int, pos: int, snapshot: Snapshot, d: HeapSlotDeformer,
+        edits slot: TupleTableSlot): bool {
+    if (blk >= rel.br.nblocks) { return false; }
+    let buf = ReadBuffer(rel.br, blk);
+    var page = BufferGetPage(buf);
+    if (pos < 1 or pos > PageGetMaxOffsetNumber(page) or not ItemIdIsNormal(page, pos)) {
+        ReleaseBuffer(buf);
+        return false;
+    }
+    let off = ItemIdGetOffset(page, pos);
+    let ok = HeapTupleSatisfiesVisibility(edits: page, off, snapshot);
+    if (ok) {
+        var dd = d;
+        dd.setTuple(page, off, blk, pos);
+        slot.storeDeformable();
+    }
+    ReleaseBuffer(buf);
+    return ok;
+}

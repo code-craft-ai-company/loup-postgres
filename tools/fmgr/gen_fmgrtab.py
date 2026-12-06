@@ -59,7 +59,7 @@ FAMILIES = [
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc"]),
-    ("bytea", ["bytea", "encode", "varbit", "uuid"]),
+    ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
     # aggregate support functions (transition, final, inverse, combine)
@@ -119,9 +119,9 @@ RET = {
 STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json"}
 # (a plain list stands for an array only where NULL elements and dimensions cannot occur)
 # SQL types a `bytes` Loup value stands for: bytea; bit and varbit (upstream's VarBit without the varlena header:
-# the int32 bit length, little-endian, then the bits); uuid (its 16 bytes);
+# the int32 bit length, little-endian, then the bits); uuid (its 16 bytes); tid (its 6 bytes);
 # jsonb (upstream's Jsonb without the varlena header: the root container)
-BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb"}
+BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
