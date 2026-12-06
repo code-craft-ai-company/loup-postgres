@@ -48,6 +48,10 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Module modes: logic shared by the server and unit tests is `@mode(host.dual)` (runs interpreted under `loup test` and
   compiles native); `portable` forbids lists/classes; only I/O glue (postmaster, pqcomm, main) is `host.native`.
   Unit tests: `tests/unit/<area>/*_test.lpscr`, `@mode(host.scripted)`, `from debug.assert import (expectEq, expect, ...)`.
+- One native build at a time (user decision): `tools/env.sh` puts `tools/bin/loup` first on PATH, which runs `loup build`
+  under flock on `$LOUP_PG_SCRATCH/native-build.lock`. Agents wait on it instead of polling `free`.
+- On-disk format is ours (user decision 2026-12-06): file/WAL bytes need not match upstream; everything client-visible,
+  incl. the heap page layout seen via ctid/relpages/pageinspect, must (specs/compatibility-target.md, specs/storage.md).
 - Test servers: `tests/harness/loup_server.sh start|stop [PORT]` (pid file); never pgrep/pkill — a pattern can match
   your own shell. Reference cluster for comparisons: initdb into tests/harness/tmp_check/, pg_ctl stop when done.
 - Roadmap: `tools/roadmap/roadmap_data.py` is the source; `build_roadmap.py --board|--link|--markdown`. Link-AI allows 120

@@ -8,15 +8,31 @@
 # RollbackToSavepoint, PreventInTransactionBlock, WarnNoTransactionBlock, RequireTransactionBlock,
 # IsTransactionBlock, TransactionBlockStatusCode).
 #
-# There is no storage yet: a transaction is only its state. What upstream does at transaction start and end
-# (GUC nest levels, the transaction timestamps) goes through XactCallbacks, which the session implements.
+# What upstream does at transaction start and end for the session (GUC nest levels, the transaction
+# timestamps) goes through XactCallbacks, which the session implements. The storage side is here: transaction
+# IDs assigned on first write (AssignTransactionId, subtransactions after their parents), command IDs
+# (CommandCounterIncrement), the commit log at commit and abort (RecordTransactionCommit / Abort), the process
+# array entry (ProcArrayEndTransaction), the statement snapshots by isolation level (GetTransactionSnapshot),
+# the catalog changes (backend/catalog/catxact.loup), pending storage deletes (backend/catalog/storage.loup)
+# and the buffer pins a failed statement held (ResourceOwnerRelease).
 # The TransactionState stack is a list (index 0 the top-level transaction, the last entry the current one)
 # instead of a parent-linked chain.
 
 from backend.utils.error.elog import (ErrorData, PgError);
 from backend.utils.error.notices import (NoticeSink, makeWarning);
 from backend.utils.errcodes import (ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
-    ERRCODE_S_E_INVALID_SPECIFICATION, ERRCODE_INTERNAL_ERROR);
+    ERRCODE_S_E_INVALID_SPECIFICATION, ERRCODE_INTERNAL_ERROR, ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+from backend.access.transam.transam import (InvalidTransactionId, TransactionIdIsValid, TransactionIdPrecedes,
+    GetNewTransactionId, TransactionIdCommitTree, TransactionIdAbortTree, MaintainLatestCompletedXid,
+    SubTransSetParent);
+from backend.utils.time.snapmgr import (PGPROC, Snapshot, ProcArrayAdd, ProcArrayRemove, setMyProc,
+    ProcArrayEndTransaction, XidCacheRemoveRunningXids, GetSnapshotData, CopySnapshot, PushActiveSnapshot,
+    PopActiveSnapshot, ClearActiveSnapshots, UpdateActiveSnapshotCommandId);
+from backend.catalog.catxact import (refreshCatalogSnapshot, AtCommit_Catalog, AtAbort_Catalog,
+    AtSubStart_Catalog, AtSubCommit_Catalog, AtSubAbort_Catalog, forgetBackend);
+from backend.catalog.storage import (smgrDoPendingDeletes, AtSubCommit_smgr, AtSubAbort_smgr);
+from backend.storage.buffer.bufmgr import (ReleaseAllPins, setPinOwner);
+from backend.utils.cache.syscache import (SysCache);
 
 # TBlockState (xact.c).
 pub const TBLOCK_DEFAULT: int = 0;
@@ -83,6 +99,9 @@ pub class TransactionStateData {
     pub var nestingLevel: int = 1;
     pub var gucNestLevel: int = 1;
     pub var chain: bool = false;
+    ## The (sub)transaction's XID, 0 until it writes, and its committed children's XIDs.
+    pub var xid: int = 0;
+    pub var childXids: list[int] = [];
 
     pub func constructor() { }
 }
@@ -98,6 +117,33 @@ func unexpected(routine: string, b: int, line: int): PgError {
         message = routine + ": unexpected state " + BlockStateAsString(b), file = "xact.c", line = line,
         routine = routine));
 }
+
+## The transaction of the session whose statement runs (statements never interleave).
+var CURRENT_XACT: list[Xact] = [];
+
+## GetCurrentTransactionId of the running statement's transaction.
+pub safe func GetCurrentTransactionId(): int {
+    var x = CURRENT_XACT[0];
+    return x.GetCurrentTransactionId();
+}
+
+## GetCurrentCommandId of the running statement's transaction.
+pub safe func GetCurrentCommandId(used: bool): int {
+    var x = CURRENT_XACT[0];
+    return x.GetCurrentCommandId(used);
+}
+
+## CommandCounterIncrement in the running statement's transaction.
+pub safe func CommandCounterIncrement(): void {
+    var x = CURRENT_XACT[0];
+    x.CommandCounterIncrement();
+}
+
+## GetCurrentTransactionNestLevel.
+pub safe func GetCurrentTransactionNestLevel(): int { return CURRENT_XACT[0].stack.length(); }
+
+## The running statement's session transaction.
+pub safe func currentXact(): Xact { return CURRENT_XACT[0]; }
 
 ## A session's transaction state (upstream's CurrentTransactionState stack and the statics around it).
 pub class Xact {
@@ -117,11 +163,226 @@ pub class Xact {
     var nextSubId: int = 1;
     ## Set while StartTransaction runs for AND CHAIN.
     pub var chainedStart: bool = false;
+    ## The backend's process array entry and catalog handle (attachBackend).
+    pub var proc: PGPROC;
+    pub var attached: bool = false;
+    pub var catalogs: list[SysCache] = [];
+    ## currentCommandId / currentCommandIdUsed.
+    pub var cid: int = 0;
+    pub var cidUsed: bool = false;
+    ## The transaction snapshot of REPEATABLE READ / SERIALIZABLE (FirstXactSnapshot), once taken.
+    pub var xactSnapshot: list[Snapshot] = [];
+    var statementSnapshots: int = 0;
 
     pub func constructor(callbacks: XactCallbacks, notices: NoticeSink) {
         self.callbacks = callbacks;
         self.notices = notices;
         self.stack = [TransactionStateData()];
+        self.proc = PGPROC(0, 0);
+    }
+
+    # ------------------------------------------------------------ storage: XIDs, command IDs, snapshots
+
+    ## InitProcess + InitPostgres for storage: backend `pid` connected to database `dbOid`.
+    pub safe modifier func attachBackend(pid: int, dbOid: int, cache: SysCache): void {
+        self.proc = PGPROC(pid, dbOid);
+        ProcArrayAdd(self.proc);
+        self.catalogs = [cache];
+        self.attached = true;
+        self.activate();
+    }
+
+    ## The session ends: an open transaction is aborted, the backend leaves the process array.
+    pub safe modifier func detachBackend(): void {
+        if (not self.attached) { return; }
+        self.activate();
+        self.AbortTransactionStorage();
+        ProcArrayRemove(self.proc);
+        forgetBackend(self.proc.pid);
+        self.attached = false;
+    }
+
+    ## This session's statement runs now: it is MyProc, its transaction the current one, its pins counted.
+    pub safe modifier func activate(): void {
+        setMyProc(self.proc);
+        setPinOwner(self.proc.pid);
+        if (CURRENT_XACT.length() == 0) { CURRENT_XACT.push(self); } else { CURRENT_XACT[0] = self; }
+    }
+
+    ## A statement begins: the session is current and reads the latest committed catalogs (and its own).
+    pub safe modifier func beginStatement(): void {
+        self.activate();
+        if (self.attached) { refreshCatalogSnapshot(self.catalogs[0], self.proc.pid, self.proc.databaseId); }
+    }
+
+    ## GetTransactionSnapshot for the statement, pushed as the active snapshot: a new snapshot per statement in
+    ## READ COMMITTED, the transaction's first one in REPEATABLE READ and SERIALIZABLE; its command ID is the
+    ## current one (SnapshotSetCommandId).
+    pub safe modifier func pushStatementSnapshot(usesXactSnapshot: bool): void {
+        self.firstSnapshotSet = true;
+        var snap = GetSnapshotData(self.cid);
+        if (usesXactSnapshot) {
+            if (self.xactSnapshot.length() == 0) { self.xactSnapshot.push(snap); }
+            snap = CopySnapshot(self.xactSnapshot[0]);
+            snap.curcid = self.cid;
+        }
+        PushActiveSnapshot(snap);
+        self.statementSnapshots = self.statementSnapshots + 1;
+    }
+
+    ## The statement's snapshots are no longer active.
+    pub safe modifier func popStatementSnapshots(): void {
+        while (self.statementSnapshots > 0) {
+            PopActiveSnapshot();
+            self.statementSnapshots = self.statementSnapshots - 1;
+        }
+    }
+
+    ## AssignTransactionId for stack level `level` (parents first, so a child's XID follows its parent's).
+    safe modifier func assignXid(level: int): int {
+        var s = self.stack[level];
+        if (TransactionIdIsValid(s.xid)) { return s.xid; }
+        var parentXid = InvalidTransactionId;
+        if (level > 0) { parentXid = self.assignXid(level - 1); }
+        let xid = GetNewTransactionId();
+        s.xid = xid;
+        var p = self.proc;
+        if (level == 0) {
+            p.xid = xid;
+        } else {
+            p.subxids.push(xid);
+            SubTransSetParent(xid, parentXid);
+        }
+        return xid;
+    }
+
+    ## GetCurrentTransactionId.
+    pub safe modifier func GetCurrentTransactionId(): int { return self.assignXid(self.stack.length() - 1); }
+
+    ## GetTopTransactionIdIfAny.
+    pub func GetTopTransactionIdIfAny(): int { return self.stack[0].xid; }
+
+    ## GetCurrentTransactionIdIfAny.
+    pub func GetCurrentTransactionIdIfAny(): int { return self.current().xid; }
+
+    ## GetCurrentCommandId(used).
+    pub safe modifier func GetCurrentCommandId(used: bool): int {
+        if (used) { self.cidUsed = true; }
+        return self.cid;
+    }
+
+    ## CommandCounterIncrement: later commands of the transaction see what this one did.
+    pub safe modifier func CommandCounterIncrement(): void {
+        if (self.cidUsed) {
+            if (self.cid + 1 >= 4294967295) {
+                throw xactError(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                    "cannot have more than 2^32-2 commands in a transaction", 1135, "CommandCounterIncrement");
+            }
+            self.cid = self.cid + 1;
+            self.cidUsed = false;
+            UpdateActiveSnapshotCommandId(self.cid);
+        }
+    }
+
+    ## The latest of a transaction's XID and its children's.
+    func treeLatest(xid: int, children: list[int]): int {
+        var latest = xid;
+        for (c in children) { if (TransactionIdPrecedes(latest, c)) { latest = c; } }
+        return latest;
+    }
+
+    ## RecordTransactionCommit + ProcArrayEndTransaction + AtEOXact_* (top level).
+    safe modifier func CommitTransactionStorage(): void {
+        let top = self.stack[0];
+        if (TransactionIdIsValid(top.xid)) {
+            TransactionIdCommitTree(top.xid, top.childXids);
+            MaintainLatestCompletedXid(self.treeLatest(top.xid, top.childXids));
+        }
+        self.endTransactionStorage(true);
+    }
+
+    ## RecordTransactionAbort + ProcArrayEndTransaction + AtEOXact_* (top level).
+    safe modifier func AbortTransactionStorage(): void {
+        let top = self.stack[0];
+        if (TransactionIdIsValid(top.xid)) {
+            var children: list[int] = [];
+            for (c in top.childXids) { children.push(c); }
+            # subtransactions still open at abort
+            var i = 1;
+            while (i < self.stack.length()) {
+                let x = self.stack[i];
+                if (TransactionIdIsValid(x.xid)) { children.push(x.xid); }
+                for (c in x.childXids) { children.push(c); }
+                i = i + 1;
+            }
+            TransactionIdAbortTree(top.xid, children);
+            MaintainLatestCompletedXid(self.treeLatest(top.xid, children));
+        }
+        self.endTransactionStorage(false);
+    }
+
+    safe modifier func endTransactionStorage(isCommit: bool): void {
+        ProcArrayEndTransaction(self.proc);
+        if (self.attached) {
+            let pid = self.proc.pid;
+            let db = self.proc.databaseId;
+            if (isCommit) {
+                AtCommit_Catalog(self.catalogs[0], pid, db);
+            } else {
+                AtAbort_Catalog(self.catalogs[0], pid, db);
+            }
+            smgrDoPendingDeletes(pid, isCommit);
+            ReleaseAllPins(pid);
+        }
+        ClearActiveSnapshots();
+        self.statementSnapshots = 0;
+        self.xactSnapshot = [];
+        var top = self.stack[0];
+        top.xid = InvalidTransactionId;
+        top.childXids = [];
+        self.cid = 0;
+        self.cidUsed = false;
+    }
+
+    safe modifier func StartSubTransactionStorage(): void {
+        if (self.attached) { AtSubStart_Catalog(self.proc.pid); }
+    }
+
+    ## AtSubCommit_childXids and friends: the subtransaction's XIDs become the parent's children.
+    safe modifier func CommitSubTransactionStorage(): void {
+        let n = self.stack.length();
+        let s = self.current();
+        if (n > 1) {
+            var parent = self.stack[n - 2];
+            if (TransactionIdIsValid(s.xid)) {
+                parent.childXids.push(s.xid);
+                for (c in s.childXids) { parent.childXids.push(c); }
+            }
+        }
+        if (self.attached) {
+            AtSubCommit_Catalog(self.proc.pid);
+            AtSubCommit_smgr(self.proc.pid, s.nestingLevel);
+        }
+    }
+
+    ## RecordTransactionAbort for a subtransaction, XidCacheRemoveRunningXids, AtSubAbort_*.
+    safe modifier func AbortSubTransactionStorage(): void {
+        var s = self.current();
+        if (TransactionIdIsValid(s.xid)) {
+            TransactionIdAbortTree(s.xid, s.childXids);
+            var gone: list[int] = [s.xid];
+            for (c in s.childXids) { gone.push(c); }
+            XidCacheRemoveRunningXids(self.proc, gone);
+            MaintainLatestCompletedXid(self.treeLatest(s.xid, s.childXids));
+            s.xid = InvalidTransactionId;
+            s.childXids = [];
+        }
+        if (self.attached) {
+            AtSubAbort_Catalog(self.proc.pid);
+            AtSubAbort_smgr(self.proc.pid, s.nestingLevel);
+            ReleaseAllPins(self.proc.pid);
+        }
+        self.popStatementSnapshots();
     }
 
     ## CurrentTransactionState.
@@ -184,6 +445,7 @@ pub class Xact {
     safe modifier func CommitTransaction(): void {
         var s = self.current();
         s.state = TRANS_COMMIT;
+        self.CommitTransactionStorage();
         safe { self.callbacks.endTransaction(true); }
         s.state = TRANS_DEFAULT;
     }
@@ -191,6 +453,7 @@ pub class Xact {
     safe modifier func AbortTransaction(): void {
         var s = self.current();
         s.state = TRANS_ABORT;
+        self.AbortTransactionStorage();
         safe { self.callbacks.endTransaction(false); }
     }
 
@@ -221,6 +484,7 @@ pub class Xact {
     safe modifier func StartSubTransaction(): void {
         var s = self.current();
         s.state = TRANS_START;
+        self.StartSubTransactionStorage();
         var lvl = 0;
         safe { lvl = self.callbacks.startSubTransaction(); }
         s.gucNestLevel = lvl;
@@ -230,6 +494,7 @@ pub class Xact {
     safe modifier func CommitSubTransaction(): void {
         var s = self.current();
         s.state = TRANS_COMMIT;
+        self.CommitSubTransactionStorage();
         safe { self.callbacks.endSubTransaction(true, s.gucNestLevel); }
         s.state = TRANS_DEFAULT;
         self.PopTransaction();
@@ -238,6 +503,7 @@ pub class Xact {
     safe modifier func AbortSubTransaction(): void {
         var s = self.current();
         s.state = TRANS_ABORT;
+        self.AbortSubTransactionStorage();
         safe { self.callbacks.endSubTransaction(false, s.gucNestLevel); }
     }
 
@@ -280,7 +546,7 @@ pub class Xact {
         } else if (b == TBLOCK_BEGIN) {
             s.blockState = TBLOCK_INPROGRESS;
         } else if (b == TBLOCK_INPROGRESS or b == TBLOCK_IMPLICIT_INPROGRESS or b == TBLOCK_SUBINPROGRESS) {
-            # CommandCounterIncrement
+            self.CommandCounterIncrement();
         } else if (b == TBLOCK_END) {
             self.CommitTransaction();
             s.blockState = TBLOCK_DEFAULT;

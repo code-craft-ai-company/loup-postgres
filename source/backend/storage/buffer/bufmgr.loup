@@ -1,0 +1,444 @@
+@mode(host.dual)
+
+# The buffer manager: relation blocks in buffers, pinned while used, with upstream's semantics for the
+# things a client can observe through them (which page an insert goes to, when pruning may run: a cleanup
+# lock needs the pin count to be one), and the free space map that guides inserts.
+# Upstream: src/backend/storage/buffer/bufmgr.c (ReadBuffer_common, ExtendBufferedRelBy, ReleaseBuffer,
+# IncrBufferRefCount, MarkBufferDirty, ConditionalLockBufferForCleanup, RelationGetNumberOfBlocksInFork,
+# DropRelationBuffers), src/backend/storage/freespace/freespace.c and fsmpage.c (the FSM: one bottom-level page's
+# binary tree of free-space categories, fsm_set_avail / fsm_search_avail / fsm_search with its stale upper
+# levels until FreeSpaceMapVacuum).
+#
+# Representation (specs/storage.md): a buffer is an index into the pool's lanes (page, pin count, dirty flag,
+# owner relation, block). Each relation fork in use has a `BufRel` whose `blocks` list maps a block number to
+# its buffer, so finding the buffer of a block is one list index (no hash lookup per tuple). The pool is not
+# bounded yet (improvement A8: in-process and resizable; eviction arrives with persistence) and every block
+# read stays resident; blocks are written back to the storage manager only when a relation fork is copied.
+# Locks are not needed (statements of different sessions never interleave) and are no-ops; pins are counted,
+# per pool and per backend, so a failed statement's pins are released at abort (the ResourceOwner's job).
+
+from backend.storage.page.bufpage import (PageData, newPageData, PageInit, PageIsNew, PAGE_WORDS, pageCopyInto,
+    SizeOfPageHeaderData);
+from backend.storage.smgr.smgr import (SMgrImpl, smgr, RelFileLocator, MAIN_FORKNUM, FSM_FORKNUM);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+
+pub const InvalidBuffer: int = 0;
+pub const InvalidBlockNumber: int = 4294967295;
+
+## One relation fork's storage as the buffer manager sees it.
+pub class BufRel {
+    pub let key: string;
+    pub let fork: int;
+    ## Buffer of each block (0 while not read).
+    pub var blocks: list[int] = [];
+    pub var nblocks: int = 0;
+    ## The free space map of the relation (main fork only).
+    pub var fsmExists: bool = false;
+    pub var fsmNodes: list[int] = [];
+    pub var fsmNextSlot: int = 0;
+    ## What the FSM's upper levels say about the bottom page (refreshed by FreeSpaceMapVacuum).
+    pub var fsmUpper: int = 0;
+    pub var fsmNblocks: int = 0;
+
+    pub func constructor(key: string, fork: int) {
+        self.key = key;
+        self.fork = fork;
+    }
+}
+
+## The buffer pool. Buffer ids start at 1 (0 is InvalidBuffer).
+pub class BufferPool {
+    pub var pages: list[PageData] = [];
+    pub var refcount: list[int] = [];
+    pub var dirty: list[bool] = [];
+    pub var owner: list[BufRel] = [];
+    pub var blockOf: list[int] = [];
+    pub var freeList: list[int] = [];
+    pub var rels: dict[string, BufRel] = {};
+    ## Pins held by each backend: count by pid * 2^32 + buffer.
+    pub var pins: dict[int, int] = {};
+
+    pub func constructor() {
+        let dummy = BufRel("", -1);
+        self.pages.push(PageData(0));
+        self.refcount.push(0);
+        self.dirty.push(false);
+        self.owner.push(dummy);
+        self.blockOf.push(-1);
+    }
+}
+
+var POOL: list[BufferPool] = [];
+var PINNER: list[int] = [0];
+
+## The server's buffer pool.
+pub safe func bufferPool(): BufferPool {
+    if (POOL.length() == 0) { POOL.push(BufferPool()); }
+    return POOL[0];
+}
+
+## Reset (tests).
+pub safe func resetBufferPool(): void {
+    POOL = [];
+    POOL.push(BufferPool());
+}
+
+## The backend (pid) whose pins are being counted (set per statement).
+pub safe func setPinOwner(pid: int): void { PINNER[0] = pid; }
+
+func bufError(message: string, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "bufmgr.c", 0, routine));
+}
+
+## The BufRel of a relation fork (smgropen + the buffer mapping of its blocks).
+pub safe func bufRelFor(loc: RelFileLocator, fork: int): BufRel {
+    var pool = bufferPool();
+    let k = loc.key() + "#" + fork.to_string();
+    if (pool.rels.contains(k)) { return pool.rels[k]; }
+    var br = BufRel(loc.key(), fork);
+    let s = smgr();
+    br.nblocks = s.nblocks(loc.key(), fork);
+    for (var i = 0; i < br.nblocks; i = i + 1) { br.blocks.push(InvalidBuffer); }
+    pool.rels[k] = br;
+    return br;
+}
+
+safe func newBuffer(br: BufRel, blk: int): int {
+    var pool = bufferPool();
+    var id = 0;
+    if (pool.freeList.length() > 0) {
+        id = pool.freeList[pool.freeList.length() - 1];
+        pool.freeList.pop();
+        var pg = pool.pages[id];
+        for (var i = 0; i < PAGE_WORDS; i = i + 1) { pg.w[i] = 0; }
+        pool.refcount[id] = 0;
+        pool.dirty[id] = false;
+        pool.owner[id] = br;
+        pool.blockOf[id] = blk;
+    } else {
+        id = pool.pages.length();
+        pool.pages.push(newPageData());
+        pool.refcount.push(0);
+        pool.dirty.push(false);
+        pool.owner.push(br);
+        pool.blockOf.push(blk);
+    }
+    return id;
+}
+
+safe func pin(buf: int): void {
+    var pool = bufferPool();
+    pool.refcount[buf] = pool.refcount[buf] + 1;
+    let k = PINNER[0] * 4294967296 + buf;
+    if (pool.pins.contains(k)) { pool.pins[k] = pool.pins[k] + 1; } else { pool.pins[k] = 1; }
+}
+
+## ReadBuffer: pin block `blk` of the fork (reading it from the storage manager if not resident).
+pub safe func ReadBuffer(br: BufRel, blk: int): int {
+    if (blk < 0 or blk >= br.nblocks) {
+        throw bufError("could not read blocks " + blk.to_string() + ".." + blk.to_string() + " in file \"" + br.key
+            + "\": read only 0 of 8192 bytes", "ReadBuffer_common");
+    }
+    var b = br.blocks[blk];
+    if (b == InvalidBuffer) {
+        b = newBuffer(br, blk);
+        var pool = bufferPool();
+        var pg = pool.pages[b];
+        var s = smgr();
+        s.read(br.key, br.fork, blk, edits: pg);
+        var r = br;
+        r.blocks[blk] = b;
+    }
+    pin(b);
+    return b;
+}
+
+## ExtendBufferedRelBy: add `n` zeroed blocks; returns the buffers (all pinned), the first being the new
+## first block.
+pub safe func ExtendBufferedRelBy(br: BufRel, n: int): list[int] {
+    var r = br;
+    var s = smgr();
+    let first = br.nblocks;
+    var out: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) {
+        let b = newBuffer(br, first + i);
+        r.blocks.push(b);
+        pin(b);
+        out.push(b);
+    }
+    s.zeroextend(br.key, br.fork, first, n);
+    r.nblocks = first + n;
+    return out;
+}
+
+## ReleaseBuffer.
+pub safe func ReleaseBuffer(buf: int): void {
+    if (buf == InvalidBuffer) { return; }
+    var pool = bufferPool();
+    if (pool.refcount[buf] > 0) { pool.refcount[buf] = pool.refcount[buf] - 1; }
+    let k = PINNER[0] * 4294967296 + buf;
+    if (pool.pins.contains(k)) {
+        if (pool.pins[k] <= 1) { pool.pins.remove(k); } else { pool.pins[k] = pool.pins[k] - 1; }
+    }
+}
+
+## IncrBufferRefCount.
+pub safe func IncrBufferRefCount(buf: int): void { pin(buf); }
+
+## Release every pin backend `pid` holds (ResourceOwnerRelease at transaction abort or session end).
+pub safe func ReleaseAllPins(pid: int): void {
+    var pool = bufferPool();
+    var mine: list[int] = [];
+    for (k in pool.pins.keys()) { if (k / 4294967296 == pid) { mine.push(k); } }
+    for (k in mine) {
+        let b = k % 4294967296;
+        let c = pool.pins[k];
+        if (pool.refcount[b] >= c) { pool.refcount[b] = pool.refcount[b] - c; } else { pool.refcount[b] = 0; }
+        pool.pins.remove(k);
+    }
+}
+
+## BufferGetPage.
+pub safe func BufferGetPage(buf: int): PageData { return bufferPool().pages[buf]; }
+
+## BufferGetBlockNumber.
+pub safe func BufferGetBlockNumber(buf: int): int { return bufferPool().blockOf[buf]; }
+
+## MarkBufferDirty (and MarkBufferDirtyHint).
+pub safe func MarkBufferDirty(buf: int): void {
+    var pool = bufferPool();
+    pool.dirty[buf] = true;
+}
+
+## LockBuffer: no-op (see the header).
+pub func LockBuffer(buf: int, mode: int): void { }
+
+## ConditionalLockBufferForCleanup: only the caller's single pin on the buffer.
+pub safe func ConditionalLockBufferForCleanup(buf: int): bool {
+    return bufferPool().refcount[buf] == 1;
+}
+
+## RelationGetNumberOfBlocksInFork.
+pub func RelationGetNumberOfBlocks(br: BufRel): int { return br.nblocks; }
+
+## DropRelationBuffers / smgrdounlinkall: forget a fork's buffers (DROP, TRUNCATE).
+pub safe func DropRelationBuffers(br: BufRel, fromBlock: int): void {
+    var pool = bufferPool();
+    var r = br;
+    var keep: list[int] = [];
+    for (var i = 0; i < br.blocks.length(); i = i + 1) {
+        let b = br.blocks[i];
+        if (i >= fromBlock) {
+            if (b != InvalidBuffer) {
+                pool.refcount[b] = 0;
+                pool.blockOf[b] = -1;
+                pool.freeList.push(b);
+            }
+        } else {
+            keep.push(b);
+        }
+    }
+    r.blocks = keep;
+    if (r.nblocks > fromBlock) { r.nblocks = fromBlock; }
+}
+
+## Forget a relation storage entirely (after its storage was unlinked).
+pub safe func ForgetRelation(loc: RelFileLocator, fork: int): void {
+    var pool = bufferPool();
+    let k = loc.key() + "#" + fork.to_string();
+    if (pool.rels.contains(k)) {
+        DropRelationBuffers(pool.rels[k], 0);
+        pool.rels.remove(k);
+    }
+}
+
+## Copy every block of `src` into `dst` (an empty fork): CREATE DATABASE's copy of a template's relations.
+pub safe func CopyRelationBlocks(src: BufRel, dst: BufRel): void {
+    let n = src.nblocks;
+    let bufs = ExtendBufferedRelBy(dst, n);
+    for (var i = 0; i < n; i = i + 1) {
+        let sb = ReadBuffer(src, i);
+        var dp = BufferGetPage(bufs[i]);
+        pageCopyInto(edits: dp, BufferGetPage(sb));
+        ReleaseBuffer(sb);
+        ReleaseBuffer(bufs[i]);
+    }
+    var d = dst;
+    d.fsmExists = src.fsmExists;
+    var nodes: list[int] = [];
+    for (x in src.fsmNodes) { nodes.push(x); }
+    d.fsmNodes = nodes;
+    d.fsmNextSlot = src.fsmNextSlot;
+    d.fsmUpper = src.fsmUpper;
+}
+
+# ---------------------------------------------------------------- the free space map (freespace.c, fsmpage.c)
+
+const FSM_CAT_STEP: int = 32;
+const MaxFSMRequestSize: int = 8160;
+## NodesPerPage = BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - offsetof(FSMPageData, fp_nodes).
+const NodesPerPage: int = 8164;
+const NonLeafNodesPerPage: int = 4095;
+const LeafNodesPerPage: int = 4069;
+
+## fsm_space_avail_to_cat.
+pub func fsm_space_avail_to_cat(avail: int): int {
+    if (avail >= MaxFSMRequestSize) { return 255; }
+    var cat = avail / FSM_CAT_STEP;
+    if (cat > 254) { cat = 254; }
+    return cat;
+}
+
+## fsm_space_needed_to_cat.
+pub func fsm_space_needed_to_cat(needed: int): int {
+    if (needed == 0) { return 1; }
+    var cat = (needed + FSM_CAT_STEP - 1) / FSM_CAT_STEP;
+    if (cat > 255) { cat = 255; }
+    return cat;
+}
+
+safe func fsmEnsure(br: BufRel): void {
+    if (br.fsmExists) { return; }
+    var r = br;
+    var nodes: list[int] = [];
+    for (var i = 0; i < NodesPerPage; i = i + 1) { nodes.push(0); }
+    r.fsmNodes = nodes;
+    r.fsmExists = true;
+    r.fsmNextSlot = 0;
+    r.fsmUpper = 0;
+    # the root, middle and first bottom FSM pages (fsm_extend)
+    r.fsmNblocks = 3;
+}
+
+func parentof(x: int): int { return (x - 1) / 2; }
+
+func rightneighbor(x0: int): int {
+    var x = x0 + 1;
+    if (((x + 1) & x) == 0) { x = parentof(x); }
+    return x;
+}
+
+## fsm_set_avail on the bottom page.
+safe func fsm_set_avail(br: BufRel, slot: int, value: int): void {
+    var r = br;
+    var nodeno = NonLeafNodesPerPage + slot;
+    let oldvalue = br.fsmNodes[nodeno];
+    if (oldvalue == value and value <= br.fsmNodes[0]) { return; }
+    r.fsmNodes[nodeno] = value;
+    while (nodeno > 0) {
+        nodeno = parentof(nodeno);
+        let lchild = 2 * nodeno + 1;
+        let rchild = lchild + 1;
+        var newvalue = br.fsmNodes[lchild];
+        if (rchild < NodesPerPage and br.fsmNodes[rchild] > newvalue) { newvalue = br.fsmNodes[rchild]; }
+        if (br.fsmNodes[nodeno] == newvalue) { break; }
+        r.fsmNodes[nodeno] = newvalue;
+    }
+    if (value > br.fsmNodes[0]) { fsm_rebuild_page(br); }
+}
+
+safe func fsm_rebuild_page(br: BufRel): void {
+    var r = br;
+    var nodeno = NonLeafNodesPerPage - 1;
+    while (nodeno >= 0) {
+        let lchild = 2 * nodeno + 1;
+        let rchild = lchild + 1;
+        var newvalue = 0;
+        if (lchild < NodesPerPage) { newvalue = br.fsmNodes[lchild]; }
+        if (rchild < NodesPerPage and br.fsmNodes[rchild] > newvalue) { newvalue = br.fsmNodes[rchild]; }
+        r.fsmNodes[nodeno] = newvalue;
+        nodeno = nodeno - 1;
+    }
+}
+
+## fsm_search_avail on the bottom page; -1 when no slot has `minvalue`.
+safe func fsm_search_avail(br: BufRel, minvalue: int, advancenext: bool): int {
+    if (br.fsmNodes[0] < minvalue) { return -1; }
+    var target = br.fsmNextSlot;
+    if (target < 0 or target >= LeafNodesPerPage) { target = 0; }
+    target = target + NonLeafNodesPerPage;
+    var nodeno = target;
+    while (nodeno > 0) {
+        if (br.fsmNodes[nodeno] >= minvalue) { break; }
+        nodeno = parentof(rightneighbor(nodeno));
+    }
+    while (nodeno < NonLeafNodesPerPage) {
+        var child = 2 * nodeno + 1;
+        if (child < NodesPerPage and br.fsmNodes[child] >= minvalue) {
+            nodeno = child;
+            continue;
+        }
+        child = child + 1;
+        if (child < NodesPerPage and br.fsmNodes[child] >= minvalue) {
+            nodeno = child;
+        } else {
+            fsm_rebuild_page(br);
+            return fsm_search_avail(br, minvalue, advancenext);
+        }
+    }
+    let slot = nodeno - NonLeafNodesPerPage;
+    var r = br;
+    if (advancenext) { r.fsmNextSlot = slot + 1; } else { r.fsmNextSlot = slot; }
+    return slot;
+}
+
+## fsm_search from the root: the upper levels only know what the last FreeSpaceMapVacuum told them.
+safe func fsm_search(br: BufRel, minCat: int): int {
+    if (not br.fsmExists) { return InvalidBlockNumber; }
+    var restarts = 0;
+    while (restarts < 100) {
+        if (br.fsmUpper < minCat) { return InvalidBlockNumber; }
+        let slot = fsm_search_avail(br, minCat, true);
+        if (slot == -1) {
+            # the bottom page has less than its parent claims: correct the parent and retry
+            var r = br;
+            r.fsmUpper = br.fsmNodes[0];
+            restarts = restarts + 1;
+            continue;
+        }
+        if (slot < br.nblocks) { return slot; }
+        fsm_set_avail(br, slot, 0);
+        restarts = restarts + 1;
+    }
+    return InvalidBlockNumber;
+}
+
+## GetPageWithFreeSpace.
+pub safe func GetPageWithFreeSpace(br: BufRel, spaceNeeded: int): int {
+    return fsm_search(br, fsm_space_needed_to_cat(spaceNeeded));
+}
+
+## RecordAndGetPageWithFreeSpace.
+pub safe func RecordAndGetPageWithFreeSpace(br: BufRel, oldPage: int, oldSpaceAvail: int, spaceNeeded: int): int {
+    let oldCat = fsm_space_avail_to_cat(oldSpaceAvail);
+    let searchCat = fsm_space_needed_to_cat(spaceNeeded);
+    if (oldPage >= LeafNodesPerPage) { return fsm_search(br, searchCat); }
+    fsmEnsure(br);
+    fsm_set_avail(br, oldPage, oldCat);
+    let slot = fsm_search_avail(br, searchCat, true);
+    if (slot != -1 and slot < br.nblocks) { return slot; }
+    return fsm_search(br, searchCat);
+}
+
+## RecordPageWithFreeSpace.
+pub safe func RecordPageWithFreeSpace(br: BufRel, heapBlk: int, spaceAvail: int): void {
+    if (heapBlk >= LeafNodesPerPage) { return; }
+    fsmEnsure(br);
+    fsm_set_avail(br, heapBlk, fsm_space_avail_to_cat(spaceAvail));
+}
+
+## FreeSpaceMapVacuumRange / FreeSpaceMapVacuum: the upper levels learn the bottom page's maximum.
+pub safe func FreeSpaceMapVacuum(br: BufRel): void {
+    if (not br.fsmExists) { return; }
+    var r = br;
+    r.fsmUpper = br.fsmNodes[0];
+}
+
+## The FSM's category for a heap block (pg_freespace).
+pub func GetRecordedFreeSpace(br: BufRel, heapBlk: int): int {
+    if (not br.fsmExists or heapBlk >= LeafNodesPerPage) { return 0; }
+    let cat = br.fsmNodes[NonLeafNodesPerPage + heapBlk];
+    if (cat == 255) { return MaxFSMRequestSize; }
+    return cat * FSM_CAT_STEP;
+}

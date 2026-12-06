@@ -54,6 +54,22 @@ python3 -I tests/harness/tools/diff_types.py --port 55180 --user postgres --byte
 tools/bytea/check.sh                        # native: build tools/bytea/check (libOS) and run the data files
 ```
 
+### json and jsonb (E09.15): an SQL-level corpus through the native server
+
+`tests/harness/tools/diff_json.py` runs statements, not single functions: the table-free statements of the
+regression tests' json.sql, jsonb.sql and json_encoding.sql (jsonpath and SQL/JSON left out) plus the edge cases
+of `tests/unit/json/data/extra.sql`, in one session, in order. `extract` writes `data/corpus.sql`, `capture`
+records the reference's responses (rows, or the error with DETAIL, HINT, CONTEXT, file:line and routine) in
+`data/expected.txt`, dropping the statements that need the regression tests' tables or types; `tools/json/check.sh`
+starts `build/postgres` and compares. `tests/unit/json/jsonb_test.lpscr` checks the binary layout and the parts
+the corpus cannot see, interpreted.
+
+```
+python3 -I tests/harness/tools/diff_json.py extract
+python3 -I tests/harness/tools/diff_json.py capture --port 55230    # a fresh initdb -U postgres --no-locale -E UTF8
+tools/json/check.sh --show=30                                       # native server (tools/build.sh first)
+```
+
 ### numeric and money (E09.3): a sampled unit corpus plus a native check
 
 `--numeric` takes about 27,700 cases from the reference server: numeric input with typmods, arithmetic,

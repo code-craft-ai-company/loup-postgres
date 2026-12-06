@@ -1,0 +1,237 @@
+@mode(host.dual)
+
+# Choosing the page a new heap tuple goes to, and putting it there.
+# Upstream: src/backend/access/heap/hio.c (RelationPutHeapTuple, RelationAddBlocks, RelationGetBufferForTuple):
+# the backend's target block first, then the free space map, then the last block, then a new block; the same
+# fillfactor arithmetic, so tuples land on the same pages (and get the same ctids) as upstream's.
+#
+# Single session at a time: no extension lock waiters (one block per extension unless a bulk insert asks for
+# more), no visibility map pins (no visibility map yet).
+
+from backend.storage.page.bufpage import (PageData, PageInit, PageIsNew, PageGetHeapFreeSpace,
+    PageAddItemExtended, MAXALIGN, PAI_IS_HEAP, SizeOfPageHeaderData, BLCKSZ, ItemIdGetOffset);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, ExtendBufferedRelBy, BufferGetPage,
+    BufferGetBlockNumber, MarkBufferDirty, InvalidBuffer, InvalidBlockNumber, GetPageWithFreeSpace,
+    RecordAndGetPageWithFreeSpace, RecordPageWithFreeSpace, FreeSpaceMapVacuum, IncrBufferRefCount);
+from backend.access.common.heaptuple import (HeapTuple, htSetCtid);
+from backend.utils.cache.relcache import (Relation, RelationGetTargetBlock, RelationSetTargetBlock,
+    RelationGetTargetPageFreeSpace);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_INTERNAL_ERROR);
+
+## MaxHeapTupleSize: BLCKSZ - MAXALIGN(SizeOfPageHeaderData + sizeof(ItemIdData)).
+pub const MaxHeapTupleSize: int = 8160;
+const MaxHeapTuplesPerPage: int = 291;
+
+pub const HEAP_INSERT_SKIP_FSM: int = 2;
+pub const HEAP_INSERT_FROZEN: int = 4;
+
+## BulkInsertState (COPY FROM): the current buffer and the blocks extended ahead.
+pub class BulkInsertState {
+    pub var currentBuf: int = 0;
+    pub var nextFree: int = 4294967295;
+    pub var lastFree: int = 4294967295;
+    pub var alreadyExtendedBy: int = 0;
+
+    pub func constructor() { }
+}
+
+## FreeBulkInsertState.
+pub safe func FreeBulkInsertState(bistate: BulkInsertState): void {
+    if (bistate.currentBuf != InvalidBuffer) { ReleaseBuffer(bistate.currentBuf); }
+    var b = bistate;
+    b.currentBuf = InvalidBuffer;
+}
+
+## RelationPutHeapTuple: add the tuple to the (locked, pinned) page; sets its t_self and the stored t_ctid.
+pub safe func RelationPutHeapTuple(rel: Relation, buf: int, tup: HeapTuple): void {
+    var p = BufferGetPage(buf);
+    let offnum = PageAddItemExtended(edits: p, tup.buf, tup.off, tup.len, 0, PAI_IS_HEAP);
+    if (offnum == 0) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "failed to add tuple to page", "hio.c", 66,
+            "RelationPutHeapTuple"));
+    }
+    let blk = BufferGetBlockNumber(buf);
+    var t = tup;
+    t.blk = blk;
+    t.posid = offnum;
+    htSetCtid(edits: p, ItemIdGetOffset(p, offnum), blk, offnum);
+}
+
+safe func ReadBufferBI(rel: Relation, blk: int, bistate: Option[BulkInsertState]): int {
+    match bistate {
+        None => { return ReadBuffer(rel.br, blk); }
+        Some(b) => {
+            if (b.currentBuf != InvalidBuffer) {
+                if (BufferGetBlockNumber(b.currentBuf) == blk) {
+                    IncrBufferRefCount(b.currentBuf);
+                    return b.currentBuf;
+                }
+                ReleaseBuffer(b.currentBuf);
+                var bb = b;
+                bb.currentBuf = InvalidBuffer;
+            }
+            let buf = ReadBuffer(rel.br, blk);
+            IncrBufferRefCount(buf);
+            var bb = b;
+            bb.currentBuf = buf;
+            return buf;
+        }
+    }
+}
+
+## RelationAddBlocks: extend the relation; returns the first new block's buffer (pinned, initialized).
+safe func RelationAddBlocks(rel: Relation, bistate: Option[BulkInsertState], numPages: int, useFsm: bool): int {
+    var extendBy = 1;
+    var hasBi = false;
+    match bistate {
+        Some(b) => { hasBi = true; }
+        None => {}
+    }
+    if (hasBi or useFsm) {
+        extendBy = numPages;
+        match bistate {
+            Some(b) => { if (b.alreadyExtendedBy > extendBy) { extendBy = b.alreadyExtendedBy; } }
+            None => {}
+        }
+        if (extendBy > 64) { extendBy = 64; }
+    }
+    var notInFsm = numPages;
+    if (numPages > 1 and not hasBi) { notInFsm = 1; }
+    match bistate {
+        Some(b) => {
+            if (b.currentBuf != InvalidBuffer) {
+                ReleaseBuffer(b.currentBuf);
+                var bb = b;
+                bb.currentBuf = InvalidBuffer;
+            }
+        }
+        None => {}
+    }
+    let bufs = ExtendBufferedRelBy(rel.br, extendBy);
+    let buf = bufs[0];
+    let firstBlock = BufferGetBlockNumber(buf);
+    let lastBlock = firstBlock + extendBy - 1;
+    var p = BufferGetPage(buf);
+    PageInit(edits: p, 0);
+    MarkBufferDirty(buf);
+    for (var i = 1; i < extendBy; i = i + 1) {
+        ReleaseBuffer(bufs[i]);
+        if (useFsm and i >= notInFsm) {
+            RecordPageWithFreeSpace(rel.br, firstBlock + i, BLCKSZ - SizeOfPageHeaderData);
+        }
+    }
+    if (useFsm and notInFsm < extendBy) { FreeSpaceMapVacuum(rel.br); }
+    match bistate {
+        Some(b) => {
+            var bb = b;
+            if (extendBy > 1) {
+                bb.nextFree = firstBlock + 1;
+                bb.lastFree = lastBlock;
+            } else {
+                bb.nextFree = InvalidBlockNumber;
+                bb.lastFree = InvalidBlockNumber;
+            }
+            IncrBufferRefCount(buf);
+            bb.currentBuf = buf;
+            bb.alreadyExtendedBy = bb.alreadyExtendedBy + extendBy;
+        }
+        None => {}
+    }
+    return buf;
+}
+
+## RelationGetBufferForTuple: a pinned buffer with room for `len` bytes (`otherBuffer`, the old tuple's page of
+## an UPDATE, is considered first when it is the target).
+pub safe func RelationGetBufferForTuple(rel: Relation, len0: int, otherBuffer: int, options: int,
+        bistate: Option[BulkInsertState], numPages0: int): int {
+    let useFsm = (options & HEAP_INSERT_SKIP_FSM) == 0;
+    let len = MAXALIGN(len0);
+    var numPages = numPages0;
+    if (numPages <= 0) { numPages = 1; }
+    if (len > MaxHeapTupleSize) {
+        throw PgError(makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "row is too big: size " + len.to_string()
+            + ", maximum size " + MaxHeapTupleSize.to_string(), "hio.c", 541, "RelationGetBufferForTuple"));
+    }
+    let saveFreeSpace = RelationGetTargetPageFreeSpace(rel);
+    let nearlyEmptyFreeSpace = MaxHeapTupleSize - (MaxHeapTuplesPerPage / 8 * 4);
+    var targetFreeSpace = len + saveFreeSpace;
+    if (len + saveFreeSpace > nearlyEmptyFreeSpace) {
+        targetFreeSpace = len;
+        if (nearlyEmptyFreeSpace > targetFreeSpace) { targetFreeSpace = nearlyEmptyFreeSpace; }
+    }
+    var otherBlock = InvalidBlockNumber;
+    if (otherBuffer != InvalidBuffer) { otherBlock = BufferGetBlockNumber(otherBuffer); }
+    var targetBlock = InvalidBlockNumber;
+    var biCur = false;
+    match bistate {
+        Some(b) => {
+            if (b.currentBuf != InvalidBuffer) {
+                targetBlock = BufferGetBlockNumber(b.currentBuf);
+                biCur = true;
+            }
+        }
+        None => {}
+    }
+    if (not biCur) { targetBlock = RelationGetTargetBlock(rel); }
+    if (targetBlock == InvalidBlockNumber and useFsm) { targetBlock = GetPageWithFreeSpace(rel.br, targetFreeSpace); }
+    if (targetBlock == InvalidBlockNumber) {
+        let nblocks = rel.br.nblocks;
+        if (nblocks > 0) { targetBlock = nblocks - 1; }
+    }
+    while (true) {
+        while (targetBlock != InvalidBlockNumber) {
+            var buffer = InvalidBuffer;
+            if (otherBuffer == InvalidBuffer) {
+                buffer = ReadBufferBI(rel, targetBlock, bistate);
+            } else if (otherBlock == targetBlock) {
+                buffer = otherBuffer;
+            } else {
+                buffer = ReadBuffer(rel.br, targetBlock);
+            }
+            var page = BufferGetPage(buffer);
+            if (PageIsNew(page)) {
+                PageInit(edits: page, 0);
+                MarkBufferDirty(buffer);
+            }
+            let pageFreeSpace = PageGetHeapFreeSpace(page);
+            if (targetFreeSpace <= pageFreeSpace) {
+                RelationSetTargetBlock(rel, targetBlock);
+                return buffer;
+            }
+            if (otherBuffer == InvalidBuffer or otherBlock != targetBlock) { ReleaseBuffer(buffer); }
+            var advanced = false;
+            match bistate {
+                Some(b) => {
+                    if (b.nextFree != InvalidBlockNumber) {
+                        if (useFsm) { RecordPageWithFreeSpace(rel.br, targetBlock, pageFreeSpace); }
+                        targetBlock = b.nextFree;
+                        var bb = b;
+                        if (b.nextFree >= b.lastFree) {
+                            bb.nextFree = InvalidBlockNumber;
+                            bb.lastFree = InvalidBlockNumber;
+                        } else {
+                            bb.nextFree = b.nextFree + 1;
+                        }
+                        advanced = true;
+                    }
+                }
+                None => {}
+            }
+            if (not advanced) {
+                if (not useFsm) { break; }
+                targetBlock = RecordAndGetPageWithFreeSpace(rel.br, targetBlock, pageFreeSpace, targetFreeSpace);
+            }
+        }
+        let buffer = RelationAddBlocks(rel, bistate, numPages, useFsm);
+        let blk = BufferGetBlockNumber(buffer);
+        let page = BufferGetPage(buffer);
+        if (len > PageGetHeapFreeSpace(page)) {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "tuple is too big: size " + len.to_string(), "hio.c", 0,
+                "RelationGetBufferForTuple"));
+        }
+        RelationSetTargetBlock(rel, blk);
+        return buffer;
+    }
+    return InvalidBuffer;
+}
