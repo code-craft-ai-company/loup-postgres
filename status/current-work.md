@@ -8,6 +8,7 @@
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
   - E09.3 numeric + money (in progress)
+  - E12.1 fmgr: one Datum, one built-in table by pg_proc OID (fmgroids), SRF protocol (in progress)
   - E09.2 follow-up: pure-Loup libm matching glibc bit for bit on the native lane (in progress)
   - E02.6 node types: gen_node_support port, nodeToString/stringToNode (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
