@@ -1,0 +1,968 @@
+@mode(host.dual)
+
+# POSIX regular expression support for SQL (roadmap E09.6): the ~ / ~* operators, substring(... from
+# pattern), regexp_replace, regexp_match(es), regexp_split_to_*, regexp_count / instr / like / substr,
+# SIMILAR TO's similar_to_escape, and regexp_fixed_prefix for the planner.
+# Upstream: src/backend/utils/adt/regexp.c, and replace_text_regexp with its helpers from varlena.c.
+# The engine itself is source/backend/regex/.
+#
+# Text is converted to chrs (pg_wchar code points, the server encoding being UTF8) once per call, as
+# upstream's pg_mb2wchar_with_len; results are converted back with pg_wchar2mb_with_len.
+
+from backend.regex.regguts import (Regex, RegexError, REG_OKAY, REG_NOMATCH, REG_PREFIX, REG_EXACT, REG_ADVANCED,
+    REG_EXTENDED, REG_QUOTE, REG_ICASE, REG_NOSUB, REG_NEWLINE, REG_NLSTOP, REG_NLANCH, REG_EXPANDED);
+from backend.regex.regcomp import (pg_regcomp);
+from backend.regex.regexec import (pg_regexec, pg_regexec_data, RegexData, RegMatch);
+from backend.regex.regerror import (pg_regerror, pg_regprefix, RegPrefix);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INVALID_REGULAR_EXPRESSION, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_INVALID_ESCAPE_SEQUENCE, ERRCODE_INVALID_USE_OF_ESCAPE_CHARACTER, ERRCODE_INTERNAL_ERROR);
+from backend.utils.fmgr.datum import (Datum, ArrayType, datumText);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FuncCallContext, PG_NARGS, PG_ARGISNULL,
+    SRF_IS_FIRSTCALL, SRF_FIRSTCALL_INIT, SRF_PERCALL_SETUP, SRF_RETURN_NEXT_REF, SRF_RETURN_DONE);
+from backend.utils.adt.arrayfuncs import (construct_md_array, returnArray);
+from backend.utils.fmgr.datum import (noRef);
+from common.wchar import (pgUtfMblen);
+
+const TEXTOID: int = 25;
+const MAX_CACHED_RES: int = 32;
+
+# ---------------------------------------------------------------- encoding conversion
+
+## pg_mb2wchar_with_len for UTF8: the code points of `s`.
+pub func pg_mb2wchar(s: string): list[int] {
+    var out: list[int] = [];
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n) {
+        let b = s.byteAt(i);
+        if (b < 128) {
+            out.push(b);
+            i = i + 1;
+        } else if ((b & 224) == 192 and i + 1 < n) {
+            out.push(((b & 31) << 6) | (s.byteAt(i + 1) & 63));
+            i = i + 2;
+        } else if ((b & 240) == 224 and i + 2 < n) {
+            out.push(((b & 15) << 12) | ((s.byteAt(i + 1) & 63) << 6) | (s.byteAt(i + 2) & 63));
+            i = i + 3;
+        } else if ((b & 248) == 240 and i + 3 < n) {
+            out.push(((b & 7) << 18) | ((s.byteAt(i + 1) & 63) << 12) | ((s.byteAt(i + 2) & 63) << 6)
+                | (s.byteAt(i + 3) & 63));
+            i = i + 4;
+        } else {
+            out.push(b);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+## pg_wchar2mb_with_len for UTF8: the text of chrs[start .. end).
+pub func pg_wchar2mb(chrs: list[int], start: int, end: int): string {
+    var out: list[int] = [];
+    for (var i = start; i < end; i = i + 1) {
+        let c = chrs[i];
+        if (c <= 127) {
+            out.push(c);
+        } else if (c <= 2047) {
+            out.push(192 | (c >> 6));
+            out.push(128 | (c & 63));
+        } else if (c <= 65535) {
+            out.push(224 | (c >> 12));
+            out.push(128 | ((c >> 6) & 63));
+            out.push(128 | (c & 63));
+        } else {
+            out.push(240 | ((c >> 18) & 7));
+            out.push(128 | ((c >> 12) & 63));
+            out.push(128 | ((c >> 6) & 63));
+            out.push(128 | (c & 63));
+        }
+    }
+    return bytesFromInts(out).toString();
+}
+
+# ---------------------------------------------------------------- errors
+
+func reError(sqlstate: string, msg: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, msg, "regexp.c", line, routine));
+}
+
+func reErrorHint(sqlstate: string, msg: string, hint: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = msg, hint = hint, file = "regexp.c",
+        line = line, routine = routine));
+}
+
+func invalidValue(name: string, value: int, line: int, routine: string): PgError {
+    return reError(ERRCODE_INVALID_PARAMETER_VALUE, "invalid value for parameter \"" + name + "\": "
+        + value.to_string(), line, routine);
+}
+
+func noGlobal(fname: string, line: int, routine: string): PgError {
+    return reError(ERRCODE_INVALID_PARAMETER_VALUE, fname + " does not support the \"global\" option", line,
+        routine);
+}
+
+# ---------------------------------------------------------------- the compiled-regex cache
+
+var cachePat: list[string] = [];
+var cacheFlags: list[int] = [];
+var cacheColl: list[int] = [];
+var cacheRe: list[Regex] = [];
+
+## RE_compile_and_cache - compile a RE, caching if possible (the 32 most recently used, as upstream).
+pub safe func RE_compile_and_cache(pattern: string, cflags: int, collation: int): Regex {
+    let n = cachePat.length();
+    for (var i = 0; i < n; i = i + 1) {
+        if (cacheFlags[i] == cflags and cacheColl[i] == collation and cachePat[i] == pattern) {
+            let found = cacheRe[i];
+            if (i > 0) { moveToFront(i, pattern, cflags, collation, found); }
+            return found;
+        }
+    }
+    var re = Regex();
+    try {
+        re = pg_regcomp(pg_mb2wchar(pattern), cflags, collation);
+    } catch (RegexError as e) {
+        throw reError(ERRCODE_INVALID_REGULAR_EXPRESSION, "invalid regular expression: " + pg_regerror(e.code), 221,
+            "RE_compile_and_cache");
+    }
+    var np: list[string] = [pattern];
+    var nf: list[int] = [cflags];
+    var nc: list[int] = [collation];
+    var nr: list[Regex] = [re];
+    var keep = n;
+    if (keep >= MAX_CACHED_RES) { keep = MAX_CACHED_RES - 1; }
+    for (var i = 0; i < keep; i = i + 1) {
+        np.push(cachePat[i]);
+        nf.push(cacheFlags[i]);
+        nc.push(cacheColl[i]);
+        nr.push(cacheRe[i]);
+    }
+    cachePat = np;
+    cacheFlags = nf;
+    cacheColl = nc;
+    cacheRe = nr;
+    return re;
+}
+
+func moveToFront(at: int, pattern: string, cflags: int, collation: int, re: Regex): void {
+    var np: list[string] = [pattern];
+    var nf: list[int] = [cflags];
+    var nc: list[int] = [collation];
+    var nr: list[Regex] = [re];
+    for (var i = 0; i < cachePat.length(); i = i + 1) {
+        if (i == at) { continue; }
+        np.push(cachePat[i]);
+        nf.push(cacheFlags[i]);
+        nc.push(cacheColl[i]);
+        nr.push(cacheRe[i]);
+    }
+    cachePat = np;
+    cacheFlags = nf;
+    cacheColl = nc;
+    cacheRe = nr;
+}
+
+## RE_wchar_execute - execute a RE on chrs; fills `m` with nmatch entries.
+pub safe func RE_wchar_execute(re: Regex, data: list[int], startSearch: int, nmatch: int, edits m: RegMatch): bool {
+    return RE_wchar_execute_data(re, RegexData(data), startSearch, nmatch, edits: m);
+}
+
+## RE_wchar_execute on a wrapped string (callers that search one string repeatedly).
+pub safe func RE_wchar_execute_data(re: Regex, data: RegexData, startSearch: int, nmatch: int, edits m: RegMatch):
+        bool {
+    let st = pg_regexec_data(re, data, startSearch, nmatch, edits: m, 0);
+    if (st != REG_OKAY and st != REG_NOMATCH) {
+        throw reError(ERRCODE_INVALID_REGULAR_EXPRESSION, "regular expression failed: " + pg_regerror(st), 302,
+            "RE_wchar_execute");
+    }
+    return st == REG_OKAY;
+}
+
+## RE_compile_and_execute - compile and execute a RE (just the match / no-match answer).
+pub safe func RE_compile_and_execute(pattern: string, dat: string, cflags0: int, collation: int): bool {
+    let re = RE_compile_and_cache(pattern, cflags0 | REG_NOSUB, collation);
+    var m = RegMatch();
+    return RE_wchar_execute(re, pg_mb2wchar(dat), 0, 0, edits: m);
+}
+
+# ---------------------------------------------------------------- flags
+
+## parse_re_flags: the cflags (in [0]) and glob (in [1], 0/1) of an options string, or the defaults.
+func parse_re_flags(opts: string, has: bool): list[int] {
+    var cflags = REG_ADVANCED;
+    var glob = 0;
+    if (has) {
+        let n = opts.byteLength();
+        var i = 0;
+        while (i < n) {
+            let c = opts.byteAt(i);
+            if (c == 103) {
+                glob = 1;
+            } else if (c == 98) {
+                cflags = cflags & (bnot (REG_ADVANCED | REG_EXTENDED | REG_QUOTE));
+            } else if (c == 99) {
+                cflags = cflags & (bnot REG_ICASE);
+            } else if (c == 101) {
+                cflags = cflags | REG_EXTENDED;
+                cflags = cflags & (bnot (REG_ADVANCED | REG_QUOTE));
+            } else if (c == 105) {
+                cflags = cflags | REG_ICASE;
+            } else if (c == 109 or c == 110) {
+                cflags = cflags | REG_NEWLINE;
+            } else if (c == 112) {
+                cflags = cflags | REG_NLSTOP;
+                cflags = cflags & (bnot REG_NLANCH);
+            } else if (c == 113) {
+                cflags = cflags | REG_QUOTE;
+                cflags = cflags & (bnot (REG_ADVANCED | REG_EXTENDED));
+            } else if (c == 115) {
+                cflags = cflags & (bnot REG_NEWLINE);
+            } else if (c == 116) {
+                cflags = cflags & (bnot REG_EXPANDED);
+            } else if (c == 119) {
+                cflags = cflags & (bnot REG_NLSTOP);
+                cflags = cflags | REG_NLANCH;
+            } else if (c == 120) {
+                cflags = cflags | REG_EXPANDED;
+            } else {
+                throw reError(ERRCODE_INVALID_PARAMETER_VALUE, "invalid regular expression option: \""
+                    + oneChar(opts, i) + "\"", 443, "parse_re_flags");
+            }
+            i = i + 1;
+        }
+    }
+    return [cflags, glob];
+}
+
+## The (multibyte) character of `s` at byte offset `i`, as "%.*s" with pg_mblen_range prints it.
+func oneChar(s: string, i: int): string {
+    var len = pgUtfMblen(s.byteAt(i));
+    if (i + len > s.byteLength()) { len = s.byteLength() - i; }
+    var b: list[int] = [];
+    for (var k = i; k < i + len; k = k + 1) { b.push(s.byteAt(k)); }
+    return bytesFromInts(b).toString();
+}
+
+func argText(fc: FunctionCallInfo, i: int): string { return datumText(fc.argref[i]); }
+
+func returnText(edits fc: FunctionCallInfo, s: string): int {
+    safe { fc.setResult(Datum.Text(s)); }
+    return 0;
+}
+
+func returnNull(edits fc: FunctionCallInfo): int {
+    safe { fc.setNull(); }
+    return 0;
+}
+
+func boolInt(b: bool): int {
+    if (b) { return 1; }
+    return 0;
+}
+
+# ---------------------------------------------------------------- the match operators
+
+## nameregexeq: name ~ text.
+pub func nameregexeq(edits fc: FunctionCallInfo): int {
+    return boolInt(RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED, fc.fncollation));
+}
+
+## nameregexne: name !~ text.
+pub func nameregexne(edits fc: FunctionCallInfo): int {
+    return boolInt(not RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED, fc.fncollation));
+}
+
+## textregexeq: text ~ text.
+pub func textregexeq(edits fc: FunctionCallInfo): int {
+    return boolInt(RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED, fc.fncollation));
+}
+
+## textregexne: text !~ text.
+pub func textregexne(edits fc: FunctionCallInfo): int {
+    return boolInt(not RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED, fc.fncollation));
+}
+
+## nameicregexeq: name ~* text.
+pub func nameicregexeq(edits fc: FunctionCallInfo): int {
+    return boolInt(RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED | REG_ICASE,
+        fc.fncollation));
+}
+
+## nameicregexne: name !~* text.
+pub func nameicregexne(edits fc: FunctionCallInfo): int {
+    return boolInt(not RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED | REG_ICASE,
+        fc.fncollation));
+}
+
+## texticregexeq: text ~* text.
+pub func texticregexeq(edits fc: FunctionCallInfo): int {
+    return boolInt(RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED | REG_ICASE,
+        fc.fncollation));
+}
+
+## texticregexne: text !~* text.
+pub func texticregexne(edits fc: FunctionCallInfo): int {
+    return boolInt(not RE_compile_and_execute(argText(fc, 1), argText(fc, 0), REG_ADVANCED | REG_ICASE,
+        fc.fncollation));
+}
+
+## textregexsubstr: substring(text from pattern) -- the first parenthesized subexpression, else the match.
+pub func textregexsubstr(edits fc: FunctionCallInfo): int {
+    let s = argText(fc, 0);
+    let re = RE_compile_and_cache(argText(fc, 1), REG_ADVANCED, fc.fncollation);
+    let data = pg_mb2wchar(s);
+    var m = RegMatch();
+    if (not RE_wchar_execute(re, data, 0, 2, edits: m)) { return returnNull(edits: fc); }
+    var so = m.so[0];
+    var eo = m.eo[0];
+    if (re.nsub > 0) {
+        so = m.so[1];
+        eo = m.eo[1];
+    }
+    if (so < 0 or eo < 0) { return returnNull(edits: fc); }
+    return returnText(edits: fc, pg_wchar2mb(data, so, eo));
+}
+
+# ---------------------------------------------------------------- regexp_replace
+
+## textregexreplace_noopt: regexp_replace(source, pattern, replacement).
+pub func textregexreplace_noopt(edits fc: FunctionCallInfo): int {
+    return returnText(edits: fc, replace_text_regexp(argText(fc, 0), argText(fc, 1), argText(fc, 2), REG_ADVANCED,
+        fc.fncollation, 0, 1));
+}
+
+## textregexreplace: regexp_replace(source, pattern, replacement, flags).
+pub func textregexreplace(edits fc: FunctionCallInfo): int {
+    let opt = argText(fc, 3);
+    if (opt.byteLength() > 0) {
+        let c = opt.byteAt(0);
+        if (c >= 48 and c <= 57) {
+            throw reErrorHint(ERRCODE_INVALID_PARAMETER_VALUE, "invalid regular expression option: \""
+                + oneChar(opt, 0) + "\"",
+                "If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.",
+                679, "textregexreplace");
+        }
+    }
+    let flags = parse_re_flags(opt, true);
+    var n = 1;
+    if (flags[1] != 0) { n = 0; }
+    return returnText(edits: fc, replace_text_regexp(argText(fc, 0), argText(fc, 1), argText(fc, 2), flags[0],
+        fc.fncollation, 0, n));
+}
+
+## textregexreplace_extended: regexp_replace(source, pattern, replacement, start [, N [, flags]]).
+pub func textregexreplace_extended(edits fc: FunctionCallInfo): int {
+    let nargs = PG_NARGS(fc);
+    var start = 1;
+    var n = 1;
+    if (nargs > 3) {
+        start = fc.args[3];
+        if (start <= 0) { throw invalidValue("start", start, 715, "textregexreplace_extended"); }
+    }
+    if (nargs > 4) {
+        n = fc.args[4];
+        if (n < 0) { throw invalidValue("n", n, 724, "textregexreplace_extended"); }
+    }
+    var opts = "";
+    if (nargs > 5) { opts = argText(fc, 5); }
+    let flags = parse_re_flags(opts, nargs > 5);
+    if (nargs <= 4) {
+        if (flags[1] != 0) { n = 0; } else { n = 1; }
+    }
+    return returnText(edits: fc, replace_text_regexp(argText(fc, 0), argText(fc, 1), argText(fc, 2), flags[0],
+        fc.fncollation, start - 1, n));
+}
+
+## textregexreplace_extended_no_n: regexp_replace(source, pattern, replacement, start).
+pub func textregexreplace_extended_no_n(edits fc: FunctionCallInfo): int {
+    return textregexreplace_extended(edits: fc);
+}
+
+## textregexreplace_extended_no_flags: regexp_replace(source, pattern, replacement, start, N).
+pub func textregexreplace_extended_no_flags(edits fc: FunctionCallInfo): int {
+    return textregexreplace_extended(edits: fc);
+}
+
+## check_replace_text_has_escape (varlena.c): 0 no backslash, 1 some escape, 2 a \1..\9 submatch reference.
+func check_replace_text_has_escape(r: list[int]): int {
+    var result = 0;
+    var p = 0;
+    let n = r.length();
+    while (p < n) {
+        if (r[p] != 92) {
+            p = p + 1;
+            continue;
+        }
+        p = p + 1;
+        if (p < n) {
+            if (r[p] >= 49 and r[p] <= 57) { return 2; }
+            result = 1;
+            p = p + 1;
+        }
+    }
+    return result;
+}
+
+## appendStringInfoRegexpSubstr (varlena.c): append the replacement, substituting \N, \& and \\.
+func appendRegexpSubstr(edits out: list[int], r: list[int], m: RegMatch, data: list[int]): void {
+    var p = 0;
+    let n = r.length();
+    while (p < n) {
+        while (p < n and r[p] != 92) {
+            out.push(r[p]);
+            p = p + 1;
+        }
+        if (p >= n) { break; }
+        p = p + 1;
+        if (p >= n) {
+            out.push(92);
+            break;
+        }
+        var so = -1;
+        var eo = -1;
+        let c = r[p];
+        if (c >= 49 and c <= 57) {
+            let idx = c - 48;
+            if (idx < m.so.length()) {
+                so = m.so[idx];
+                eo = m.eo[idx];
+            }
+            p = p + 1;
+        } else if (c == 38) {
+            so = m.so[0];
+            eo = m.eo[0];
+            p = p + 1;
+        } else if (c == 92) {
+            out.push(92);
+            p = p + 1;
+            continue;
+        } else {
+            out.push(92);
+            continue;
+        }
+        if (so >= 0 and eo >= 0) {
+            for (var k = so; k < eo; k = k + 1) { out.push(data[k]); }
+        }
+    }
+}
+
+## replace_text_regexp (varlena.c): replace the n'th match (all of them when n is 0) of the pattern, searching
+## from character search_start.
+pub safe func replace_text_regexp(src: string, pattern: string, replace: string, cflags0: int, collation: int,
+        searchStart0: int, n: int): string {
+    let data = pg_mb2wchar(src);
+    let dataLen = data.length();
+    let r = pg_mb2wchar(replace);
+    let escapeStatus = check_replace_text_has_escape(r);
+    var cflags = cflags0;
+    var nmatch = 10;
+    if (escapeStatus < 2) {
+        cflags = cflags | REG_NOSUB;
+        nmatch = 1;
+    }
+    let re = RE_compile_and_cache(pattern, cflags, collation);
+    var out: list[int] = [];
+    var dataPos = 0;
+    var nmatches = 0;
+    var searchStart = searchStart0;
+    var replaced = false;
+    let wrapped = RegexData(data);
+    while (searchStart <= dataLen) {
+        var m = RegMatch();
+        let st = pg_regexec_data(re, wrapped, searchStart, nmatch, edits: m, 0);
+        if (st == REG_NOMATCH) { break; }
+        if (st != REG_OKAY) {
+            throw PgError(makeError(ERRCODE_INVALID_REGULAR_EXPRESSION, "regular expression failed: "
+                + pg_regerror(st), "varlena.c", 3412, "replace_text_regexp"));
+        }
+        nmatches = nmatches + 1;
+        if (n > 0 and nmatches != n) {
+            searchStart = m.eo[0];
+            if (m.so[0] == m.eo[0]) { searchStart = searchStart + 1; }
+            continue;
+        }
+        replaced = true;
+        for (var k = dataPos; k < m.so[0]; k = k + 1) { out.push(data[k]); }
+        if (m.so[0] > dataPos) { dataPos = m.so[0]; }
+        if (escapeStatus > 0) {
+            appendRegexpSubstr(edits: out, r, m, data);
+        } else {
+            for (c in r) { out.push(c); }
+        }
+        dataPos = m.eo[0];
+        if (n > 0) { break; }
+        searchStart = dataPos;
+        if (m.so[0] == m.eo[0]) { searchStart = searchStart + 1; }
+    }
+    if (not replaced) { return src; }
+    for (var k = dataPos; k < dataLen; k = k + 1) { out.push(data[k]); }
+    return pg_wchar2mb(out, 0, out.length());
+}
+
+# ---------------------------------------------------------------- SIMILAR TO
+
+## similar_escape_internal: convert a SQL regular expression (SIMILAR TO) to a POSIX one. `hasEsc`: an
+## escape string was given (else the default backslash).
+pub func similar_escape_internal(pat: string, esc: string, hasEsc: bool): string {
+    var e: list[int] = [92];
+    var elen = 1;
+    if (hasEsc) {
+        e = [];
+        for (var i = 0; i < esc.byteLength(); i = i + 1) { e.push(esc.byteAt(i)); }
+        elen = e.length();
+        if (elen > 1) {
+            var mbl = 0;
+            var at = 0;
+            while (at < elen) {
+                at = at + pgUtfMblen(e[at]);
+                mbl = mbl + 1;
+            }
+            if (mbl > 1) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INVALID_ESCAPE_SEQUENCE,
+                    message = "invalid escape string", hint = "Escape string must be empty or one character.",
+                    file = "regexp.c", line = 802, routine = "similar_escape_internal"));
+            }
+        }
+    }
+    let haveE = elen > 0;
+    var r: list[int] = [94, 40, 63, 58];
+    var afterescape = false;
+    var nquotes = 0;
+    var bracketDepth = 0;
+    var charclassPos = 0;
+    let plen = pat.byteLength();
+    var p = 0;
+    while (p < plen) {
+        let pchar = pat.byteAt(p);
+        if (elen > 1) {
+            var mblen = pgUtfMblen(pchar);
+            if (p + mblen > plen) { mblen = plen - p; }
+            if (mblen > 1) {
+                if (afterescape) {
+                    r.push(92);
+                    for (var k = p; k < p + mblen; k = k + 1) { r.push(pat.byteAt(k)); }
+                    afterescape = false;
+                } else if (haveE and elen == mblen and sameBytes(pat, p, e)) {
+                    afterescape = true;
+                } else {
+                    for (var k = p; k < p + mblen; k = k + 1) { r.push(pat.byteAt(k)); }
+                }
+                p = p + mblen;
+                continue;
+            }
+        }
+        if (afterescape) {
+            if (pchar == 34 and bracketDepth < 1) {
+                if (nquotes == 0) {
+                    for (c in [41, 123, 49, 44, 49, 125, 63, 40]) { r.push(c); }
+                } else if (nquotes == 1) {
+                    for (c in [41, 123, 49, 44, 49, 125, 40, 63, 58]) { r.push(c); }
+                } else {
+                    throw reError(ERRCODE_INVALID_USE_OF_ESCAPE_CHARACTER,
+                        "SQL regular expression may not contain more than two escape-double-quote separators", 949,
+                        "similar_escape_internal");
+                }
+                nquotes = nquotes + 1;
+            } else {
+                r.push(92);
+                r.push(pchar);
+                charclassPos = 3;
+            }
+            afterescape = false;
+        } else if (haveE and pchar == e[0]) {
+            afterescape = true;
+        } else if (bracketDepth > 0) {
+            if (pchar == 92) { r.push(92); }
+            r.push(pchar);
+            if (pchar == 93 and charclassPos > 2) {
+                bracketDepth = bracketDepth - 1;
+            } else if (pchar == 91) {
+                bracketDepth = bracketDepth + 1;
+                charclassPos = 3;
+            } else if (pchar == 94) {
+                charclassPos = charclassPos + 1;
+            } else {
+                charclassPos = 3;
+            }
+        } else if (pchar == 91) {
+            r.push(pchar);
+            bracketDepth = 1;
+            charclassPos = 1;
+        } else if (pchar == 37) {
+            r.push(46);
+            r.push(42);
+        } else if (pchar == 95) {
+            r.push(46);
+        } else if (pchar == 40) {
+            r.push(40);
+            r.push(63);
+            r.push(58);
+        } else if (pchar == 92 or pchar == 46 or pchar == 94 or pchar == 36) {
+            r.push(92);
+            r.push(pchar);
+        } else {
+            r.push(pchar);
+        }
+        p = p + 1;
+    }
+    r.push(41);
+    r.push(36);
+    return bytesFromInts(r).toString();
+}
+
+func sameBytes(s: string, at: int, e: list[int]): bool {
+    for (var i = 0; i < e.length(); i = i + 1) {
+        if (s.byteAt(at + i) != e[i]) { return false; }
+    }
+    return true;
+}
+
+## similar_to_escape(pattern, escape).
+pub func similar_to_escape_2(edits fc: FunctionCallInfo): int {
+    return returnText(edits: fc, similar_escape_internal(argText(fc, 0), argText(fc, 1), true));
+}
+
+## similar_to_escape(pattern).
+pub func similar_to_escape_1(edits fc: FunctionCallInfo): int {
+    return returnText(edits: fc, similar_escape_internal(argText(fc, 0), "", false));
+}
+
+## similar_escape(pattern, escape): the old non-strict form.
+pub func similar_escape(edits fc: FunctionCallInfo): int {
+    if (PG_ARGISNULL(fc, 0)) { return returnNull(edits: fc); }
+    if (PG_ARGISNULL(fc, 1)) { return returnText(edits: fc, similar_escape_internal(argText(fc, 0), "", false)); }
+    return returnText(edits: fc, similar_escape_internal(argText(fc, 0), argText(fc, 1), true));
+}
+
+# ---------------------------------------------------------------- the match context
+
+## regexp_matches_ctx: the subject as chrs, and the match locations (so/eo pairs, npatterns per match).
+pub class MatchCtx {
+    pub var data: list[int] = [];
+    pub var nmatches: int = 0;
+    pub var npatterns: int = 0;
+    pub var locs: list[int] = [];
+
+    pub func constructor() {}
+}
+
+## setup_regexp_matches - do the initial matching for regexp_match(es), regexp_split, regexp_count etc.
+pub safe func setup_regexp_matches(origStr: string, pattern: string, cflags0: int, glob: bool, startSearch0: int,
+        collation: int, useSubpatterns0: bool, ignoreDegenerate: bool, fetchingUnmatched: bool): MatchCtx {
+    var ctx = MatchCtx();
+    let data = pg_mb2wchar(origStr);
+    ctx.data = data;
+    let wideLen = data.length();
+    var cflags = cflags0;
+    var useSubpatterns = useSubpatterns0;
+    if (not useSubpatterns) { cflags = cflags | REG_NOSUB; }
+    let re = RE_compile_and_cache(pattern, cflags, collation);
+    var pmatchLen = 1;
+    if (useSubpatterns and re.nsub > 0) {
+        ctx.npatterns = re.nsub;
+        pmatchLen = re.nsub + 1;
+    } else {
+        useSubpatterns = false;
+        ctx.npatterns = 1;
+        pmatchLen = 1;
+    }
+    var locs: list[int] = [];
+    var prevMatchEnd = 0;
+    var startSearch = startSearch0;
+    var nmatches = 0;
+    let wrapped = RegexData(data);
+    while (true) {
+        var m = RegMatch();
+        if (not RE_wchar_execute_data(re, wrapped, startSearch, pmatchLen, edits: m)) { break; }
+        if (not ignoreDegenerate or (m.so[0] < wideLen and m.eo[0] > prevMatchEnd)) {
+            if (useSubpatterns) {
+                for (var i = 1; i <= ctx.npatterns; i = i + 1) {
+                    locs.push(m.so[i]);
+                    locs.push(m.eo[i]);
+                }
+            } else {
+                locs.push(m.so[0]);
+                locs.push(m.eo[0]);
+            }
+            nmatches = nmatches + 1;
+        }
+        prevMatchEnd = m.eo[0];
+        if (not glob) { break; }
+        startSearch = prevMatchEnd;
+        if (m.so[0] == m.eo[0]) { startSearch = startSearch + 1; }
+        if (startSearch > wideLen) { break; }
+    }
+    locs.push(wideLen);
+    ctx.locs = locs;
+    ctx.nmatches = nmatches;
+    return ctx;
+}
+
+## build_regexp_match_result: the text[] of match number `k`.
+func build_regexp_match_result(ctx: MatchCtx, k: int): ArrayType {
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    var loc = k * ctx.npatterns * 2;
+    for (var i = 0; i < ctx.npatterns; i = i + 1) {
+        let so = ctx.locs[loc];
+        let eo = ctx.locs[loc + 1];
+        loc = loc + 2;
+        if (so < 0 or eo < 0) {
+            refs.push(noRef());
+            nulls.push(true);
+        } else {
+            refs.push(Datum.Text(pg_wchar2mb(ctx.data, so, eo)));
+            nulls.push(false);
+        }
+    }
+    return construct_md_array([], refs, nulls, 1, [ctx.npatterns], [1], TEXTOID, false);
+}
+
+## build_regexp_split_result: piece number `k` of a split.
+func build_regexp_split_result(ctx: MatchCtx, k: int): string {
+    var startpos = 0;
+    if (k > 0) { startpos = ctx.locs[k * 2 - 1]; }
+    if (startpos < 0) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "invalid match ending position", "regexp.c", 1875,
+            "build_regexp_split_result"));
+    }
+    let endpos = ctx.locs[k * 2];
+    if (endpos < startpos) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "invalid match starting position", "regexp.c", 1879,
+            "build_regexp_split_result"));
+    }
+    return pg_wchar2mb(ctx.data, startpos, endpos);
+}
+
+func optFlags(fc: FunctionCallInfo, i: int): list[int] {
+    if (PG_NARGS(fc) > i) { return parse_re_flags(argText(fc, i), true); }
+    return parse_re_flags("", false);
+}
+
+# ---------------------------------------------------------------- regexp_count / instr / like / substr
+
+## regexp_count(string, pattern [, start [, flags]]).
+pub func regexp_count(edits fc: FunctionCallInfo): int {
+    var start = 1;
+    if (PG_NARGS(fc) > 2) {
+        start = fc.args[2];
+        if (start <= 0) { throw invalidValue("start", start, 1152, "regexp_count"); }
+    }
+    let flags = optFlags(fc, 3);
+    if (flags[1] != 0) { throw noGlobal("regexp_count()", 1162, "regexp_count"); }
+    let ctx = setup_regexp_matches(argText(fc, 0), argText(fc, 1), flags[0], true, start - 1, fc.fncollation, false,
+        false, false);
+    return ctx.nmatches;
+}
+
+pub func regexp_count_no_start(edits fc: FunctionCallInfo): int { return regexp_count(edits: fc); }
+
+pub func regexp_count_no_flags(edits fc: FunctionCallInfo): int { return regexp_count(edits: fc); }
+
+## regexp_instr(string, pattern [, start [, N [, endoption [, flags [, subexpr]]]]]).
+pub func regexp_instr(edits fc: FunctionCallInfo): int {
+    let nargs = PG_NARGS(fc);
+    var start = 1;
+    var n = 1;
+    var endoption = 0;
+    var subexpr = 0;
+    if (nargs > 2) {
+        start = fc.args[2];
+        if (start <= 0) { throw invalidValue("start", start, 1216, "regexp_instr"); }
+    }
+    if (nargs > 3) {
+        n = fc.args[3];
+        if (n <= 0) { throw invalidValue("n", n, 1225, "regexp_instr"); }
+    }
+    if (nargs > 4) {
+        endoption = fc.args[4];
+        if (endoption != 0 and endoption != 1) { throw invalidValue("endoption", endoption, 1234, "regexp_instr"); }
+    }
+    if (nargs > 6) {
+        subexpr = fc.args[6];
+        if (subexpr < 0) { throw invalidValue("subexpr", subexpr, 1243, "regexp_instr"); }
+    }
+    let flags = optFlags(fc, 5);
+    if (flags[1] != 0) { throw noGlobal("regexp_instr()", 1253, "regexp_instr"); }
+    let ctx = setup_regexp_matches(argText(fc, 0), argText(fc, 1), flags[0], true, start - 1, fc.fncollation,
+        subexpr > 0, false, false);
+    if (n > ctx.nmatches) { return 0; }
+    if (subexpr > ctx.npatterns) { return 0; }
+    var pos = (n - 1) * ctx.npatterns;
+    if (subexpr > 0) { pos = pos + subexpr - 1; }
+    pos = pos * 2;
+    if (endoption == 1) { pos = pos + 1; }
+    if (ctx.locs[pos] >= 0) { return ctx.locs[pos] + 1; }
+    return 0;
+}
+
+pub func regexp_instr_no_start(edits fc: FunctionCallInfo): int { return regexp_instr(edits: fc); }
+
+pub func regexp_instr_no_n(edits fc: FunctionCallInfo): int { return regexp_instr(edits: fc); }
+
+pub func regexp_instr_no_endoption(edits fc: FunctionCallInfo): int { return regexp_instr(edits: fc); }
+
+pub func regexp_instr_no_flags(edits fc: FunctionCallInfo): int { return regexp_instr(edits: fc); }
+
+pub func regexp_instr_no_subexpr(edits fc: FunctionCallInfo): int { return regexp_instr(edits: fc); }
+
+## regexp_like(string, pattern [, flags]).
+pub func regexp_like(edits fc: FunctionCallInfo): int {
+    let flags = optFlags(fc, 2);
+    if (flags[1] != 0) { throw noGlobal("regexp_like()", 1340, "regexp_like"); }
+    return boolInt(RE_compile_and_execute(argText(fc, 1), argText(fc, 0), flags[0], fc.fncollation));
+}
+
+pub func regexp_like_no_flags(edits fc: FunctionCallInfo): int { return regexp_like(edits: fc); }
+
+## regexp_substr(string, pattern [, start [, N [, flags [, subexpr]]]]).
+pub func regexp_substr(edits fc: FunctionCallInfo): int {
+    let nargs = PG_NARGS(fc);
+    var start = 1;
+    var n = 1;
+    var subexpr = 0;
+    if (nargs > 2) {
+        start = fc.args[2];
+        if (start <= 0) { throw invalidValue("start", start, 1924, "regexp_substr"); }
+    }
+    if (nargs > 3) {
+        n = fc.args[3];
+        if (n <= 0) { throw invalidValue("n", n, 1933, "regexp_substr"); }
+    }
+    if (nargs > 5) {
+        subexpr = fc.args[5];
+        if (subexpr < 0) { throw invalidValue("subexpr", subexpr, 1942, "regexp_substr"); }
+    }
+    let flags = optFlags(fc, 4);
+    if (flags[1] != 0) { throw noGlobal("regexp_substr()", 1952, "regexp_substr"); }
+    let ctx = setup_regexp_matches(argText(fc, 0), argText(fc, 1), flags[0], true, start - 1, fc.fncollation,
+        subexpr > 0, false, false);
+    if (n > ctx.nmatches) { return returnNull(edits: fc); }
+    if (subexpr > ctx.npatterns) { return returnNull(edits: fc); }
+    var pos = (n - 1) * ctx.npatterns;
+    if (subexpr > 0) { pos = pos + subexpr - 1; }
+    pos = pos * 2;
+    let so = ctx.locs[pos];
+    let eo = ctx.locs[pos + 1];
+    if (so < 0 or eo < 0) { return returnNull(edits: fc); }
+    return returnText(edits: fc, pg_wchar2mb(ctx.data, so, eo));
+}
+
+pub func regexp_substr_no_start(edits fc: FunctionCallInfo): int { return regexp_substr(edits: fc); }
+
+pub func regexp_substr_no_n(edits fc: FunctionCallInfo): int { return regexp_substr(edits: fc); }
+
+pub func regexp_substr_no_flags(edits fc: FunctionCallInfo): int { return regexp_substr(edits: fc); }
+
+pub func regexp_substr_no_subexpr(edits fc: FunctionCallInfo): int { return regexp_substr(edits: fc); }
+
+# ---------------------------------------------------------------- regexp_match(es), regexp_split
+
+## regexp_match(string, pattern [, flags]).
+pub func regexp_match(edits fc: FunctionCallInfo): int {
+    let flags = optFlags(fc, 2);
+    if (flags[1] != 0) {
+        throw reErrorHint(ERRCODE_INVALID_PARAMETER_VALUE, "regexp_match() does not support the \"global\" option",
+            "Use the regexp_matches function instead.", 1379, "regexp_match");
+    }
+    let ctx = setup_regexp_matches(argText(fc, 0), argText(fc, 1), flags[0], false, 0, fc.fncollation, true, false,
+        false);
+    if (ctx.nmatches == 0) { return returnNull(edits: fc); }
+    return returnArray(edits: fc, build_regexp_match_result(ctx, 0));
+}
+
+pub func regexp_match_no_flags(edits fc: FunctionCallInfo): int { return regexp_match(edits: fc); }
+
+## regexp_matches(string, pattern [, flags]): one text[] row per match.
+pub func regexp_matches(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        var funcctx = SRF_FIRSTCALL_INIT(edits: fc);
+        let flags = optFlags(fc, 2);
+        let ctx = setup_regexp_matches(argText(fc, 0), argText(fc, 1), flags[0], flags[1] != 0, 0, fc.fncollation,
+            true, false, false);
+        var rows: list[Datum] = [];
+        for (var k = 0; k < ctx.nmatches; k = k + 1) { rows.push(Datum.Array(build_regexp_match_result(ctx, k))); }
+        safe {
+            funcctx.setStateRef(rows);
+            funcctx.setState([0]);
+        }
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    let next = funcctx.state[0];
+    if (next < funcctx.stateRef.length()) {
+        safe { funcctx.setState([next + 1]); }
+        return SRF_RETURN_NEXT_REF(edits: fc, edits: funcctx, funcctx.stateRef[next]);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+pub func regexp_matches_no_flags(edits fc: FunctionCallInfo): int { return regexp_matches(edits: fc); }
+
+## The pieces of a split, as upstream's regexp_split_* produce them.
+func splitPieces(fc: FunctionCallInfo, routine: string, line: int): list[Datum] {
+    let flags = optFlags(fc, 2);
+    if (flags[1] != 0) { throw noGlobal(routine + "()", line, routine); }
+    let ctx = setup_regexp_matches(argText(fc, 0), argText(fc, 1), flags[0], true, 0, fc.fncollation, false, true,
+        true);
+    var out: list[Datum] = [];
+    for (var k = 0; k <= ctx.nmatches; k = k + 1) { out.push(Datum.Text(build_regexp_split_result(ctx, k))); }
+    return out;
+}
+
+## regexp_split_to_table(string, pattern [, flags]).
+pub func regexp_split_to_table(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        var funcctx = SRF_FIRSTCALL_INIT(edits: fc);
+        let pieces = splitPieces(fc, "regexp_split_to_table", 1768);
+        safe {
+            funcctx.setStateRef(pieces);
+            funcctx.setState([0]);
+        }
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    let next = funcctx.state[0];
+    if (next < funcctx.stateRef.length()) {
+        safe { funcctx.setState([next + 1]); }
+        return SRF_RETURN_NEXT_REF(edits: fc, edits: funcctx, funcctx.stateRef[next]);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+pub func regexp_split_to_table_no_flags(edits fc: FunctionCallInfo): int { return regexp_split_to_table(edits: fc); }
+
+## regexp_split_to_array(string, pattern [, flags]).
+pub func regexp_split_to_array(edits fc: FunctionCallInfo): int {
+    let pieces = splitPieces(fc, "regexp_split_to_array", 1823);
+    var nulls: list[bool] = [];
+    return returnArray(edits: fc, construct_md_array([], pieces, nulls, 1, [pieces.length()], [1], TEXTOID, false));
+}
+
+pub func regexp_split_to_array_no_flags(edits fc: FunctionCallInfo): int { return regexp_split_to_array(edits: fc); }
+
+# ---------------------------------------------------------------- regexp_fixed_prefix
+
+## The result of regexp_fixed_prefix: whether there is a prefix, the prefix, and whether it is the whole
+## pattern (exact).
+pub class FixedPrefix {
+    pub var found: bool = false;
+    pub var prefix: string = "";
+    pub var exact: bool = false;
+
+    pub func constructor() {}
+}
+
+## regexp_fixed_prefix - extract the fixed prefix, if any, of a regex (for the planner's LIKE / regex
+## index support).
+pub safe func regexp_fixed_prefix(pattern: string, caseInsensitive: bool, collation: int): FixedPrefix {
+    var r = FixedPrefix();
+    var cflags = REG_ADVANCED;
+    if (caseInsensitive) { cflags = cflags | REG_ICASE; }
+    let re = RE_compile_and_cache(pattern, cflags | REG_NOSUB, collation);
+    let p = pg_regprefix(re);
+    if (p.status == REG_NOMATCH) { return r; }
+    if (p.status == REG_EXACT) { r.exact = true; }
+    r.found = true;
+    r.prefix = pg_wchar2mb(p.chrs, 0, p.chrs.length());
+    return r;
+}
