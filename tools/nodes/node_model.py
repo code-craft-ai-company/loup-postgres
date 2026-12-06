@@ -15,6 +15,48 @@ class NodeGenError(Exception):
     pass
 
 
+# Loup class names. A node's Loup class is named like its C struct, except where the C name is a Loup built-in
+# type name: a class may never shadow one (user decision 2026-12-06). Such a node's class is named by its role,
+# in upstream's own pattern (ResultState, GroupResultPath, Value nodes). Tags (T_Result), node-dump labels
+# (RESULT) and EXPLAIN keep upstream's names. List is hand-written (backend/nodes/nodes.loup).
+CLASS_NAME = {
+    'List': 'NodeList',       # a class named List is miscompiled natively (status/loup-asks/native-class-named-list.md)
+    'Result': 'ResultPlan',   # the Result plan node; `Result` is Loup's result enum
+                              # (status/loup-asks/imported-class-named-result.md)
+    'String': 'StringValue',  # the String value node; a class named String leaks natively
+                              # (status/loup-asks/native-class-named-string-leak.md)
+}
+
+# Names a Loup class must not take. The capitalised prelude names of Loup 1.36.1's compiler
+# (loup-compiler/src/resolve/prelude_source.rs, plus the stdlib prelude's own types), the names that keywords
+# or built-in generics own, and the names that miscompile or leak natively when used for a class.
+LOUP_BUILTIN_TYPE_NAMES = frozenset("""
+    Any Self Option Result Some None Ok Err From ProcResult
+    BaseException Exception ArityError AssertionError AtomicWidthUnsupportedError CancellationError
+    CollectionModifiedError DefaultArenaAlreadyInitializedError DestructureError FieldError FinalizerTimeoutError
+    GeneratorExit IndexError IntegerDivisionError KeyError KeyboardInterrupt MatchError MethodError
+    NumericOverflowError PoisonedLockError QueueClosedError ReleasedGuardError RenderError ResurrectionError
+    RuntimeError SharedAllocatorUnavailableError SharedArenaCorruptedError SharedArenaOutOfMemoryError
+    SharedArenaVersionMismatchError StackOverflowError SystemExit TimeoutError TypeError UnwrapError ValueError
+    WorkerArenaNotAttachedError Thread ThreadHandle ThreadPool
+    InterruptFrame InterruptGuard MaybeUninit Volatile Closeable Dynamic Releasable
+    List Array Dict Tuple Map String
+""".split())
+
+
+def loup_class(cname):
+    """The Loup class name of the node struct `cname`."""
+    return CLASS_NAME.get(cname, cname)
+
+
+def check_class_names(cnames):
+    """Raise NodeGenError if any node struct in `cnames` would get a Loup built-in type name as its class."""
+    bad = sorted(n for n in cnames if loup_class(n) in LOUP_BUILTIN_TYPE_NAMES)
+    if bad:
+        raise NodeGenError('node structs whose Loup class would shadow a Loup built-in type: %s; give each a '
+                           'role-based name in node_model.CLASS_NAME' % ', '.join(bad))
+
+
 ALL_INPUT_FILES = """
   nodes/nodes.h
   nodes/primnodes.h
