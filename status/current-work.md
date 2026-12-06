@@ -10,13 +10,14 @@
   - E09.3 numeric + money (in progress)
   - E12.1 fmgr: one Datum, one built-in table by pg_proc OID (fmgroids), SRF protocol (in progress)
   - E09.2 follow-up: pure-Loup libm matching glibc bit for bit on the native lane (in progress)
-  - E02.6 node types: gen_node_support port, nodeToString/stringToNode (in progress)
+  - E02.3/E02.4 gram.y semantic actions → raw parse trees, diffed against debug_print_raw_parse (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
   - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
   - E09.4 text/varchar/char/name/"char" + string functions: merged (10,884 reference cases, native = interpreted).
     Value types to unify before the executor: builtins' VarDatum vs catstore's Datum.
   - E09.2 float4/float8: merged (Ryu output, correctly rounded input, 26,927 reference cases). Native math functions
     still differ from glibc (follow-up running).
+  - E02.6 node types merged: gen_node_support outputs byte-identical; 874 catalog/logged trees round-trip natively.
   - E02.3/E02.5 grammar engine merged: bison's tables (verified 3 ways), syntax errors = reference on 46,469
     regress queries + 200,000 mutations; semantic actions pending (need E02.6 nodes).
   - E02.1/E02.2 lexer + keywords: merged (all scan.l errors, 499 pg_get_keywords rows identical).
@@ -43,6 +44,7 @@
    libos-core-math-accuracy.md, reinterpret-widened-float32.md.
 11. Native: objects in a generic class's list[V] never freed; `as`-narrowed values pushed to a list not retained:
    status/loup-asks/native-generic-list-leak.md, native-downcast-not-retained.md.
+12. A user class named List/Array/Dict/Tuple/Map is miscompiled natively: status/loup-asks/native-class-named-list.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 

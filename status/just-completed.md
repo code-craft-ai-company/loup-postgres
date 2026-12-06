@@ -52,3 +52,8 @@
 - **E09.4** text, varchar(n), char(n), name, "char" and the string functions (format(), quoting, md5, padding/trim,
   case mapping under C, ...) with collation-OID-aware comparisons (C/POSIX/default now); 10,884 reference-derived cases
   pass interpreted and native. Open: send/recv, hashing, LIKE/regex, array-returning functions.
+- **E02.6** `tools/nodes/gen_node_support.py` (port of gen_node_support.pl): all 11 upstream outputs byte-identical;
+  Loup node classes (upstream field names, NodeList, Bitmapset, value nodes) with one generated `walk` per node driving
+  nodeToString/stringToNode/copyObject/equal; 874 pg_node_tree / debug_print trees (248 node types) round-trip byte for
+  byte natively. Server build with nodes linked: ~104 s, ~990 MB peak.
+- `tools/test.sh` (parallel unit tests, `--quick` ~30 s, full ~2 min).

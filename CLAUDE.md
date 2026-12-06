@@ -17,7 +17,8 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
   match upstream byte for byte. Improvements follow the classes in `specs/postgresql-improvements.md`.
 - Toolchain: Loup Lite 1.36.0 in `~/.loup` (installed with `--no-modify-path`); run `. tools/env.sh` first in every shell.
-  `loup-bootstrap init <name>` shows the 1.36.0 `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`, `loup test --strict tests/unit`.
+  `loup-bootstrap init <name>` shows the 1.36.0 `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
+  (skips the large reference-derived files, ~30 s).
 - Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.0 route that lowers both net.tcp and
   runtime.entropy()). Run it: `build/postgres -p 54333`; it listens on 127.0.0.1 only (no Unix sockets in Loup yet). Modules import by path under `source/` (`from common.pg_version import (...)`);
   `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.0 facts learned the hard way: `for (x in xs)` needs parentheses; lists use
