@@ -319,6 +319,7 @@ def loup_str(b):
 SUPPORT = "backend.parser.gram_support"
 MAKEFUNCS = "backend.nodes.makefuncs"
 VALUE = "backend.nodes.value"
+LIST = "backend.nodes.list"
 
 FUNCS = {
     # pg_list.h / list.c (NIL is None)
@@ -327,7 +328,9 @@ FUNCS = {
     "list_make3": ("list_make3", ["node", "node", "node"], "list", None, SUPPORT),
     "list_make4": ("list_make4", ["node", "node", "node", "node"], "list", None, SUPPORT),
     "list_make5": ("list_make5", ["node", "node", "node", "node", "node"], "list", None, SUPPORT),
-    "lappend": ("lappend", ["list", "node"], "list", None, SUPPORT),
+    # gram_support's lappend is gram_lappend: two top-level functions named alike (backend/nodes/list.loup has
+    # lappend) leak every result natively (status/loup-asks/native-same-name-function-leak.md).
+    "lappend": ("gram_lappend", ["list", "node"], "list", None, SUPPORT),
     "lcons": ("lcons", ["node", "list"], "list", None, SUPPORT),
     "list_concat": ("list_concat", ["list", "list"], "list", None, SUPPORT),
     "list_length": ("list_length", ["list"], "int", None, SUPPORT),
@@ -335,7 +338,7 @@ FUNCS = {
     "lsecond": ("lsecond", ["list"], "opt", "Node", SUPPORT),
     "lthird": ("lthird", ["list"], "opt", "Node", SUPPORT),
     "llast": ("llast", ["list"], "opt", "Node", SUPPORT),
-    "list_nth": ("list_nth", ["list", "int"], "opt", "Node", SUPPORT),
+    "list_nth": ("list_nth", ["list", "int"], "opt", "Node", LIST),
     "list_truncate": ("list_truncate", ["list", "int"], "list", None, SUPPORT),
     "list_copy_tail": ("list_copy_tail", ["list", "int"], "list", None, SUPPORT),
     # value.c
@@ -1378,6 +1381,45 @@ def check_native_safe(lines):
             raise TransError("a downcast stored without a let (not kept alive natively): " + line.strip())
 
 
+def is_call(src):
+    """`src` is one call expression `name(...)` (the parenthesis after the name closes at its end)."""
+    m = re.match(r"[A-Za-z_][A-Za-z_0-9]*\(", src)
+    if not m:
+        return False
+    depth = 0
+    for i in range(m.end() - 1, len(src)):
+        if src[i] == "(":
+            depth += 1
+        elif src[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i == len(src) - 1
+    return False
+
+
+CALL_CAST = (re.compile(r"^(\s*)let (\w+) = \((.*)! as ([A-Z][A-Za-z_0-9]*)\);$"),
+             re.compile(r"^(\s*)let (\w+) = (.*)! as ([A-Z][A-Za-z_0-9]*);$"))
+
+
+def hoist_call_casts(lines):
+    """`let x = f(...)! as T;` becomes `let x_v = f(...); let x = x_v! as T;`: natively a downcast of a call's
+    result never releases that result (status/loup-asks/native-downcast-call-result-leak.md)."""
+    out = []
+    for line in lines:
+        m = None
+        for pat in CALL_CAST:
+            m = pat.match(line)
+            if m:
+                break
+        if m and is_call(m.group(3)):
+            ind, name, src, typ = m.groups()
+            out.append("%slet %s_v = %s;" % (ind, name, src))
+            out.append("%slet %s = %s_v! as %s;" % (ind, name, name, typ))
+        else:
+            out.append(line)
+    return out
+
+
 def translate_rule(model, rule):
     """(Loup body lines, imports) of rule's action, or raises TransError."""
     body = cactions.parse_action(rule.action, model.typenames)
@@ -1386,7 +1428,7 @@ def translate_rule(model, rule):
         uses = {}
         a = Action(model, rule, uses, force)
         try:
-            lines = a.translate(body)
+            lines = hoist_call_casts(a.translate(body))
             check_native_safe(lines)
             return lines, uses
         except Retype as r:
@@ -1568,7 +1610,7 @@ def emit_main(model, kinds, bounds):
 #   4 .. 12 $$ = $1 .. $9, 13 $$ = list_make1($1), 14 $$ = lappend($1, $2), 15 $$ = lappend($1, $3).
 
 from backend.parser.gram import (GramActions, GramNode);
-from backend.parser.gram_support import (GramContext, gNode, gBool, asList, list_make1, lappend);
+from backend.parser.gram_support import (GramContext, gNode, gBool, asList, list_make1, gram_lappend);
 from backend.parser.parser import (BaseScanner);
 from backend.parser.scan import (CoreToken);
 """ + "\n".join(mods) + """
@@ -1632,9 +1674,9 @@ pub class NodeActions : GramActions {
             if (kind == 13) {
                 out = gNode(list_make1(values[0].node));
             } else if (kind == 14) {
-                out = gNode(lappend(asList(values[0].node), values[1].node));
+                out = gNode(gram_lappend(asList(values[0].node), values[1].node));
             } else if (kind == 15) {
-                out = gNode(lappend(asList(values[0].node), values[2].node));
+                out = gNode(gram_lappend(asList(values[0].node), values[2].node));
             } else {
                 out = self.generated(rule, values, locations, location);
             }

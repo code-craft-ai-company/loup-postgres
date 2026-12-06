@@ -338,6 +338,12 @@ class LoupEmitter:
                 else:
                     sexpr = sname
                 lines.append('%s = w.%s("%s", %s, %s, %s);' % (name, meth, f, name, sexpr, ' | '.join(flags) or '0'))
+            elif meth == 'qualCostF':
+                # A struct field handed straight to a method call is never freed natively (every value stored in
+                # it leaks: status/loup-asks/native-struct-field-method-arg-leak.md); a local copy is.
+                local = 'qc_' + self.loup_name(n, f).replace('.', '_')
+                lines.append('let %s = %s;' % (local, name))
+                lines.append('%s = w.%s("%s", %s, %s);' % (name, meth, f, local, ' | '.join(flags) or '0'))
             else:
                 lines.append('%s = w.%s("%s", %s, %s);' % (name, meth, f, name, ' | '.join(flags) or '0'))
         return lines
