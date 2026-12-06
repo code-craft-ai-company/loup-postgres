@@ -21,3 +21,13 @@ python3 -I tests/harness/run_regress.py --target ref --tests int4 boolean   # a 
 ```
 
 Verdicts land in `tests/compat/regress-<target>-latest.json` (plus a dated copy); diffs in `tests/harness/out/`.
+
+## Differential unit tests
+
+`tests/unit/adt/generated_*_test.lpscr` hold expected results (value, or SQLSTATE + message + upstream
+file/line/routine) taken from a reference 19.0 server by `tests/harness/tools/diff_types.py`. Regenerate
+after changing its corpus, against a private trust cluster (initdb -A trust, then pg_ctl stop):
+
+```
+python3 -I tests/harness/tools/diff_types.py --port 55020 --quiet --emit-loup tests/unit/adt
+```
