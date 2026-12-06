@@ -1,0 +1,632 @@
+@mode(host.dual)
+
+# Handle type operations for the parser: TypeName lookup, typmod computation, collation lookup and the
+# pg_type accessors the parser uses.
+# Upstream: src/backend/parser/parse_type.c.
+#
+# Upstream's `Type` (a pg_type syscache tuple) is a CatTuple here. Every function that reads the catalogs
+# takes the ParseState (its env carries the SysCache, the search path and the database name); upstream's
+# `pstate` may be NULL in some of them, which here means "no error position" (see the *NoPos callers).
+#
+# Not carried over (no channel for them yet): the NOTICE "type reference %s converted to %s" of a %TYPE
+# reference, and the error context line "invalid type name \"%s\"" typeStringToTypeName adds to errors of the
+# grammar.
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.nodetags import (T_A_Const, T_ColumnRef, T_Integer, T_Float, T_String, T_TypeName);
+from backend.nodes.generated.parsenodes import (TypeName, A_Const, ColumnRef, ColumnDef, CollateClause);
+from backend.nodes.generated.value import (Integer, Float, String);
+from backend.parser.parse_node import (ParseState, parseError, plainError, internalError, withErrPosition,
+    InvalidOid);
+from backend.parser.raw_parser import (raw_parser);
+from backend.parser.gram import (RAW_PARSE_TYPE_NAME);
+from backend.catalog.catstore import (Datum as CDatum, CatTuple);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1, GetSysCacheOid2);
+from backend.catalog.generated.syscache_ids import (TYPEOID, TYPENAMENSP, RELNAMENSP);
+from backend.catalog.generated.pg_type_d import (Anum_pg_type_oid, Anum_pg_type_typlen, Anum_pg_type_typbyval,
+    Anum_pg_type_typname, Anum_pg_type_typrelid, Anum_pg_type_typcollation, Anum_pg_type_typisdefined,
+    Anum_pg_type_typmodin, Anum_pg_type_typinput, Anum_pg_type_typtype, Anum_pg_type_typbasetype);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_oid);
+from backend.catalog.namespaces import (TypenameGetTypid, DeconstructQualifiedName, LookupExplicitNamespace,
+    NameListToString, get_collation_oid);
+from backend.utils.cache.lsyscache import (get_array_type, get_attnum, get_atttype, get_typcollation,
+    getTypeIOParamOfTuple, func_strict);
+from backend.utils.adt.format_type import (format_type_be);
+from backend.utils.adt.datetime import (ArrayGetIntegerTypmods);
+from backend.utils.adt.varchar import (anychar_typmodin, MaxAttrSize);
+from backend.utils.adt.numeric import (numerictypmodin);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_UNDEFINED_TABLE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_PARAMETER_VALUE);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_isimplemented, OidFunctionCall);
+from backend.utils.fmgr.fmgrapi import (FmgrResult, FunctionCallInfo, setArg, setArgRef, setArgNull,
+    FunctionCallInvoke, resultValue);
+
+## A looked-up type: its pg_type tuple and the typmod its TypeName denotes (LookupTypeName's result and
+## *typmod_p).
+pub class TypeLookup {
+    pub let tup: CatTuple;
+    pub let typmod: int;
+
+    pub func constructor(tup: CatTuple, typmod: int) {
+        self.tup = tup;
+        self.typmod = typmod;
+    }
+}
+
+## A type OID and typmod (typenameTypeIdAndMod's / parseTypeString's outputs).
+pub struct TypeIdMod {
+    pub let typid: int;
+    pub let typmod: int;
+}
+
+# The catalog environment of the most recent call that had a ParseState: TypeNameToString of an internally
+# generated TypeName (names NIL) needs format_type_be, and upstream's signature has no ParseState.
+var lastCache: Option[SysCache] = None;
+var lastSearchPath: list[int] = [];
+
+func remember(pstate: ParseState): void {
+    lastCache = Some(pstate.env.cache);
+    lastSearchPath = pstate.env.searchPath;
+}
+
+func typeLookupFailed(typid: int, line: int, routine: string): PgError {
+    return internalError("cache lookup failed for type " + typid.to_string(), "parse_type.c", line, routine);
+}
+
+func notNil(l: NodeList?): bool {
+    match (l) {
+        Some(_) => { return true; }
+        None => { return false; }
+    }
+}
+
+func strVal(n: Node?): string {
+    let s: String = n! as String;
+    return s.sval!;
+}
+
+## LookupTypeName: the pg_type tuple of `typeName` and its typmod, None if no such type (the typmod
+## decoration is validated whenever the type is found). `missing_ok` only matters for a %TYPE reference or a
+## schema-qualified name naming a missing relation / schema.
+pub func LookupTypeName(pstate: ParseState, typeName: TypeName, missing_ok: bool): Option[TypeLookup] {
+    return LookupTypeNameExtended(pstate, typeName, true, missing_ok);
+}
+
+## LookupTypeNameExtended (temp_ok has no effect: there are no temporary namespaces yet).
+pub func LookupTypeNameExtended(pstate: ParseState, typeName: TypeName, temp_ok: bool,
+        missing_ok: bool): Option[TypeLookup] {
+    remember(pstate);
+    let cache = pstate.env.cache;
+    var typoid = InvalidOid;
+    if (not notNil(typeName.names)) {
+        typoid = typeName.typeOid;
+    } else if (typeName.pct_type) {
+        # %TYPE reference to the type of an existing column
+        let names = listCells(typeName.names);
+        var schemaname: string? = None;
+        var relname = "";
+        var field = "";
+        let n = names.length();
+        if (n == 1) {
+            throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "improper %TYPE reference (too few dotted names): " +
+                NameListToString(typeName.names), typeName.location, "parse_type.c", 98, "LookupTypeNameExtended");
+        } else if (n == 2) {
+            relname = strVal(names[0]);
+            field = strVal(names[1]);
+        } else if (n == 3) {
+            schemaname = Some(strVal(names[0]));
+            relname = strVal(names[1]);
+            field = strVal(names[2]);
+        } else if (n == 4) {
+            let catalogname = strVal(names[0]);
+            schemaname = Some(strVal(names[1]));
+            relname = strVal(names[2]);
+            field = strVal(names[3]);
+            if (catalogname != pstate.env.dbname) {
+                throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, "cross-database references are not implemented: \"" +
+                    catalogname + "." + schemaname! + "." + relname + "\"", "namespace.c", 461,
+                    "RangeVarGetRelidExtended");
+            }
+        } else {
+            throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "improper %TYPE reference (too many dotted names): " +
+                NameListToString(typeName.names), typeName.location, "parse_type.c", 120, "LookupTypeNameExtended");
+        }
+        let relid = rangeVarGetRelid(pstate, schemaname, relname, missing_ok);
+        var attnum = 0;
+        if (relid != InvalidOid) { attnum = get_attnum(cache, relid, field); }
+        if (attnum == 0) {
+            if (missing_ok) {
+                typoid = InvalidOid;
+            } else {
+                throw parseError(Some(pstate), ERRCODE_UNDEFINED_COLUMN, "column \"" + field + "\" of relation \"" +
+                    relname + "\" does not exist", typeName.location, "parse_type.c", 142, "LookupTypeNameExtended");
+            }
+        } else {
+            typoid = get_atttype(cache, relid, attnum);
+            # upstream emits NOTICE "type reference %s converted to %s" here (no notice channel yet)
+        }
+    } else {
+        let qn = DeconstructQualifiedName(typeName.names, pstate.env.dbname);
+        match (qn.schemaname) {
+            Some(s) => {
+                var namespaceId = InvalidOid;
+                try {
+                    namespaceId = LookupExplicitNamespace(cache, s, missing_ok);
+                } catch (PgError as e) {
+                    throw withErrPosition(Some(pstate), typeName.location, e);
+                }
+                if (namespaceId != InvalidOid) {
+                    typoid = GetSysCacheOid2(cache, TYPENAMENSP, Anum_pg_type_oid, CDatum.Text(qn.objname),
+                        CDatum.Int(namespaceId));
+                } else {
+                    typoid = InvalidOid;
+                }
+            }
+            None => {
+                typoid = TypenameGetTypid(cache, qn.objname, pstate.env.searchPath);
+            }
+        }
+        if (notNil(typeName.arrayBounds)) {
+            typoid = get_array_type(cache, typoid);
+        }
+    }
+    if (typoid == InvalidOid) { return None; }
+    match (SearchSysCache1(cache, TYPEOID, CDatum.Int(typoid))) {
+        Some(tup) => {
+            let typmod = typenameTypeMod(pstate, typeName, tup);
+            return Some(TypeLookup(tup, typmod));
+        }
+        None => { throw typeLookupFailed(typoid, 209, "LookupTypeNameExtended"); }
+    }
+}
+
+# RangeVarGetRelid(rel, NoLock, missing_ok) for a %TYPE reference (no temporary tables yet).
+func rangeVarGetRelid(pstate: ParseState, schemaname: string?, relname: string, missing_ok: bool): int {
+    let cache = pstate.env.cache;
+    var relId = InvalidOid;
+    match (schemaname) {
+        Some(s) => {
+            let namespaceId = LookupExplicitNamespace(cache, s, missing_ok);
+            if (missing_ok and namespaceId == InvalidOid) {
+                relId = InvalidOid;
+            } else {
+                relId = GetSysCacheOid2(cache, RELNAMENSP, Anum_pg_class_oid, CDatum.Text(relname),
+                    CDatum.Int(namespaceId));
+            }
+            if (relId == InvalidOid and not missing_ok) {
+                throw plainError(ERRCODE_UNDEFINED_TABLE, "relation \"" + s + "." + relname + "\" does not exist",
+                    "namespace.c", 632, "RangeVarGetRelidExtended");
+            }
+        }
+        None => {
+            for (nsp in pstate.env.searchPath) {
+                relId = GetSysCacheOid2(cache, RELNAMENSP, Anum_pg_class_oid, CDatum.Text(relname), CDatum.Int(nsp));
+                if (relId != InvalidOid) { break; }
+            }
+            if (relId == InvalidOid and not missing_ok) {
+                throw plainError(ERRCODE_UNDEFINED_TABLE, "relation \"" + relname + "\" does not exist",
+                    "namespace.c", 637, "RangeVarGetRelidExtended");
+            }
+        }
+    }
+    return relId;
+}
+
+## LookupTypeNameOid: the type's OID (possibly a shell type), InvalidOid if missing and `missing_ok`, else
+## ERROR type "%s" does not exist.
+pub func LookupTypeNameOid(pstate: ParseState, typeName: TypeName, missing_ok: bool): int {
+    match (LookupTypeName(pstate, typeName, missing_ok)) {
+        Some(tl) => { return tl.tup.getOid(Anum_pg_type_oid); }
+        None => {
+            if (not missing_ok) {
+                throw parseError(Some(pstate), ERRCODE_UNDEFINED_OBJECT, "type \"" + TypeNameToString(typeName) +
+                    "\" does not exist", typeName.location, "parse_type.c", 241, "LookupTypeNameOid");
+            }
+            return InvalidOid;
+        }
+    }
+}
+
+## typenameType: LookupTypeName, with an error if the type does not exist or is only a shell.
+pub func typenameType(pstate: ParseState, typeName: TypeName): TypeLookup {
+    match (LookupTypeName(pstate, typeName, false)) {
+        Some(tl) => {
+            if (not tl.tup.getBool(Anum_pg_type_typisdefined)) {
+                throw parseError(Some(pstate), ERRCODE_UNDEFINED_OBJECT, "type \"" + TypeNameToString(typeName) +
+                    "\" is only a shell", typeName.location, "parse_type.c", 276, "typenameType");
+            }
+            return tl;
+        }
+        None => {
+            throw parseError(Some(pstate), ERRCODE_UNDEFINED_OBJECT, "type \"" + TypeNameToString(typeName) +
+                "\" does not exist", typeName.location, "parse_type.c", 270, "typenameType");
+        }
+    }
+}
+
+## typenameTypeId: the OID of the (fully defined) type.
+pub func typenameTypeId(pstate: ParseState, typeName: TypeName): int {
+    return typenameType(pstate, typeName).tup.getOid(Anum_pg_type_oid);
+}
+
+## typenameTypeIdAndMod: the OID and typmod of the (fully defined) type.
+pub func typenameTypeIdAndMod(pstate: ParseState, typeName: TypeName): TypeIdMod {
+    let tl = typenameType(pstate, typeName);
+    return TypeIdMod(typid = tl.tup.getOid(Anum_pg_type_oid), typmod = tl.typmod);
+}
+
+# typenameTypeMod: the internal typmod of the TypeName's modifiers, computed by the type's typmodin.
+func typenameTypeMod(pstate: ParseState, typeName: TypeName, typ: CatTuple): int {
+    if (not notNil(typeName.typmods)) { return typeName.typemod; }
+    if (not typ.getBool(Anum_pg_type_typisdefined)) {
+        throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "type modifier cannot be specified for shell type \"" +
+            TypeNameToString(typeName) + "\"", typeName.location, "parse_type.c", 352, "typenameTypeMod");
+    }
+    let typmodin = typ.getOid(Anum_pg_type_typmodin);
+    if (typmodin == InvalidOid) {
+        throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "type modifier is not allowed for type \"" +
+            TypeNameToString(typeName) + "\"", typeName.location, "parse_type.c", 361, "typenameTypeMod");
+    }
+    var cstrs: list[string] = [];
+    for (tm in listCells(typeName.typmods)) {
+        var cstr: string? = None;
+        match (tm) {
+            Some(t) => {
+                if (t.tag == T_A_Const) {
+                    let ac: A_Const = t as A_Const;
+                    match (ac.val) {
+                        Some(v) => {
+                            if (v.tag == T_Integer) {
+                                let iv: Integer = v as Integer;
+                                cstr = Some(iv.ival.to_string());
+                            } else if (v.tag == T_Float) {
+                                let fv: Float = v as Float;
+                                cstr = fv.fval;
+                            } else if (v.tag == T_String) {
+                                let sv: String = v as String;
+                                cstr = sv.sval;
+                            }
+                        }
+                        None => {}
+                    }
+                } else if (t.tag == T_ColumnRef) {
+                    let cr: ColumnRef = t as ColumnRef;
+                    let fields = listCells(cr.fields);
+                    if (fields.length() == 1) {
+                        match (fields[0]) {
+                            Some(f) => {
+                                if (f.tag == T_String) {
+                                    let sv: String = f as String;
+                                    cstr = sv.sval;
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        match (cstr) {
+            Some(c) => { cstrs.push(c); }
+            None => {
+                throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "type modifiers must be simple constants or identifiers",
+                    typeName.location, "parse_type.c", 407, "typenameTypeMod");
+            }
+        }
+    }
+    try {
+        return callTypmodin(typmodin, cstrs);
+    } catch (PgError as e) {
+        throw withErrPosition(Some(pstate), typeName.location, e);
+    }
+}
+
+# pg_proc OIDs of the typmodin functions the function manager does not implement yet.
+const F_VARBITTYPMODIN: int = 2902;
+const F_BPCHARTYPMODIN: int = 2913;
+const F_VARCHARTYPMODIN: int = 2915;
+const F_NUMERICTYPMODIN: int = 2917;
+const F_BITTYPMODIN: int = 2919;
+
+func raiseOr(r: Result[int, ErrorData]): int {
+    match (r) {
+        Ok(v) => { return v; }
+        Err(e) => { throw PgError(e); }
+    }
+}
+
+# anybit_typmodin (varbit.c).
+func anybit_typmodin(tl: list[int], typename: string): Result[int, ErrorData] {
+    if (tl.length() != 1) {
+        return Err(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "invalid type modifier", "varbit.c", 103,
+            "anybit_typmodin"));
+    }
+    if (tl[0] < 1) {
+        return Err(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "length for type " + typename + " must be at least 1",
+            "varbit.c", 108, "anybit_typmodin"));
+    }
+    if (tl[0] > MaxAttrSize * 8) {
+        return Err(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "length for type " + typename + " cannot exceed " +
+            (MaxAttrSize * 8).to_string(), "varbit.c", 113, "anybit_typmodin"));
+    }
+    return Ok(tl[0]);
+}
+
+# OidFunctionCall1(typmodin, cstring[] of `cstrs`), with local versions of the built-in typmodin functions the
+# function manager lacks.
+func callTypmodin(typmodin: int, cstrs: list[string]): int {
+    if (not fmgr_isimplemented(typmodin)) {
+        if (typmodin == F_BPCHARTYPMODIN or typmodin == F_VARCHARTYPMODIN or typmodin == F_NUMERICTYPMODIN or
+                typmodin == F_BITTYPMODIN or typmodin == F_VARBITTYPMODIN) {
+            let tl = raiseOr2(ArrayGetIntegerTypmods(cstrs));
+            if (typmodin == F_BPCHARTYPMODIN) { return raiseOr(anychar_typmodin(tl, "char")); }
+            if (typmodin == F_VARCHARTYPMODIN) { return raiseOr(anychar_typmodin(tl, "varchar")); }
+            if (typmodin == F_NUMERICTYPMODIN) { return raiseOr(numerictypmodin(tl)); }
+            if (typmodin == F_BITTYPMODIN) { return raiseOr(anybit_typmodin(tl, "bit")); }
+            return raiseOr(anybit_typmodin(tl, "varbit"));
+        }
+    }
+    let r = OidFunctionCall(typmodin, InvalidOid, [Datum.TextArray(cstrs)]);
+    return int32Of(r.word);
+}
+
+func raiseOr2(r: Result[list[int], ErrorData]): list[int] {
+    match (r) {
+        Ok(v) => { return v; }
+        Err(e) => { throw PgError(e); }
+    }
+}
+
+# DatumGetInt32 of a word.
+func int32Of(w: int): int {
+    let low = w & 4294967295;
+    if (low >= 2147483648) { return low - 4294967296; }
+    return low;
+}
+
+# appendTypeNameToBuffer.
+func typeNameText(typeName: TypeName): string {
+    var out = "";
+    match (typeName.names) {
+        Some(_) => {
+            var first = true;
+            for (n in listCells(typeName.names)) {
+                if (not first) { out = out + "."; }
+                first = false;
+                out = out + strVal(n);
+            }
+        }
+        None => {
+            match (lastCache) {
+                Some(c) => { out = format_type_be(c, lastSearchPath, typeName.typeOid); }
+                None => {
+                    throw internalError("TypeNameToString: no catalog for type " + typeName.typeOid.to_string(),
+                        "parse_type.loup", 0, "appendTypeNameToBuffer");
+                }
+            }
+        }
+    }
+    if (typeName.pct_type) { out = out + "%TYPE"; }
+    if (notNil(typeName.arrayBounds)) { out = out + "[]"; }
+    return out;
+}
+
+## TypeNameToString: the name of a TypeName as written (for error messages; the type need not exist). An
+## internally generated TypeName (names NIL) is named by format_type_be with the catalog of the latest
+## lookup made with a ParseState.
+pub func TypeNameToString(typeName: TypeName): string {
+    return typeNameText(typeName);
+}
+
+## TypeNameListToString: the TypeNames' names, comma-separated.
+pub func TypeNameListToString(typenames: NodeList?): string {
+    var out = "";
+    var first = true;
+    for (n in listCells(typenames)) {
+        if (not first) { out = out + ","; }
+        first = false;
+        let tn: TypeName = n! as TypeName;
+        out = out + typeNameText(tn);
+    }
+    return out;
+}
+
+## LookupCollation: the OID of the collation `collnames`; errors get the position of `location`.
+pub func LookupCollation(pstate: ParseState, collnames: NodeList?, location: int): int {
+    try {
+        return get_collation_oid(pstate.env.cache, collnames, false, pstate.env.searchPath, pstate.env.dbname);
+    } catch (PgError as e) {
+        throw withErrPosition(Some(pstate), location, e);
+    }
+}
+
+## GetColumnDefCollation: the collation of a column definition of type `typeOid` (its COLLATE clause, a
+## precooked collOid, or the type's default), with an error for COLLATE on an uncollatable type.
+pub func GetColumnDefCollation(pstate: ParseState, coldef: ColumnDef, typeOid: int): int {
+    let cache = pstate.env.cache;
+    let typcollation = get_typcollation(cache, typeOid);
+    var location = coldef.location;
+    var result = InvalidOid;
+    match (coldef.collClause) {
+        Some(cc) => {
+            let clause: CollateClause = cc as CollateClause;
+            location = clause.location;
+            result = LookupCollation(pstate, clause.collname, location);
+        }
+        None => {
+            if (coldef.collOid != InvalidOid) {
+                result = coldef.collOid;
+            } else {
+                result = typcollation;
+            }
+        }
+    }
+    if (result != InvalidOid and typcollation == InvalidOid) {
+        throw parseError(Some(pstate), ERRCODE_DATATYPE_MISMATCH, "collations are not supported by type " +
+            format_type_be(cache, pstate.env.searchPath, typeOid), location, "parse_type.c", 566,
+            "GetColumnDefCollation");
+    }
+    return result;
+}
+
+## typeidType: the pg_type tuple of type `id` (ERROR cache lookup failed when missing).
+pub func typeidType(pstate: ParseState, id: int): CatTuple {
+    match (SearchSysCache1(pstate.env.cache, TYPEOID, CDatum.Int(id))) {
+        Some(t) => { return t; }
+        None => { throw typeLookupFailed(id, 584, "typeidType"); }
+    }
+}
+
+## typeTypeId: the type's OID.
+pub func typeTypeId(tp: CatTuple): int { return tp.getOid(Anum_pg_type_oid); }
+
+## typeLen: typlen.
+pub func typeLen(t: CatTuple): int { return t.getInt(Anum_pg_type_typlen); }
+
+## typeByVal: typbyval.
+pub func typeByVal(t: CatTuple): bool { return t.getBool(Anum_pg_type_typbyval); }
+
+## typeTypeName: typname.
+pub func typeTypeName(t: CatTuple): string { return t.getText(Anum_pg_type_typname); }
+
+## typeTypeRelid: typrelid.
+pub func typeTypeRelid(typ: CatTuple): int { return typ.getOid(Anum_pg_type_typrelid); }
+
+## typeTypeCollation: typcollation.
+pub func typeTypeCollation(typ: CatTuple): int { return typ.getOid(Anum_pg_type_typcollation); }
+
+## stringTypeDatum: the type's input function applied to `str` (None = NULL) with typmod `atttypmod`. The
+## call frame carries the session's date/time settings (pstate.env.dtsettings).
+pub func stringTypeDatum(pstate: ParseState, tp: CatTuple, str: string?, atttypmod: int): FmgrResult {
+    let typinput = tp.getOid(Anum_pg_type_typinput);
+    let typioparam = getTypeIOParamOfTuple(tp);
+    # A NULL input to a strict input function is NULL without a call (InputFunctionCall), so the function
+    # need not be one fmgr implements yet.
+    if (str == None and func_strict(pstate.env.cache, typinput)) {
+        return FmgrResult(word = 0, value = noRef(), isnull = true);
+    }
+    let flinfo = fmgr_info(typinput);
+    var fc = FunctionCallInfo(flinfo, 3, InvalidOid, None, None);
+    safe { fc.setDateTimeSettings(pstate.env.dtsettings); }
+    match (str) {
+        Some(s) => { setArgRef(edits: fc, 0, Datum.Text(s)); }
+        None => {
+            if (flinfo.fn_strict) { return FmgrResult(word = 0, value = noRef(), isnull = true); }
+            setArgNull(edits: fc, 0);
+        }
+    }
+    setArg(edits: fc, 1, typioparam);
+    setArg(edits: fc, 2, atttypmod);
+    let w = FunctionCallInvoke(edits: fc);
+    match (str) {
+        Some(_) => {
+            if (fc.isnull) {
+                throw internalError("input function " + typinput.to_string() + " returned NULL", "fmgr.c", 1561,
+                    "InputFunctionCall");
+            }
+            return FmgrResult(word = w, value = resultValue(fc, w), isnull = false);
+        }
+        None => {
+            if (not fc.isnull) {
+                throw internalError("input function " + typinput.to_string() + " returned non-NULL", "fmgr.c",
+                    1555, "InputFunctionCall");
+            }
+            return FmgrResult(word = 0, value = noRef(), isnull = true);
+        }
+    }
+}
+
+## typeidTypeRelid: the typrelid of type `type_id` (InvalidOid when not composite).
+pub func typeidTypeRelid(pstate: ParseState, type_id: int): int {
+    return typeidTypeRelidC(pstate.env.cache, type_id);
+}
+
+## typeidTypeRelid with only the SysCache.
+pub func typeidTypeRelidC(cache: SysCache, type_id: int): int {
+    match (SearchSysCache1(cache, TYPEOID, CDatum.Int(type_id))) {
+        Some(t) => { return t.getOid(Anum_pg_type_typrelid); }
+        None => { throw typeLookupFailed(type_id, 676, "typeidTypeRelid"); }
+    }
+}
+
+## typeOrDomainTypeRelid: typeidTypeRelid, looking through domains.
+pub func typeOrDomainTypeRelid(pstate: ParseState, type_id: int): int {
+    return typeOrDomainTypeRelidC(pstate.env.cache, type_id);
+}
+
+## typeOrDomainTypeRelid with only the SysCache.
+pub func typeOrDomainTypeRelidC(cache: SysCache, type_id0: int): int {
+    var type_id = type_id0;
+    while (true) {
+        match (SearchSysCache1(cache, TYPEOID, CDatum.Int(type_id))) {
+            Some(t) => {
+                if (t.getText(Anum_pg_type_typtype) != "d") { return t.getOid(Anum_pg_type_typrelid); }
+                type_id = t.getOid(Anum_pg_type_typbasetype);
+            }
+            None => { throw typeLookupFailed(type_id, 699, "typeOrDomainTypeRelid"); }
+        }
+    }
+    return InvalidOid;
+}
+
+# The characters of " \t\n\r\f\v".
+func isTypeNameSpace(c: int): bool {
+    return c == 32 or c == 9 or c == 10 or c == 13 or c == 12 or c == 11;
+}
+
+## typeStringToTypeName: the TypeName of a type name string, ERROR invalid type name "%s" for an empty one or
+## SETOF (the grammar's syntax errors propagate).
+pub func typeStringToTypeName(pstate: ParseState, str: string): TypeName {
+    var allSpace = true;
+    var i = 0;
+    while (i < str.byteLength()) {
+        if (not isTypeNameSpace(str.byteAt(i))) {
+            allSpace = false;
+            break;
+        }
+        i = i + 1;
+    }
+    if (not allSpace) {
+        let parsed = raw_parser(str, RAW_PARSE_TYPE_NAME);
+        let cells = listCells(parsed);
+        if (cells.length() == 1) {
+            match (cells[0]) {
+                Some(n) => {
+                    if (n.tag == T_TypeName) {
+                        let tn: TypeName = n as TypeName;
+                        if (not tn.setof) { return tn; }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    throw plainError(ERRCODE_SYNTAX_ERROR, "invalid type name \"" + str + "\"", "parse_type.c", 771,
+        "typeStringToTypeName");
+}
+
+## parseTypeString: the type OID and typmod of a type name string. With `missing_ok` a missing type gives
+## typid InvalidOid (upstream's soft error); otherwise ERROR type "%s" does not exist / is only a shell.
+pub func parseTypeString(pstate: ParseState, str: string, missing_ok: bool): TypeIdMod {
+    let typeName = typeStringToTypeName(pstate, str);
+    match (LookupTypeName(pstate, typeName, missing_ok)) {
+        Some(tl) => {
+            if (not tl.tup.getBool(Anum_pg_type_typisdefined)) {
+                if (missing_ok) { return TypeIdMod(typid = InvalidOid, typmod = -1); }
+                throw plainError(ERRCODE_UNDEFINED_OBJECT, "type \"" + TypeNameToString(typeName) +
+                    "\" is only a shell", "parse_type.c", 811, "parseTypeString");
+            }
+            return TypeIdMod(typid = tl.tup.getOid(Anum_pg_type_oid), typmod = tl.typmod);
+        }
+        None => {
+            if (missing_ok) { return TypeIdMod(typid = InvalidOid, typmod = -1); }
+            throw plainError(ERRCODE_UNDEFINED_OBJECT, "type \"" + TypeNameToString(typeName) + "\" does not exist",
+                "parse_type.c", 799, "parseTypeString");
+        }
+    }
+}

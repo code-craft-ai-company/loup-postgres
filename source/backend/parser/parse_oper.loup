@@ -1,0 +1,837 @@
+@mode(host.dual)
+
+# Operator lookup and resolution. Upstream: src/backend/parser/parse_oper.c, all of it except the operator
+# lookaside cache (a pure speed-up: resolution is recomputed each time). get_sort_group_operators needs the
+# default btree / hash operators of a type; upstream reads them from the type cache (typcache.c
+# lookup_type_cache, which uses GetDefaultOpClass of commands/indexcmds.c): `lookupTypeCacheOperators` and
+# `GetDefaultOpClass` here compute the same answers uncached.
+#
+# Differences of form (not of behaviour):
+# - Upstream's `Operator` (a pg_operator syscache tuple) is a CatTuple; "NULL" is None.
+# - Where upstream passes a NULL ParseState (no error position), these use positionlessParseState.
+# - The cache-key step of oper() / left_oper() (make_oper_cache_key) has one visible effect that is kept: a
+#   schema-qualified operator name whose schema does not exist is an error at the operator's position, raised
+#   before any lookup.
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (listCells, makeList);
+from backend.nodes.generated.primnodes import (OpExpr, ScalarArrayOpExpr);
+from backend.nodes.generated.parsenodes import (TypeName, ObjectWithArgs);
+from backend.nodes.nodeFuncs import (exprType);
+from backend.parser.parse_node import (ParseState, parseError, plainError, internalError, withErrPosition,
+    InvalidOid);
+from backend.parser.parse_coerce import (enforce_generic_type_consistency, IsBinaryCoercible, IsPreferredType,
+    TypeCategory, IsPolymorphicType);
+from backend.parser.parse_type import (LookupTypeNameOid);
+from backend.parser.parse_func import (FuncDetail, func_match_argtypes, func_select_candidate, make_fn_arguments,
+    check_srf_call_placement, positionlessParseState, FUNCDETAIL_NOTFOUND, FUNCDETAIL_MULTIPLE,
+    FUNCDETAIL_NORMAL);
+from backend.catalog.namespaces import (FuncCandidate, FuncCandidateList, OpernameGetOprid,
+    OpernameGetCandidatesFull, DeconstructQualifiedName, LookupExplicitNamespace, NameListToString,
+    FGC_SCHEMA_GIVEN, FGC_NAME_EXISTS, FGC_NAME_VISIBLE);
+from backend.catalog.catstore import (Datum as CDatum, CatTuple);
+from backend.utils.cache.syscache import (SearchSysCache1, SearchSysCacheList1);
+from backend.catalog.generated.syscache_ids import (OPEROID, TYPEOID, CLAAMNAMENSP, ATTNUM);
+from backend.catalog.generated.pg_operator_d import (Anum_pg_operator_oid, Anum_pg_operator_oprleft,
+    Anum_pg_operator_oprright, Anum_pg_operator_oprresult, Anum_pg_operator_oprcode, ARRAY_EQ_OP, ARRAY_LT_OP,
+    ARRAY_GT_OP, RECORD_EQ_OP, RECORD_LT_OP, RECORD_GT_OP);
+from backend.catalog.generated.pg_type_d import (UNKNOWNOID, BOOLOID, INTERNALOID, RECORDOID, Anum_pg_type_typname,
+    Anum_pg_type_typisdefined, Anum_pg_type_typtype, Anum_pg_type_typrelid);
+from backend.catalog.generated.pg_opclass_d import (Anum_pg_opclass_oid, Anum_pg_opclass_opcdefault,
+    Anum_pg_opclass_opcintype);
+from backend.catalog.generated.pg_attribute_d import (Anum_pg_attribute_attnum, Anum_pg_attribute_atttypid,
+    Anum_pg_attribute_attisdropped);
+from backend.catalog.generated.pg_am_d import (BTREE_AM_OID, HASH_AM_OID);
+from backend.utils.cache.lsyscache import (getBaseType, get_base_element_type, get_array_type, get_func_retset,
+    get_opclass_family, get_opclass_input_type, get_opfamily_member, get_opfamily_proc, get_range_subtype,
+    get_multirange_range);
+from backend.utils.fmgroids import (F_BTARRAYCMP, F_BTRECORDCMP, F_HASH_ARRAY, F_HASH_RECORD, F_HASH_RANGE,
+    F_HASH_MULTIRANGE);
+from backend.utils.adt.format_type import (format_type_be);
+from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_FUNCTION, ERRCODE_AMBIGUOUS_FUNCTION,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_UNDEFINED_OBJECT, ERRCODE_DUPLICATE_OBJECT);
+from backend.utils.error.elog import (PgError);
+
+## Strategy and support-function numbers (stratnum.h, nbtree.h, hash.h).
+const BTLessStrategyNumber: int = 1;
+const BTEqualStrategyNumber: int = 3;
+const BTGreaterStrategyNumber: int = 5;
+const HTEqualStrategyNumber: int = 1;
+const BTORDER_PROC: int = 1;
+const HASHSTANDARD_PROC: int = 1;
+
+# ---------------------------------------------------------------- LookupOperName / LookupOperWithArgs
+
+## LookupOperName: the operator of a possibly qualified name with exactly these input types (oprleft 0 for a
+## prefix operator). Not found: 0 when `noError`, else ERROR at `location`.
+pub func LookupOperName(pstate: ParseState, opername: NodeList?, oprleft: int, oprright: int, noError: bool,
+        location: int): int {
+    let env = pstate.env;
+    let result = OpernameGetOprid(env.cache, env.searchPath, env.dbname, opername, oprleft, oprright);
+    if (result != InvalidOid) { return result; }
+
+    # we don't use op_error here because only an exact match is wanted
+    if (not noError) {
+        if (oprright == InvalidOid) {
+            throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "postfix operators are not supported", location,
+                "parse_oper.c", 115, "LookupOperName");
+        }
+        throw parseError(Some(pstate), ERRCODE_UNDEFINED_FUNCTION,
+            "operator does not exist: " + op_signature_string(pstate, opername, oprleft, oprright), location,
+            "parse_oper.c", 120, "LookupOperName");
+    }
+    return InvalidOid;
+}
+
+## LookupOperWithArgs: LookupOperName with the argument types given by an ObjectWithArgs (a None type is a
+## missing operand).
+pub safe func LookupOperWithArgs(pstate: ParseState, oper_: ObjectWithArgs, noError: bool): int {
+    let nopos = positionlessParseState(pstate);
+    let args = listCells(oper_.objargs);
+    var leftoid = InvalidOid;
+    var rightoid = InvalidOid;
+    match (args[0]) {
+        None => {}
+        Some(n) => {
+            let t: TypeName = n as TypeName;
+            leftoid = LookupTypeNameOid(nopos, t, noError);
+        }
+    }
+    match (args[1]) {
+        None => {}
+        Some(n) => {
+            let t: TypeName = n as TypeName;
+            rightoid = LookupTypeNameOid(nopos, t, noError);
+        }
+    }
+    return LookupOperName(nopos, oper_.objname, leftoid, rightoid, noError, -1);
+}
+
+# ---------------------------------------------------------------- default operators of a type (typcache.c)
+
+## The default btree / hash operators and support functions of a type, as lookup_type_cache computes them
+## (TYPECACHE_EQ_OPR | LT_OPR | GT_OPR | CMP_PROC | HASH_PROC); 0 where there is none.
+pub struct TypeCacheOperators {
+    pub let eq_opr: int;
+    pub let lt_opr: int;
+    pub let gt_opr: int;
+    pub let cmp_proc: int;
+    pub let hash_proc: int;
+}
+
+## GetDefaultOpClass (indexcmds.c): the default operator class of access method `am_id` for the type (its
+## base type for a domain): the exact-type one, else the unique binary-compatible one (preferring a preferred
+## type of the type's category); 0 if none or not unique.
+pub func GetDefaultOpClass(pstate: ParseState, type_id0: int, am_id: int): int {
+    let cache = pstate.env.cache;
+    var result = InvalidOid;
+    var nexact = 0;
+    var ncompatible = 0;
+    var ncompatiblepreferred = 0;
+
+    # If it's a domain, look at the base type instead
+    let type_id = getBaseType(cache, type_id0);
+    let tcategory = TypeCategory(pstate, type_id);
+
+    for (opclass in SearchSysCacheList1(cache, CLAAMNAMENSP, CDatum.Int(am_id))) {
+        # ignore altogether if not a default opclass
+        if (not opclass.getBool(Anum_pg_opclass_opcdefault)) { continue; }
+        let opcintype = opclass.getOid(Anum_pg_opclass_opcintype);
+        if (opcintype == type_id) {
+            nexact = nexact + 1;
+            result = opclass.getOid(Anum_pg_opclass_oid);
+        } else if (nexact == 0 and IsBinaryCoercible(pstate, type_id, opcintype)) {
+            if (IsPreferredType(pstate, tcategory, opcintype)) {
+                ncompatiblepreferred = ncompatiblepreferred + 1;
+                result = opclass.getOid(Anum_pg_opclass_oid);
+            } else if (ncompatiblepreferred == 0) {
+                ncompatible = ncompatible + 1;
+                result = opclass.getOid(Anum_pg_opclass_oid);
+            }
+        }
+    }
+
+    if (nexact > 1) {
+        let env = pstate.env;
+        throw plainError(ERRCODE_DUPLICATE_OBJECT, "there are multiple default operator classes for data type " +
+            format_type_be(env.cache, env.searchPath, type_id), "indexcmds.c", 2463, "GetDefaultOpClass");
+    }
+
+    if (nexact == 1 or ncompatiblepreferred == 1 or (ncompatiblepreferred == 0 and ncompatible == 1)) {
+        return result;
+    }
+    return InvalidOid;
+}
+
+## Equality / comparison / hashing available for every element, field or range element of a type (the
+## TCFLAGS_HAVE_ELEM_* / TCFLAGS_HAVE_FIELD_* properties).
+struct ComponentProps {
+    let equality: bool;
+    let compare: bool;
+    let hashing: bool;
+}
+
+## cache_array_element_properties: what the (base) element type of an array supports.
+func arrayElementProps(pstate: ParseState, typid: int): ComponentProps {
+    let elem_type = get_base_element_type(pstate.env.cache, typid);
+    if (elem_type != InvalidOid) {
+        let e = lookupTypeCacheOperators(pstate, elem_type);
+        return ComponentProps(equality = e.eq_opr != InvalidOid, compare = e.cmp_proc != InvalidOid,
+            hashing = e.hash_proc != InvalidOid);
+    }
+    return ComponentProps(equality = false, compare = false, hashing = false);
+}
+
+## cache_record_field_properties: what every column of a composite type (or of a domain's composite base
+## type) supports; type record supports equality and comparison only.
+func recordFieldProps(pstate: ParseState, typid: int, typtype: string, typrelid: int): ComponentProps {
+    let cache = pstate.env.cache;
+    if (typid == RECORDOID) {
+        return ComponentProps(equality = true, compare = true, hashing = false);
+    } else if (typtype == "c") {
+        var eq = true;
+        var cmp = true;
+        var hash = true;
+        for (attr in SearchSysCacheList1(cache, ATTNUM, CDatum.Int(typrelid))) {
+            if (attr.getInt(Anum_pg_attribute_attnum) <= 0) { continue; }
+            if (attr.getBool(Anum_pg_attribute_attisdropped)) { continue; }
+            let f = lookupTypeCacheOperators(pstate, attr.getOid(Anum_pg_attribute_atttypid));
+            if (f.eq_opr == InvalidOid) { eq = false; }
+            if (f.cmp_proc == InvalidOid) { cmp = false; }
+            if (f.hash_proc == InvalidOid) { hash = false; }
+            # (upstream also tracks extended hashing; it stops once nothing is left)
+        }
+        return ComponentProps(equality = eq, compare = cmp, hashing = hash);
+    } else if (typtype == "d") {
+        let basetype = getBaseType(cache, typid);
+        match SearchSysCache1(cache, TYPEOID, CDatum.Int(basetype)) {
+            Some(bt) => {
+                # make sure the base type's cache entry is valid (its errors come first)
+                let _ = lookupTypeCacheOperators(pstate, basetype);
+                if (bt.getText(Anum_pg_type_typtype) == "c") {
+                    return recordFieldProps(pstate, basetype, "c", bt.getOid(Anum_pg_type_typrelid));
+                }
+            }
+            None => {}
+        }
+    }
+    return ComponentProps(equality = false, compare = false, hashing = false);
+}
+
+## cache_range_element_properties / cache_multirange_element_properties: whether the range's element type
+## supports hashing.
+func rangeElementHashing(pstate: ParseState, typid: int, typtype: string): bool {
+    let cache = pstate.env.cache;
+    var subtype = InvalidOid;
+    if (typtype == "r") {
+        subtype = get_range_subtype(cache, typid);
+    } else if (typtype == "m") {
+        let rangetype = get_multirange_range(cache, typid);
+        if (rangetype != InvalidOid) { subtype = get_range_subtype(cache, rangetype); }
+    }
+    if (subtype == InvalidOid) { return false; }
+    return lookupTypeCacheOperators(pstate, subtype).hash_proc != InvalidOid;
+}
+
+## lookup_type_cache(type_id, TYPECACHE_EQ_OPR | TYPECACHE_LT_OPR | TYPECACHE_GT_OPR | TYPECACHE_CMP_PROC |
+## TYPECACHE_HASH_PROC): the type's default btree / hash operators and support functions. ERROR 42704 when
+## the type does not exist or is a shell.
+pub func lookupTypeCacheOperators(pstate: ParseState, type_id: int): TypeCacheOperators {
+    let cache = pstate.env.cache;
+    var typtype = "";
+    var typrelid = InvalidOid;
+    match SearchSysCache1(cache, TYPEOID, CDatum.Int(type_id)) {
+        None => {
+            throw plainError(ERRCODE_UNDEFINED_OBJECT, "type with OID " + type_id.to_string() + " does not exist",
+                "typcache.c", 452, "lookup_type_cache");
+        }
+        Some(t) => {
+            if (not t.getBool(Anum_pg_type_typisdefined)) {
+                throw plainError(ERRCODE_UNDEFINED_OBJECT,
+                    "type \"" + t.getText(Anum_pg_type_typname) + "\" is only a shell", "typcache.c", 457,
+                    "lookup_type_cache");
+            }
+            typtype = t.getText(Anum_pg_type_typtype);
+            typrelid = t.getOid(Anum_pg_type_typrelid);
+        }
+    }
+
+    # the default btree opclass
+    var btree_opf = InvalidOid;
+    var btree_opintype = InvalidOid;
+    let btclass = GetDefaultOpClass(pstate, type_id, BTREE_AM_OID);
+    if (btclass != InvalidOid) {
+        btree_opf = get_opclass_family(cache, btclass);
+        btree_opintype = get_opclass_input_type(cache, btclass);
+    }
+
+    # the default hash opclass (wanted for the hash support function, and for "=" when there is no btree one)
+    var hash_opf = InvalidOid;
+    var hash_opintype = InvalidOid;
+    let hclass = GetDefaultOpClass(pstate, type_id, HASH_AM_OID);
+    if (hclass != InvalidOid) {
+        hash_opf = get_opclass_family(cache, hclass);
+        hash_opintype = get_opclass_input_type(cache, hclass);
+    }
+
+    # element / field properties, computed when first needed
+    var haveElem = false;
+    var elem = ComponentProps(equality = false, compare = false, hashing = false);
+    var haveField = false;
+    var field = ComponentProps(equality = false, compare = false, hashing = false);
+
+    # equality operator
+    var eq_opr = InvalidOid;
+    if (btree_opf != InvalidOid) {
+        eq_opr = get_opfamily_member(cache, btree_opf, btree_opintype, btree_opintype, BTEqualStrategyNumber);
+    }
+    if (eq_opr == InvalidOid and hash_opf != InvalidOid) {
+        eq_opr = get_opfamily_member(cache, hash_opf, hash_opintype, hash_opintype, HTEqualStrategyNumber);
+    }
+    # array_eq / record_eq need equality on the elements / fields
+    if (eq_opr == ARRAY_EQ_OP) {
+        if (not haveElem) {
+            elem = arrayElementProps(pstate, type_id);
+            haveElem = true;
+        }
+        if (not elem.equality) { eq_opr = InvalidOid; }
+    } else if (eq_opr == RECORD_EQ_OP) {
+        if (not haveField) {
+            field = recordFieldProps(pstate, type_id, typtype, typrelid);
+            haveField = true;
+        }
+        if (not field.equality) { eq_opr = InvalidOid; }
+    }
+
+    # less-than operator
+    var lt_opr = InvalidOid;
+    if (btree_opf != InvalidOid) {
+        lt_opr = get_opfamily_member(cache, btree_opf, btree_opintype, btree_opintype, BTLessStrategyNumber);
+    }
+    if (lt_opr == ARRAY_LT_OP) {
+        if (not haveElem) {
+            elem = arrayElementProps(pstate, type_id);
+            haveElem = true;
+        }
+        if (not elem.compare) { lt_opr = InvalidOid; }
+    } else if (lt_opr == RECORD_LT_OP) {
+        if (not haveField) {
+            field = recordFieldProps(pstate, type_id, typtype, typrelid);
+            haveField = true;
+        }
+        if (not field.compare) { lt_opr = InvalidOid; }
+    }
+
+    # greater-than operator
+    var gt_opr = InvalidOid;
+    if (btree_opf != InvalidOid) {
+        gt_opr = get_opfamily_member(cache, btree_opf, btree_opintype, btree_opintype, BTGreaterStrategyNumber);
+    }
+    if (gt_opr == ARRAY_GT_OP) {
+        if (not haveElem) {
+            elem = arrayElementProps(pstate, type_id);
+            haveElem = true;
+        }
+        if (not elem.compare) { gt_opr = InvalidOid; }
+    } else if (gt_opr == RECORD_GT_OP) {
+        if (not haveField) {
+            field = recordFieldProps(pstate, type_id, typtype, typrelid);
+            haveField = true;
+        }
+        if (not field.compare) { gt_opr = InvalidOid; }
+    }
+
+    # btree comparison function
+    var cmp_proc = InvalidOid;
+    if (btree_opf != InvalidOid) {
+        cmp_proc = get_opfamily_proc(cache, btree_opf, btree_opintype, btree_opintype, BTORDER_PROC);
+    }
+    if (cmp_proc == F_BTARRAYCMP) {
+        if (not haveElem) {
+            elem = arrayElementProps(pstate, type_id);
+            haveElem = true;
+        }
+        if (not elem.compare) { cmp_proc = InvalidOid; }
+    } else if (cmp_proc == F_BTRECORDCMP) {
+        if (not haveField) {
+            field = recordFieldProps(pstate, type_id, typtype, typrelid);
+            haveField = true;
+        }
+        if (not field.compare) { cmp_proc = InvalidOid; }
+    }
+
+    # hash function: only if the hash opfamily's equality matches the equality operator chosen above
+    var hash_proc = InvalidOid;
+    if (hash_opf != InvalidOid and (eq_opr == InvalidOid or
+            eq_opr == get_opfamily_member(cache, hash_opf, hash_opintype, hash_opintype, HTEqualStrategyNumber))) {
+        hash_proc = get_opfamily_proc(cache, hash_opf, hash_opintype, hash_opintype, HASHSTANDARD_PROC);
+    }
+    if (hash_proc == F_HASH_ARRAY) {
+        if (not haveElem) {
+            elem = arrayElementProps(pstate, type_id);
+            haveElem = true;
+        }
+        if (not elem.hashing) { hash_proc = InvalidOid; }
+    } else if (hash_proc == F_HASH_RECORD) {
+        if (not haveField) {
+            field = recordFieldProps(pstate, type_id, typtype, typrelid);
+            haveField = true;
+        }
+        if (not field.hashing) { hash_proc = InvalidOid; }
+    } else if (hash_proc == F_HASH_RANGE or hash_proc == F_HASH_MULTIRANGE) {
+        if (not rangeElementHashing(pstate, type_id, typtype)) { hash_proc = InvalidOid; }
+    }
+
+    return TypeCacheOperators(eq_opr = eq_opr, lt_opr = lt_opr, gt_opr = gt_opr, cmp_proc = cmp_proc,
+        hash_proc = hash_proc);
+}
+
+## get_sort_group_operators' outputs.
+pub struct SortGroupOperators {
+    pub let ltOpr: int;
+    pub let eqOpr: int;
+    pub let gtOpr: int;
+    pub let isHashable: bool;
+}
+
+## get_sort_group_operators: the default "<", "=" and ">" operators of a type and whether "=" is hashable;
+## ERROR when a needed one is missing.
+pub func get_sort_group_operators(pstate: ParseState, argtype: int, needLT: bool, needEQ: bool,
+        needGT: bool): SortGroupOperators {
+    let env = pstate.env;
+    let typentry = lookupTypeCacheOperators(pstate, argtype);
+
+    # Report errors if needed
+    if ((needLT and typentry.lt_opr == InvalidOid) or (needGT and typentry.gt_opr == InvalidOid)) {
+        throw plainError(ERRCODE_UNDEFINED_FUNCTION, "could not identify an ordering operator for type " +
+            format_type_be(env.cache, env.searchPath, argtype), "parse_oper.c", 216, "get_sort_group_operators",
+            hint = "Use an explicit ordering operator or modify the query.");
+    }
+    if (needEQ and typentry.eq_opr == InvalidOid) {
+        throw plainError(ERRCODE_UNDEFINED_FUNCTION, "could not identify an equality operator for type " +
+            format_type_be(env.cache, env.searchPath, argtype), "parse_oper.c", 222, "get_sort_group_operators");
+    }
+
+    return SortGroupOperators(ltOpr = typentry.lt_opr, eqOpr = typentry.eq_opr, gtOpr = typentry.gt_opr,
+        isHashable = typentry.hash_proc != InvalidOid);
+}
+
+# ---------------------------------------------------------------- oprid / oprfuncid
+
+## oprid: the operator tuple's OID.
+pub func oprid(op: CatTuple): int { return op.getOid(Anum_pg_operator_oid); }
+
+## oprfuncid: the operator's underlying function.
+pub func oprfuncid(op: CatTuple): int { return op.getOid(Anum_pg_operator_oprcode); }
+
+# ---------------------------------------------------------------- resolution
+
+## binary_oper_exact: an "exact" match for the operand types, an unknown operand taken as the other operand's
+## type (or, failing that, as its base type when it is a domain).
+func binary_oper_exact(pstate: ParseState, opname: NodeList?, arg1_0: int, arg2_0: int): int {
+    let env = pstate.env;
+    var arg1 = arg1_0;
+    var arg2 = arg2_0;
+    var was_unknown = false;
+
+    # Unspecified type for one of the arguments? then use the other
+    if (arg1 == UNKNOWNOID and arg2 != InvalidOid) {
+        arg1 = arg2;
+        was_unknown = true;
+    } else if (arg2 == UNKNOWNOID and arg1 != InvalidOid) {
+        arg2 = arg1;
+        was_unknown = true;
+    }
+
+    let result = OpernameGetOprid(env.cache, env.searchPath, env.dbname, opname, arg1, arg2);
+    if (result != InvalidOid) { return result; }
+
+    if (was_unknown) {
+        # arg1 and arg2 are the same here, need only look at arg1
+        let basetype = getBaseType(env.cache, arg1);
+        if (basetype != arg1) {
+            let r2 = OpernameGetOprid(env.cache, env.searchPath, env.dbname, opname, basetype, basetype);
+            if (r2 != InvalidOid) { return r2; }
+        }
+    }
+    return InvalidOid;
+}
+
+## oper_select_candidate's outputs: FUNCDETAIL_NOTFOUND, _MULTIPLE or _NORMAL, and the operator (NORMAL).
+pub struct OperSelection {
+    pub let code: int;
+    pub let operOid: int;
+}
+
+## oper_select_candidate: the candidate operator best matching the input types (no exact match exists).
+func oper_select_candidate(pstate: ParseState, nargs: int, input_typeids: list[int],
+        candidates0: list[FuncCandidate]): OperSelection {
+    # Delete any candidates that cannot actually accept the given input types
+    let candidates = func_match_argtypes(pstate, nargs, input_typeids, candidates0);
+
+    # Done if no candidate or only one candidate survives
+    if (candidates.length() == 0) { return OperSelection(code = FUNCDETAIL_NOTFOUND, operOid = InvalidOid); }
+    if (candidates.length() == 1) { return OperSelection(code = FUNCDETAIL_NORMAL, operOid = candidates[0].oid); }
+
+    # Use the same heuristics as for ambiguous functions to resolve the conflict
+    match func_select_candidate(pstate, nargs, input_typeids, candidates) {
+        Some(c) => { return OperSelection(code = FUNCDETAIL_NORMAL, operOid = c.oid); }
+        None => { return OperSelection(code = FUNCDETAIL_MULTIPLE, operOid = InvalidOid); }
+    }
+}
+
+## make_oper_cache_key's visible effect: a schema-qualified operator name's schema must exist (ERROR at the
+## operator's position otherwise).
+func checkOperatorSchema(pstate: ParseState, opname: NodeList?, location: int): void {
+    let env = pstate.env;
+    let qn = DeconstructQualifiedName(opname, env.dbname);
+    match (qn.schemaname) {
+        Some(s) => {
+            try {
+                let _ = LookupExplicitNamespace(env.cache, s, false);
+            } catch (PgError as e) {
+                throw withErrPosition(Some(pstate), location, e);
+            }
+        }
+        None => {}
+    }
+}
+
+func operTuple(pstate: ParseState, operOid: int): Option[CatTuple] {
+    if (operOid == InvalidOid) { return None; }
+    return SearchSysCache1(pstate.env.cache, OPEROID, CDatum.Int(operOid));
+}
+
+## oper: the binary operator `opname` best matching the operand types (possibly needing coercion of the
+## inputs; see compatible_oper). Not found: None when `noError`, else ERROR at `location`.
+pub func oper(pstate: ParseState, opname: NodeList?, ltypeId0: int, rtypeId0: int, noError: bool,
+        location: int): Option[CatTuple] {
+    let env = pstate.env;
+    var ltypeId = ltypeId0;
+    var rtypeId = rtypeId0;
+    var fgc_flags = 0;
+    var fdresult = FUNCDETAIL_NOTFOUND;
+
+    checkOperatorSchema(pstate, opname, location);
+
+    # First try for an "exact" match
+    var operOid = binary_oper_exact(pstate, opname, ltypeId, rtypeId);
+    if (operOid == InvalidOid) {
+        # Otherwise, search for the most suitable candidate: binary operators of given name
+        let clist = OpernameGetCandidatesFull(env.cache, env.searchPath, env.dbname, opname, "b", false);
+        fgc_flags = clist.fgc_flags;
+        if (clist.cands.length() > 0) {
+            # Unspecified type for one of the arguments? then use the other
+            if (rtypeId == InvalidOid) {
+                rtypeId = ltypeId;
+            } else if (ltypeId == InvalidOid) {
+                ltypeId = rtypeId;
+            }
+            let sel = oper_select_candidate(pstate, 2, [ltypeId, rtypeId], clist.cands);
+            fdresult = sel.code;
+            operOid = sel.operOid;
+        }
+    }
+
+    let tup = operTuple(pstate, operOid);
+    if (tup.is_none() and not noError) {
+        throw op_error(pstate, opname, ltypeId, rtypeId, fdresult, fgc_flags, location);
+    }
+    return tup;
+}
+
+## compatible_oper: as oper, but the operator must accept the operand types as they are (or binary-
+## compatibly). Otherwise None when `noError`, else ERROR.
+pub func compatible_oper(pstate: ParseState, op: NodeList?, arg1: int, arg2: int, noError: bool,
+        location: int): Option[CatTuple] {
+    # oper() will find the best available match
+    match oper(pstate, op, arg1, arg2, noError, location) {
+        None => { return None; }     # must be noError case
+        Some(optup) => {
+            # but is it good enough?
+            if (IsBinaryCoercible(pstate, arg1, optup.getOid(Anum_pg_operator_oprleft)) and
+                    IsBinaryCoercible(pstate, arg2, optup.getOid(Anum_pg_operator_oprright))) {
+                return Some(optup);
+            }
+        }
+    }
+    # nope...
+    if (not noError) {
+        throw parseError(Some(pstate), ERRCODE_UNDEFINED_FUNCTION,
+            "operator requires run-time type coercion: " + op_signature_string(pstate, op, arg1, arg2), location,
+            "parse_oper.c", 480, "compatible_oper");
+    }
+    return None;
+}
+
+## compatible_oper_opid: the OID of compatible_oper's operator, 0 if none and `noError`.
+pub safe func compatible_oper_opid(pstate: ParseState, op: NodeList?, arg1: int, arg2: int, noError: bool): int {
+    match compatible_oper(positionlessParseState(pstate), op, arg1, arg2, noError, -1) {
+        Some(optup) => { return oprid(optup); }
+        None => { return InvalidOid; }
+    }
+}
+
+## left_oper: the prefix operator `op` best matching the operand type. Not found: None when `noError`, else
+## ERROR at `location`.
+pub func left_oper(pstate: ParseState, op: NodeList?, arg: int, noError: bool, location: int): Option[CatTuple] {
+    let env = pstate.env;
+    var fgc_flags = 0;
+    var fdresult = FUNCDETAIL_NOTFOUND;
+
+    checkOperatorSchema(pstate, op, location);
+
+    # First try for an "exact" match
+    var operOid = OpernameGetOprid(env.cache, env.searchPath, env.dbname, op, InvalidOid, arg);
+    if (operOid == InvalidOid) {
+        # Otherwise, search for the most suitable candidate: prefix operators of given name
+        let clist = OpernameGetCandidatesFull(env.cache, env.searchPath, env.dbname, op, "l", false);
+        fgc_flags = clist.fgc_flags;
+        if (clist.cands.length() > 0) {
+            # The candidates have args (0, oprright): move the useful data into args[0]
+            var moved: list[FuncCandidate] = [];
+            for (c in clist.cands) {
+                moved.push(FuncCandidate(oid = c.oid, nargs = c.nargs, args = [c.args[1], c.args[1]],
+                    pathpos = c.pathpos, nominalnargs = c.nominalnargs));
+            }
+            # run oper_select_candidate even if only one candidate, to check type compatibility
+            let sel = oper_select_candidate(pstate, 1, [arg], moved);
+            fdresult = sel.code;
+            operOid = sel.operOid;
+        }
+    }
+
+    let tup = operTuple(pstate, operOid);
+    if (tup.is_none() and not noError) {
+        throw op_error(pstate, op, InvalidOid, arg, fdresult, fgc_flags, location);
+    }
+    return tup;
+}
+
+## op_signature_string: "type op type" (or "op type" for a prefix operator) for error messages.
+pub func op_signature_string(pstate: ParseState, op: NodeList?, arg1: int, arg2: int): string {
+    let env = pstate.env;
+    var buf = "";
+    if (arg1 != InvalidOid) { buf = format_type_be(env.cache, env.searchPath, arg1) + " "; }
+    buf = buf + NameListToString(op);
+    return buf + " " + format_type_be(env.cache, env.searchPath, arg2);
+}
+
+## op_error: the error for an unresolvable operator (ambiguous, or not found with a detail / hint from the
+## fgc_flags).
+func op_error(pstate: ParseState, op: NodeList?, arg1: int, arg2: int, fdresult: int, fgc_flags: int,
+        location: int): PgError {
+    if (fdresult == FUNCDETAIL_MULTIPLE) {
+        return parseError(Some(pstate), ERRCODE_AMBIGUOUS_FUNCTION,
+            "operator is not unique: " + op_signature_string(pstate, op, arg1, arg2), location, "parse_oper.c", 640,
+            "op_error", detail = "Could not choose a best candidate operator.",
+            hint = "You might need to add explicit type casts.");
+    }
+    var detail = "";
+    var hint = "";
+    # oper_lookup_failure_details
+    if ((fgc_flags & FGC_NAME_VISIBLE) == 0) {
+        if ((fgc_flags & FGC_SCHEMA_GIVEN) != 0) {
+            # schema-qualified name: nothing to add
+        } else if ((fgc_flags & FGC_NAME_EXISTS) == 0) {
+            detail = "There is no operator of that name.";
+        } else {
+            detail = "An operator of that name exists, but it is not in the search_path.";
+        }
+    } else if (arg1 == InvalidOid or arg2 == InvalidOid) {
+        detail = "No operator of that name accepts the given argument type.";
+        hint = "You might need to add an explicit type cast.";
+    } else {
+        detail = "No operator of that name accepts the given argument types.";
+        hint = "You might need to add explicit type casts.";
+    }
+    return parseError(Some(pstate), ERRCODE_UNDEFINED_FUNCTION,
+        "operator does not exist: " + op_signature_string(pstate, op, arg1, arg2), location, "parse_oper.c", 648,
+        "op_error", detail = detail, hint = hint);
+}
+
+# ---------------------------------------------------------------- expression construction
+
+## make_op: the OpExpr for `ltree opname rtree` (ltree None: a prefix operator), with the operands coerced to
+## the operator's input types. `last_srf` is pstate.p_last_srf from before the operands were transformed.
+pub safe func make_op(pstate: ParseState, opname: NodeList?, ltree: Node?, rtree: Node?, last_srf: Node?,
+        location: int): Node {
+    let env = pstate.env;
+
+    # Check it's not a postfix operator
+    if (rtree.is_none()) {
+        throw plainError(ERRCODE_SYNTAX_ERROR, "postfix operators are not supported", "parse_oper.c", 727,
+            "make_op");
+    }
+
+    # Select the operator
+    var ltypeId = InvalidOid;
+    var rtypeId = InvalidOid;
+    var tup: Option[CatTuple] = None;
+    if (ltree.is_none()) {
+        # prefix operator
+        rtypeId = exprType(rtree);
+        tup = left_oper(pstate, opname, rtypeId, false, location);
+    } else {
+        # otherwise, binary operator
+        ltypeId = exprType(ltree);
+        rtypeId = exprType(rtree);
+        tup = oper(pstate, opname, ltypeId, rtypeId, false, location);
+    }
+    let opform = tup!;
+    let oprcode = opform.getOid(Anum_pg_operator_oprcode);
+    let oprleft = opform.getOid(Anum_pg_operator_oprleft);
+    let oprright = opform.getOid(Anum_pg_operator_oprright);
+
+    # Check it's not a shell
+    if (oprcode == InvalidOid) {
+        throw parseError(Some(pstate), ERRCODE_UNDEFINED_FUNCTION,
+            "operator is only a shell: " + op_signature_string(pstate, opname, oprleft, oprright), location,
+            "parse_oper.c", 751, "make_op");
+    }
+
+    # Do typecasting and build the expression tree
+    var args: NodeList? = None;
+    var actual_arg_types: list[int] = [];
+    var declared_arg_types: list[int] = [];
+    var nargs = 0;
+    if (ltree.is_none()) {
+        # prefix operator
+        args = makeList([rtree]);
+        actual_arg_types = [rtypeId];
+        declared_arg_types = [oprright];
+        nargs = 1;
+    } else {
+        # otherwise, binary operator
+        args = makeList([ltree, rtree]);
+        actual_arg_types = [ltypeId, rtypeId];
+        declared_arg_types = [oprleft, oprright];
+        nargs = 2;
+    }
+
+    # enforce consistency with polymorphic argument and return types, possibly adjusting return type or
+    # declared_arg_types (which will be used as the cast destination by make_fn_arguments)
+    let rettype = enforce_generic_type_consistency(pstate, actual_arg_types, edits: declared_arg_types, nargs,
+        opform.getOid(Anum_pg_operator_oprresult), false);
+
+    # Reject any attempt to call a function that takes or returns type internal from SQL
+    var i = 0;
+    while (i < nargs) {
+        if (declared_arg_types[i] == INTERNALOID) {
+            throw parseError(Some(pstate), ERRCODE_FEATURE_NOT_SUPPORTED,
+                "functions accepting type \"internal\" cannot be called explicitly", location, "parse_oper.c", 799,
+                "make_op");
+        }
+        i = i + 1;
+    }
+    if (rettype == INTERNALOID) {
+        throw parseError(Some(pstate), ERRCODE_FEATURE_NOT_SUPPORTED,
+            "functions returning type \"internal\" cannot be called explicitly", location, "parse_oper.c", 806,
+            "make_op");
+    }
+
+    # perform the necessary typecasting of arguments
+    make_fn_arguments(pstate, args, actual_arg_types, declared_arg_types);
+
+    # and build the expression node
+    let result = OpExpr();
+    result.opno = oprid(opform);
+    result.opfuncid = oprcode;
+    result.opresulttype = rettype;
+    result.opretset = get_func_retset(env.cache, oprcode);
+    # opcollid and inputcollid will be set by parse_collate.c
+    result.args = args;
+    result.location = location;
+
+    # if it returns a set, check that's OK
+    if (result.opretset) {
+        check_srf_call_placement(pstate, last_srf, location);
+        # ... and remember it for error checks at higher levels
+        var ps = pstate;
+        ps.p_last_srf = Some(result);
+    }
+
+    return result;
+}
+
+## make_scalar_array_op: the ScalarArrayOpExpr for `ltree opname ANY/ALL (rtree)` (useOr: ANY).
+pub safe func make_scalar_array_op(pstate: ParseState, opname: NodeList?, useOr: bool, ltree: Node?, rtree: Node?,
+        location: int): Node {
+    let env = pstate.env;
+    let ltypeId = exprType(ltree);
+    let atypeId = exprType(rtree);
+
+    # The right-hand input of the operator will be the element type of the array; an untyped literal on the
+    # right stays unknown
+    var rtypeId = UNKNOWNOID;
+    if (atypeId != UNKNOWNOID) {
+        rtypeId = get_base_element_type(env.cache, atypeId);
+        if (rtypeId == InvalidOid) {
+            throw parseError(Some(pstate), ERRCODE_WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires array on right side",
+                location, "parse_oper.c", 874, "make_scalar_array_op");
+        }
+    }
+
+    # Now resolve the operator
+    let opform = oper(pstate, opname, ltypeId, rtypeId, false, location)!;
+    let oprcode = opform.getOid(Anum_pg_operator_oprcode);
+    let oprleft = opform.getOid(Anum_pg_operator_oprleft);
+    let oprright = opform.getOid(Anum_pg_operator_oprright);
+
+    # Check it's not a shell
+    if (oprcode == InvalidOid) {
+        throw parseError(Some(pstate), ERRCODE_UNDEFINED_FUNCTION,
+            "operator is only a shell: " + op_signature_string(pstate, opname, oprleft, oprright), location,
+            "parse_oper.c", 886, "make_scalar_array_op");
+    }
+
+    let args = makeList([ltree, rtree]);
+    var actual_arg_types: list[int] = [ltypeId, rtypeId];
+    var declared_arg_types: list[int] = [oprleft, oprright];
+
+    # enforce consistency with polymorphic argument and return types
+    let rettype = enforce_generic_type_consistency(pstate, actual_arg_types, edits: declared_arg_types, 2,
+        opform.getOid(Anum_pg_operator_oprresult), false);
+
+    # Check that operator result is boolean
+    if (rettype != BOOLOID) {
+        throw parseError(Some(pstate), ERRCODE_WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires operator to yield boolean",
+            location, "parse_oper.c", 915, "make_scalar_array_op");
+    }
+    if (get_func_retset(env.cache, oprcode)) {
+        throw parseError(Some(pstate), ERRCODE_WRONG_OBJECT_TYPE,
+            "op ANY/ALL (array) requires operator not to return a set", location, "parse_oper.c", 920,
+            "make_scalar_array_op");
+    }
+
+    # Now switch back to the array type on the right, arranging for any needed cast to be applied
+    var res_atypeId = InvalidOid;
+    if (IsPolymorphicType(declared_arg_types[1])) {
+        # assume the actual array type is OK
+        res_atypeId = atypeId;
+    } else {
+        res_atypeId = get_array_type(env.cache, declared_arg_types[1]);
+        if (res_atypeId == InvalidOid) {
+            throw parseError(Some(pstate), ERRCODE_UNDEFINED_OBJECT, "could not find array type for data type " +
+                format_type_be(env.cache, env.searchPath, declared_arg_types[1]), location, "parse_oper.c", 940,
+                "make_scalar_array_op");
+        }
+    }
+    actual_arg_types[1] = atypeId;
+    declared_arg_types[1] = res_atypeId;
+
+    # perform the necessary typecasting of arguments
+    make_fn_arguments(pstate, args, actual_arg_types, declared_arg_types);
+
+    # and build the expression node
+    let result = ScalarArrayOpExpr();
+    result.opno = oprid(opform);
+    result.opfuncid = oprcode;
+    result.hashfuncid = InvalidOid;
+    result.negfuncid = InvalidOid;
+    result.useOr = useOr;
+    # inputcollid will be set by parse_collate.c
+    result.args = args;
+    result.location = location;
+    return result;
+}

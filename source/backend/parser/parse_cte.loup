@@ -1,0 +1,739 @@
+@mode(host.dual)
+
+# WITH (common table expressions). Upstream: src/backend/parser/parse_cte.c: transformWithClause, analyzeCTE
+# (incl. SEARCH / CYCLE checks), analyzeCTETargetList, the dependency graph and topological sort of WITH
+# RECURSIVE items and the well-formed-recursion checks.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, isA, nodeTag, listLength);
+from backend.nodes.list import (lappend, lappend_int, lappend_oid, listCells, listInts, makeList);
+from backend.nodes.generated.nodetags import (T_SelectStmt, T_InsertStmt, T_UpdateStmt, T_DeleteStmt, T_MergeStmt,
+    T_RangeVar, T_WithClause, T_JoinExpr, T_SubLink, T_RangeTblRef);
+from backend.nodes.generated.node_enums import (CMD_SELECT, SETOP_NONE, SETOP_UNION, SETOP_INTERSECT, SETOP_EXCEPT,
+    JOIN_INNER, JOIN_LEFT, JOIN_FULL, JOIN_RIGHT);
+from backend.nodes.generated.primnodes import (TargetEntry, RangeVar, SubLink, JoinExpr);
+from backend.nodes.generated.value import (String);
+from backend.nodes.generated.parsenodes import (Query, SelectStmt, InsertStmt, UpdateStmt, DeleteStmt, MergeStmt,
+    WithClause, CommonTableExpr, CTESearchClause, CTECycleClause, SetOperationStmt);
+from backend.nodes.value import (makeString);
+from backend.nodes.bitmapset import (bms_add_member, bms_del_member, bms_is_empty);
+from backend.nodes.nodeFuncs import (exprType, exprTypmod, exprCollation, exprLocation, TreeWalker,
+    raw_expression_tree_walker);
+from backend.catalog.generated.pg_type_d import (UNKNOWNOID, TEXTOID);
+from backend.utils.adt.format_type import (format_type_be, format_type_with_typemod);
+from backend.utils.cache.lsyscache import (get_negator);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_DUPLICATE_ALIAS,
+    ERRCODE_INVALID_RECURSION, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DATATYPE_MISMATCH, ERRCODE_COLLATION_MISMATCH,
+    ERRCODE_UNDEFINED_FUNCTION, ERRCODE_INVALID_COLUMN_REFERENCE);
+from backend.parser.parse_node import (ParseState, parseError, plainError, internalError, EXPR_KIND_CYCLE_MARK);
+from backend.parser.parse_coerce import (select_common_type, coerce_to_common_type, select_common_typmod);
+from backend.parser.parse_oper import (lookupTypeCacheOperators);
+from backend.parser.parse_collate import (select_common_collation, get_collation_name);
+from backend.parser.parse_target import (GetCTETargetList);
+
+const DEFAULT_COLLATION_OID: int = 100;
+
+const RECURSION_OK: int = 0;
+const RECURSION_NONRECURSIVETERM: int = 1;
+const RECURSION_SUBLINK: int = 2;
+const RECURSION_OUTERJOIN: int = 3;
+const RECURSION_INTERSECT: int = 4;
+const RECURSION_EXCEPT: int = 5;
+
+func recursionErrorMessage(context: int, name: string): string {
+    let q = "recursive reference to query \"" + name + "\" must not appear within ";
+    if (context == RECURSION_NONRECURSIVETERM) { return q + "its non-recursive term"; }
+    if (context == RECURSION_SUBLINK) { return q + "a subquery"; }
+    if (context == RECURSION_OUTERJOIN) { return q + "an outer join"; }
+    if (context == RECURSION_INTERSECT) { return q + "INTERSECT"; }
+    return q + "EXCEPT";
+}
+
+func cteError(pstate: ParseState, sqlstate: string, message: string, location: int, line: int, routine: string,
+        hint: string = ""): PgError {
+    return parseError(Some(pstate), sqlstate, message, location, "parse_cte.c", line, routine, "", hint);
+}
+
+func strOf(n: Node?): string {
+    let s: String = n! as String;
+    return s.sval!;
+}
+
+func nameListHas(l: NodeList?, name: string): bool {
+    for (n in listCells(l)) {
+        if (strOf(n) == name) { return true; }
+    }
+    return false;
+}
+
+## transformWithClause: analyze the CTEs of a WITH clause; returns the list of CommonTableExprs (the new
+## p_ctenamespace).
+pub safe func transformWithClause(pstate: ParseState, withClause: WithClause): NodeList? {
+    var ps = pstate;
+    let ctes = listCells(withClause.ctes);
+    var i = 0;
+    while (i < ctes.length()) {
+        let cte: CommonTableExpr = ctes[i]! as CommonTableExpr;
+        var j = i + 1;
+        while (j < ctes.length()) {
+            let cte2: CommonTableExpr = ctes[j]! as CommonTableExpr;
+            if (cte.ctename! == cte2.ctename!) {
+                throw cteError(pstate, ERRCODE_DUPLICATE_ALIAS, "WITH query name \"" + cte2.ctename! +
+                    "\" specified more than once", cte2.location, 135, "transformWithClause");
+            }
+            j = j + 1;
+        }
+        cte.cterecursive = false;
+        cte.cterefcount = 0;
+        if (not isA(cte.ctequery, T_SelectStmt)) { ps.p_hasModifyingCTE = true; }
+        i = i + 1;
+    }
+    if (withClause.recursive) {
+        var cstate = CteState(pstate);
+        var k = 0;
+        for (n in ctes) {
+            let cte: CommonTableExpr = n! as CommonTableExpr;
+            cstate.items.push(CteItem(cte, k));
+            k = k + 1;
+        }
+        makeDependencyGraph(edits: cstate);
+        checkWellFormedRecursion(edits: cstate);
+        for (item in cstate.items) {
+            ps.p_ctenamespace = Some(lappend(ps.p_ctenamespace, Some(item.cte)));
+        }
+        for (item in cstate.items) {
+            analyzeCTE(pstate, item.cte);
+        }
+    } else {
+        var future: list[Node?] = [];
+        for (n in ctes) { future.push(n); }
+        ps.p_future_ctes = makeList(future);
+        var done = 0;
+        for (n in ctes) {
+            let cte: CommonTableExpr = n! as CommonTableExpr;
+            analyzeCTE(pstate, cte);
+            ps.p_ctenamespace = Some(lappend(ps.p_ctenamespace, n));
+            done = done + 1;
+            var rest: list[Node?] = [];
+            var r = done;
+            while (r < ctes.length()) {
+                rest.push(ctes[r]);
+                r = r + 1;
+            }
+            ps.p_future_ctes = makeList(rest);
+        }
+    }
+    return ps.p_ctenamespace;
+}
+
+safe func analyzeCTE(pstate: ParseState, cte0: CommonTableExpr): void {
+    var cte = cte0;
+    let cache = pstate.env.cache;
+    let searchPath = pstate.env.searchPath;
+    match (cte.cycle_clause) {
+        Some(cn) => {
+            let cc: CTECycleClause = cn as CTECycleClause;
+            cc.cycle_mark_value = pstate.env.hooks.transformExpr(pstate, cc.cycle_mark_value, EXPR_KIND_CYCLE_MARK);
+            cc.cycle_mark_default = pstate.env.hooks.transformExpr(pstate, cc.cycle_mark_default, EXPR_KIND_CYCLE_MARK);
+            cc.cycle_mark_type = select_common_type(pstate, makeList([cc.cycle_mark_value, cc.cycle_mark_default]),
+                Some("CYCLE"));
+            cc.cycle_mark_value = coerce_to_common_type(pstate, cc.cycle_mark_value, cc.cycle_mark_type,
+                "CYCLE/SET/TO");
+            cc.cycle_mark_default = coerce_to_common_type(pstate, cc.cycle_mark_default, cc.cycle_mark_type,
+                "CYCLE/SET/DEFAULT");
+            cc.cycle_mark_typmod = select_common_typmod(pstate, makeList([cc.cycle_mark_value, cc.cycle_mark_default]),
+                cc.cycle_mark_type);
+            cc.cycle_mark_collation = select_common_collation(pstate,
+                makeList([cc.cycle_mark_value, cc.cycle_mark_default]), true);
+            let eq = lookupTypeCacheOperators(pstate, cc.cycle_mark_type).eq_opr;
+            if (eq == 0) {
+                throw plainError(ERRCODE_UNDEFINED_FUNCTION, "could not identify an equality operator for type " +
+                    format_type_be(cache, searchPath, cc.cycle_mark_type), "parse_cte.c", 301, "analyzeCTE");
+            }
+            let op = get_negator(cache, eq);
+            if (op == 0) {
+                throw plainError(ERRCODE_UNDEFINED_FUNCTION, "could not identify an inequality operator for type " +
+                    format_type_be(cache, searchPath, cc.cycle_mark_type), "parse_cte.c", 307, "analyzeCTE");
+            }
+            cc.cycle_mark_neop = op;
+        }
+        None => {}
+    }
+    let query = pstate.env.hooks.parseSubAnalyze(cte.ctequery, pstate, Some(cte), false, true);
+    cte.ctequery = Some(query);
+    if (query.utilityStmt != None) {
+        throw internalError("unexpected utility statement in WITH", "parse_cte.c", 326, "analyzeCTE");
+    }
+    if (query.commandType != CMD_SELECT and pstate.parentParseState != None) {
+        throw cteError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED,
+            "WITH clause containing a data-modifying statement must be at the top level", cte.location, 334,
+            "analyzeCTE");
+    }
+    query.canSetTag = false;
+    if (not cte.cterecursive) {
+        analyzeCTETargetList(pstate, cte, GetCTETargetList(cte));
+    } else {
+        let types = listInts(cte.ctecoltypes);
+        let typmods = listInts(cte.ctecoltypmods);
+        let colls = listInts(cte.ctecolcollations);
+        var varattno = 0;
+        for (n in listCells(GetCTETargetList(cte))) {
+            let te: TargetEntry = n! as TargetEntry;
+            if (te.resjunk) { continue; }
+            if (varattno >= types.length() or varattno >= typmods.length() or varattno >= colls.length()) {
+                throw internalError("wrong number of output columns in WITH", "parse_cte.c", 379, "analyzeCTE");
+            }
+            let texpr = te.expr;
+            let ty = types[varattno];
+            let tm = typmods[varattno];
+            let co = colls[varattno];
+            varattno = varattno + 1;
+            if (exprType(texpr) != ty or exprTypmod(texpr) != tm) {
+                throw cteError(pstate, ERRCODE_DATATYPE_MISMATCH, "recursive query \"" + cte.ctename! + "\" column " +
+                    varattno.to_string() + " has type " + format_type_with_typemod(cache, searchPath, ty, tm) +
+                    " in non-recursive term but type " +
+                    format_type_with_typemod(cache, searchPath, exprType(texpr), exprTypmod(texpr)) + " overall",
+                    exprLocation(texpr), 383, "analyzeCTE",
+                    "Cast the output of the non-recursive term to the correct type.");
+            }
+            if (exprCollation(texpr) != co) {
+                throw cteError(pstate, ERRCODE_COLLATION_MISMATCH, "recursive query \"" + cte.ctename! + "\" column " +
+                    varattno.to_string() + " has collation \"" + get_collation_name(cache, co) +
+                    "\" in non-recursive term but collation \"" + get_collation_name(cache, exprCollation(texpr)) +
+                    "\" overall", exprLocation(texpr), 394, "analyzeCTE",
+                    "Use the COLLATE clause to set the collation of the non-recursive term.");
+            }
+        }
+        if (varattno != types.length() or varattno != typmods.length() or varattno != colls.length()) {
+            throw internalError("wrong number of output columns in WITH", "parse_cte.c", 407, "analyzeCTE");
+        }
+    }
+    if (cte.search_clause != None or cte.cycle_clause != None) {
+        if (not cte.cterecursive) {
+            throw cteError(pstate, ERRCODE_SYNTAX_ERROR, "WITH query is not recursive", cte.location, 419,
+                "analyzeCTE");
+        }
+        let sos: SetOperationStmt = query.setOperations! as SetOperationStmt;
+        if (not isA(sos.larg, T_RangeTblRef)) {
+            throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT", "parse_cte.c", 450,
+                "analyzeCTE");
+        }
+        if (not isA(sos.rarg, T_RangeTblRef)) {
+            throw plainError(ERRCODE_SYNTAX_ERROR,
+                "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT", "parse_cte.c", 455,
+                "analyzeCTE");
+        }
+    }
+    match (cte.search_clause) {
+        Some(sn) => {
+            let sc: CTESearchClause = sn as CTESearchClause;
+            var seen: list[string] = [];
+            for (n in listCells(sc.search_col_list)) {
+                let colname = strOf(n);
+                if (not nameListHas(cte.ctecolnames, colname)) {
+                    throw cteError(pstate, ERRCODE_SYNTAX_ERROR, "search column \"" + colname +
+                        "\" not in WITH query column list", sc.location, 470, "analyzeCTE");
+                }
+                if (seen.contains(colname)) {
+                    throw cteError(pstate, ERRCODE_DUPLICATE_COLUMN, "search column \"" + colname +
+                        "\" specified more than once", sc.location, 477, "analyzeCTE");
+                }
+                seen.push(colname);
+            }
+            if (nameListHas(cte.ctecolnames, sc.search_seq_column!)) {
+                throw cteError(pstate, ERRCODE_SYNTAX_ERROR, "search sequence column name \"" + sc.search_seq_column! +
+                    "\" already used in WITH query column list", sc.location, 486, "analyzeCTE");
+            }
+        }
+        None => {}
+    }
+    match (cte.cycle_clause) {
+        Some(cn) => {
+            let cc: CTECycleClause = cn as CTECycleClause;
+            var seen: list[string] = [];
+            for (n in listCells(cc.cycle_col_list)) {
+                let colname = strOf(n);
+                if (not nameListHas(cte.ctecolnames, colname)) {
+                    throw cteError(pstate, ERRCODE_SYNTAX_ERROR, "cycle column \"" + colname +
+                        "\" not in WITH query column list", cc.location, 503, "analyzeCTE");
+                }
+                if (seen.contains(colname)) {
+                    throw cteError(pstate, ERRCODE_DUPLICATE_COLUMN, "cycle column \"" + colname +
+                        "\" specified more than once", cc.location, 510, "analyzeCTE");
+                }
+                seen.push(colname);
+            }
+            if (nameListHas(cte.ctecolnames, cc.cycle_mark_column!)) {
+                throw cteError(pstate, ERRCODE_SYNTAX_ERROR, "cycle mark column name \"" + cc.cycle_mark_column! +
+                    "\" already used in WITH query column list", cc.location, 519, "analyzeCTE");
+            }
+            if (nameListHas(cte.ctecolnames, cc.cycle_path_column!)) {
+                throw cteError(pstate, ERRCODE_SYNTAX_ERROR, "cycle path column name \"" + cc.cycle_path_column! +
+                    "\" already used in WITH query column list", cc.location, 526, "analyzeCTE");
+            }
+            if (cc.cycle_mark_column! == cc.cycle_path_column!) {
+                throw cteError(pstate, ERRCODE_SYNTAX_ERROR,
+                    "cycle mark column name and cycle path column name are the same", cc.location, 534, "analyzeCTE");
+            }
+            match (cte.search_clause) {
+                Some(sn) => {
+                    let sc: CTESearchClause = sn as CTESearchClause;
+                    if (sc.search_seq_column! == cc.cycle_mark_column!) {
+                        throw cteError(pstate, ERRCODE_SYNTAX_ERROR,
+                            "search sequence column name and cycle mark column name are the same", sc.location, 544,
+                            "analyzeCTE");
+                    }
+                    if (sc.search_seq_column! == cc.cycle_path_column!) {
+                        throw cteError(pstate, ERRCODE_SYNTAX_ERROR,
+                            "search sequence column name and cycle path column name are the same", sc.location, 551,
+                            "analyzeCTE");
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+## analyzeCTETargetList: set the CTE's output column names, types, typmods and collations from `tlist`.
+pub safe func analyzeCTETargetList(pstate: ParseState, cte0: CommonTableExpr, tlist: NodeList?): void {
+    var cte = cte0;
+    var names: list[Node?] = [];
+    for (n in listCells(cte.aliascolnames)) { names.push(Some(makeString(strOf(n)))); }
+    let numaliases = names.length();
+    var types: list[int] = [];
+    var typmods: list[int] = [];
+    var colls: list[int] = [];
+    var varattno = 0;
+    for (n in listCells(tlist)) {
+        let te: TargetEntry = n! as TargetEntry;
+        if (te.resjunk) { continue; }
+        varattno = varattno + 1;
+        if (varattno > numaliases) { names.push(Some(makeString(te.resname!))); }
+        var coltype = exprType(te.expr);
+        var coltypmod = exprTypmod(te.expr);
+        var colcoll = exprCollation(te.expr);
+        if (cte.cterecursive and coltype == UNKNOWNOID) {
+            coltype = TEXTOID;
+            coltypmod = -1;
+            if (colcoll == 0) { colcoll = DEFAULT_COLLATION_OID; }
+        }
+        types.push(coltype);
+        typmods.push(coltypmod);
+        colls.push(colcoll);
+    }
+    cte.ctecolnames = makeList(names);
+    cte.ctecoltypes = None;
+    cte.ctecoltypmods = None;
+    cte.ctecolcollations = None;
+    var i = 0;
+    while (i < types.length()) {
+        cte.ctecoltypes = Some(lappend_oid(cte.ctecoltypes, types[i]));
+        cte.ctecoltypmods = Some(lappend_int(cte.ctecoltypmods, typmods[i]));
+        cte.ctecolcollations = Some(lappend_oid(cte.ctecolcollations, colls[i]));
+        i = i + 1;
+    }
+    if (varattno < numaliases) {
+        throw cteError(pstate, ERRCODE_INVALID_COLUMN_REFERENCE, "WITH query \"" + cte.ctename! + "\" has " +
+            varattno.to_string() + " columns available but " + numaliases.to_string() + " columns specified",
+            cte.location, 635, "analyzeCTETargetList");
+    }
+}
+
+# ---------------------------------------------------------------- WITH RECURSIVE: dependencies and checks
+
+class CteItem {
+    pub let cte: CommonTableExpr;
+    pub let id: int;
+    pub var depends_on: Bitmapset? = None;
+
+    pub func constructor(cte: CommonTableExpr, id: int) {
+        self.cte = cte;
+        self.id = id;
+    }
+}
+
+## A WITH list that hides outer CTE names (an inner WITH), as innerwiths' entries.
+class InnerWith {
+    pub var ctes: list[CommonTableExpr] = [];
+    pub func constructor() {}
+}
+
+class CteState {
+    pub let pstate: ParseState;
+    pub var items: list[CteItem] = [];
+    pub var curitem: int = 0;
+    pub var innerwiths: list[InnerWith] = [];
+    pub var selfrefcount: int = 0;
+    pub var context: int = RECURSION_OK;
+
+    pub func constructor(pstate: ParseState) { self.pstate = pstate; }
+
+    ## Is `name` hidden by an inner WITH?
+    pub func hiddenByInnerWith(name: string): bool {
+        for (w in self.innerwiths) {
+            for (c in w.ctes) {
+                if (c.ctename! == name) { return true; }
+            }
+        }
+        return false;
+    }
+}
+
+func innerWithOf(ctes: NodeList?): InnerWith {
+    let w = InnerWith();
+    safe {
+        var ww = w;
+        for (n in listCells(ctes)) {
+            let c: CommonTableExpr = n! as CommonTableExpr;
+            ww.ctes.push(c);
+        }
+    }
+    return w;
+}
+
+func withClauseOf(node: Node?): WithClause? {
+    let tag = nodeTag(node);
+    var wc: Node? = None;
+    if (tag == T_SelectStmt) {
+        let s: SelectStmt = node! as SelectStmt;
+        wc = s.withClause;
+    } else if (tag == T_InsertStmt) {
+        let s: InsertStmt = node! as InsertStmt;
+        wc = s.withClause;
+    } else if (tag == T_DeleteStmt) {
+        let s: DeleteStmt = node! as DeleteStmt;
+        wc = s.withClause;
+    } else if (tag == T_UpdateStmt) {
+        let s: UpdateStmt = node! as UpdateStmt;
+        wc = s.withClause;
+    } else if (tag == T_MergeStmt) {
+        let s: MergeStmt = node! as MergeStmt;
+        wc = s.withClause;
+    }
+    match (wc) {
+        None => { return None; }
+        Some(w) => {
+            let r: WithClause = w as WithClause;
+            return Some(r);
+        }
+    }
+}
+
+class DependencyWalker : TreeWalker {
+    pub var cstate: CteState;
+
+    pub func constructor(cstate: CteState) {
+        super();
+        self.cstate = cstate;
+    }
+
+    override pub modifier func visit(node: Node?): bool {
+        if (node == None) { return false; }
+        let tag = nodeTag(node);
+        if (tag == T_RangeVar) {
+            let rv: RangeVar = node! as RangeVar;
+            if (rv.schemaname == None) {
+                let relname = rv.relname!;
+                if (self.cstate.hiddenByInnerWith(relname)) { return false; }
+                var i = 0;
+                while (i < self.cstate.items.length()) {
+                    let item = self.cstate.items[i];
+                    if (item.cte.ctename! == relname) {
+                        let myindex = self.cstate.curitem;
+                        if (i != myindex) {
+                            var mine = self.cstate.items[myindex];
+                            safe { mine.depends_on = Some(bms_add_member(mine.depends_on, item.id)); }
+                        } else {
+                            var c = item.cte;
+                            safe { c.cterecursive = true; }
+                        }
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+            return false;
+        }
+        if (tag == T_WithClause) { return false; }
+        match (withClauseOf(node)) {
+            Some(wc) => {
+                self.walkInnerWith(node, wc);
+                return false;
+            }
+            None => {}
+        }
+        return raw_expression_tree_walker(node, edits: self);
+    }
+
+    pub modifier func walkInnerWith(stmt: Node?, wc: WithClause): void {
+        if (wc.recursive) {
+            self.cstate.innerwiths.push(innerWithOf(wc.ctes));
+            for (n in listCells(wc.ctes)) {
+                let cte: CommonTableExpr = n! as CommonTableExpr;
+                self.visit(cte.ctequery);
+            }
+        } else {
+            let w = InnerWith();
+            self.cstate.innerwiths.push(w);
+            for (n in listCells(wc.ctes)) {
+                let cte: CommonTableExpr = n! as CommonTableExpr;
+                self.visit(cte.ctequery);
+                var ww = self.cstate.innerwiths[self.cstate.innerwiths.length() - 1];
+                ww.ctes.push(cte);
+            }
+        }
+        raw_expression_tree_walker(stmt, edits: self);
+        self.cstate.innerwiths.pop();
+    }
+}
+
+func makeDependencyGraph(edits cstate: CteState): void {
+    var i = 0;
+    while (i < cstate.items.length()) {
+        cstate.curitem = i;
+        cstate.innerwiths = [];
+        var w = DependencyWalker(cstate);
+        safe { w.visit(cstate.items[i].cte.ctequery); }
+        i = i + 1;
+    }
+    TopologicalSort(cstate.pstate, edits: cstate);
+}
+
+func TopologicalSort(pstate: ParseState, edits cstate: CteState): void {
+    let numitems = cstate.items.length();
+    var i = 0;
+    while (i < numitems) {
+        var j = i;
+        while (j < numitems) {
+            if (bms_is_empty(cstate.items[j].depends_on)) { break; }
+            j = j + 1;
+        }
+        if (j >= numitems) {
+            throw cteError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "mutual recursion between WITH items is not implemented",
+                cstate.items[i].cte.location, 880, "TopologicalSort");
+        }
+        if (i != j) {
+            let tmp = cstate.items[i];
+            cstate.items[i] = cstate.items[j];
+            cstate.items[j] = tmp;
+        }
+        let id = cstate.items[i].id;
+        var k = i + 1;
+        while (k < numitems) {
+            var it = cstate.items[k];
+            safe { it.depends_on = bms_del_member(it.depends_on, id); }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+func checkWellFormedRecursion(edits cstate: CteState): void {
+    let pstate = cstate.pstate;
+    var i = 0;
+    while (i < cstate.items.length()) {
+        let cte = cstate.items[i].cte;
+        if (not cte.cterecursive) {
+            i = i + 1;
+            continue;
+        }
+        if (not isA(cte.ctequery, T_SelectStmt)) {
+            throw cteError(pstate, ERRCODE_INVALID_RECURSION, "recursive query \"" + cte.ctename! +
+                "\" must not contain data-modifying statements", cte.location, 932, "checkWellFormedRecursion");
+        }
+        let stmt: SelectStmt = cte.ctequery! as SelectStmt;
+        if (stmt.op != SETOP_UNION) {
+            throw cteError(pstate, ERRCODE_INVALID_RECURSION, "recursive query \"" + cte.ctename! +
+                "\" does not have the form non-recursive-term UNION [ALL] recursive-term", cte.location, 940,
+                "checkWellFormedRecursion");
+        }
+        var w = RecursionWalker(cstate);
+        match (stmt.withClause) {
+            Some(wn) => {
+                let wc: WithClause = wn as WithClause;
+                cstate.curitem = i;
+                cstate.innerwiths = [];
+                cstate.selfrefcount = 0;
+                cstate.context = RECURSION_SUBLINK;
+                safe { w.visit(wc.ctes); }
+            }
+            None => {}
+        }
+        if (stmt.sortClause != None) {
+            throw cteError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "ORDER BY in a recursive query is not implemented",
+                exprLocation(stmt.sortClause), 975, "checkWellFormedRecursion");
+        }
+        if (stmt.limitOffset != None) {
+            throw cteError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "OFFSET in a recursive query is not implemented",
+                exprLocation(stmt.limitOffset), 981, "checkWellFormedRecursion");
+        }
+        if (stmt.limitCount != None) {
+            throw cteError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "LIMIT in a recursive query is not implemented",
+                exprLocation(stmt.limitCount), 987, "checkWellFormedRecursion");
+        }
+        if (stmt.lockingClause != None) {
+            throw cteError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED,
+                "FOR UPDATE/SHARE in a recursive query is not implemented", exprLocation(stmt.lockingClause), 993,
+                "checkWellFormedRecursion");
+        }
+        cstate.curitem = i;
+        cstate.innerwiths = [];
+        cstate.selfrefcount = 0;
+        cstate.context = RECURSION_NONRECURSIVETERM;
+        safe { w.visit(stmt.larg); }
+        cstate.curitem = i;
+        cstate.innerwiths = [];
+        cstate.selfrefcount = 0;
+        cstate.context = RECURSION_OK;
+        safe { w.visit(stmt.rarg); }
+        if (cstate.selfrefcount != 1) {
+            throw internalError("missing recursive reference", "parse_cte.c", 1019, "checkWellFormedRecursion");
+        }
+        i = i + 1;
+    }
+}
+
+safe func setCtx(cs: CteState, c: int): void {
+    var x = cs;
+    x.context = c;
+}
+
+safe func bumpSelfRef(cs: CteState): void {
+    var x = cs;
+    x.selfrefcount = x.selfrefcount + 1;
+}
+
+class RecursionWalker : TreeWalker {
+    pub var cstate: CteState;
+
+    pub func constructor(cstate: CteState) {
+        super();
+        self.cstate = cstate;
+    }
+
+    override pub modifier func visit(node: Node?): bool {
+        let save_context = self.cstate.context;
+        if (node == None) { return false; }
+        let tag = nodeTag(node);
+        let pstate = self.cstate.pstate;
+        if (tag == T_RangeVar) {
+            let rv: RangeVar = node! as RangeVar;
+            if (rv.schemaname == None) {
+                let relname = rv.relname!;
+                if (self.cstate.hiddenByInnerWith(relname)) { return false; }
+                let mycte = self.cstate.items[self.cstate.curitem].cte;
+                if (relname == mycte.ctename!) {
+                    if (self.cstate.context != RECURSION_OK) {
+                        throw cteError(pstate, ERRCODE_INVALID_RECURSION,
+                            recursionErrorMessage(self.cstate.context, mycte.ctename!), rv.location, 1064,
+                            "checkWellFormedRecursionWalker");
+                    }
+                    bumpSelfRef(self.cstate);
+                    if (self.cstate.selfrefcount > 1) {
+                        throw cteError(pstate, ERRCODE_INVALID_RECURSION, "recursive reference to query \"" +
+                            mycte.ctename! + "\" must not appear more than once", rv.location, 1072,
+                            "checkWellFormedRecursionWalker");
+                    }
+                }
+            }
+            return false;
+        }
+        if (tag == T_SelectStmt) {
+            let stmt: SelectStmt = node! as SelectStmt;
+            match (stmt.withClause) {
+                Some(wn) => {
+                    let wc: WithClause = wn as WithClause;
+                    if (wc.recursive) {
+                        self.cstate.innerwiths.push(innerWithOf(wc.ctes));
+                        for (n in listCells(wc.ctes)) {
+                            let cte: CommonTableExpr = n! as CommonTableExpr;
+                            self.visit(cte.ctequery);
+                        }
+                    } else {
+                        self.cstate.innerwiths.push(InnerWith());
+                        for (n in listCells(wc.ctes)) {
+                            let cte: CommonTableExpr = n! as CommonTableExpr;
+                            self.visit(cte.ctequery);
+                            var ww = self.cstate.innerwiths[self.cstate.innerwiths.length() - 1];
+                            ww.ctes.push(cte);
+                        }
+                    }
+                    self.checkSelect(stmt);
+                    self.cstate.innerwiths.pop();
+                }
+                None => { self.checkSelect(stmt); }
+            }
+            return false;
+        }
+        if (tag == T_WithClause) { return false; }
+        if (tag == T_JoinExpr) {
+            let j: JoinExpr = node! as JoinExpr;
+            if (j.jointype == JOIN_INNER) {
+                self.visit(j.larg);
+                self.visit(j.rarg);
+                self.visit(j.quals);
+            } else if (j.jointype == JOIN_LEFT) {
+                self.visit(j.larg);
+                if (save_context == RECURSION_OK) { setCtx(self.cstate, RECURSION_OUTERJOIN); }
+                self.visit(j.rarg);
+                setCtx(self.cstate, save_context);
+                self.visit(j.quals);
+            } else if (j.jointype == JOIN_FULL) {
+                if (save_context == RECURSION_OK) { setCtx(self.cstate, RECURSION_OUTERJOIN); }
+                self.visit(j.larg);
+                self.visit(j.rarg);
+                setCtx(self.cstate, save_context);
+                self.visit(j.quals);
+            } else if (j.jointype == JOIN_RIGHT) {
+                if (save_context == RECURSION_OK) { setCtx(self.cstate, RECURSION_OUTERJOIN); }
+                self.visit(j.larg);
+                setCtx(self.cstate, save_context);
+                self.visit(j.rarg);
+                self.visit(j.quals);
+            } else {
+                throw internalError("unrecognized join type: " + j.jointype.to_string(), "parse_cte.c", 1178,
+                    "checkWellFormedRecursionWalker");
+            }
+            return false;
+        }
+        if (tag == T_SubLink) {
+            let sl: SubLink = node! as SubLink;
+            setCtx(self.cstate, RECURSION_SUBLINK);
+            self.visit(sl.subselect);
+            setCtx(self.cstate, save_context);
+            self.visit(sl.testexpr);
+            return false;
+        }
+        return raw_expression_tree_walker(node, edits: self);
+    }
+
+    ## checkWellFormedSelectStmt.
+    pub modifier func checkSelect(stmt: SelectStmt): void {
+        let save_context = self.cstate.context;
+        if (save_context != RECURSION_OK or stmt.op == SETOP_NONE or stmt.op == SETOP_UNION) {
+            raw_expression_tree_walker(Some(stmt), edits: self);
+            return;
+        }
+        if (stmt.op == SETOP_INTERSECT) {
+            if (stmt.all) { setCtx(self.cstate, RECURSION_INTERSECT); }
+            self.visit(stmt.larg);
+            self.visit(stmt.rarg);
+        } else if (stmt.op == SETOP_EXCEPT) {
+            if (stmt.all) { setCtx(self.cstate, RECURSION_EXCEPT); }
+            self.visit(stmt.larg);
+            setCtx(self.cstate, RECURSION_EXCEPT);
+            self.visit(stmt.rarg);
+        } else {
+            throw internalError("unrecognized set op: " + stmt.op.to_string(), "parse_cte.c", 1266,
+                "checkWellFormedSelectStmt");
+        }
+        setCtx(self.cstate, save_context);
+        self.visit(stmt.sortClause);
+        self.visit(stmt.limitOffset);
+        self.visit(stmt.limitCount);
+        self.visit(stmt.lockingClause);
+    }
+}
