@@ -113,9 +113,8 @@ INT_TYPES = set('int int8 int16 int32 int64 uint8 uint16 uint32 long AttrNumber 
 U64_TYPES = {'uint64', 'AclMode'}
 FLOAT_TYPES = {'double', 'Cardinality', 'Cost', 'Selectivity'}
 # The node headers whose node structs become a generated module (the others hold only nodetag_only nodes,
-# or List / Bitmapset, which are hand-written in backend/nodes/nodes.loup; the Loup class for List is NodeList,
-# because a class named List (or Array, Dict, Tuple, Map) is miscompiled on the native lanes of Loup 1.36.0:
-# status/loup-asks/native-class-named-list.md).
+# or List / Bitmapset, which are hand-written in backend/nodes/nodes.loup). A node's Loup class name is
+# nm.loup_class(C name): NodeList, ResultPlan and StringValue differ from the C names (node_model.CLASS_NAME).
 MODULE_OF_HEADER = {
     'nodes/primnodes.h': 'primnodes', 'nodes/parsenodes.h': 'parsenodes', 'nodes/pathnodes.h': 'pathnodes',
     'nodes/plannodes.h': 'plannodes', 'nodes/value.h': 'value', 'nodes/extensible.h': 'extensible',
@@ -138,6 +137,7 @@ class LoupEmitter:
             self.has_sub.add(a)
         self.tags = model.node_tags()
         self.tagnum = {n: num for n, num, _ in self.tags}
+        nm.check_class_names(self.class_nodes())
 
     # -- which nodes ----------------------------------------------------------------------------------
     def class_nodes(self):
@@ -385,10 +385,11 @@ class LoupEmitter:
             sup = m.supertype_of.get(n, (m.alias_of.get(n), None))[0]
             base = sup or 'Node'
             if base != 'Node' and m.node_file.get(base) != header:
-                imports_classes.setdefault(MODULE_OF_HEADER[m.node_file[base]], set()).add(base)
+                imports_classes.setdefault(MODULE_OF_HEADER[m.node_file[base]], set()).add(nm.loup_class(base))
             abstract = not self.concrete(n)
             body.append('\n## %s (%s)%s\n' % (n, header, ' (abstract)' if abstract else ''))
-            body.append('pub %sclass %s : %s {\n' % ('abstract ' if abstract else '', n, base))
+            body.append('pub %sclass %s : %s {\n' % ('abstract ' if abstract else '', nm.loup_class(n),
+                                                     nm.loup_class(base)))
             if n not in m.alias_of:
                 for f in m.info[n]['fields']:
                     if '.' in f:
@@ -451,7 +452,7 @@ class LoupEmitter:
             bymod.setdefault(MODULE_OF_HEADER[m.node_file[n]], []).append(n)
         out.append('from backend.nodes.nodes import (Node);\n')
         for mod in sorted(bymod):
-            out.append(wrap_import('%s.%s' % (PKG, mod), sorted(bymod[mod])))
+            out.append(wrap_import('%s.%s' % (PKG, mod), sorted(nm.loup_class(n) for n in bymod[mod])))
         out.append(wrap_import('backend.nodes.generated.nodetags', sorted('T_' + n for n in makeable)))
         maxtag = max(num for _, num, _ in self.tags)
         names = [''] * (maxtag + 1)
@@ -476,7 +477,7 @@ class LoupEmitter:
         for i, ch in enumerate(chunks):
             out.append('\nfunc makeNode%d(tag: int): Node? {\n' % i)
             for n in ch:
-                out.append('    if (tag == T_%s) { return Some(%s()); }\n' % (n, n))
+                out.append('    if (tag == T_%s) { return Some(%s()); }\n' % (n, nm.loup_class(n)))
             out.append('    return None;\n}\n')
         return ''.join(out)
 
