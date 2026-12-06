@@ -31,3 +31,22 @@ after changing its corpus, against a private trust cluster (initdb -A trust, the
 ```
 python3 -I tests/harness/tools/diff_types.py --port 55020 --quiet --emit-loup tests/unit/adt
 ```
+
+## Unit tests on the native lane
+
+`loup test` runs the unit tests under the interpreter. The server is a native `loup build --runtime libos`
+binary, and library code can behave differently there (Loup's `core.math` did:
+`status/loup-asks/libos-core-math-accuracy.md`). To run a test file natively:
+
+```
+tools/native_test.sh tests/unit/adt/generated_float_math_test.lpscr [more test files]
+```
+
+`tools/native_test_main.py` rewrites the file into a program in `build/native-tests/<name>/`.
+- Its `expectEq` / `expect` print `FAIL <case> got <actual>` and count the failure instead of stopping.
+- Its `main()` calls every `test_*()`.
+
+The script builds that program on the server's lane and runs it, printing the failures and a
+`native_test: <passed>/<total> checks, <n> failures` line. It exits with status 1 if a check or a build
+failed. Each build takes about a minute; run one at a time. Only test files whose assertions are
+`expectEq` and `expect` are supported, which includes all generated differential tests.

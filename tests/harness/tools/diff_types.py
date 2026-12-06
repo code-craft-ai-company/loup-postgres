@@ -489,7 +489,9 @@ FLOAT8_OUT_VALUES = FLOAT8_VALUES + ["1e-4", "9.99999e-5", "0.0001234", "999999.
                                      "1.0000000000000002", "0.9999999999999999", "8.98846567431158e307"]
 FLOAT4_OUT_VALUES = FLOAT4_VALUES + ["1e-4", "9.99999e-5", "0.0001234", "999999.5", "1234567", "123456.5", "4.35",
                                      "1.0000001", "0.99999994", "7.038531e-26", "1e-40", "100000", "1000000"]
-APPROX_ULPS = {"dasinh": 1, "dacosh": 1, "datanh": 1, "derf": 1, "derfc": 2, "dlgamma": 128, "dgamma": 32}
+# Functions whose expected result may differ in the last places: glibc 2.43's cbrt is its own code (up to 3 ulp
+# from the correctly rounded result, which source/port/libm.loup returns). Every other math function is exact.
+APPROX_ULPS = {"dcbrt": 3}
 FLOAT_QUOTE = ("float4", "float8", "abs", "mod", "int2", "int4", "int8")
 
 
@@ -683,8 +685,8 @@ FLOAT_LOUP_HEADER = """@mode(host.scripted)
 #   out|type|extra_float_digits|datum       the output function
 #   fn|prosrc|datums                        the function through builtins_float.loup; float Datums are
 #                                           bit patterns (float8: int64, float4: uint32), bool 0/1
-# `approx|datum|ulps` accepts a float result within `ulps` units in the last place (functions whose
-# glibc 2.43 implementation is correctly rounded and ours is musl's; see source/port/libm.loup).
+# `approx|datum|ulps` accepts a float result within `ulps` units in the last place (cbrt: glibc 2.43's is
+# not correctly rounded and ours is; see source/port/libm.loup).
 # `nan8` / `nan4`: the result is a float8 / float4 NaN (any sign or payload).
 
 from debug.assert import (expectEq);
