@@ -59,6 +59,10 @@ FAMILIES = [
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid"]),
+    # regular expressions, SIMILAR TO and LIKE (E09.6)
+    ("regex", ["regexp", "like"]),
+    # aggregate support functions (transition, final, inverse, combine)
+    ("agg", ["float_agg", "numeric_agg", "aggstate"]),
 ]
 
 # family -> extra fmgrapi helpers its adapters call (parameter conventions below)
