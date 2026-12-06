@@ -64,16 +64,16 @@ function.
 | asinh, acosh, atanh | CORE-MATH (also glibc's) | 0, worst cases too | 714 (59), 841 (54), 973 (40) |
 | erf, erfc | CORE-MATH (also glibc's) | 0, all .wc | 554 (37), 1165 (89) |
 | lgamma, tgamma | CORE-MATH (also glibc's) | 0, worst cases too | 2676 (59), 5024 (239) |
-| sin, cos, tan | CORE-MATH (glibc: IBM, LGPL) | 0.11%, 0.10%, 0.18% (1 ulp) | 202 (23), 184 (22), 825 (24) |
-| asin, acos, atan, atan2 | CORE-MATH (glibc: IBM, LGPL) | 0.03-0.05% (1 ulp) | 221 (20), 202 (25), 145 (16), 146 (36) |
-| cbrt | CORE-MATH (glibc: its own cbrt, LGPL) | 52% (up to 3 ulp) | 151 (25) |
+| sin, cos, tan | CORE-MATH (glibc: IBM, LGPL) | 0.12%, 0.11%, 0.20% (1 ulp) | 202 (23), 184 (22), 825 (24) |
+| asin, acos, atan, atan2 | CORE-MATH (glibc: IBM, LGPL) | 0.03%, 0.01%, 0.04%, 0.03% (1 ulp) | 221 (20), 202 (25), 145 (16), 146 (36) |
+| cbrt | CORE-MATH (glibc: its own cbrt, LGPL) | 51% (up to 3 ulp) | 151 (25) |
 
 ## What remains
 
 - cbrt: glibc's cbrt is not correctly rounded (up to 3 ulp off on random inputs) and cannot be ported
   (LGPL). Its last digits differ from the reference server on about half of all arguments. The generated
   test `generated_float_math_test` accepts dcbrt within 3 ulp (41 of 89 cases differ, by 1-2 ulp).
-- sin, cos, tan, asin, acos, atan, atan2: glibc's IBM code misrounds about 0.03-0.2% of arguments,
+- sin, cos, tan, asin, acos, atan, atan2: glibc's IBM code misrounds about 0.01-0.2% of arguments,
   where we give the correctly rounded result. None of the 89-case generated corpus hits one; the
   derived functions (sind, cosd, cot, ...) also match exactly there.
 - atan2: CORE-MATH's own C code gives up ("Unexpected worst-case") on 25 tiny-y/x inputs of atan2.wc.
