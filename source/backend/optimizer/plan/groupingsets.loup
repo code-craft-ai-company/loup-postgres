@@ -1,0 +1,667 @@
+@mode(host.dual)
+
+# GROUPING SETS / ROLLUP / CUBE in the upper planner: the expansion of the query's groupingSets into a flat
+# list, their organisation into rollups (extract_rollup_sets: the fewest chains by bipartite matching;
+# reorder_grouping_sets: prefix order, following ORDER BY where it can), the per-set group estimates, the
+# sorted, hashed and mixed GroupingSetsPaths (consider_groupingsets_paths with its hash_mem knapsack) and
+# their costs (create_groupingsets_path).
+# Upstream: src/backend/optimizer/plan/planner.c (preprocess_grouping_sets, remap_to_groupclause_idx,
+# extract_rollup_sets, reorder_grouping_sets, get_number_of_groups, consider_groupingsets_paths),
+# util/pathnode.c (create_groupingsets_path), utils/adt/selfuncs.c (estimate_hashagg_tablesize).
+
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.list import (listCells, listInts, list_length, makeScalarList);
+from backend.nodes.generated.nodetags import (T_IntList, T_Agg);
+from backend.nodes.generated.parsenodes import (Query, SortGroupClause);
+from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget, GroupingSetData, RollupData,
+    GroupingSetsPath, AggPath, SortPath);
+from backend.nodes.generated.node_enums import (AGG_PLAIN, AGG_SORTED, AGG_HASHED, AGG_MIXED);
+from backend.optimizer.util.optnodes import (notYet, planError, planReport, nodeList, asList);
+from backend.optimizer.util.plancore import (PRoot, asTarget);
+from backend.optimizer.util.pathnode import (add_path, pathkeys_contained_in);
+from backend.optimizer.util.tlist import (get_sortgrouplist_exprs);
+from backend.optimizer.path.costsize import (AggClauseCosts, cost_agg, cost_sort, get_hash_memory_limit,
+    hash_agg_entry_size);
+from backend.utils.adt.selfuncs_groups import (estimate_num_groups);
+from backend.parser.parse_agg import (expand_grouping_sets);
+from backend.lib.bipartite_match import (BipartiteMatch, BipartiteMatchState);
+from backend.lib.knapsack import (DiscreteKnapsack);
+from port.libm import (floor);
+
+## grouping_sets_data: the rollups and the unsortable (hash-only) sets of a query with grouping sets.
+pub class GroupingSetsData {
+    pub var rollups: list[RollupData] = [];
+    ## hash_sets_idx: the unsortable sets as indexes into parse->groupClause (a List of IntLists), or NIL
+    pub var hash_sets_idx: NodeList? = None;
+    pub var dNumHashGroups: float = 0.0;
+    pub var any_hashable: bool = false;
+    pub var unsortable_refs: list[int] = [];
+    pub var unhashable_refs: list[int] = [];
+    pub var unsortable_sets: list[GroupingSetData] = [];
+    ## tleref_to_colnum_map (entries persist from one remap to the next, as upstream's array does)
+    pub var tleref_to_colnum_map: dict[int, int] = {};
+
+    pub func constructor() { }
+}
+
+# ---------------------------------------------------------------- small list helpers
+
+## The values of a grouping set (an IntList, or None for the empty set).
+func setInts(n: Node?): list[int] {
+    match (n) {
+        Some(x) => {
+            let l: NodeList = x as NodeList;
+            return l.ints;
+        }
+        None => { return []; }
+    }
+}
+
+## An IntList node of the values (None for none).
+func intsNode(xs: list[int]): Node? {
+    match (makeScalarList(T_IntList, xs)) {
+        Some(l) => {
+            let n: Node = l;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+func memberInt(xs: list[int], v: int): bool {
+    for (x in xs) { if (x == v) { return true; } }
+    return false;
+}
+
+## bms_overlap_list(bms, list).
+func overlapInts(set: list[int], xs: list[int]): bool {
+    for (x in xs) { if (memberInt(set, x)) { return true; } }
+    return false;
+}
+
+## bms_is_subset(a, b) of two sets given as value lists.
+func subsetInts(a: list[int], b: list[int]): bool {
+    for (x in a) { if (not memberInt(b, x)) { return false; } }
+    return true;
+}
+
+## bms_equal(a, b) of two sets given as value lists.
+func equalSetInts(a: list[int], b: list[int]): bool {
+    return subsetInts(a, b) and subsetInts(b, a);
+}
+
+func gsdNodes(l: list[GroupingSetData]): NodeList? {
+    var out: list[Node?] = [];
+    for (g in l) {
+        let n: Node = g;
+        out.push(Some(n));
+    }
+    return nodeList(out);
+}
+
+func gsdOf(n: Node?): GroupingSetData {
+    let g: GroupingSetData = n! as GroupingSetData;
+    return g;
+}
+
+pub func rollupsNodes(l: list[RollupData]): NodeList? {
+    var out: list[Node?] = [];
+    for (r in l) {
+        let n: Node = r;
+        out.push(Some(n));
+    }
+    return nodeList(out);
+}
+
+# ---------------------------------------------------------------- expansion
+
+## expand_grouping_sets(parse->groupingSets, parse->groupDistinct, -1) as subquery_planner stores it: a List of
+## IntLists of sortgrouprefs (NIL for an empty set), shortest first.
+pub func planner_expand_grouping_sets(parse: Query): NodeList? {
+    let sets = expand_grouping_sets(parse.groupingSets, parse.groupDistinct, -1);
+    var out: list[Node?] = [];
+    for (s in sets) { out.push(intsNode(s)); }
+    return nodeList(out);
+}
+
+# ---------------------------------------------------------------- preprocess_grouping_sets
+
+## get_sortgroupref_clause(sortref, clauses).
+func get_sortgroupref_clause(ref: int, clauses: NodeList?): Node? {
+    for (c in listCells(clauses)) {
+        let sgc: SortGroupClause = c! as SortGroupClause;
+        if (sgc.tleSortGroupRef == ref) { return c; }
+    }
+    throw planError("ORDER/GROUP BY expression not found in list", "tlist.c", 443, "get_sortgroupref_clause");
+}
+
+## preprocess_groupclause(root, force) for a non-NIL `force`: the GROUP BY items in that order.
+pub func preprocess_groupclause_force(root: PRoot, force: list[int]): NodeList? {
+    var out: list[Node?] = [];
+    for (ref in force) { out.push(get_sortgroupref_clause(ref, root.q.groupClause)); }
+    return nodeList(out);
+}
+
+## remap_to_groupclause_idx(groupClause, gsets, tleref_to_colnum_map).
+safe func remap_to_groupclause_idx(gd: GroupingSetsData, groupClause: NodeList?,
+    gsets: list[GroupingSetData]): NodeList? {
+    var g = gd;
+    var ref = 0;
+    for (c in listCells(groupClause)) {
+        let gc: SortGroupClause = c! as SortGroupClause;
+        g.tleref_to_colnum_map[gc.tleSortGroupRef] = ref;
+        ref = ref + 1;
+    }
+    var out: list[Node?] = [];
+    for (gs in gsets) {
+        var set: list[int] = [];
+        for (x in listInts(gs.set)) {
+            var idx = 0;
+            match (g.tleref_to_colnum_map.get(x)) {
+                Some(v) => { idx = v; }
+                None => { }
+            }
+            set.push(idx);
+        }
+        out.push(intsNode(set));
+    }
+    return nodeList(out);
+}
+
+## extract_rollup_sets(groupingSets): the grouping sets (smallest first) split into the fewest chains that one
+## rollup pass each can compute, each chain smallest first, the empty sets at the head of the first.
+func extract_rollup_sets(groupingSets: list[Node?]): list[list[Node?]] {
+    let num_sets_raw = groupingSets.length();
+    var num_empty = 0;
+    var start = 0;
+    while (start < num_sets_raw and groupingSets[start] == None) {
+        num_empty = num_empty + 1;
+        start = start + 1;
+    }
+    if (start >= num_sets_raw) {
+        var only: list[list[Node?]] = [groupingSets];
+        return only;
+    }
+    # index 0 is left free for the NIL node of the matching
+    var orig_sets: list[list[Node?]] = [[]];
+    var set_masks: list[list[int]] = [[]];
+    var adjacency: list[list[int]] = [[]];
+    var j_size = 0;
+    var j = 0;
+    var i = 1;
+    var c = start;
+    while (c < num_sets_raw) {
+        let candidate = groupingSets[c];
+        let candidate_set = setInts(candidate);
+        var dup_of = 0;
+        if (j_size == candidate_set.length()) {
+            var k = j;
+            while (k < i) {
+                if (equalSetInts(set_masks[k], candidate_set)) {
+                    dup_of = k;
+                    break;
+                }
+                k = k + 1;
+            }
+        } else if (j_size < candidate_set.length()) {
+            j_size = candidate_set.length();
+            j = i;
+        }
+        if (dup_of > 0) {
+            # lappend(orig_sets[dup_of], candidate): rebuild the list rather than replace it in place
+            var rebuilt: list[list[Node?]] = [];
+            var m = 0;
+            while (m < orig_sets.length()) {
+                if (m == dup_of) {
+                    var withc: list[Node?] = [];
+                    for (x in orig_sets[m]) { withc.push(x); }
+                    withc.push(candidate);
+                    rebuilt.push(withc);
+                } else {
+                    rebuilt.push(orig_sets[m]);
+                }
+                m = m + 1;
+            }
+            orig_sets = rebuilt;
+        } else {
+            var one: list[Node?] = [candidate];
+            orig_sets.push(one);
+            set_masks.push(candidate_set);
+            var adj: list[int] = [0];
+            var n_adj = 0;
+            var k = j - 1;
+            while (k > 0) {
+                if (subsetInts(set_masks[k], candidate_set)) {
+                    adj.push(k);
+                    n_adj = n_adj + 1;
+                }
+                k = k - 1;
+            }
+            if (n_adj > 0) {
+                adj[0] = n_adj;
+                adjacency.push(adj);
+            } else {
+                var none: list[int] = [];
+                adjacency.push(none);
+            }
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    let num_sets = i - 1;
+    let state = BipartiteMatch(num_sets, num_sets, adjacency);
+    var chains: list[int] = [0];
+    var num_chains = 0;
+    i = 1;
+    while (i <= num_sets) {
+        let u = state.pair_vu[i];
+        let v = state.pair_uv[i];
+        if (u > 0 and u < i) {
+            chains.push(chains[u]);
+        } else if (v > 0 and v < i) {
+            chains.push(chains[v]);
+        } else {
+            num_chains = num_chains + 1;
+            chains.push(num_chains);
+        }
+        i = i + 1;
+    }
+    var result: list[list[Node?]] = [];
+    var ch = 1;
+    while (ch <= num_chains) {
+        var members: list[Node?] = [];
+        if (ch == 1) {
+            var e = 0;
+            while (e < num_empty) {
+                members.push(None);
+                e = e + 1;
+            }
+        }
+        i = 1;
+        while (i <= num_sets) {
+            if (chains[i] == ch) {
+                for (x in orig_sets[i]) { members.push(x); }
+            }
+            i = i + 1;
+        }
+        result.push(members);
+        ch = ch + 1;
+    }
+    return result;
+}
+
+## reorder_grouping_sets(groupingSets, sortclause): the sets (input smallest first) as GroupingSetData in
+## prefix order, largest first, following the ORDER BY columns as far as it can.
+safe func reorder_grouping_sets(groupingSets: list[Node?], sortclause0: NodeList?): list[GroupingSetData] {
+    var sortclause = sortclause0;
+    var previous: list[int] = [];
+    var result: list[GroupingSetData] = [];
+    for (candidate in groupingSets) {
+        var new_elems: list[int] = [];
+        for (x in setInts(candidate)) { if (not memberInt(previous, x)) { new_elems.push(x); } }
+        var gs = GroupingSetData();
+        while (list_length(sortclause) > previous.length() and new_elems.length() > 0) {
+            let sc: SortGroupClause = sortclause!.elems[previous.length()]! as SortGroupClause;
+            let ref = sc.tleSortGroupRef;
+            if (memberInt(new_elems, ref)) {
+                previous.push(ref);
+                # list_delete_int: the first occurrence
+                var rest: list[int] = [];
+                var deleted = false;
+                for (x in new_elems) {
+                    if (not deleted and x == ref) {
+                        deleted = true;
+                    } else {
+                        rest.push(x);
+                    }
+                }
+                new_elems = rest;
+            } else {
+                sortclause = None;
+                break;
+            }
+        }
+        for (x in new_elems) { previous.push(x); }
+        var copy: list[int] = [];
+        for (x in previous) { copy.push(x); }
+        let setn = intsNode(copy);
+        match (setn) {
+            Some(sn) => {
+                let sl: NodeList = sn as NodeList;
+                gs.set = Some(sl);
+            }
+            None => { gs.set = None; }
+        }
+        var newres: list[GroupingSetData] = [gs];
+        for (r in result) { newres.push(r); }
+        result = newres;
+    }
+    return result;
+}
+
+## preprocess_grouping_sets(root).
+pub safe func preprocess_grouping_sets(root: PRoot): GroupingSetsData {
+    var r = root;
+    let parse = r.q;
+    r.processed_groupClause = parse.groupClause;
+    var gd = GroupingSetsData();
+    for (c in listCells(parse.groupClause)) {
+        let gc: SortGroupClause = c! as SortGroupClause;
+        let ref = gc.tleSortGroupRef;
+        if (not gc.hashable and not memberInt(gd.unhashable_refs, ref)) { gd.unhashable_refs.push(ref); }
+        if (gc.sortop == 0 and not memberInt(gd.unsortable_refs, ref)) { gd.unsortable_refs.push(ref); }
+    }
+    var sets: list[list[Node?]] = [];
+    let allsets = listCells(parse.groupingSets);
+    if (gd.unsortable_refs.length() > 0) {
+        var sortable_sets: list[Node?] = [];
+        for (gset in allsets) {
+            let gi = setInts(gset);
+            if (overlapInts(gd.unsortable_refs, gi)) {
+                var gs = GroupingSetData();
+                match (gset) {
+                    Some(gn) => {
+                        let gl: NodeList = gn as NodeList;
+                        gs.set = Some(gl);
+                    }
+                    None => { }
+                }
+                gd.unsortable_sets.push(gs);
+                if (overlapInts(gd.unhashable_refs, gi)) {
+                    throw planReport("0A000", "could not implement GROUP BY",
+                        "Some of the datatypes only support hashing, while others only support sorting.",
+                        "planner.c", 2564, "preprocess_grouping_sets");
+                }
+            } else {
+                sortable_sets.push(gset);
+            }
+        }
+        if (sortable_sets.length() > 0) { sets = extract_rollup_sets(sortable_sets); }
+    } else {
+        sets = extract_rollup_sets(allsets);
+    }
+    for (current in sets) {
+        var sc: NodeList? = None;
+        if (sets.length() == 1) { sc = parse.sortClause; }
+        let current_sets = reorder_grouping_sets(current, sc);
+        let gs = current_sets[0];
+        var rollup = RollupData();
+        if (gs.set != None) {
+            rollup.groupClause = preprocess_groupclause_force(r, listInts(gs.set));
+        } else {
+            rollup.groupClause = None;
+        }
+        if (gs.set != None and not overlapInts(gd.unhashable_refs, listInts(gs.set))) {
+            rollup.hashable = true;
+            gd.any_hashable = true;
+        }
+        rollup.gsets = remap_to_groupclause_idx(gd, rollup.groupClause, current_sets);
+        rollup.gsets_data = gsdNodes(current_sets);
+        gd.rollups.push(rollup);
+    }
+    if (gd.unsortable_sets.length() > 0) {
+        gd.hash_sets_idx = remap_to_groupclause_idx(gd, parse.groupClause, gd.unsortable_sets);
+        gd.any_hashable = true;
+    }
+    return gd;
+}
+
+# ---------------------------------------------------------------- estimates
+
+## The grouping-sets branch of get_number_of_groups (parse->groupClause and parse->groupingSets set): the
+## sum of the per-set estimates, recorded in the sets and rollups as it goes.
+pub safe func grouping_sets_number_of_groups(root: PRoot, path_rows: float, gd: GroupingSetsData,
+    target_list: NodeList?): float {
+    var g = gd;
+    var dNumGroups = 0.0;
+    for (rollup0 in g.rollups) {
+        var rollup = rollup0;
+        let groupExprs = get_sortgrouplist_exprs(rollup.groupClause, target_list);
+        let ge = nodeList(groupExprs);
+        rollup.numGroups = 0.0;
+        let gsets = listCells(rollup.gsets);
+        let datas = listCells(rollup.gsets_data);
+        var k = 0;
+        while (k < gsets.length() and k < datas.length()) {
+            let gset = setInts(gsets[k]);
+            var gs = gsdOf(datas[k]);
+            let numGroups = estimate_num_groups(root, ge, path_rows, Some(gset));
+            gs.numGroups = numGroups;
+            rollup.numGroups = rollup.numGroups + numGroups;
+            k = k + 1;
+        }
+        dNumGroups = dNumGroups + rollup.numGroups;
+    }
+    if (g.hash_sets_idx != None) {
+        g.dNumHashGroups = 0.0;
+        let groupExprs = get_sortgrouplist_exprs(root.q.groupClause, target_list);
+        let ge = nodeList(groupExprs);
+        let idxs = listCells(g.hash_sets_idx);
+        var k = 0;
+        while (k < idxs.length() and k < g.unsortable_sets.length()) {
+            let gset = setInts(idxs[k]);
+            var gs = g.unsortable_sets[k];
+            let numGroups = estimate_num_groups(root, ge, path_rows, Some(gset));
+            gs.numGroups = numGroups;
+            g.dNumHashGroups = g.dNumHashGroups + numGroups;
+            k = k + 1;
+        }
+        dNumGroups = dNumGroups + g.dNumHashGroups;
+    }
+    return dNumGroups;
+}
+
+## estimate_hashagg_tablesize(root, path, agg_costs, dNumGroups) (selfuncs.c).
+pub func estimate_hashagg_tablesize(root: PRoot, path: Path, agg_costs: AggClauseCosts, dNumGroups: float): float {
+    let hashentrysize = hash_agg_entry_size(list_length(root.aggtransinfos), asTarget(path.pathtarget).width,
+        agg_costs.transitionSpace);
+    return hashentrysize * dNumGroups;
+}
+
+# ---------------------------------------------------------------- paths
+
+## create_groupingsets_path(root, rel, subpath, having_qual, aggstrategy, rollups, agg_costs) (pathnode.c).
+pub safe func create_groupingsets_path(root: PRoot, rel: RelOptInfo, subpath: Path, having_qual: NodeList?,
+    aggstrategy0: int, rollups: list[RollupData], agg_costs: AggClauseCosts): GroupingSetsPath {
+    var p = GroupingSetsPath();
+    let target = asTarget(rel.reltarget);
+    var aggstrategy = aggstrategy0;
+    p.pathtype = T_Agg;
+    p.parent = Some(rel);
+    p.pathtarget = Some(target);
+    if (subpath.param_info != None) { throw notYet("parameterized grouping-sets paths"); }
+    p.parallel_aware = false;
+    p.parallel_safe = rel.consider_parallel and subpath.parallel_safe;
+    p.parallel_workers = subpath.parallel_workers;
+    p.subpath = Some(subpath);
+    if (aggstrategy == AGG_SORTED and rollups.length() == 1 and rollups[0].groupClause == None) {
+        aggstrategy = AGG_PLAIN;
+    }
+    if (aggstrategy == AGG_MIXED and rollups.length() == 1) { aggstrategy = AGG_HASHED; }
+    if (aggstrategy == AGG_SORTED and rollups.length() == 1) {
+        p.pathkeys = root.group_pathkeys;
+    } else {
+        p.pathkeys = None;
+    }
+    p.aggstrategy = aggstrategy;
+    p.rollups = rollupsNodes(rollups);
+    p.qual = having_qual;
+    p.transitionSpace = agg_costs.transitionSpace;
+    let subwidth = asTarget(subpath.pathtarget).width as float;
+    var is_first = true;
+    var is_first_sort = true;
+    for (rollup in rollups) {
+        let gsets = listCells(rollup.gsets);
+        let numGroupCols = setInts(gsets[0]).length();
+        if (is_first) {
+            cost_agg(p, root, aggstrategy, Some(agg_costs), numGroupCols, rollup.numGroups, having_qual,
+                subpath.disabled_nodes, subpath.startup_cost, subpath.total_cost, subpath.rows, subwidth);
+            is_first = false;
+            if (not rollup.is_hashed) { is_first_sort = false; }
+        } else {
+            var agg_path = AggPath();
+            if (rollup.is_hashed or is_first_sort) {
+                var strat = AGG_SORTED;
+                if (rollup.is_hashed) { strat = AGG_HASHED; }
+                cost_agg(agg_path, root, strat, Some(agg_costs), numGroupCols, rollup.numGroups, having_qual, 0,
+                    0.0, 0.0, subpath.rows, subwidth);
+                if (not rollup.is_hashed) { is_first_sort = false; }
+            } else {
+                var sort_path = SortPath();
+                cost_sort(sort_path, root, None, 0, 0.0, subpath.rows, asTarget(subpath.pathtarget).width, 0.0,
+                    root.env.settings.work_mem, -1.0);
+                cost_agg(agg_path, root, AGG_SORTED, Some(agg_costs), numGroupCols, rollup.numGroups, having_qual,
+                    sort_path.disabled_nodes, sort_path.startup_cost, sort_path.total_cost, sort_path.rows,
+                    subwidth);
+            }
+            p.disabled_nodes = p.disabled_nodes + agg_path.disabled_nodes;
+            p.total_cost = p.total_cost + agg_path.total_cost;
+            p.rows = p.rows + agg_path.rows;
+        }
+    }
+    p.startup_cost = p.startup_cost + target.cost.startup;
+    p.total_cost = p.total_cost + target.cost.startup + target.cost.per_tuple * p.rows;
+    return p;
+}
+
+## A one-set hashed rollup for consider_groupingsets_paths.
+safe func hashed_set_rollup(root: PRoot, gd: GroupingSetsData, gs: GroupingSetData): RollupData {
+    var rollup = RollupData();
+    rollup.groupClause = preprocess_groupclause_force(root, listInts(gs.set));
+    var one: list[GroupingSetData] = [gs];
+    rollup.gsets_data = gsdNodes(one);
+    rollup.gsets = remap_to_groupclause_idx(gd, rollup.groupClause, one);
+    rollup.numGroups = gs.numGroups;
+    rollup.hashable = true;
+    rollup.is_hashed = true;
+    return rollup;
+}
+
+## consider_groupingsets_paths(root, grouped_rel, path, is_sorted, can_hash, gd, agg_costs, dNumGroups).
+pub safe func consider_groupingsets_paths(root: PRoot, grouped_rel: RelOptInfo, path: Path, is_sorted: bool,
+    can_hash: bool, gd: GroupingSetsData, agg_costs: AggClauseCosts, dNumGroups: float): void {
+    let parse = root.q;
+    let havingQual = asList(parse.havingQual);
+    let hash_mem_limit = get_hash_memory_limit(root.env);
+    if (not is_sorted) {
+        var new_rollups: list[RollupData] = [];
+        var unhashed_rollup: RollupData? = None;
+        var empty_sets_data: list[GroupingSetData] = [];
+        var empty_sets: list[Node?] = [];
+        var l_start = 0;
+        var strat = AGG_HASHED;
+        var exclude_groups = 0.0;
+        if (gd.rollups.length() > 0 and pathkeys_contained_in(root.group_pathkeys, path.pathkeys)) {
+            let ur = gd.rollups[0];
+            unhashed_rollup = Some(ur);
+            exclude_groups = ur.numGroups;
+            l_start = 1;
+        }
+        let hashsize = estimate_hashagg_tablesize(root, path, agg_costs, dNumGroups - exclude_groups);
+        if (hashsize > hash_mem_limit and gd.rollups.length() > 0) { return; }
+        var sets_data: list[GroupingSetData] = [];
+        for (s in gd.unsortable_sets) { sets_data.push(s); }
+        var k = l_start;
+        while (k < gd.rollups.length()) {
+            let rollup = gd.rollups[k];
+            if (not rollup.hashable) { return; }
+            for (x in listCells(rollup.gsets_data)) { sets_data.push(gsdOf(x)); }
+            k = k + 1;
+        }
+        for (gs in sets_data) {
+            if (gs.set == None) {
+                empty_sets_data.push(gs);
+                empty_sets.push(None);
+            } else {
+                new_rollups.push(hashed_set_rollup(root, gd, gs));
+            }
+        }
+        if (new_rollups.length() == 0) { return; }
+        match (unhashed_rollup) {
+            Some(ur) => {
+                new_rollups.push(ur);
+                strat = AGG_MIXED;
+            }
+            None => {
+                if (empty_sets.length() > 0) {
+                    var rollup = RollupData();
+                    rollup.groupClause = None;
+                    rollup.gsets_data = gsdNodes(empty_sets_data);
+                    rollup.gsets = nodeList(empty_sets);
+                    rollup.numGroups = empty_sets.length() as float;
+                    rollup.hashable = false;
+                    rollup.is_hashed = false;
+                    new_rollups.push(rollup);
+                    strat = AGG_MIXED;
+                }
+            }
+        }
+        let gp = create_groupingsets_path(root, grouped_rel, path, havingQual, strat, new_rollups, agg_costs);
+        add_path(grouped_rel, gp);
+        return;
+    }
+    if (gd.rollups.length() == 0) { return; }
+    if (can_hash and gd.any_hashable) {
+        var rollups: list[RollupData] = [];
+        var hash_sets: list[GroupingSetData] = [];
+        for (s in gd.unsortable_sets) { hash_sets.push(s); }
+        var availspace = hash_mem_limit;
+        availspace = availspace - estimate_hashagg_tablesize(root, path, agg_costs, gd.dNumHashGroups);
+        if (availspace > 0.0 and gd.rollups.length() > 1) {
+            let num_rollups = gd.rollups.length();
+            var scale = availspace / (20.0 * (num_rollups as float));
+            if (scale < 1.0) { scale = 1.0; }
+            let k_capacity = floor(availspace / scale) as int;
+            var k_weights: list[int] = [];
+            var k = 1;
+            while (k < num_rollups) {
+                let rollup = gd.rollups[k];
+                if (rollup.hashable) {
+                    let sz = estimate_hashagg_tablesize(root, path, agg_costs, rollup.numGroups);
+                    var w = floor(sz / scale);
+                    if (w > (k_capacity as float) + 1.0) { w = (k_capacity as float) + 1.0; }
+                    k_weights.push(w as int);
+                }
+                k = k + 1;
+            }
+            var hash_items: list[int] = [];
+            if (k_weights.length() > 0) { hash_items = DiscreteKnapsack(k_capacity, k_weights.length(), k_weights); }
+            if (hash_items.length() > 0) {
+                rollups.push(gd.rollups[0]);
+                var i = 0;
+                k = 1;
+                while (k < num_rollups) {
+                    let rollup = gd.rollups[k];
+                    if (rollup.hashable) {
+                        if (memberInt(hash_items, i)) {
+                            for (x in listCells(rollup.gsets_data)) { hash_sets.push(gsdOf(x)); }
+                        } else {
+                            rollups.push(rollup);
+                        }
+                        i = i + 1;
+                    } else {
+                        rollups.push(rollup);
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        if (rollups.length() == 0 and hash_sets.length() > 0) {
+            for (x in gd.rollups) { rollups.push(x); }
+        }
+        for (gs in hash_sets) {
+            let hr = hashed_set_rollup(root, gd, gs);
+            var withh: list[RollupData] = [hr];
+            for (x in rollups) { withh.push(x); }
+            rollups = withh;
+        }
+        if (rollups.length() > 0) {
+            let gp = create_groupingsets_path(root, grouped_rel, path, havingQual, AGG_MIXED, rollups, agg_costs);
+            add_path(grouped_rel, gp);
+        }
+    }
+    if (gd.unsortable_sets.length() == 0) {
+        let gp = create_groupingsets_path(root, grouped_rel, path, havingQual, AGG_SORTED, gd.rollups, agg_costs);
+        add_path(grouped_rel, gp);
+    }
+}

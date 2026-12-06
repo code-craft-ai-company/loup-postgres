@@ -3,7 +3,9 @@
 # Routines to create the desired plan for processing a query: turns the cheapest Path tree into a Plan tree.
 # Upstream: src/backend/optimizer/plan/createplan.c (and build_physical_tlist of plancat.c).
 
-from backend.nodes.generated.pathnodes import (PlaceHolderInfo);
+from backend.nodes.generated.pathnodes import (PlaceHolderInfo, GroupingSetsPath, RollupData);
+from backend.nodes.generated.nodetags import (T_GroupingSetsPath);
+from backend.nodes.generated.node_enums import (AGG_PLAIN, AGG_SORTED, AGG_HASHED, AGGSPLIT_SIMPLE);
 from backend.optimizer.util.optnodes import (bms_nonempty_difference, bms_is_subset);
 from backend.nodes.nodes import (Node, NodeList, Bitmapset);
 from backend.nodes.list import (listCells, listInts, list_length);
@@ -129,7 +131,10 @@ pub safe func create_plan_recurse(root: PRoot, best_path: Path, flags: int): Pla
         return create_incrementalsort_plan(root, best_path as IncrementalSortPath, flags);
     }
     if (t == T_Agg) {
-        if (best_path.tag != T_AggPath) { throw notYet("grouping-sets aggregation plans"); }
+        if (best_path.tag == T_GroupingSetsPath) {
+            return create_groupingsets_plan(root, best_path as GroupingSetsPath);
+        }
+        if (best_path.tag != T_AggPath) { throw notYet("aggregation plans for this path type"); }
         return create_agg_plan(root, best_path as AggPath);
     }
     if (t == T_Group) { return create_group_plan(root, best_path as GroupPath); }
@@ -1540,6 +1545,178 @@ safe func create_agg_plan(root: PRoot, best_path: AggPath): Plan {
     plan.qual = quals;
     plan.targetlist = tlist;
     plan.lefttree = Some(subplan);
+    copy_generic_path_info(plan, best_path);
+    return plan;
+}
+
+## remap_groupColIdx(root, groupClause): the input columns of the GROUP BY items through root->grouping_map.
+func remap_groupColIdx(root: PRoot, groupClause: NodeList?): list[int] {
+    let grouping_map: list[int] = root.grouping_map!;
+    var out: list[int] = [];
+    for (e in listCells(groupClause)) {
+        let sgc: SortGroupClause = e! as SortGroupClause;
+        out.push(grouping_map[sgc.tleSortGroupRef]);
+    }
+    return out;
+}
+
+## extract_grouping_ops(groupClause).
+func extract_grouping_ops(groupClause: NodeList?): list[int] {
+    var out: list[int] = [];
+    for (e in listCells(groupClause)) {
+        let sgc: SortGroupClause = e! as SortGroupClause;
+        out.push(sgc.eqop);
+    }
+    return out;
+}
+
+## extract_grouping_collations(groupClause, tlist).
+func extract_grouping_collations(groupClause: NodeList?, tlist: NodeList?): list[int] {
+    var out: list[int] = [];
+    for (e in listCells(groupClause)) {
+        let sgc: SortGroupClause = e! as SortGroupClause;
+        let tle = get_sortgroupclause_tle(sgc, tlist);
+        out.push(exprCollation(tle.expr));
+    }
+    return out;
+}
+
+## make_sort_from_groupcols(groupcls, grpColIdx, lefttree).
+safe func make_sort_from_groupcols(root: PRoot, groupcls: NodeList?, grpColIdx: list[int], lefttree: Plan): Sort {
+    var sc = SortCols(lefttree);
+    var k = 0;
+    for (e in listCells(groupcls)) {
+        let grpcl: SortGroupClause = e! as SortGroupClause;
+        var found: TargetEntry? = None;
+        for (t in tles(lefttree.targetlist)) {
+            if (t.resno == grpColIdx[k]) {
+                found = Some(t);
+                break;
+            }
+        }
+        match (found) {
+            Some(tle) => {
+                sc.sortColIdx.push(tle.resno);
+                sc.sortOperators.push(grpcl.sortop);
+                sc.collations.push(exprCollation(tle.expr));
+                sc.nullsFirst.push(grpcl.nulls_first);
+            }
+            None => {
+                throw planError("could not retrieve tle for sort-from-groupcols", "createplan.c", 6549,
+                    "make_sort_from_groupcols");
+            }
+        }
+        k = k + 1;
+    }
+    return make_sort(root, sc);
+}
+
+## make_agg(tlist, qual, aggstrategy, aggsplit, numGroupCols, grpColIdx, grpOperators, grpCollations,
+## groupingSets, chain, numGroups, transitionSpace, lefttree).
+safe func make_gs_agg(tlist: NodeList?, qual: NodeList?, aggstrategy: int, numGroupCols: int, grpColIdx: list[int],
+    grpOperators: list[int], grpCollations: list[int], groupingSets: NodeList?, chain: NodeList?, numGroups: float,
+    transitionSpace: int, lefttree: Plan?): Agg {
+    var node = Agg();
+    node.aggstrategy = aggstrategy;
+    node.aggsplit = AGGSPLIT_SIMPLE;
+    node.numCols = numGroupCols;
+    node.grpColIdx = optInts(grpColIdx);
+    node.grpOperators = optInts(grpOperators);
+    node.grpCollations = optInts(grpCollations);
+    node.numGroups = numGroups;
+    node.transitionSpace = transitionSpace;
+    node.aggParams = None;
+    node.groupingSets = groupingSets;
+    node.chain = chain;
+    node.qual = qual;
+    node.targetlist = tlist;
+    node.lefttree = lefttree;
+    node.righttree = None;
+    return node;
+}
+
+## The number of columns of a rollup's first (largest) grouping set.
+func firstSetLength(rollup: RollupData): int {
+    let first = listCells(rollup.gsets)[0];
+    match (first) {
+        Some(x) => {
+            let l: NodeList = x as NodeList;
+            return l.ints.length();
+        }
+        None => { return 0; }
+    }
+}
+
+## create_groupingsets_plan(root, best_path): the top Agg with the chain of the other rollups' Agg (and Sort)
+## nodes.
+safe func create_groupingsets_plan(root: PRoot, best_path: GroupingSetsPath): Plan {
+    var r = root;
+    var rollups: list[RollupData] = [];
+    for (e in listCells(best_path.rollups)) {
+        let ro: RollupData = e! as RollupData;
+        rollups.push(ro);
+    }
+    let subplan = create_plan_recurse(r, asPath(best_path.subpath), CP_LABEL_TLIST);
+    var maxref = 0;
+    for (e in listCells(r.processed_groupClause)) {
+        let gc: SortGroupClause = e! as SortGroupClause;
+        if (gc.tleSortGroupRef > maxref) { maxref = gc.tleSortGroupRef; }
+    }
+    var grouping_map: list[int] = [];
+    var k = 0;
+    while (k <= maxref) {
+        grouping_map.push(0);
+        k = k + 1;
+    }
+    for (e in listCells(r.processed_groupClause)) {
+        let gc: SortGroupClause = e! as SortGroupClause;
+        let tle = get_sortgroupclause_tle(gc, subplan.targetlist);
+        grouping_map[gc.tleSortGroupRef] = tle.resno;
+    }
+    r.grouping_map = Some(grouping_map);
+    var chain: list[Node?] = [];
+    if (rollups.length() > 1) {
+        var is_first_sort = rollups[0].is_hashed;
+        k = 1;
+        while (k < rollups.length()) {
+            let rollup = rollups[k];
+            let new_grpColIdx = remap_groupColIdx(r, rollup.groupClause);
+            var sort_plan: Plan? = None;
+            if (not rollup.is_hashed and not is_first_sort) {
+                let sp: Plan = make_sort_from_groupcols(r, rollup.groupClause, new_grpColIdx, subplan);
+                sort_plan = Some(sp);
+            }
+            if (not rollup.is_hashed) { is_first_sort = false; }
+            var strat = AGG_SORTED;
+            if (rollup.is_hashed) {
+                strat = AGG_HASHED;
+            } else if (listCells(rollup.gsets)[0] == None) {
+                strat = AGG_PLAIN;
+            }
+            let agg_plan = make_gs_agg(None, None, strat, firstSetLength(rollup), new_grpColIdx,
+                extract_grouping_ops(rollup.groupClause),
+                extract_grouping_collations(rollup.groupClause, subplan.targetlist), rollup.gsets, None,
+                rollup.numGroups, best_path.transitionSpace, sort_plan);
+            match (sort_plan) {
+                Some(sp) => {
+                    var s2 = sp;
+                    s2.targetlist = None;
+                    s2.lefttree = None;
+                }
+                None => { }
+            }
+            let an: Node = agg_plan;
+            chain.push(Some(an));
+            k = k + 1;
+        }
+    }
+    let rollup = rollups[0];
+    let top_grpColIdx = remap_groupColIdx(r, rollup.groupClause);
+    let numGroupCols = firstSetLength(rollup);
+    let tlist = build_path_tlist(r, best_path);
+    var plan = make_gs_agg(tlist, best_path.qual, best_path.aggstrategy, numGroupCols, top_grpColIdx,
+        extract_grouping_ops(rollup.groupClause), extract_grouping_collations(rollup.groupClause, subplan.targetlist),
+        rollup.gsets, nodeList(chain), rollup.numGroups, best_path.transitionSpace, Some(subplan));
     copy_generic_path_info(plan, best_path);
     return plan;
 }
