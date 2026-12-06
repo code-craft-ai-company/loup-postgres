@@ -16,6 +16,8 @@
    Unix socket in /tmp; until then the server listens on 127.0.0.1 only.
 3. Stage0 native build cannot lower net.tcp; the C-companion route of `loup build` cannot lower runtime.entropy().
 4. Native `args()` excludes argv[0]; only `executablePath()` (symlink-resolved) is available.
+5. `bnot` of INT64_MIN throws under `loup run` (Stage0 correct): status/loup-asks/bnot-int64-min.md.
+6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 
 ## NEXT
 1. Person accepts roadmap rm_RQ350PHWXCFM in Link-AI → `python3 tools/roadmap/build_roadmap.py --link`.
