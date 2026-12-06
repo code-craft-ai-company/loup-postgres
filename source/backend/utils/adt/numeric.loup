@@ -1,0 +1,3165 @@
+@mode(host.dual)
+
+# The arbitrary-precision type numeric (roadmap E09.3). Upstream: src/backend/utils/adt/numeric.c and
+# src/include/utils/numeric.h, ported routine by routine: the same base-NBASE (10000) digits, weights,
+# display scales, guard digits, working-precision estimates, rounding and truncation, so that every
+# result has upstream's digits and display scale. SQL-callable functions carry upstream's names
+# (pg_proc.prosrc).
+#
+# Representation:
+#   Numeric     the packed value a Datum points to (NumericData), as an immutable class: sign
+#               (NUMERIC_POS/NEG, or NUMERIC_NAN/PINF/NINF for the special values), weight, dscale and
+#               the base-NBASE digits with leading and trailing zero digits stripped (none for zero).
+#               Upstream's short/long header choice is a storage detail with no visible effect: only
+#               its overflow rule (weight must fit int16, dscale 14 bits) is reproduced, in
+#               make_result_safe.
+#   NumericVar  the arithmetic format (upstream's NumericVar), a struct: `buf` is the digit buffer and
+#               `off` the index of the first digit in use, so buf[off - 1] is the spare (zero) digit a
+#               rounding carry may move into, exactly as upstream's buf/digits pointers. Upstream's
+#               result-pointer routines (add_var(a, b, result), ...) return the result here, so the
+#               aliasing they allow (result == a) is a plain reassignment; the routines that modify
+#               a variable in place (round_var, trunc_var, strip_var, apply_typmod) take it `edits`.
+#
+# Errors: routines that can fail return Result[T, ErrorData] (upstream's ereport/ereturn, with its
+# file/line/routine); nothing here throws. Hard and soft errors are the caller's choice, as for the
+# other ADT modules.
+#
+# Integer arithmetic: Loup's int64 arithmetic is checked. Upstream's mul_var accumulates in uint64 and
+# normalizes its carries when a product sum threatens PG_UINT64_MAX; here the accumulators are int64
+# and the normalization threshold is derived from PG_INT64_MAX instead, which changes only when the
+# (exact) carries are propagated, never a digit. div_var's fold `dividend[qi + 1] += dividend[qi] *
+# NBASE^2` relies on a cancelling int64 overflow upstream; here it wraps explicitly. The int128 paths
+# (div_var_int64's 128-bit carry, sqrt_var's int128 iterations, int128_to_numericvar) are replaced by
+# exact int64 or NumericVar computations giving the same results.
+#
+# Not here: numeric_recv/numeric_send (binary I/O), numeric_support, numeric_sortsupport (abbreviated
+# keys), generate_series_*numeric (SRFs), random_numeric (PRNG state), the aggregate transition and
+# final functions (numeric_accum, numeric_avg, numeric_sum, numeric_var_*, numeric_stddev_*,
+# numeric_poly_*, int2/int4/int8 accumulators and their serialize/deserialize/combine functions: they
+# need internal/array state), numeric_to_char/to_number (formatting.c), numrange_subdiff (rangetypes.c).
+
+from backend.utils.error.elog import (ErrorData, makeError);
+from backend.utils.errcodes import (ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, ERRCODE_DIVISION_BY_ZERO,
+    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_ARGUMENT_FOR_LOG, ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
+    ERRCODE_INVALID_ARGUMENT_FOR_WIDTH_BUCKET_FUNCTION, ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE);
+from backend.utils.adt.float import (float8in, float4in, get_float4_nan, get_float4_infinity);
+from common.hashfn import (hash_bytes, hash_bytes_extended);
+from port.strtod import (strtod);
+from port.snprintf import (pg_strfromd);
+from port.libm import (sqrt, log, log10, fabs, isnan, isinf, get_float8_nan, get_float8_infinity);
+from common.ryu_common import (bits_to_double);
+
+# ---------------------------------------------------------------- constants
+
+pub const NBASE: int = 10000;
+pub const HALF_NBASE: int = 5000;
+pub const DEC_DIGITS: int = 4;
+const MUL_GUARD_DIGITS: int = 2;
+const DIV_GUARD_DIGITS: int = 4;
+const NBASE_SQR: int = 100000000;
+
+pub const NUMERIC_POS: int = 0;
+pub const NUMERIC_NEG: int = 16384;
+pub const NUMERIC_NAN: int = 49152;
+pub const NUMERIC_PINF: int = 53248;
+pub const NUMERIC_NINF: int = 61440;
+
+pub const NUMERIC_DSCALE_MAX: int = 16383;
+pub const NUMERIC_WEIGHT_MAX: int = 32767;
+const NUMERIC_SHORT_DSCALE_MAX: int = 63;
+const NUMERIC_SHORT_WEIGHT_MAX: int = 63;
+const NUMERIC_SHORT_WEIGHT_MIN: int = -64;
+
+pub const NUMERIC_MAX_PRECISION: int = 1000;
+pub const NUMERIC_MIN_SCALE: int = -1000;
+pub const NUMERIC_MAX_SCALE: int = 1000;
+pub const NUMERIC_MAX_DISPLAY_SCALE: int = 1000;
+pub const NUMERIC_MIN_DISPLAY_SCALE: int = 0;
+pub const NUMERIC_MAX_RESULT_SCALE: int = 2000;
+pub const NUMERIC_MIN_SIG_DIGITS: int = 16;
+
+const VARHDRSZ: int = 4;
+const PG_INT64_MAX: int = 9223372036854775807;
+const PG_INT64_MIN: int = -9223372036854775807 - 1;
+const PG_INT32_MAX: int = 2147483647;
+const PG_INT32_MIN: int = -2147483648;
+const PG_INT16_MAX: int = 32767;
+const PG_INT16_MIN: int = -32768;
+
+func imax(a: int, b: int): int {
+    if (a > b) { return a; }
+    return b;
+}
+
+func imin(a: int, b: int): int {
+    if (a < b) { return a; }
+    return b;
+}
+
+func iabs(a: int): int {
+    if (a < 0) { return -a; }
+    return a;
+}
+
+func zeros(n: int): list[int] {
+    var r: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { r.push(0); }
+    return r;
+}
+
+func nerr(code: string, msg: string, line: int, routine: string): ErrorData {
+    return makeError(code, msg, "numeric.c", line, routine);
+}
+
+# ---------------------------------------------------------------- types
+
+## The packed numeric value (upstream NumericData), immutable. `digits` are stripped of leading and
+## trailing zero digits; a special value (sign NUMERIC_NAN/PINF/NINF) has none.
+pub class Numeric {
+    pub let sign: int;
+    pub let weight: int;
+    pub let dscale: int;
+    pub let digits: list[int];
+
+    pub func constructor(sign: int, weight: int, dscale: int, digits: list[int]) {
+        self.sign = sign;
+        self.weight = weight;
+        self.dscale = dscale;
+        self.digits = digits;
+    }
+}
+
+## The arithmetic format (upstream NumericVar). Digit i is buf[off + i], 0 <= i < ndigits.
+pub struct NumericVar {
+    pub var ndigits: int = 0;
+    pub var weight: int = 0;
+    pub var sign: int = 0;
+    pub var dscale: int = 0;
+    pub var buf: list[int] = [];
+    pub var off: int = 0;
+}
+
+## A quotient and remainder (div_mod_var).
+struct QuotRem {
+    let quot: NumericVar;
+    let rem: NumericVar;
+}
+
+## A parsed number and the byte offset just past it (set_var_from_str's *endptr).
+struct VarParse {
+    let value: NumericVar;
+    let end: int;
+}
+
+pub func NUMERIC_IS_SPECIAL(n: Numeric): bool { return n.sign >= NUMERIC_NAN; }
+pub func NUMERIC_IS_NAN(n: Numeric): bool { return n.sign == NUMERIC_NAN; }
+pub func NUMERIC_IS_PINF(n: Numeric): bool { return n.sign == NUMERIC_PINF; }
+pub func NUMERIC_IS_NINF(n: Numeric): bool { return n.sign == NUMERIC_NINF; }
+pub func NUMERIC_IS_INF(n: Numeric): bool { return n.sign == NUMERIC_PINF or n.sign == NUMERIC_NINF; }
+func NUMERIC_NDIGITS(n: Numeric): int { return n.digits.length(); }
+
+# Digit i of a variable.
+func dg(v: NumericVar, i: int): int { return v.buf[v.off + i]; }
+
+# A variable with the given digits (a fresh buffer with a spare leading digit).
+func var_of(sign: int, weight: int, dscale: int, digits: list[int]): NumericVar {
+    var b: list[int] = [0];
+    for (d in digits) { b.push(d); }
+    return NumericVar(ndigits = digits.length(), weight = weight, sign = sign, dscale = dscale, buf = b, off = 1);
+}
+
+func const_zero(): NumericVar { return NumericVar(sign = NUMERIC_POS); }
+func const_one(): NumericVar { return var_of(NUMERIC_POS, 0, 0, [1]); }
+func const_minus_one(): NumericVar { return var_of(NUMERIC_NEG, 0, 0, [1]); }
+func const_two(): NumericVar { return var_of(NUMERIC_POS, 0, 0, [2]); }
+func const_zero_point_nine(): NumericVar { return var_of(NUMERIC_POS, -1, 1, [9000]); }
+func const_one_point_one(): NumericVar { return var_of(NUMERIC_POS, 0, 1, [1, 1000]); }
+func const_nan(): NumericVar { return NumericVar(sign = NUMERIC_NAN); }
+func const_pinf(): NumericVar { return NumericVar(sign = NUMERIC_PINF); }
+func const_ninf(): NumericVar { return NumericVar(sign = NUMERIC_NINF); }
+
+func round_power(di: int): int {
+    if (di == 1) { return 1000; }
+    if (di == 2) { return 100; }
+    if (di == 3) { return 10; }
+    return 0;
+}
+
+# ---------------------------------------------------------------- variable basics
+
+# alloc_var(): a buffer of ndigits digits plus the spare digit for rounding.
+func alloc_var(edits v: NumericVar, ndigits: int) {
+    v.buf = zeros(ndigits + 1);
+    v.off = 1;
+    v.ndigits = ndigits;
+}
+
+# zero_var(): set to ZERO; dscale is not touched.
+func zero_var(edits v: NumericVar) {
+    v.buf = [];
+    v.off = 0;
+    v.ndigits = 0;
+    v.weight = 0;
+    v.sign = NUMERIC_POS;
+}
+
+# A zero with display scale `dscale` (zero_var(result); result->dscale = dscale).
+func zero_scaled(dscale: int): NumericVar {
+    return NumericVar(sign = NUMERIC_POS, dscale = dscale);
+}
+
+# init_var_from_num() / set_var_from_num(): the packed value as a variable (a copy of its digits).
+pub func init_var_from_num(num: Numeric): NumericVar {
+    return var_of(num.sign, num.weight, num.dscale, num.digits);
+}
+
+# strip_var(): strip leading and trailing zero digits; normalize sign and weight of a zero.
+func strip_var(edits v: NumericVar) {
+    var off = v.off;
+    var ndigits = v.ndigits;
+    while (ndigits > 0 and v.buf[off] == 0) {
+        off = off + 1;
+        v.weight = v.weight - 1;
+        ndigits = ndigits - 1;
+    }
+    while (ndigits > 0 and v.buf[off + ndigits - 1] == 0) { ndigits = ndigits - 1; }
+    if (ndigits == 0) {
+        v.sign = NUMERIC_POS;
+        v.weight = 0;
+    }
+    v.off = off;
+    v.ndigits = ndigits;
+}
+
+# round_var(): round to no more than rscale decimal digits after the decimal point (rscale < 0 rounds
+# before it).
+func round_var(edits v: NumericVar, rscale: int) {
+    v.dscale = rscale;
+    # decimal digits wanted
+    var di = (v.weight + 1) * DEC_DIGITS + rscale;
+    if (di < 0) {
+        v.ndigits = 0;
+        v.weight = 0;
+        v.sign = NUMERIC_POS;
+        return;
+    }
+    # NBASE digits wanted
+    var ndigits = (di + DEC_DIGITS - 1) / DEC_DIGITS;
+    # 0, or number of decimal digits to keep in last NBASE digit
+    di = di % DEC_DIGITS;
+    if (ndigits < v.ndigits or (ndigits == v.ndigits and di > 0)) {
+        v.ndigits = ndigits;
+        let off = v.off;
+        var carry = 0;
+        if (di == 0) {
+            if (v.buf[off + ndigits] >= HALF_NBASE) { carry = 1; }
+        } else {
+            # must round within last NBASE digit
+            var pow10 = round_power(di);
+            ndigits = ndigits - 1;
+            let extra = v.buf[off + ndigits] % pow10;
+            v.buf[off + ndigits] = v.buf[off + ndigits] - extra;
+            if (extra >= pow10 / 2) {
+                pow10 = pow10 + v.buf[off + ndigits];
+                if (pow10 >= NBASE) {
+                    pow10 = pow10 - NBASE;
+                    carry = 1;
+                }
+                v.buf[off + ndigits] = pow10;
+            }
+        }
+        # propagate carry if needed
+        while (carry != 0) {
+            ndigits = ndigits - 1;
+            carry = carry + v.buf[off + ndigits];
+            if (carry >= NBASE) {
+                v.buf[off + ndigits] = carry - NBASE;
+                carry = 1;
+            } else {
+                v.buf[off + ndigits] = carry;
+                carry = 0;
+            }
+        }
+        if (ndigits < 0) {
+            # the carry went into the spare digit
+            v.off = v.off - 1;
+            v.ndigits = v.ndigits + 1;
+            v.weight = v.weight + 1;
+        }
+    }
+}
+
+# trunc_var(): truncate (towards zero) at rscale decimal digits after the decimal point.
+func trunc_var(edits v: NumericVar, rscale: int) {
+    v.dscale = rscale;
+    var di = (v.weight + 1) * DEC_DIGITS + rscale;
+    if (di <= 0) {
+        v.ndigits = 0;
+        v.weight = 0;
+        v.sign = NUMERIC_POS;
+        return;
+    }
+    var ndigits = (di + DEC_DIGITS - 1) / DEC_DIGITS;
+    if (ndigits <= v.ndigits) {
+        v.ndigits = ndigits;
+        di = di % DEC_DIGITS;
+        if (di > 0) {
+            # must truncate within last NBASE digit
+            let pow10 = round_power(di);
+            let p = v.off + ndigits - 1;
+            let extra = v.buf[p] % pow10;
+            v.buf[p] = v.buf[p] - extra;
+        }
+    }
+}
+
+# make_result_safe(): the packed value of a variable, or "value overflows numeric format" when its
+# weight or display scale does not fit the stored format.
+pub func make_result_safe(v: NumericVar): Result[Numeric, ErrorData] {
+    var sign = v.sign;
+    if (sign >= NUMERIC_NAN) {
+        return Ok(Numeric(sign, 0, 0, []));
+    }
+    var weight = v.weight;
+    var start = v.off;
+    var n = v.ndigits;
+    # truncate leading zeroes
+    while (n > 0 and v.buf[start] == 0) {
+        start = start + 1;
+        weight = weight - 1;
+        n = n - 1;
+    }
+    # truncate trailing zeroes
+    while (n > 0 and v.buf[start + n - 1] == 0) { n = n - 1; }
+    # if zero result, force to weight=0 and positive sign
+    if (n == 0) {
+        weight = 0;
+        sign = NUMERIC_POS;
+    }
+    let canBeShort = v.dscale <= NUMERIC_SHORT_DSCALE_MAX and weight <= NUMERIC_SHORT_WEIGHT_MAX and
+        weight >= NUMERIC_SHORT_WEIGHT_MIN;
+    if (not canBeShort) {
+        # check for overflow of the int16 weight and the 14-bit display scale of the long format
+        if (weight < PG_INT16_MIN or weight > PG_INT16_MAX or v.dscale < 0 or v.dscale > NUMERIC_DSCALE_MAX) {
+            return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 7658,
+                "make_result_safe"));
+        }
+    }
+    var digits: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { digits.push(v.buf[start + i]); }
+    return Ok(Numeric(sign, weight, v.dscale, digits));
+}
+
+# ---------------------------------------------------------------- comparisons
+
+func cmp_abs_common(d1: list[int], o1: int, var1ndigits: int, w1: int, d2: list[int], o2: int,
+        var2ndigits: int, w2: int): int {
+    var var1weight = w1;
+    var var2weight = w2;
+    var i1 = 0;
+    var i2 = 0;
+    # check any digits before the first common digit
+    while (var1weight > var2weight and i1 < var1ndigits) {
+        if (d1[o1 + i1] != 0) { return 1; }
+        i1 = i1 + 1;
+        var1weight = var1weight - 1;
+    }
+    while (var2weight > var1weight and i2 < var2ndigits) {
+        if (d2[o2 + i2] != 0) { return -1; }
+        i2 = i2 + 1;
+        var2weight = var2weight - 1;
+    }
+    # at this point, either w1 == w2 or we've run out of digits
+    if (var1weight == var2weight) {
+        while (i1 < var1ndigits and i2 < var2ndigits) {
+            let stat = d1[o1 + i1] - d2[o2 + i2];
+            i1 = i1 + 1;
+            i2 = i2 + 1;
+            if (stat != 0) {
+                if (stat > 0) { return 1; }
+                return -1;
+            }
+        }
+    }
+    # any remaining nonzero digits imply that side is larger
+    while (i1 < var1ndigits) {
+        if (d1[o1 + i1] != 0) { return 1; }
+        i1 = i1 + 1;
+    }
+    while (i2 < var2ndigits) {
+        if (d2[o2 + i2] != 0) { return -1; }
+        i2 = i2 + 1;
+    }
+    return 0;
+}
+
+func cmp_var_common(d1: list[int], o1: int, var1ndigits: int, var1weight: int, var1sign: int, d2: list[int],
+        o2: int, var2ndigits: int, var2weight: int, var2sign: int): int {
+    if (var1ndigits == 0) {
+        if (var2ndigits == 0) { return 0; }
+        if (var2sign == NUMERIC_NEG) { return 1; }
+        return -1;
+    }
+    if (var2ndigits == 0) {
+        if (var1sign == NUMERIC_POS) { return 1; }
+        return -1;
+    }
+    if (var1sign == NUMERIC_POS) {
+        if (var2sign == NUMERIC_NEG) { return 1; }
+        return cmp_abs_common(d1, o1, var1ndigits, var1weight, d2, o2, var2ndigits, var2weight);
+    }
+    if (var2sign == NUMERIC_POS) { return -1; }
+    return cmp_abs_common(d2, o2, var2ndigits, var2weight, d1, o1, var1ndigits, var1weight);
+}
+
+# cmp_var(): compare two values on variable level (zeroes truncated to no digits).
+func cmp_var(var1: NumericVar, var2: NumericVar): int {
+    return cmp_var_common(var1.buf, var1.off, var1.ndigits, var1.weight, var1.sign, var2.buf, var2.off,
+        var2.ndigits, var2.weight, var2.sign);
+}
+
+# cmp_abs(): compare the absolute values.
+func cmp_abs(var1: NumericVar, var2: NumericVar): int {
+    return cmp_abs_common(var1.buf, var1.off, var1.ndigits, var1.weight, var2.buf, var2.off, var2.ndigits,
+        var2.weight);
+}
+
+# ---------------------------------------------------------------- addition and subtraction
+
+# add_abs(): |var1| + |var2|; the result's sign is left to the caller (as upstream leaves it).
+func add_abs(var1: NumericVar, var2: NumericVar, sign: int): NumericVar {
+    let var1ndigits = var1.ndigits;
+    let var2ndigits = var2.ndigits;
+    let res_weight = imax(var1.weight, var2.weight) + 1;
+    let res_dscale = imax(var1.dscale, var2.dscale);
+    # rscale in base-NBASE digits
+    let rscale1 = var1.ndigits - var1.weight - 1;
+    let rscale2 = var2.ndigits - var2.weight - 1;
+    let res_rscale = imax(rscale1, rscale2);
+    var res_ndigits = res_rscale + res_weight + 1;
+    if (res_ndigits <= 0) { res_ndigits = 1; }
+    var res = zeros(res_ndigits + 1);
+    let d1 = var1.off;
+    let d2 = var2.off;
+    var i1 = res_rscale + var1.weight + 1;
+    var i2 = res_rscale + var2.weight + 1;
+    var carry = 0;
+    for (var i = res_ndigits - 1; i >= 0; i = i - 1) {
+        i1 = i1 - 1;
+        i2 = i2 - 1;
+        if (i1 >= 0 and i1 < var1ndigits) { carry = carry + var1.buf[d1 + i1]; }
+        if (i2 >= 0 and i2 < var2ndigits) { carry = carry + var2.buf[d2 + i2]; }
+        if (carry >= NBASE) {
+            res[i + 1] = carry - NBASE;
+            carry = 1;
+        } else {
+            res[i + 1] = carry;
+            carry = 0;
+        }
+    }
+    var result = NumericVar(ndigits = res_ndigits, weight = res_weight, sign = sign, dscale = res_dscale,
+        buf = res, off = 1);
+    strip_var(edits: result);
+    return result;
+}
+
+# sub_abs(): |var1| - |var2|, where |var1| >= |var2|.
+func sub_abs(var1: NumericVar, var2: NumericVar, sign: int): NumericVar {
+    let var1ndigits = var1.ndigits;
+    let var2ndigits = var2.ndigits;
+    let res_weight = var1.weight;
+    let res_dscale = imax(var1.dscale, var2.dscale);
+    let rscale1 = var1.ndigits - var1.weight - 1;
+    let rscale2 = var2.ndigits - var2.weight - 1;
+    let res_rscale = imax(rscale1, rscale2);
+    var res_ndigits = res_rscale + res_weight + 1;
+    if (res_ndigits <= 0) { res_ndigits = 1; }
+    var res = zeros(res_ndigits + 1);
+    let d1 = var1.off;
+    let d2 = var2.off;
+    var i1 = res_rscale + var1.weight + 1;
+    var i2 = res_rscale + var2.weight + 1;
+    var brw = 0;
+    for (var i = res_ndigits - 1; i >= 0; i = i - 1) {
+        i1 = i1 - 1;
+        i2 = i2 - 1;
+        if (i1 >= 0 and i1 < var1ndigits) { brw = brw + var1.buf[d1 + i1]; }
+        if (i2 >= 0 and i2 < var2ndigits) { brw = brw - var2.buf[d2 + i2]; }
+        if (brw < 0) {
+            res[i + 1] = brw + NBASE;
+            brw = -1;
+        } else {
+            res[i + 1] = brw;
+            brw = 0;
+        }
+    }
+    var result = NumericVar(ndigits = res_ndigits, weight = res_weight, sign = sign, dscale = res_dscale,
+        buf = res, off = 1);
+    strip_var(edits: result);
+    return result;
+}
+
+# add_abs/sub_abs then the caller's sign: upstream assigns result->sign after strip_var, so a zero
+# result can carry NUMERIC_NEG here as it does there.
+func with_sign(v: NumericVar, sign: int): NumericVar {
+    var r = v;
+    r.sign = sign;
+    return r;
+}
+
+# add_var(): var1 + var2.
+func add_var(var1: NumericVar, var2: NumericVar): NumericVar {
+    if (var1.sign == NUMERIC_POS) {
+        if (var2.sign == NUMERIC_POS) {
+            return with_sign(add_abs(var1, var2, NUMERIC_POS), NUMERIC_POS);
+        }
+        let c = cmp_abs(var1, var2);
+        if (c == 0) { return zero_scaled(imax(var1.dscale, var2.dscale)); }
+        if (c > 0) { return with_sign(sub_abs(var1, var2, NUMERIC_POS), NUMERIC_POS); }
+        return with_sign(sub_abs(var2, var1, NUMERIC_NEG), NUMERIC_NEG);
+    }
+    if (var2.sign == NUMERIC_POS) {
+        let c = cmp_abs(var1, var2);
+        if (c == 0) { return zero_scaled(imax(var1.dscale, var2.dscale)); }
+        if (c > 0) { return with_sign(sub_abs(var1, var2, NUMERIC_NEG), NUMERIC_NEG); }
+        return with_sign(sub_abs(var2, var1, NUMERIC_POS), NUMERIC_POS);
+    }
+    return with_sign(add_abs(var1, var2, NUMERIC_NEG), NUMERIC_NEG);
+}
+
+# sub_var(): var1 - var2.
+func sub_var(var1: NumericVar, var2: NumericVar): NumericVar {
+    if (var1.sign == NUMERIC_POS) {
+        if (var2.sign == NUMERIC_NEG) {
+            return with_sign(add_abs(var1, var2, NUMERIC_POS), NUMERIC_POS);
+        }
+        let c = cmp_abs(var1, var2);
+        if (c == 0) { return zero_scaled(imax(var1.dscale, var2.dscale)); }
+        if (c > 0) { return with_sign(sub_abs(var1, var2, NUMERIC_POS), NUMERIC_POS); }
+        return with_sign(sub_abs(var2, var1, NUMERIC_NEG), NUMERIC_NEG);
+    }
+    if (var2.sign == NUMERIC_NEG) {
+        let c = cmp_abs(var1, var2);
+        if (c == 0) { return zero_scaled(imax(var1.dscale, var2.dscale)); }
+        if (c > 0) { return with_sign(sub_abs(var1, var2, NUMERIC_NEG), NUMERIC_NEG); }
+        return with_sign(sub_abs(var2, var1, NUMERIC_POS), NUMERIC_POS);
+    }
+    return with_sign(add_abs(var1, var2, NUMERIC_NEG), NUMERIC_NEG);
+}
+
+# ---------------------------------------------------------------- multiplication
+
+# mul_var(): var1 * var2, rounded to no more than rscale fractional digits.
+func mul_var(var1: NumericVar, var2: NumericVar, rscale: int): NumericVar {
+    # arrange for var1 to be the shorter of the two numbers
+    if (var1.ndigits > var2.ndigits) { return mul_var_ordered(var2, var1, rscale); }
+    return mul_var_ordered(var1, var2, rscale);
+}
+
+# The largest maxdig (the bound on dig[] entries divided by NBASE^2-1) for which a carry propagation
+# pass cannot overflow int64 (upstream: the same bound on PG_UINT64_MAX).
+func mul_maxdig_limit(): int {
+    return (PG_INT64_MAX - PG_INT64_MAX / NBASE_SQR) / (NBASE_SQR - 1);
+}
+
+func mul_var_ordered(var1: NumericVar, var2: NumericVar, rscale: int): NumericVar {
+    let var1ndigits = var1.ndigits;
+    let var2ndigits = var2.ndigits;
+    if (var1ndigits == 0) {
+        # one or both inputs is zero; so is result
+        return zero_scaled(rscale);
+    }
+    # 1-6 digits and the exact result requested: direct multiplication
+    if (var1ndigits <= 6 and rscale == var1.dscale + var2.dscale) {
+        return mul_var_short(var1, var2);
+    }
+    var res_sign = NUMERIC_NEG;
+    if (var1.sign == var2.sign) { res_sign = NUMERIC_POS; }
+
+    # digit pairs in each input
+    var var1ndigitpairs = (var1ndigits + 1) / 2;
+    var var2ndigitpairs = (var2ndigits + 1) / 2;
+    # digits in exact result
+    var res_ndigits = var1ndigits + var2ndigits;
+    # digit pairs in exact result with at least one extra output digit
+    var res_ndigitpairs = res_ndigits / 2 + 1;
+    # pair offset to align result to end of dig[]
+    let pair_offset = res_ndigitpairs - var1ndigitpairs - var2ndigitpairs + 1;
+    # maximum possible result weight (odd-length inputs shifted up below)
+    let res_weight = var1.weight + var2.weight + 1 + 2 * res_ndigitpairs - res_ndigits - (var1ndigits & 1) -
+        (var2ndigits & 1);
+    # rscale-based truncation with at least one extra output digit
+    let maxdigits = res_weight + 1 + (rscale + DEC_DIGITS - 1) / DEC_DIGITS + MUL_GUARD_DIGITS;
+    let maxdigitpairs = maxdigits / 2 + 1;
+    res_ndigitpairs = imin(res_ndigitpairs, maxdigitpairs);
+    res_ndigits = 2 * res_ndigitpairs;
+    if (res_ndigitpairs <= pair_offset) {
+        # all input digits will be ignored; so result is zero
+        return zero_scaled(rscale);
+    }
+    var1ndigitpairs = imin(var1ndigitpairs, res_ndigitpairs - pair_offset);
+    var2ndigitpairs = imin(var2ndigitpairs, res_ndigitpairs - pair_offset);
+
+    let dig = mul_pairs(var1.buf, var1.off, var1ndigits, var1ndigitpairs, var2.buf, var2.off, var2ndigits,
+        var2ndigitpairs, res_ndigitpairs, pair_offset);
+
+    # final carry propagation pass, back to base NBASE^2, and the base-NBASE result digits
+    var res = zeros(res_ndigits + 1);
+    var carry = 0;
+    for (var i = res_ndigitpairs - 1; i >= 0; i = i - 1) {
+        var newdig = dig[i] + carry;
+        if (newdig >= NBASE_SQR) {
+            carry = newdig / NBASE_SQR;
+            newdig = newdig - carry * NBASE_SQR;
+        } else {
+            carry = 0;
+        }
+        res[2 * i + 2] = newdig % NBASE;
+        res[2 * i + 1] = newdig / NBASE;
+    }
+    var result = NumericVar(ndigits = res_ndigits, weight = res_weight, sign = res_sign, dscale = 0, buf = res,
+        off = 1);
+    round_var(edits: result, rscale);
+    strip_var(edits: result);
+    return result;
+}
+
+# The base-NBASE^2 schoolbook product of mul_var (its dig[] array before the final carry pass).
+func mul_pairs(d1: list[int], o1: int, var1ndigits: int, var1ndigitpairs: int, d2: list[int], o2: int,
+        var2ndigits: int, var2ndigitpairs: int, res_ndigitpairs: int, pair_offset: int): list[int] {
+    var dig = zeros(res_ndigitpairs);
+    # convert var2 to base NBASE^2, shifting up if its length is odd
+    var v2p = zeros(var2ndigitpairs);
+    var i2 = 0;
+    while (i2 < var2ndigitpairs - 1) {
+        v2p[i2] = d2[o2 + 2 * i2] * NBASE + d2[o2 + 2 * i2 + 1];
+        i2 = i2 + 1;
+    }
+    if (2 * i2 + 1 < var2ndigits) {
+        v2p[i2] = d2[o2 + 2 * i2] * NBASE + d2[o2 + 2 * i2 + 1];
+    } else {
+        v2p[i2] = d2[o2 + 2 * i2] * NBASE;
+    }
+    # multiply var2 by the least significant contributing digit pair from var1
+    var i1 = var1ndigitpairs - 1;
+    var var1digitpair = 0;
+    if (2 * i1 + 1 < var1ndigits) {
+        var1digitpair = d1[o1 + 2 * i1] * NBASE + d1[o1 + 2 * i1 + 1];
+    } else {
+        var1digitpair = d1[o1 + 2 * i1] * NBASE;
+    }
+    var maxdig = var1digitpair;
+    var i2limit = imin(var2ndigitpairs, res_ndigitpairs - i1 - pair_offset);
+    var base = i1 + pair_offset;
+    for (var k = 0; k < i2limit; k = k + 1) {
+        dig[base + k] = var1digitpair * v2p[k];
+    }
+    let limit = mul_maxdig_limit();
+    # the remaining digit pairs from var1, normalizing whenever an entry could overflow
+    i1 = i1 - 1;
+    while (i1 >= 0) {
+        var1digitpair = d1[o1 + 2 * i1] * NBASE + d1[o1 + 2 * i1 + 1];
+        if (var1digitpair != 0) {
+            maxdig = maxdig + var1digitpair;
+            if (maxdig > limit) {
+                var carry = 0;
+                for (var i = res_ndigitpairs - 1; i >= 0; i = i - 1) {
+                    var newdig = dig[i] + carry;
+                    if (newdig >= NBASE_SQR) {
+                        carry = newdig / NBASE_SQR;
+                        newdig = newdig - carry * NBASE_SQR;
+                    } else {
+                        carry = 0;
+                    }
+                    dig[i] = newdig;
+                }
+                maxdig = 1 + var1digitpair;
+            }
+            i2limit = imin(var2ndigitpairs, res_ndigitpairs - i1 - pair_offset);
+            base = i1 + pair_offset;
+            for (var k = 0; k < i2limit; k = k + 1) {
+                dig[base + k] = dig[base + k] + var1digitpair * v2p[k];
+            }
+        }
+        i1 = i1 - 1;
+    }
+    return dig;
+}
+
+# mul_var_short(): var1 has 1-6 digits, var2 at least as many, and the exact product is wanted.
+func mul_var_short(var1: NumericVar, var2: NumericVar): NumericVar {
+    let n1 = var1.ndigits;
+    let n2 = var2.ndigits;
+    var res_sign = NUMERIC_NEG;
+    if (var1.sign == var2.sign) { res_sign = NUMERIC_POS; }
+    let res_weight = var1.weight + var2.weight + 1;
+    let res_ndigits = n1 + n2;
+    var res = zeros(res_ndigits + 1);
+    # The i'th result digit is the sum of var1digits[i1] * var2digits[i2] for i = i1 + i2 + 1; compute
+    # them from the last, propagating the carry (upstream unrolls this per length of var1).
+    var carry = 0;
+    for (var i = res_ndigits - 1; i >= 1; i = i - 1) {
+        var term = carry;
+        # i1 + i2 = i - 1, 0 <= i1 < n1, 0 <= i2 < n2
+        var lo = i - 1 - (n2 - 1);
+        if (lo < 0) { lo = 0; }
+        var hi = imin(n1 - 1, i - 1);
+        for (var i1 = lo; i1 <= hi; i1 = i1 + 1) {
+            term = term + var1.buf[var1.off + i1] * var2.buf[var2.off + i - 1 - i1];
+        }
+        res[i + 1] = term % NBASE;
+        carry = term / NBASE;
+    }
+    res[1] = carry;
+    var result = NumericVar(ndigits = res_ndigits, weight = res_weight, sign = res_sign,
+        dscale = var1.dscale + var2.dscale, buf = res, off = 1);
+    strip_var(edits: result);
+    return result;
+}
+
+# ---------------------------------------------------------------- logarithm estimates
+
+# (int) log10(d) for an integer 1 <= d < 10^18, exactly as from glibc's correctly rounded log10 (the
+# logarithm of an integer that is not a power of ten is never within rounding distance of an integer).
+func ilog10(d: int): int {
+    var k = 0;
+    var p = 10;
+    while (k < 17 and d >= p) {
+        k = k + 1;
+        p = p * 10;
+    }
+    return k;
+}
+
+# log10(x) for the estimates that upstream truncates to int: exact at the powers of ten up to 1e22 (as
+# glibc's correctly rounded log10 is; the native libOS core.math log10 is up to 3 ulp off, e.g.
+# log10(10) = 0.9999999999999998, which would change a truncated estimate).
+func log10_est(x: float): float {
+    var p = 1.0;
+    for (var k = 0; k <= 22; k = k + 1) {
+        if (x == p) { return k as float; }
+        p = p * 10.0;
+    }
+    return log10(x);
+}
+
+# ---------------------------------------------------------------- division
+
+func division_by_zero(line: int, routine: string): ErrorData {
+    return nerr(ERRCODE_DIVISION_BY_ZERO, "division by zero", line, routine);
+}
+
+# A carry-normalization step of div_var: the base-NBASE^2 digit `newdig` brought into range, as
+# (carry, digit).
+func floor_div_sqr(newdig: int): int {
+    if (newdig < 0) { return -((-newdig - 1) / NBASE_SQR) - 1; }
+    if (newdig >= NBASE_SQR) { return newdig / NBASE_SQR; }
+    return 0;
+}
+
+# C's (int32) cast of the quotient estimate, truncated towards minus infinity.
+func qdigit_of(fquotient: float): int {
+    if (fquotient >= 0.0) { return fquotient as int; }
+    return (fquotient as int) - 1;
+}
+
+# div_var(): var1 / var2 to rscale fractional digits, rounded (round) or truncated; exact, or
+# approximated with DIV_GUARD_DIGITS guard digits (exact = false).
+func div_var(var1: NumericVar, var2: NumericVar, rscale: int, round: bool, exactIn: bool): Result[NumericVar,
+        ErrorData] {
+    let var1ndigits = var1.ndigits;
+    let var2ndigits = var2.ndigits;
+    var exact = exactIn;
+    # division by zero check; we must not be handed an unnormalized divisor
+    if (var2ndigits == 0 or dg(var2, 0) == 0) { return Err(division_by_zero(8977, "div_var")); }
+    # a divisor of one or two digits: fast short division
+    if (var2ndigits <= 2) {
+        var idivisor = dg(var2, 0);
+        var idivisor_weight = var2.weight;
+        if (var2ndigits == 2) {
+            idivisor = idivisor * NBASE + dg(var2, 1);
+            idivisor_weight = idivisor_weight - 1;
+        }
+        if (var2.sign == NUMERIC_NEG) { idivisor = -idivisor; }
+        return div_var_int(var1, idivisor, idivisor_weight, rscale, round);
+    }
+    # three or four digits: the int64 divisor variant (upstream's HAVE_INT128 path)
+    if (var2ndigits <= 4) {
+        var idivisor = dg(var2, 0);
+        var idivisor_weight = var2.weight;
+        for (var i = 1; i < var2ndigits; i = i + 1) {
+            idivisor = idivisor * NBASE + dg(var2, i);
+            idivisor_weight = idivisor_weight - 1;
+        }
+        if (var2.sign == NUMERIC_NEG) { idivisor = -idivisor; }
+        return div_var_int64(var1, idivisor, idivisor_weight, rscale, round);
+    }
+    # otherwise, full long division
+    if (var1ndigits == 0) { return Ok(zero_scaled(rscale)); }
+    if (var2ndigits <= 2 * (DIV_GUARD_DIGITS + 2)) { exact = true; }
+    var res_sign = NUMERIC_NEG;
+    if (var1.sign == var2.sign) { res_sign = NUMERIC_POS; }
+    let res_weight = var1.weight - var2.weight + 1;
+    # the number of accurate result digits we need to produce, but always at least 1
+    var res_ndigits = res_weight + 1 + (rscale + DEC_DIGITS - 1) / DEC_DIGITS;
+    res_ndigits = imax(res_ndigits, 1);
+    # if rounding needed, figure one more digit to ensure correct result
+    if (round) { res_ndigits = res_ndigits + 1; }
+    # guard digits for roundoff error when producing approx result
+    if (not exact) { res_ndigits = res_ndigits + DIV_GUARD_DIGITS; }
+    var var1ndigitpairs = (var1ndigits + 1) / 2;
+    var var2ndigitpairs = (var2ndigits + 1) / 2;
+    let res_ndigitpairs = (res_ndigits + 1) / 2;
+    res_ndigits = 2 * res_ndigitpairs;
+    var div_ndigitpairs = 0;
+    if (exact) {
+        div_ndigitpairs = res_ndigitpairs + var2ndigitpairs;
+        var1ndigitpairs = imin(var1ndigitpairs, div_ndigitpairs);
+    } else {
+        div_ndigitpairs = res_ndigitpairs;
+        var1ndigitpairs = imin(var1ndigitpairs, div_ndigitpairs);
+        var2ndigitpairs = imin(var2ndigitpairs, div_ndigitpairs);
+    }
+    let dividend = div_pairs(var1.buf, var1.off, var1ndigits, var1ndigitpairs, var2.buf, var2.off, var2ndigits,
+        var2ndigitpairs, res_ndigitpairs, div_ndigitpairs, exact);
+    # final carry propagation pass, back to base NBASE^2, and the base-NBASE result digits
+    var res = zeros(res_ndigits + 1);
+    var carry = 0;
+    for (var i = res_ndigitpairs - 1; i >= 0; i = i - 1) {
+        var newdig = dividend[i] + carry;
+        carry = floor_div_sqr(newdig);
+        newdig = newdig - carry * NBASE_SQR;
+        res[2 * i + 2] = newdig % NBASE;
+        res[2 * i + 1] = newdig / NBASE;
+    }
+    var result = NumericVar(ndigits = res_ndigits, weight = res_weight, sign = res_sign, dscale = 0, buf = res,
+        off = 1);
+    if (round) {
+        round_var(edits: result, rscale);
+    } else {
+        trunc_var(edits: result, rscale);
+    }
+    strip_var(edits: result);
+    return Ok(result);
+}
+
+# The base-NBASE^2 long division of div_var: returns the working dividend whose first res_ndigitpairs
+# entries are the (unnormalized) quotient digits.
+func div_pairs(d1: list[int], o1: int, var1ndigits: int, var1ndigitpairs: int, d2: list[int], o2: int,
+        var2ndigits: int, var2ndigitpairs: int, res_ndigitpairs: int, div_ndigitpairs: int,
+        exact: bool): list[int] {
+    # the working dividend, with one extra zero digit the loop may read and write
+    var dividend = zeros(div_ndigitpairs + 1);
+    var divisor = zeros(var2ndigitpairs);
+    var i = 0;
+    while (i < var1ndigitpairs - 1) {
+        dividend[i] = d1[o1 + 2 * i] * NBASE + d1[o1 + 2 * i + 1];
+        i = i + 1;
+    }
+    if (2 * i + 1 < var1ndigits) {
+        dividend[i] = d1[o1 + 2 * i] * NBASE + d1[o1 + 2 * i + 1];
+    } else {
+        dividend[i] = d1[o1 + 2 * i] * NBASE;
+    }
+    i = 0;
+    while (i < var2ndigitpairs - 1) {
+        divisor[i] = d2[o2 + 2 * i] * NBASE + d2[o2 + 2 * i + 1];
+        i = i + 1;
+    }
+    if (2 * i + 1 < var2ndigits) {
+        divisor[i] = d2[o2 + 2 * i] * NBASE + d2[o2 + 2 * i + 1];
+    } else {
+        divisor[i] = d2[o2 + 2 * i] * NBASE;
+    }
+    # quotient digits are estimated in floating point from the first 2 base-NBASE^2 digits
+    var fdivisor = (divisor[0] as float) * 100000000.0;
+    if (var2ndigitpairs > 1) { fdivisor = fdivisor + (divisor[1] as float); }
+    let fdivisorinverse = 1.0 / fdivisor;
+    let maxdiv_limit = (PG_INT64_MAX - PG_INT64_MAX / NBASE_SQR - 1) / (NBASE_SQR - 1);
+    var maxdiv = 1;
+    var qi = 0;
+    while (qi < res_ndigitpairs) {
+        # approximate the current dividend value
+        var fdividend = (dividend[qi] as float) * 100000000.0 + (dividend[qi + 1] as float);
+        var qdigit = qdigit_of(fdividend * fdivisorinverse);
+        if (qdigit != 0) {
+            # do we need to normalize now?
+            maxdiv = maxdiv + iabs(qdigit);
+            if (maxdiv > maxdiv_limit) {
+                var carry = 0;
+                var k = imin(qi + var2ndigitpairs - 2, div_ndigitpairs - 1);
+                while (k > qi) {
+                    var newdig = dividend[k] + carry;
+                    carry = floor_div_sqr(newdig);
+                    newdig = newdig - carry * NBASE_SQR;
+                    dividend[k] = newdig;
+                    k = k - 1;
+                }
+                dividend[qi] = dividend[qi] + carry;
+                maxdiv = 1;
+                # recompute the quotient digit since new info may have propagated into the top digits
+                fdividend = (dividend[qi] as float) * 100000000.0 + (dividend[qi + 1] as float);
+                qdigit = qdigit_of(fdividend * fdivisorinverse);
+                maxdiv = maxdiv + iabs(qdigit);
+            }
+            # subtract off the appropriate multiple of the divisor
+            if (qdigit != 0) {
+                let istop = imin(var2ndigitpairs, div_ndigitpairs - qi);
+                for (var j = 0; j < istop; j = j + 1) {
+                    dividend[qi + j] = dividend[qi + j] - qdigit * divisor[j];
+                }
+            }
+        }
+        # fold the remaining dividend digit into the next position (the product may overflow int64
+        # with a cancelling overflow in the sum, as upstream notes; wrap explicitly)
+        dividend[qi + 1] = int.wrappingAdd(dividend[qi + 1], int.wrappingMul(dividend[qi], NBASE_SQR));
+        dividend[qi] = qdigit;
+        qi = qi + 1;
+    }
+    if (exact) {
+        # normalize the remainder (dividend[qi ..]), expanding it down by one digit
+        let rb = qi;
+        var carry = 0;
+        for (var k = var2ndigitpairs - 2; k >= 0; k = k - 1) {
+            var newdig = dividend[rb + k] + carry;
+            carry = floor_div_sqr(newdig);
+            newdig = newdig - carry * NBASE_SQR;
+            dividend[rb + k + 1] = newdig;
+        }
+        dividend[rb] = carry;
+        if (dividend[rb] < 0) {
+            # the remainder is negative: the quotient is too large
+            while (true) {
+                carry = 0;
+                for (var k = var2ndigitpairs - 1; k > 0; k = k - 1) {
+                    let newdig = dividend[rb + k] + divisor[k] + carry;
+                    if (newdig >= NBASE_SQR) {
+                        dividend[rb + k] = newdig - NBASE_SQR;
+                        carry = 1;
+                    } else {
+                        dividend[rb + k] = newdig;
+                        carry = 0;
+                    }
+                }
+                dividend[rb] = dividend[rb] + divisor[0] + carry;
+                dividend[qi - 1] = dividend[qi - 1] - 1;
+                if (dividend[rb] >= 0) { break; }
+            }
+        } else {
+            # the remainder is nonnegative: correct the quotient if remainder >= divisor
+            while (true) {
+                var less = false;
+                for (var k = 0; k < var2ndigitpairs; k = k + 1) {
+                    if (dividend[rb + k] < divisor[k]) {
+                        less = true;
+                        break;
+                    }
+                    if (dividend[rb + k] > divisor[k]) { break; }
+                }
+                if (less) { break; }
+                carry = 0;
+                for (var k = var2ndigitpairs - 1; k > 0; k = k - 1) {
+                    let newdig = dividend[rb + k] - divisor[k] + carry;
+                    if (newdig < 0) {
+                        dividend[rb + k] = newdig + NBASE_SQR;
+                        carry = -1;
+                    } else {
+                        dividend[rb + k] = newdig;
+                        carry = 0;
+                    }
+                }
+                dividend[rb] = dividend[rb] - divisor[0] + carry;
+                dividend[qi - 1] = dividend[qi - 1] + 1;
+            }
+        }
+    }
+    return dividend;
+}
+
+# div_var_int(): var / (ival * NBASE^ival_weight) for a 32-bit ival.
+func div_var_int(v: NumericVar, ival: int, ival_weight: int, rscale: int, round: bool): Result[NumericVar,
+        ErrorData] {
+    let var_ndigits = v.ndigits;
+    if (ival == 0) { return Err(division_by_zero(9501, "div_var_int")); }
+    if (var_ndigits == 0) { return Ok(zero_scaled(rscale)); }
+    var res_sign = NUMERIC_POS;
+    if (v.sign == NUMERIC_POS) {
+        if (ival < 0) { res_sign = NUMERIC_NEG; }
+    } else {
+        if (ival > 0) { res_sign = NUMERIC_NEG; }
+    }
+    let res_weight = v.weight - ival_weight;
+    var res_ndigits = res_weight + 1 + (rscale + DEC_DIGITS - 1) / DEC_DIGITS;
+    res_ndigits = imax(res_ndigits, 1);
+    if (round) { res_ndigits = res_ndigits + 1; }
+    var res = zeros(res_ndigits + 1);
+    # short division (Knuth 4.3.1 exercise 16); carry < divisor * NBASE fits int64
+    let divisor = iabs(ival);
+    var carry = 0;
+    for (var i = 0; i < res_ndigits; i = i + 1) {
+        carry = carry * NBASE;
+        if (i < var_ndigits) { carry = carry + v.buf[v.off + i]; }
+        res[i + 1] = carry / divisor;
+        carry = carry % divisor;
+    }
+    var result = NumericVar(ndigits = res_ndigits, weight = res_weight, sign = res_sign, dscale = 0, buf = res,
+        off = 1);
+    if (round) {
+        round_var(edits: result, rscale);
+    } else {
+        trunc_var(edits: result, rscale);
+    }
+    strip_var(edits: result);
+    return Ok(result);
+}
+
+# div_var_int64(): var / (ival * NBASE^ival_weight) for a 64-bit ival (upstream needs int128 for the
+# carry of a divisor above PG_UINT64_MAX / NBASE; here such a step is done one decimal digit at a time,
+# which keeps the carry below 10 * divisor < 2^63).
+func div_var_int64(v: NumericVar, ival: int, ival_weight: int, rscale: int, round: bool): Result[NumericVar,
+        ErrorData] {
+    let var_ndigits = v.ndigits;
+    if (ival == 0) { return Err(division_by_zero(9617, "div_var_int64")); }
+    if (var_ndigits == 0) { return Ok(zero_scaled(rscale)); }
+    var res_sign = NUMERIC_POS;
+    if (v.sign == NUMERIC_POS) {
+        if (ival < 0) { res_sign = NUMERIC_NEG; }
+    } else {
+        if (ival > 0) { res_sign = NUMERIC_NEG; }
+    }
+    let res_weight = v.weight - ival_weight;
+    var res_ndigits = res_weight + 1 + (rscale + DEC_DIGITS - 1) / DEC_DIGITS;
+    res_ndigits = imax(res_ndigits, 1);
+    if (round) { res_ndigits = res_ndigits + 1; }
+    var res = zeros(res_ndigits + 1);
+    let divisor = iabs(ival);
+    var carry = 0;
+    if (divisor <= PG_INT64_MAX / NBASE) {
+        for (var i = 0; i < res_ndigits; i = i + 1) {
+            carry = carry * NBASE;
+            if (i < var_ndigits) { carry = carry + v.buf[v.off + i]; }
+            res[i + 1] = carry / divisor;
+            carry = carry % divisor;
+        }
+    } else {
+        for (var i = 0; i < res_ndigits; i = i + 1) {
+            var d = 0;
+            if (i < var_ndigits) { d = v.buf[v.off + i]; }
+            var q = 0;
+            var p10 = 1000;
+            while (p10 >= 1) {
+                carry = carry * 10 + (d / p10) % 10;
+                q = q * 10 + carry / divisor;
+                carry = carry % divisor;
+                p10 = p10 / 10;
+            }
+            res[i + 1] = q;
+        }
+    }
+    var result = NumericVar(ndigits = res_ndigits, weight = res_weight, sign = res_sign, dscale = 0, buf = res,
+        off = 1);
+    if (round) {
+        round_var(edits: result, rscale);
+    } else {
+        trunc_var(edits: result, rscale);
+    }
+    strip_var(edits: result);
+    return Ok(result);
+}
+
+# select_div_scale(): the default result scale of a division.
+func select_div_scale(var1: NumericVar, var2: NumericVar): int {
+    # the actual (normalized) weight and first digit of each input
+    var weight1 = 0;
+    var firstdigit1 = 0;
+    for (var i = 0; i < var1.ndigits; i = i + 1) {
+        firstdigit1 = dg(var1, i);
+        if (firstdigit1 != 0) {
+            weight1 = var1.weight - i;
+            break;
+        }
+    }
+    var weight2 = 0;
+    var firstdigit2 = 0;
+    for (var i = 0; i < var2.ndigits; i = i + 1) {
+        firstdigit2 = dg(var2, i);
+        if (firstdigit2 != 0) {
+            weight2 = var2.weight - i;
+            break;
+        }
+    }
+    # estimate weight of quotient; if the first digits are equal, assume var1 < var2
+    var qweight = weight1 - weight2;
+    if (firstdigit1 <= firstdigit2) { qweight = qweight - 1; }
+    var rscale = NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS;
+    rscale = imax(rscale, var1.dscale);
+    rscale = imax(rscale, var2.dscale);
+    rscale = imax(rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    rscale = imin(rscale, NUMERIC_MAX_DISPLAY_SCALE);
+    return rscale;
+}
+
+# mod_var(): mod(x, y) = x - trunc(x / y) * y.
+func mod_var(var1: NumericVar, var2: NumericVar): Result[NumericVar, ErrorData] {
+    var tmp = div_var(var1, var2, 0, false, true)?;
+    tmp = mul_var(var2, tmp, var2.dscale);
+    return Ok(sub_var(var1, tmp));
+}
+
+# div_mod_var(): the truncated integer quotient and the remainder (precise to var2's dscale).
+func div_mod_var(var1: NumericVar, var2: NumericVar): Result[QuotRem, ErrorData] {
+    # an initial (possibly slightly inaccurate) estimate of the truncated quotient
+    var q = div_var(var1, var2, 0, false, false)?;
+    var r = mul_var(var2, q, var2.dscale);
+    r = sub_var(var1, r);
+    # the remainder should have var1's sign and an absolute value less than var2's
+    while (r.ndigits != 0 and r.sign != var1.sign) {
+        if (var1.sign == var2.sign) {
+            q = sub_var(q, const_one());
+            r = add_var(r, var2);
+        } else {
+            q = add_var(q, const_one());
+            r = sub_var(r, var2);
+        }
+    }
+    while (cmp_abs(r, var2) >= 0) {
+        if (var1.sign == var2.sign) {
+            q = add_var(q, const_one());
+            r = sub_var(r, var2);
+        } else {
+            q = sub_var(q, const_one());
+            r = add_var(r, var2);
+        }
+    }
+    return Ok(QuotRem(quot = q, rem = r));
+}
+
+# ceil_var(): the smallest integer >= var.
+func ceil_var(v: NumericVar): NumericVar {
+    var tmp = v;
+    trunc_var(edits: tmp, 0);
+    if (v.sign == NUMERIC_POS and cmp_var(v, tmp) != 0) { tmp = add_var(tmp, const_one()); }
+    return tmp;
+}
+
+# floor_var(): the largest integer <= var.
+func floor_var(v: NumericVar): NumericVar {
+    var tmp = v;
+    trunc_var(edits: tmp, 0);
+    if (v.sign == NUMERIC_NEG and cmp_var(v, tmp) != 0) { tmp = sub_var(tmp, const_one()); }
+    return tmp;
+}
+
+# gcd_var(): the greatest common divisor.
+func gcd_var(var1in: NumericVar, var2in: NumericVar): Result[NumericVar, ErrorData] {
+    let res_dscale = imax(var1in.dscale, var2in.dscale);
+    # arrange for var1 to be the number with the greater absolute value
+    let c = cmp_abs(var1in, var2in);
+    var var1 = var1in;
+    var var2 = var2in;
+    if (c < 0) {
+        var1 = var2in;
+        var2 = var1in;
+    }
+    if (c == 0 or var2.ndigits == 0) {
+        var result = var1;
+        result.sign = NUMERIC_POS;
+        result.dscale = res_dscale;
+        return Ok(result);
+    }
+    # the Euclidean algorithm
+    var tmp_arg = var1;
+    var result = var2;
+    while (true) {
+        let m = mod_var(tmp_arg, result)?;
+        if (m.ndigits == 0) { break; }
+        tmp_arg = result;
+        result = m;
+    }
+    result.sign = NUMERIC_POS;
+    result.dscale = res_dscale;
+    return Ok(result);
+}
+
+# A variable holding digits [from, from + len) of arg (or zero), with weight blen - 1, stripped.
+func digit_slice(arg: NumericVar, first: int, blen: int): NumericVar {
+    if (first < arg.ndigits) {
+        let tmp_len = imin(blen, arg.ndigits - first);
+        var b: list[int] = [0];
+        for (var i = 0; i < tmp_len; i = i + 1) { b.push(arg.buf[arg.off + first + i]); }
+        var r = NumericVar(ndigits = tmp_len, weight = blen - 1, sign = NUMERIC_POS, dscale = 0, buf = b, off = 1);
+        strip_var(edits: r);
+        return r;
+    }
+    return zero_scaled(0);
+}
+
+# sqrt_var(): the square root to rscale digits (Karatsuba Square Root); rscale < 0 rounds before the
+# decimal point.
+func sqrt_var(arg: NumericVar, rscale: int): Result[NumericVar, ErrorData] {
+    let stat = cmp_var(arg, const_zero());
+    if (stat == 0) { return Ok(zero_scaled(rscale)); }
+    # SQL2003 defines sqrt() in terms of power, hence this SQLSTATE
+    if (stat < 0) {
+        return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION, "cannot take square root of a negative number",
+            10032, "sqrt_var"));
+    }
+    # res_weight = floor(arg->weight / 2)
+    var res_weight = 0;
+    if (arg.weight >= 0) {
+        res_weight = arg.weight / 2;
+    } else {
+        res_weight = -((-arg.weight - 1) / 2 + 1);
+    }
+    # NBASE digits to compute (at least 1 extra decimal digit, at least 1 NBASE digit)
+    var res_ndigits = 0;
+    if (rscale + 1 >= 0) {
+        res_ndigits = res_weight + 1 + (rscale + DEC_DIGITS) / DEC_DIGITS;
+    } else {
+        res_ndigits = res_weight + 1 - (-rscale - 1) / DEC_DIGITS;
+    }
+    res_ndigits = imax(res_ndigits, 1);
+    # source NBASE digits logically required
+    var src_ndigits = arg.weight + 1 + (res_ndigits - res_weight - 1) * 2;
+    src_ndigits = imax(src_ndigits, 1);
+    # the input digits used at the end of each iteration, in reverse order
+    var ndigits: list[int] = [];
+    ndigits.push(src_ndigits);
+    while (src_ndigits > 4) {
+        var blen = src_ndigits / 4;
+        if (blen * 4 == src_ndigits and dg(arg, 0) < NBASE / 4) { blen = blen - 1; }
+        src_ndigits = src_ndigits - 2 * blen;
+        ndigits.push(src_ndigits);
+    }
+    var step = ndigits.length() - 1;
+    # first iteration: the innermost square root fits in an int64
+    var arg_int64 = dg(arg, 0);
+    var src_idx = 1;
+    while (src_idx < src_ndigits) {
+        arg_int64 = arg_int64 * NBASE;
+        if (src_idx < arg.ndigits) { arg_int64 = arg_int64 + dg(arg, src_idx); }
+        src_idx = src_idx + 1;
+    }
+    var s_int64 = sqrt(arg_int64 as float) as int;
+    var r_int64 = arg_int64 - s_int64 * s_int64;
+    # Newton's method to correct the result, if necessary
+    while (r_int64 < 0 or r_int64 > 2 * s_int64) {
+        s_int64 = (s_int64 + arg_int64 / s_int64) / 2;
+        r_int64 = arg_int64 - s_int64 * s_int64;
+    }
+    # iterations with src_ndigits <= 8: the result still fits in an int64
+    step = step - 1;
+    while (step >= 0 and ndigits[step] <= 8) {
+        src_ndigits = ndigits[step];
+        let blen = (src_ndigits - src_idx) / 2;
+        var a0 = 0;
+        var a1 = 0;
+        var b = 1;
+        for (var i = 0; i < blen; i = i + 1) {
+            b = b * NBASE;
+            a1 = a1 * NBASE;
+            if (src_idx < arg.ndigits) { a1 = a1 + dg(arg, src_idx); }
+            src_idx = src_idx + 1;
+        }
+        for (var i = 0; i < blen; i = i + 1) {
+            a0 = a0 * NBASE;
+            if (src_idx < arg.ndigits) { a0 = a0 + dg(arg, src_idx); }
+            src_idx = src_idx + 1;
+        }
+        # (q,u) = DivRem(r*b + a1, 2*s)
+        let numer = r_int64 * b + a1;
+        let denom = 2 * s_int64;
+        let q = numer / denom;
+        let u = numer - q * denom;
+        # s = s*b + q and r = u*b + a0 - q^2
+        s_int64 = s_int64 * b + q;
+        r_int64 = u * b + a0 - q * q;
+        if (r_int64 < 0) {
+            # s is too large by 1
+            r_int64 = r_int64 + s_int64;
+            s_int64 = s_int64 - 1;
+            r_int64 = r_int64 + s_int64;
+        }
+        step = step - 1;
+    }
+    # the remaining iterations use numeric variables (upstream's int128 stage computes the same
+    # integers)
+    var s_var = int64_to_numericvar(s_int64);
+    var r_var = const_zero();
+    if (step >= 0) { r_var = int64_to_numericvar(r_int64); }
+    while (step >= 0) {
+        src_ndigits = ndigits[step];
+        let blen = (src_ndigits - src_idx) / 2;
+        let a1_var = digit_slice(arg, src_idx, blen);
+        src_idx = src_idx + blen;
+        let a0_var = digit_slice(arg, src_idx, blen);
+        src_idx = src_idx + blen;
+        # (q,u) = DivRem(r*b + a1, 2*s)
+        var q_var = r_var;
+        q_var.weight = q_var.weight + blen;
+        q_var = add_var(q_var, a1_var);
+        var u_var = add_var(s_var, s_var);
+        let qr = div_mod_var(q_var, u_var)?;
+        q_var = qr.quot;
+        u_var = qr.rem;
+        # s = s*b + q
+        s_var.weight = s_var.weight + blen;
+        s_var = add_var(s_var, q_var);
+        # r = u*b + a0 - q^2 (in the final iteration only its sign is needed)
+        u_var.weight = u_var.weight + blen;
+        u_var = add_var(u_var, a0_var);
+        q_var = mul_var(q_var, q_var, 0);
+        if (step > 0) {
+            r_var = sub_var(u_var, q_var);
+            if (r_var.sign == NUMERIC_NEG) {
+                r_var = add_var(r_var, s_var);
+                s_var = sub_var(s_var, const_one());
+                r_var = add_var(r_var, s_var);
+            }
+        } else {
+            if (cmp_var(u_var, q_var) < 0) { s_var = sub_var(s_var, const_one()); }
+        }
+        step = step - 1;
+    }
+    # the final result, rounded to the requested precision
+    var result = s_var;
+    result.weight = res_weight;
+    result.sign = NUMERIC_POS;
+    round_var(edits: result, rscale);
+    strip_var(edits: result);
+    return Ok(result);
+}
+
+# exp_var(): e ^ arg to rscale fractional digits.
+func exp_var(arg: NumericVar, rscale: int): Result[NumericVar, ErrorData] {
+    var x = arg;
+    # estimate the dweight of the result using floating point arithmetic
+    var val = numericvar_to_double_no_overflow(x)?;
+    # guard against overflow/underflow (see also power_var's limit)
+    if (fabs(val) >= (NUMERIC_MAX_RESULT_SCALE * 3) as float) {
+        if (val > 0.0) {
+            return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 10506, "exp_var"));
+        }
+        return Ok(zero_scaled(rscale));
+    }
+    # decimal weight = log10(e^x) = x * log10(e)
+    let dweight = (val * 0.434294481903252) as int;
+    # reduce x to about -0.01 <= x <= 0.01 by dividing by 2^ndiv2
+    var ndiv2 = 0;
+    if (fabs(val) > 0.01) {
+        ndiv2 = 1;
+        val = val / 2.0;
+        while (fabs(val) > 0.01) {
+            ndiv2 = ndiv2 + 1;
+            val = val / 2.0;
+        }
+        let lrs = x.dscale + ndiv2;
+        x = div_var_int(x, 1 << ndiv2, 0, lrs, true)?;
+    }
+    # the Taylor series scale: (dweight + rscale + 1) significant digits, plus the error of raising the
+    # result to the power 2^ndiv2, plus a few more
+    var sig_digits = 1 + dweight + rscale + ((ndiv2 as float) * 0.301029995663981) as int;
+    sig_digits = imax(sig_digits, 0) + 8;
+    var local_rscale = sig_digits - 1;
+    # exp(x) = 1 + x + x^2/2! + x^3/3! + ...
+    var result = add_var(const_one(), x);
+    var elem = mul_var(x, x, local_rscale);
+    var ni = 2;
+    elem = div_var_int(elem, ni, 0, local_rscale, true)?;
+    while (elem.ndigits != 0) {
+        result = add_var(result, elem);
+        elem = mul_var(elem, x, local_rscale);
+        ni = ni + 1;
+        elem = div_var_int(elem, ni, 0, local_rscale, true)?;
+    }
+    # compensate for the argument range reduction
+    while (ndiv2 > 0) {
+        ndiv2 = ndiv2 - 1;
+        local_rscale = sig_digits - result.weight * 2 * DEC_DIGITS;
+        local_rscale = imax(local_rscale, NUMERIC_MIN_DISPLAY_SCALE);
+        result = mul_var(result, result, local_rscale);
+    }
+    round_var(edits: result, rscale);
+    return Ok(result);
+}
+
+# estimate_ln_dweight(): the decimal weight of ln(var), approximately; 0 for invalid inputs.
+func estimate_ln_dweight(v: NumericVar): int {
+    if (v.sign != NUMERIC_POS) { return 0; }
+    if (cmp_var(v, const_zero_point_nine()) >= 0 and cmp_var(v, const_one_point_one()) <= 0) {
+        # 0.9 <= var <= 1.1: ln(1+x) ~= x
+        let x = sub_var(v, const_one());
+        if (x.ndigits > 0) {
+            return x.weight * DEC_DIGITS + ilog10(dg(x, 0));
+        }
+        return 0;
+    }
+    if (v.ndigits > 0) {
+        var digits = dg(v, 0);
+        var dweight = v.weight * DEC_DIGITS;
+        if (v.ndigits > 1) {
+            digits = digits * NBASE + dg(v, 1);
+            dweight = dweight - DEC_DIGITS;
+        }
+        # var ~= digits * 10^dweight, so ln(var) ~= ln(digits) + dweight * ln(10)
+        let ln_var = log(digits as float) + (dweight as float) * 2.302585092994046;
+        return log10_est(fabs(ln_var)) as int;
+    }
+    return 0;
+}
+
+# ln_var(): the natural logarithm to rscale digits.
+func ln_var(arg: NumericVar, rscale: int): Result[NumericVar, ErrorData] {
+    let c = cmp_var(arg, const_zero());
+    if (c == 0) {
+        return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_LOG, "cannot take logarithm of zero", 10703, "ln_var"));
+    }
+    if (c < 0) {
+        return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_LOG, "cannot take logarithm of a negative number", 10707,
+            "ln_var"));
+    }
+    var x = arg;
+    var fact = const_two();
+    # reduce the input into 0.9 < x < 1.1 with repeated sqrt() operations
+    var nsqrt = 0;
+    while (cmp_var(x, const_zero_point_nine()) <= 0) {
+        let local_rscale = rscale - x.weight * DEC_DIGITS / 2 + 8;
+        x = sqrt_var(x, local_rscale)?;
+        fact = mul_var(fact, const_two(), 0);
+        nsqrt = nsqrt + 1;
+    }
+    while (cmp_var(x, const_one_point_one()) >= 0) {
+        let local_rscale = rscale - x.weight * DEC_DIGITS / 2 + 8;
+        x = sqrt_var(x, local_rscale)?;
+        fact = mul_var(fact, const_two(), 0);
+        nsqrt = nsqrt + 1;
+    }
+    # the Taylor series of 0.5 * ln((1+z)/(1-z)) = z + z^3/3 + z^5/5 + ..., z = (x-1)/(x+1)
+    let local_rscale = rscale + ((((nsqrt + 1) as float) * 0.301029995663981) as int) + 8;
+    var result = sub_var(x, const_one());
+    var elem = add_var(x, const_one());
+    result = div_var(result, elem, local_rscale, true, false)?;
+    var xx = result;
+    x = mul_var(result, result, local_rscale);
+    var ni = 1;
+    while (true) {
+        ni = ni + 2;
+        xx = mul_var(xx, x, local_rscale);
+        elem = div_var_int(xx, ni, 0, local_rscale, true)?;
+        if (elem.ndigits == 0) { break; }
+        result = add_var(result, elem);
+        if (elem.weight < (result.weight - local_rscale * 2 / DEC_DIGITS)) { break; }
+    }
+    # compensate for argument range reduction, round to requested rscale
+    return Ok(mul_var(result, fact, rscale));
+}
+
+# log_var(): the logarithm of num in base `base`; chooses the result's display scale.
+func log_var(base: NumericVar, num: NumericVar): Result[NumericVar, ErrorData] {
+    let ln_base_dweight = estimate_ln_dweight(base);
+    let ln_num_dweight = estimate_ln_dweight(num);
+    let result_dweight = ln_num_dweight - ln_base_dweight;
+    var rscale = NUMERIC_MIN_SIG_DIGITS - result_dweight;
+    rscale = imax(rscale, base.dscale);
+    rscale = imax(rscale, num.dscale);
+    rscale = imax(rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    rscale = imin(rscale, NUMERIC_MAX_DISPLAY_SCALE);
+    var ln_base_rscale = rscale + result_dweight - ln_base_dweight + 8;
+    ln_base_rscale = imax(ln_base_rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    var ln_num_rscale = rscale + result_dweight - ln_num_dweight + 8;
+    ln_num_rscale = imax(ln_num_rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    let ln_base = ln_var(base, ln_base_rscale)?;
+    let ln_num = ln_var(num, ln_num_rscale)?;
+    return div_var(ln_num, ln_base, rscale, true, false);
+}
+
+# power_var(): base ^ exp; chooses the result's display scale.
+func power_var(baseIn: NumericVar, exp: NumericVar): Result[NumericVar, ErrorData] {
+    # an exp representable as an int: power_var_int
+    if (exp.ndigits == 0 or exp.ndigits <= exp.weight + 1) {
+        match numericvar_to_int64(exp) {
+            Some(expval64) => {
+                if (expval64 >= PG_INT32_MIN and expval64 <= PG_INT32_MAX) {
+                    return power_var_int(baseIn, expval64, exp.dscale);
+                }
+            }
+            None => {}
+        }
+    }
+    # 0 raised to a non-integer (0 ^ 0 is power_var_int's)
+    if (cmp_var(baseIn, const_zero()) == 0) {
+        return Ok(zero_scaled(NUMERIC_MIN_SIG_DIGITS));
+    }
+    var base = baseIn;
+    var res_sign = NUMERIC_POS;
+    if (baseIn.sign == NUMERIC_NEG) {
+        # a negative base needs an integer exp; the result's sign follows its parity
+        if (exp.ndigits > 0 and exp.ndigits > exp.weight + 1) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
+                "a negative number raised to a non-integer power yields a complex result", 10923, "power_var"));
+        }
+        if (exp.ndigits > 0 and exp.ndigits == exp.weight + 1 and (dg(exp, exp.ndigits - 1) & 1) != 0) {
+            res_sign = NUMERIC_NEG;
+        }
+        base.sign = NUMERIC_POS;
+    }
+    # a low-precision exp * ln(base) gives the result's weight (and a crude overflow test)
+    let ln_dweight = estimate_ln_dweight(base);
+    var local_rscale = 8 - ln_dweight;
+    local_rscale = imax(local_rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    var ln_base = ln_var(base, local_rscale)?;
+    var ln_num = mul_var(ln_base, exp, local_rscale);
+    var val = numericvar_to_double_no_overflow(ln_num)?;
+    # initial overflow/underflow test with fuzz factor
+    if (fabs(val) > (NUMERIC_MAX_RESULT_SCALE as float) * 3.01) {
+        if (val > 0.0) {
+            return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 10981, "power_var"));
+        }
+        return Ok(zero_scaled(NUMERIC_MAX_DISPLAY_SCALE));
+    }
+    val = val * 0.434294481903252;
+    # the result scale
+    var rscale = NUMERIC_MIN_SIG_DIGITS - (val as int);
+    rscale = imax(rscale, base.dscale);
+    rscale = imax(rscale, exp.dscale);
+    rscale = imax(rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    rscale = imin(rscale, NUMERIC_MAX_DISPLAY_SCALE);
+    # significant digits required in the result
+    var sig_digits = rscale + (val as int);
+    sig_digits = imax(sig_digits, 0);
+    # the scale for the real exp * ln(base) calculation
+    local_rscale = sig_digits - ln_dweight + 8;
+    local_rscale = imax(local_rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    ln_base = ln_var(base, local_rscale)?;
+    ln_num = mul_var(ln_base, exp, local_rscale);
+    var result = exp_var(ln_num, rscale)?;
+    if (res_sign == NUMERIC_NEG and result.ndigits > 0) { result.sign = NUMERIC_NEG; }
+    return Ok(result);
+}
+
+# power_var_int(): base ^ exp for an integer exp; chooses the result's display scale.
+func power_var_int(base: NumericVar, exp: int, exp_dscale: int): Result[NumericVar, ErrorData] {
+    # an estimate of the result's decimal weight: base ~= f * 10^p
+    var f = 0.0;
+    if (base.ndigits != 0) {
+        f = dg(base, 0) as float;
+        var p = base.weight * DEC_DIGITS;
+        var i = 1;
+        while (i < base.ndigits and i * DEC_DIGITS < 16) {
+            f = f * 10000.0 + (dg(base, i) as float);
+            p = p - DEC_DIGITS;
+            i = i + 1;
+        }
+        f = (exp as float) * (log10_est(f) + (p as float));
+    }
+    # overflow/underflow tests with fuzz factors
+    if (f > ((NUMERIC_WEIGHT_MAX + 1) * DEC_DIGITS) as float) {
+        return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 11075, "power_var_int"));
+    }
+    if (f + 1.0 < (-NUMERIC_MAX_DISPLAY_SCALE) as float) {
+        return Ok(zero_scaled(NUMERIC_MAX_DISPLAY_SCALE));
+    }
+    # the result scale, as power_var chooses it
+    var rscale = NUMERIC_MIN_SIG_DIGITS - (f as int);
+    rscale = imax(rscale, base.dscale);
+    rscale = imax(rscale, exp_dscale);
+    rscale = imax(rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    rscale = imin(rscale, NUMERIC_MAX_DISPLAY_SCALE);
+    # common special cases, and corner cases
+    if (exp == 0) {
+        # 0 ^ 0 is 1, as SQL:2003 requires
+        var r = const_one();
+        r.dscale = rscale;
+        return Ok(r);
+    }
+    if (exp == 1) {
+        var r = base;
+        round_var(edits: r, rscale);
+        return Ok(r);
+    }
+    if (exp == -1) {
+        return div_var(const_one(), base, rscale, true, true);
+    }
+    if (exp == 2) {
+        return Ok(mul_var(base, base, rscale));
+    }
+    # base zero
+    if (base.ndigits == 0) {
+        if (exp < 0) { return Err(division_by_zero(11128, "power_var_int")); }
+        return Ok(zero_scaled(rscale));
+    }
+    # the general case multiplies according to the bit pattern of exp, with local rscales that keep
+    # sig_digits significant digits
+    var sig_digits = 1 + rscale + (f as int);
+    sig_digits = sig_digits + (log(fabs(exp as float)) as int) + 8;
+    var neg = exp < 0;
+    var mask = iabs(exp);
+    var base_prod = base;
+    var result = const_one();
+    if ((mask & 1) != 0) { result = base; }
+    mask = mask >> 1;
+    while (mask > 0) {
+        var local_rscale = sig_digits - 2 * base_prod.weight * DEC_DIGITS;
+        local_rscale = imin(local_rscale, 2 * base_prod.dscale);
+        local_rscale = imax(local_rscale, NUMERIC_MIN_DISPLAY_SCALE);
+        base_prod = mul_var(base_prod, base_prod, local_rscale);
+        if ((mask & 1) != 0) {
+            local_rscale = sig_digits - (base_prod.weight + result.weight) * DEC_DIGITS;
+            local_rscale = imin(local_rscale, base_prod.dscale + result.dscale);
+            local_rscale = imax(local_rscale, NUMERIC_MIN_DISPLAY_SCALE);
+            result = mul_var(base_prod, result, local_rscale);
+        }
+        # once a weight exceeds int16, the result overflows (or underflows, for exp < 0)
+        if (base_prod.weight > NUMERIC_WEIGHT_MAX or result.weight > NUMERIC_WEIGHT_MAX) {
+            if (not neg) {
+                return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 11210,
+                    "power_var_int"));
+            }
+            zero_var(edits: result);
+            neg = false;
+            break;
+        }
+        mask = mask >> 1;
+    }
+    # compensate for input sign, and round to requested rscale
+    if (neg) {
+        return div_var(const_one(), result, rscale, true, false);
+    }
+    round_var(edits: result, rscale);
+    return Ok(result);
+}
+
+# power_ten_int(): 10 ^ exp, exactly.
+func power_ten_int(expIn: int): NumericVar {
+    var exp = expIn;
+    var result = const_one();
+    if (exp < 0) {
+        result.dscale = -exp;
+    } else {
+        result.dscale = 0;
+    }
+    if (exp >= 0) {
+        result.weight = exp / DEC_DIGITS;
+    } else {
+        result.weight = (exp + 1) / DEC_DIGITS - 1;
+    }
+    exp = exp - result.weight * DEC_DIGITS;
+    while (exp > 0) {
+        result.buf[result.off] = result.buf[result.off] * 10;
+        exp = exp - 1;
+    }
+    return result;
+}
+
+# ---------------------------------------------------------------- conversions on variable level
+
+# numericvar_to_int64(): rounded to an integer; None on overflow.
+func numericvar_to_int64(v: NumericVar): Option[int] {
+    var rounded = v;
+    round_var(edits: rounded, 0);
+    strip_var(edits: rounded);
+    let ndigits = rounded.ndigits;
+    if (ndigits == 0) { return Some(0); }
+    # stripped digits before the decimal point are real: weight+1 digits
+    let weight = rounded.weight;
+    let neg = rounded.sign == NUMERIC_NEG;
+    # accumulate as a negative number, so INT64_MIN fits
+    var val = -dg(rounded, 0);
+    for (var i = 1; i <= weight; i = i + 1) {
+        if (val < PG_INT64_MIN / NBASE) { return None; }
+        val = val * NBASE;
+        if (i < ndigits) {
+            let d = dg(rounded, i);
+            if (val < PG_INT64_MIN + d) { return None; }
+            val = val - d;
+        }
+    }
+    if (not neg) {
+        if (val == PG_INT64_MIN) { return None; }
+        val = -val;
+    }
+    return Some(val);
+}
+
+# numericvar_to_uint64(): rounded to an integer, as the uint64's int64 bit pattern; None if negative
+# or above PG_UINT64_MAX.
+func numericvar_to_uint64(v: NumericVar): Option[int] {
+    var rounded = v;
+    round_var(edits: rounded, 0);
+    strip_var(edits: rounded);
+    let ndigits = rounded.ndigits;
+    if (ndigits == 0) { return Some(0); }
+    if (rounded.sign == NUMERIC_NEG) { return None; }
+    # PG_UINT64_MAX = 18446744073709551615 = [1844, 6744, 737, 955, 1615], weight 4
+    let umax = var_of(NUMERIC_POS, 4, 0, [1844, 6744, 737, 955, 1615]);
+    if (cmp_var(rounded, umax) > 0) { return None; }
+    let weight = rounded.weight;
+    var val = dg(rounded, 0);
+    for (var i = 1; i <= weight; i = i + 1) {
+        val = int.wrappingMul(val, NBASE);
+        if (i < ndigits) { val = int.wrappingAdd(val, dg(rounded, i)); }
+    }
+    return Some(val);
+}
+
+# int64_to_numericvar(): an int64 as a variable.
+pub func int64_to_numericvar(val: int): NumericVar {
+    # int64 can require at most 19 decimal digits; add one for safety
+    var v = NumericVar();
+    alloc_var(edits: v, 20 / DEC_DIGITS);
+    v.dscale = 0;
+    if (val == 0) {
+        v.sign = NUMERIC_POS;
+        v.ndigits = 0;
+        v.weight = 0;
+        return v;
+    }
+    # work on the negated magnitude, so INT64_MIN needs no special case
+    var neg = val;
+    if (val < 0) {
+        v.sign = NUMERIC_NEG;
+    } else {
+        v.sign = NUMERIC_POS;
+        neg = -val;
+    }
+    var p = v.off + v.ndigits;
+    var ndigits = 0;
+    while (true) {
+        p = p - 1;
+        ndigits = ndigits + 1;
+        let q = neg / NBASE;
+        v.buf[p] = q * NBASE - neg;
+        neg = q;
+        if (neg == 0) { break; }
+    }
+    v.off = p;
+    v.ndigits = ndigits;
+    v.weight = ndigits - 1;
+    return v;
+}
+
+# numericvar_to_double_no_overflow(): the double nearest the value; +/- HUGE_VAL when out of range.
+func numericvar_to_double_no_overflow(v: NumericVar): Result[float, ErrorData] {
+    let tmp = get_str_from_var(v);
+    # unlike float8in, ERANGE from strtod is ignored
+    let r = strtod(tmp, 0);
+    if (r.end != tmp.byteLength()) {
+        return Err(nerr(ERRCODE_INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type double precision: \"" + tmp + "\"", 8052,
+            "numericvar_to_double_no_overflow"));
+    }
+    return Ok(bits_to_double(r.bits));
+}
+
+# ---------------------------------------------------------------- text conversion
+
+# C isspace() in the C locale.
+func isspaceByte(c: int): bool { return c == 32 or (c >= 9 and c <= 13); }
+
+func isdigitByte(c: int): bool { return c >= 48 and c <= 57; }
+
+func byteOr0(s: string, i: int): int {
+    if (i < s.byteLength()) { return s.byteAt(i); }
+    return 0;
+}
+
+func invalid_syntax(str: string, line: int, routine: string): ErrorData {
+    return nerr(ERRCODE_INVALID_TEXT_REPRESENTATION, "invalid input syntax for type numeric: \"" + str + "\"", line,
+        routine);
+}
+
+# set_var_from_str(): parse a decimal number starting at byte `start` of `s` (no leading or trailing
+# white space handled); `str` is quoted in errors.
+func set_var_from_str(str: string, s: string, start: int): Result[VarParse, ErrorData] {
+    var cp = start;
+    var have_dp = false;
+    var sign = NUMERIC_POS;
+    var dweight = -1;
+    var dscale = 0;
+    let c0 = byteOr0(s, cp);
+    if (c0 == 43) {
+        cp = cp + 1;
+    } else if (c0 == 45) {
+        sign = NUMERIC_NEG;
+        cp = cp + 1;
+    }
+    if (byteOr0(s, cp) == 46) {
+        have_dp = true;
+        cp = cp + 1;
+    }
+    if (not isdigitByte(byteOr0(s, cp))) { return Err(invalid_syntax(str, 7002, "set_var_from_str")); }
+    # decimal digits, with DEC_DIGITS of leading padding for digit alignment
+    var decdigits: list[int] = [0, 0, 0, 0];
+    let n = s.byteLength();
+    while (cp < n) {
+        let c = s.byteAt(cp);
+        if (isdigitByte(c)) {
+            decdigits.push(c - 48);
+            cp = cp + 1;
+            if (not have_dp) {
+                dweight = dweight + 1;
+            } else {
+                dscale = dscale + 1;
+            }
+        } else if (c == 46) {
+            if (have_dp) { return Err(invalid_syntax(str, 7002, "set_var_from_str")); }
+            have_dp = true;
+            cp = cp + 1;
+            # decimal point must not be followed by underscore
+            if (byteOr0(s, cp) == 95) { return Err(invalid_syntax(str, 7002, "set_var_from_str")); }
+        } else if (c == 95) {
+            # underscore must be followed by more digits
+            cp = cp + 1;
+            if (not isdigitByte(byteOr0(s, cp))) { return Err(invalid_syntax(str, 7002, "set_var_from_str")); }
+        } else {
+            break;
+        }
+    }
+    let ddigits = decdigits.length() - DEC_DIGITS;
+    # trailing padding for digit alignment
+    decdigits.push(0);
+    decdigits.push(0);
+    decdigits.push(0);
+    # exponent, if any
+    let ce = byteOr0(s, cp);
+    if (ce == 101 or ce == 69) {
+        var exponent = 0;
+        var neg = false;
+        cp = cp + 1;
+        if (byteOr0(s, cp) == 43) {
+            cp = cp + 1;
+        } else if (byteOr0(s, cp) == 45) {
+            neg = true;
+            cp = cp + 1;
+        }
+        if (not isdigitByte(byteOr0(s, cp))) { return Err(invalid_syntax(str, 7002, "set_var_from_str")); }
+        while (cp < n) {
+            let c = s.byteAt(cp);
+            if (isdigitByte(c)) {
+                exponent = exponent * 10 + (c - 48);
+                cp = cp + 1;
+                if (exponent > PG_INT32_MAX / 2) {
+                    return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 6997,
+                        "set_var_from_str"));
+                }
+            } else if (c == 95) {
+                cp = cp + 1;
+                if (not isdigitByte(byteOr0(s, cp))) { return Err(invalid_syntax(str, 7002, "set_var_from_str")); }
+            } else {
+                break;
+            }
+        }
+        if (neg) { exponent = -exponent; }
+        dweight = dweight + exponent;
+        dscale = dscale - exponent;
+        if (dscale < 0) { dscale = 0; }
+    }
+    # convert to base NBASE: the weight, ndigits and the decimal zeroes to insert before the first digit
+    var weight = 0;
+    if (dweight >= 0) {
+        weight = (dweight + 1 + DEC_DIGITS - 1) / DEC_DIGITS - 1;
+    } else {
+        weight = -((-dweight - 1) / DEC_DIGITS + 1);
+    }
+    let offset = (weight + 1) * DEC_DIGITS - (dweight + 1);
+    let ndigits = (ddigits + offset + DEC_DIGITS - 1) / DEC_DIGITS;
+    var dest = NumericVar();
+    alloc_var(edits: dest, ndigits);
+    dest.sign = sign;
+    dest.weight = weight;
+    dest.dscale = dscale;
+    var i = DEC_DIGITS - offset;
+    for (var k = 0; k < ndigits; k = k + 1) {
+        dest.buf[1 + k] = ((decdigits[i] * 10 + decdigits[i + 1]) * 10 + decdigits[i + 2]) * 10 + decdigits[i + 3];
+        i = i + DEC_DIGITS;
+    }
+    strip_var(edits: dest);
+    return Ok(VarParse(value = dest, end = cp));
+}
+
+func xdigit_value(c: int): int {
+    if (c >= 48 and c <= 57) { return c - 48; }
+    if (c >= 97 and c <= 102) { return c - 87; }
+    if (c >= 65 and c <= 70) { return c - 55; }
+    return -1;
+}
+
+# The value of digit byte c in base 2, 8 or 16, or -1.
+func base_digit(c: int, base: int): int {
+    if (base == 16) { return xdigit_value(c); }
+    if (c >= 48 and c < 48 + base) { return c - 48; }
+    return -1;
+}
+
+# set_var_from_non_decimal_integer_str(): parse a base-2/8/16 integer whose first digit is at byte
+# `start` (sign and prefix already parsed).
+func set_var_from_non_decimal_integer_str(str: string, s: string, start: int, sign: int,
+        base: int): Result[VarParse, ErrorData] {
+    var cp = start;
+    let firstdigit = cp;
+    let n = s.byteLength();
+    var dest = const_zero();
+    # digits in groups that fit in int64: tmp < mul = base^(digits in group)
+    var tmp = 0;
+    var mul = 1;
+    while (cp < n) {
+        let c = s.byteAt(cp);
+        let d = base_digit(c, base);
+        if (d >= 0) {
+            if (mul > PG_INT64_MAX / base) {
+                # add the contribution from this group of digits
+                dest = mul_var(dest, int64_to_numericvar(mul), 0);
+                dest = add_var(dest, int64_to_numericvar(tmp));
+                # result will overflow if weight overflows int16
+                if (dest.weight > NUMERIC_WEIGHT_MAX) {
+                    return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 7200,
+                        "set_var_from_non_decimal_integer_str"));
+                }
+                tmp = 0;
+                mul = 1;
+            }
+            tmp = tmp * base + d;
+            mul = mul * base;
+            cp = cp + 1;
+        } else if (c == 95) {
+            # underscore must be followed by more digits
+            cp = cp + 1;
+            if (base_digit(byteOr0(s, cp), base) < 0) {
+                return Err(invalid_syntax(str, 7205, "set_var_from_non_decimal_integer_str"));
+            }
+        } else {
+            break;
+        }
+    }
+    # at least one digit
+    if (cp == firstdigit) { return Err(invalid_syntax(str, 7205, "set_var_from_non_decimal_integer_str")); }
+    # the final group of digits
+    dest = mul_var(dest, int64_to_numericvar(mul), 0);
+    dest = add_var(dest, int64_to_numericvar(tmp));
+    if (dest.weight > NUMERIC_WEIGHT_MAX) {
+        return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 7200,
+            "set_var_from_non_decimal_integer_str"));
+    }
+    dest.sign = sign;
+    return Ok(VarParse(value = dest, end = cp));
+}
+
+# get_str_from_var(): the text of a variable, to its dscale digits after the decimal point.
+func get_str_from_var(v: NumericVar): string {
+    let dscale = v.dscale;
+    var out: list[int] = [];
+    if (v.sign == NUMERIC_NEG) { out.push(45); }
+    var d = 0;
+    # all digits before the decimal point
+    if (v.weight < 0) {
+        d = v.weight + 1;
+        out.push(48);
+    } else {
+        while (d <= v.weight) {
+            var dig = 0;
+            if (d < v.ndigits) { dig = dg(v, d); }
+            # in the first digit, suppress extra leading decimal zeroes
+            var putit = d > 0;
+            var d1 = dig / 1000;
+            dig = dig - d1 * 1000;
+            putit = putit or d1 > 0;
+            if (putit) { out.push(d1 + 48); }
+            d1 = dig / 100;
+            dig = dig - d1 * 100;
+            putit = putit or d1 > 0;
+            if (putit) { out.push(d1 + 48); }
+            d1 = dig / 10;
+            dig = dig - d1 * 10;
+            putit = putit or d1 > 0;
+            if (putit) { out.push(d1 + 48); }
+            out.push(dig + 48);
+            d = d + 1;
+        }
+    }
+    # the decimal point and dscale digits after it (a multiple of DEC_DIGITS, then truncated)
+    if (dscale > 0) {
+        out.push(46);
+        let endlen = out.length() + dscale;
+        var i = 0;
+        while (i < dscale) {
+            var dig = 0;
+            if (d >= 0 and d < v.ndigits) { dig = dg(v, d); }
+            var d1 = dig / 1000;
+            dig = dig - d1 * 1000;
+            out.push(d1 + 48);
+            d1 = dig / 100;
+            dig = dig - d1 * 100;
+            out.push(d1 + 48);
+            d1 = dig / 10;
+            dig = dig - d1 * 10;
+            out.push(d1 + 48);
+            out.push(dig + 48);
+            d = d + 1;
+            i = i + DEC_DIGITS;
+        }
+        while (out.length() > endlen) { out.pop(); }
+    }
+    return bytesFromInts(out).toString();
+}
+
+# get_str_from_var_sci(): normalised scientific notation with rscale digits after the decimal point
+# ("%se%+03d" of significand and exponent).
+func get_str_from_var_sci(v: NumericVar, rscaleIn: int): string {
+    var rscale = rscaleIn;
+    if (rscale < 0) { rscale = 0; }
+    # the exponent of the number in normalised form
+    var exponent = 0;
+    if (v.ndigits > 0) {
+        exponent = (v.weight + 1) * DEC_DIGITS;
+        # compensate for leading decimal zeroes in the first numeric digit
+        exponent = exponent - (DEC_DIGITS - ilog10(dg(v, 0)));
+    }
+    # divide by 10^exponent to get the significand, rounding to rscale digits
+    let tenp = power_ten_int(exponent);
+    var sig_out = "";
+    match div_var(v, tenp, rscale, true, true) {
+        Ok(q) => { sig_out = get_str_from_var(q); }
+        Err(e) => { sig_out = "NaN"; }
+    }
+    var expo = iabs(exponent).to_string();
+    if (expo.byteLength() < 2) { expo = "0" + expo; }
+    if (exponent < 0) { return sig_out + "e-" + expo; }
+    return sig_out + "e+" + expo;
+}
+
+# ---------------------------------------------------------------- typmods
+
+func make_numeric_typmod(precision: int, scale: int): int {
+    return ((precision << 16) | (scale & 2047)) + VARHDRSZ;
+}
+
+func is_valid_numeric_typmod(typmod: int): bool { return typmod >= VARHDRSZ; }
+
+func numeric_typmod_precision(typmod: int): int { return ((typmod - VARHDRSZ) >> 16) & 65535; }
+
+# the scale is an 11-bit two's complement number: (x ^ 1024) - 1024 sign-extends it
+func numeric_typmod_scale(typmod: int): int { return (((typmod - VARHDRSZ) & 2047) ^ 1024) - 1024; }
+
+## make_numeric_typmod_safe(): validate a precision/scale and pack them into a typmod.
+pub func make_numeric_typmod_safe(precision: int, scale: int): Result[int, ErrorData] {
+    if (precision < 1 or precision > NUMERIC_MAX_PRECISION) {
+        return Err(nerr(ERRCODE_INVALID_PARAMETER_VALUE, "NUMERIC precision " + precision.to_string() +
+            " must be between 1 and " + NUMERIC_MAX_PRECISION.to_string(), 1318, "make_numeric_typmod_safe"));
+    }
+    if (scale < NUMERIC_MIN_SCALE or scale > NUMERIC_MAX_SCALE) {
+        return Err(nerr(ERRCODE_INVALID_PARAMETER_VALUE, "NUMERIC scale " + scale.to_string() + " must be between " +
+            NUMERIC_MIN_SCALE.to_string() + " and " + NUMERIC_MAX_SCALE.to_string(), 1323,
+            "make_numeric_typmod_safe"));
+    }
+    return Ok(make_numeric_typmod(precision, scale));
+}
+
+## numerictypmodin(): the typmod of numeric(p) / numeric(p, s), from the integer modifiers.
+pub func numerictypmodin(tl: list[int]): Result[int, ErrorData] {
+    if (tl.length() == 2) { return make_numeric_typmod_safe(tl[0], tl[1]); }
+    if (tl.length() == 1) { return make_numeric_typmod_safe(tl[0], 0); }
+    return Err(nerr(ERRCODE_INVALID_PARAMETER_VALUE, "invalid NUMERIC type modifier", 1350, "numerictypmodin"));
+}
+
+## numerictypmodout(): "(p,s)", or "" for an invalid typmod.
+pub func numerictypmodout(typmod: int): string {
+    if (is_valid_numeric_typmod(typmod)) {
+        return "(" + numeric_typmod_precision(typmod).to_string() + "," + numeric_typmod_scale(typmod).to_string() +
+            ")";
+    }
+    return "";
+}
+
+## numeric_maximum_size(): the maximum size in bytes of a numeric with this typmod, or -1.
+pub func numeric_maximum_size(typmod: int): int {
+    if (not is_valid_numeric_typmod(typmod)) { return -1; }
+    let precision = numeric_typmod_precision(typmod);
+    let numeric_digits = (precision + 2 * (DEC_DIGITS - 1)) / DEC_DIGITS;
+    # NUMERIC_HDRSZ (varlena header, n_sign_dscale, n_weight) plus the digits
+    return 8 + numeric_digits * 2;
+}
+
+# apply_typmod(): round to the typmod's scale and check its precision; None on success.
+func apply_typmod(edits v: NumericVar, typmod: int): Option[ErrorData] {
+    if (not is_valid_numeric_typmod(typmod)) { return None; }
+    let precision = numeric_typmod_precision(typmod);
+    let scale = numeric_typmod_scale(typmod);
+    let maxdigits = precision - scale;
+    # round to target scale (and set var->dscale), but don't allow a negative dscale
+    round_var(edits: v, scale);
+    if (v.dscale < 0) { v.dscale = 0; }
+    # check for overflow (after rounding, which could raise the weight); recognize a true zero
+    var ddigits = (v.weight + 1) * DEC_DIGITS;
+    if (ddigits > maxdigits) {
+        for (var i = 0; i < v.ndigits; i = i + 1) {
+            let dig = dg(v, i);
+            if (dig != 0) {
+                # adjust for any high-order decimal zero digits
+                if (dig < 10) {
+                    ddigits = ddigits - 3;
+                } else if (dig < 100) {
+                    ddigits = ddigits - 2;
+                } else if (dig < 1000) {
+                    ddigits = ddigits - 1;
+                }
+                if (ddigits > maxdigits) {
+                    var bound = "1";
+                    if (maxdigits != 0) { bound = "10^" + maxdigits.to_string(); }
+                    return Some(ErrorData(severity = "ERROR", sqlstate = ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+                        message = "numeric field overflow",
+                        detail = "A field with precision " + precision.to_string() + ", scale " + scale.to_string() +
+                            " must round to an absolute value less than " + bound + ".",
+                        file = "numeric.c", line = 7746, routine = "apply_typmod"));
+                }
+                break;
+            }
+            ddigits = ddigits - DEC_DIGITS;
+        }
+    }
+    return None;
+}
+
+# apply_typmod_special(): NaN fits any typmod; an infinity fits none.
+func apply_typmod_special(num: Numeric, typmod: int): Option[ErrorData] {
+    if (NUMERIC_IS_NAN(num)) { return None; }
+    if (not is_valid_numeric_typmod(typmod)) { return None; }
+    let precision = numeric_typmod_precision(typmod);
+    let scale = numeric_typmod_scale(typmod);
+    return Some(ErrorData(severity = "ERROR", sqlstate = ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+        message = "numeric field overflow",
+        detail = "A field with precision " + precision.to_string() + ", scale " + scale.to_string() +
+            " cannot hold an infinite value.",
+        file = "numeric.c", line = 7797, routine = "apply_typmod_special"));
+}
+
+# ---------------------------------------------------------------- I/O
+
+func make_special(sign: int): Numeric { return Numeric(sign, 0, 0, []); }
+
+func make_result(v: NumericVar): Result[Numeric, ErrorData] { return make_result_safe(v); }
+
+# pg_strncasecmp(s + p, word, len(word)) == 0 for an ASCII word.
+func matchesWordAt(s: string, p: int, word: string): bool {
+    let n = word.byteLength();
+    if (p + n > s.byteLength()) { return false; }
+    for (var i = 0; i < n; i = i + 1) {
+        var c = s.byteAt(p + i);
+        if (c >= 65 and c <= 90) { c = c + 32; }
+        if (c != word.byteAt(i)) { return false; }
+    }
+    return true;
+}
+
+## numeric_in(): the numeric value of a string, with the typmod applied (-1: none).
+pub func numeric_in(str: string, typelem: int, typmod: int): Result[Numeric, ErrorData] {
+    let n = str.byteLength();
+    # skip leading spaces
+    var cp = 0;
+    while (cp < n and isspaceByte(str.byteAt(cp))) { cp = cp + 1; }
+    # the sign
+    let numstart = cp;
+    var sign = NUMERIC_POS;
+    let c0 = byteOr0(str, cp);
+    if (c0 == 43) {
+        cp = cp + 1;
+    } else if (c0 == 45) {
+        sign = NUMERIC_NEG;
+        cp = cp + 1;
+    }
+    let c1 = byteOr0(str, cp);
+    if (not isdigitByte(c1) and c1 != 46) {
+        # NaN or infinity; anything else is a syntax error (NaN must not have a sign)
+        var res = make_special(NUMERIC_NAN);
+        if (matchesWordAt(str, numstart, "nan")) {
+            cp = numstart + 3;
+        } else if (matchesWordAt(str, cp, "infinity")) {
+            if (sign == NUMERIC_POS) { res = make_special(NUMERIC_PINF); } else { res = make_special(NUMERIC_NINF); }
+            cp = cp + 8;
+        } else if (matchesWordAt(str, cp, "inf")) {
+            if (sign == NUMERIC_POS) { res = make_special(NUMERIC_PINF); } else { res = make_special(NUMERIC_NINF); }
+            cp = cp + 3;
+        } else {
+            return Err(invalid_syntax(str, 786, "numeric_in"));
+        }
+        # trailing junk is a syntax error before any typmod error
+        while (cp < n) {
+            if (not isspaceByte(str.byteAt(cp))) { return Err(invalid_syntax(str, 786, "numeric_in")); }
+            cp = cp + 1;
+        }
+        match apply_typmod_special(res, typmod) {
+            Some(e) => { return Err(e); }
+            None => {}
+        }
+        return Ok(res);
+    }
+    # a non-decimal integer ("0x", "0o", "0b") or a decimal number
+    var base = 10;
+    if (c1 == 48) {
+        let c2 = byteOr0(str, cp + 1);
+        if (c2 == 120 or c2 == 88) {
+            base = 16;
+        } else if (c2 == 111 or c2 == 79) {
+            base = 8;
+        } else if (c2 == 98 or c2 == 66) {
+            base = 2;
+        }
+    }
+    var value = NumericVar();
+    if (base == 10) {
+        let p = set_var_from_str(str, str, cp)?;
+        value = p.value;
+        value.sign = sign;
+        cp = p.end;
+    } else {
+        let p = set_var_from_non_decimal_integer_str(str, str, cp + 2, sign, base)?;
+        value = p.value;
+        cp = p.end;
+    }
+    # nothing left but spaces; the typmod error comes after the syntax check
+    while (cp < n) {
+        if (not isspaceByte(str.byteAt(cp))) { return Err(invalid_syntax(str, 786, "numeric_in")); }
+        cp = cp + 1;
+    }
+    match apply_typmod(edits: value, typmod) {
+        Some(e) => { return Err(e); }
+        None => {}
+    }
+    return make_result_safe(value);
+}
+
+## numeric_out(): the text of a numeric.
+pub func numeric_out(num: Numeric): string {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_PINF(num)) { return "Infinity"; }
+        if (NUMERIC_IS_NINF(num)) { return "-Infinity"; }
+        return "NaN";
+    }
+    return get_str_from_var(init_var_from_num(num));
+}
+
+## numeric_out_sci(): scientific notation with `scale` digits after the decimal point.
+pub func numeric_out_sci(num: Numeric, scale: int): string {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_PINF(num)) { return "Infinity"; }
+        if (NUMERIC_IS_NINF(num)) { return "-Infinity"; }
+        return "NaN";
+    }
+    return get_str_from_var_sci(init_var_from_num(num), scale);
+}
+
+## numeric_normalize(): the text without insignificant trailing zeroes (and then any trailing
+## decimal point), equal for equal values.
+pub func numeric_normalize(num: Numeric): string {
+    let str = numeric_out(num);
+    if (NUMERIC_IS_SPECIAL(num)) { return str; }
+    var hasPoint = false;
+    for (var i = 0; i < str.byteLength(); i = i + 1) {
+        if (str.byteAt(i) == 46) { hasPoint = true; }
+    }
+    if (not hasPoint) { return str; }
+    var last = str.byteLength() - 1;
+    while (str.byteAt(last) == 48) { last = last - 1; }
+    if (str.byteAt(last) == 46) { last = last - 1; }
+    return str.substring(0, last + 1);
+}
+
+pub func numeric_is_nan(num: Numeric): bool { return NUMERIC_IS_NAN(num); }
+
+pub func numeric_is_inf(num: Numeric): bool { return NUMERIC_IS_INF(num); }
+
+# numeric_is_integral(): no digits right of the decimal point (infinities count, NaN does not).
+func numeric_is_integral(num: Numeric): bool {
+    if (NUMERIC_IS_SPECIAL(num)) { return not NUMERIC_IS_NAN(num); }
+    return num.digits.length() == 0 or num.digits.length() <= num.weight + 1;
+}
+
+## numeric(): apply a typmod (the length coercion of numeric(p, s)).
+pub func numeric(num: Numeric, typmod: int): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        match apply_typmod_special(num, typmod) {
+            Some(e) => { return Err(e); }
+            None => { return Ok(num); }
+        }
+    }
+    if (not is_valid_numeric_typmod(typmod)) { return Ok(num); }
+    let precision = numeric_typmod_precision(typmod);
+    let scale = numeric_typmod_scale(typmod);
+    let maxdigits = precision - scale;
+    let dscale = imax(scale, 0);
+    # certainly in bounds and no rounding needed: the same digits with the new display scale
+    let ddigits = (num.weight + 1) * DEC_DIGITS;
+    if (ddigits <= maxdigits and scale >= num.dscale) {
+        return Ok(Numeric(num.sign, num.weight, dscale, num.digits));
+    }
+    var v = init_var_from_num(num);
+    match apply_typmod(edits: v, typmod) {
+        Some(e) => { return Err(e); }
+        None => {}
+    }
+    return make_result_safe(v);
+}
+
+# ---------------------------------------------------------------- sign, rounding
+
+pub func numeric_abs(num: Numeric): Numeric {
+    if (num.sign == NUMERIC_NEG) { return Numeric(NUMERIC_POS, num.weight, num.dscale, num.digits); }
+    if (num.sign == NUMERIC_NINF) { return make_special(NUMERIC_PINF); }
+    return num;
+}
+
+pub func numeric_uminus(num: Numeric): Numeric {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (num.sign == NUMERIC_PINF) { return make_special(NUMERIC_NINF); }
+        if (num.sign == NUMERIC_NINF) { return make_special(NUMERIC_PINF); }
+        return num;
+    }
+    # a zero (no digits) is left alone
+    if (num.digits.length() == 0) { return num; }
+    if (num.sign == NUMERIC_POS) { return Numeric(NUMERIC_NEG, num.weight, num.dscale, num.digits); }
+    return Numeric(NUMERIC_POS, num.weight, num.dscale, num.digits);
+}
+
+pub func numeric_uplus(num: Numeric): Numeric { return num; }
+
+# numeric_sign_internal(): -1, 0 or 1 (infinities included; not for NaN).
+func numeric_sign_internal(num: Numeric): int {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_PINF(num)) { return 1; }
+        return -1;
+    }
+    if (num.digits.length() == 0) { return 0; }
+    if (num.sign == NUMERIC_NEG) { return -1; }
+    return 1;
+}
+
+func make_const(v: NumericVar): Numeric {
+    match make_result_safe(v) {
+        Ok(n) => { return n; }
+        Err(e) => { return make_special(NUMERIC_NAN); }
+    }
+}
+
+pub func numeric_sign(num: Numeric): Numeric {
+    if (NUMERIC_IS_NAN(num)) { return make_special(NUMERIC_NAN); }
+    let s = numeric_sign_internal(num);
+    if (s == 0) { return make_const(const_zero()); }
+    if (s > 0) { return make_const(const_one()); }
+    return make_const(const_minus_one());
+}
+
+## numeric_round(): round to `scale` digits after the decimal point (negative: before it).
+pub func numeric_round(num: Numeric, scaleIn: int): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) { return Ok(num); }
+    # limit the scale value to avoid possible overflow in calculations
+    var scale = imax(scaleIn, -(NUMERIC_WEIGHT_MAX + 1) * DEC_DIGITS - 1);
+    scale = imin(scale, NUMERIC_DSCALE_MAX);
+    var arg = init_var_from_num(num);
+    round_var(edits: arg, scale);
+    # no negative output dscale
+    if (scale < 0) { arg.dscale = 0; }
+    return make_result(arg);
+}
+
+## numeric_trunc(): truncate to `scale` digits after the decimal point (negative: before it).
+pub func numeric_trunc(num: Numeric, scaleIn: int): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) { return Ok(num); }
+    var scale = imax(scaleIn, -(NUMERIC_WEIGHT_MAX + 1) * DEC_DIGITS);
+    scale = imin(scale, NUMERIC_DSCALE_MAX);
+    var arg = init_var_from_num(num);
+    trunc_var(edits: arg, scale);
+    if (scale < 0) { arg.dscale = 0; }
+    return make_result(arg);
+}
+
+pub func numeric_ceil(num: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) { return Ok(num); }
+    return make_result(ceil_var(init_var_from_num(num)));
+}
+
+pub func numeric_floor(num: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) { return Ok(num); }
+    return make_result(floor_var(init_var_from_num(num)));
+}
+
+## width_bucket_numeric(): the bucket of `operand` in `count` equal buckets between the bounds.
+pub func width_bucket_numeric(operand: Numeric, bound1: Numeric, bound2: Numeric,
+        count: int): Result[int, ErrorData] {
+    if (count <= 0) {
+        return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_WIDTH_BUCKET_FUNCTION, "count must be greater than zero", 1969,
+            "width_bucket_numeric"));
+    }
+    if (NUMERIC_IS_SPECIAL(bound1) or NUMERIC_IS_SPECIAL(bound2)) {
+        if (NUMERIC_IS_NAN(bound1) or NUMERIC_IS_NAN(bound2)) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_WIDTH_BUCKET_FUNCTION, "lower and upper bounds cannot be NaN",
+                1976, "width_bucket_numeric"));
+        }
+        if (NUMERIC_IS_INF(bound1) or NUMERIC_IS_INF(bound2)) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_WIDTH_BUCKET_FUNCTION,
+                "lower and upper bounds must be finite", 1981, "width_bucket_numeric"));
+        }
+    }
+    let count_var = int64_to_numericvar(count);
+    var result_var = NumericVar();
+    let c = cmp_numerics(bound1, bound2);
+    if (c == 0) {
+        return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_WIDTH_BUCKET_FUNCTION, "lower bound cannot equal upper bound",
+            1995, "width_bucket_numeric"));
+    }
+    if (c < 0) {
+        if (cmp_numerics(operand, bound1) < 0) {
+            result_var = const_zero();
+        } else if (cmp_numerics(operand, bound2) >= 0) {
+            result_var = add_var(count_var, const_one());
+        } else {
+            result_var = compute_bucket(operand, bound1, bound2, count_var)?;
+        }
+    } else {
+        if (cmp_numerics(operand, bound1) > 0) {
+            result_var = const_zero();
+        } else if (cmp_numerics(operand, bound2) <= 0) {
+            result_var = add_var(count_var, const_one());
+        } else {
+            result_var = compute_bucket(operand, bound1, bound2, count_var)?;
+        }
+    }
+    match numericvar_to_int64(result_var) {
+        Some(v) => {
+            if (v >= PG_INT32_MIN and v <= PG_INT32_MAX) { return Ok(v); }
+        }
+        None => {}
+    }
+    return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range", 2025, "width_bucket_numeric"));
+}
+
+# compute_bucket(): ((operand - bound1) * count) / (bound2 - bound1) + 1, floor division.
+func compute_bucket(operand: Numeric, bound1: Numeric, bound2: Numeric,
+        count_var: NumericVar): Result[NumericVar, ErrorData] {
+    let bound1_var = init_var_from_num(bound1);
+    var bound2_var = init_var_from_num(bound2);
+    var operand_var = init_var_from_num(operand);
+    operand_var = sub_var(operand_var, bound1_var);
+    bound2_var = sub_var(bound2_var, bound1_var);
+    operand_var = mul_var(operand_var, count_var, operand_var.dscale + count_var.dscale);
+    let q = div_var(operand_var, bound2_var, 0, false, true)?;
+    return Ok(add_var(q, const_one()));
+}
+
+# ---------------------------------------------------------------- comparison
+
+# cmp_numerics(): all NaNs equal and larger than any non-NaN (Infinity included).
+func cmp_numerics(num1: Numeric, num2: Numeric): int {
+    if (NUMERIC_IS_SPECIAL(num1)) {
+        if (NUMERIC_IS_NAN(num1)) {
+            if (NUMERIC_IS_NAN(num2)) { return 0; }
+            return 1;
+        }
+        if (NUMERIC_IS_PINF(num1)) {
+            if (NUMERIC_IS_NAN(num2)) { return -1; }
+            if (NUMERIC_IS_PINF(num2)) { return 0; }
+            return 1;
+        }
+        if (NUMERIC_IS_NINF(num2)) { return 0; }
+        return -1;
+    }
+    if (NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NINF(num2)) { return 1; }
+        return -1;
+    }
+    return cmp_var_common(num1.digits, 0, num1.digits.length(), num1.weight, num1.sign, num2.digits, 0,
+        num2.digits.length(), num2.weight, num2.sign);
+}
+
+pub func numeric_cmp(num1: Numeric, num2: Numeric): int { return cmp_numerics(num1, num2); }
+pub func numeric_eq(num1: Numeric, num2: Numeric): bool { return cmp_numerics(num1, num2) == 0; }
+pub func numeric_ne(num1: Numeric, num2: Numeric): bool { return cmp_numerics(num1, num2) != 0; }
+pub func numeric_gt(num1: Numeric, num2: Numeric): bool { return cmp_numerics(num1, num2) > 0; }
+pub func numeric_ge(num1: Numeric, num2: Numeric): bool { return cmp_numerics(num1, num2) >= 0; }
+pub func numeric_lt(num1: Numeric, num2: Numeric): bool { return cmp_numerics(num1, num2) < 0; }
+pub func numeric_le(num1: Numeric, num2: Numeric): bool { return cmp_numerics(num1, num2) <= 0; }
+
+## in_range support function for numeric (window RANGE frames).
+pub func in_range_numeric_numeric(val: Numeric, base: Numeric, offset: Numeric, sub: bool,
+        less: bool): Result[bool, ErrorData] {
+    # reject negative (including -Inf) or NaN offset
+    if (NUMERIC_IS_NAN(offset) or NUMERIC_IS_NINF(offset) or offset.sign == NUMERIC_NEG) {
+        return Err(nerr(ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+            "invalid preceding or following size in window function", 2602, "in_range_numeric_numeric"));
+    }
+    # NaN sorts after non-NaN; the offset cannot affect the conclusion
+    if (NUMERIC_IS_NAN(val)) {
+        if (NUMERIC_IS_NAN(base)) { return Ok(true); }
+        return Ok(not less);
+    }
+    if (NUMERIC_IS_NAN(base)) { return Ok(less); }
+    # infinite offset (necessarily +Inf)
+    if (NUMERIC_IS_SPECIAL(offset)) {
+        var producesNan = NUMERIC_IS_NINF(base);
+        if (sub) { producesNan = NUMERIC_IS_PINF(base); }
+        if (producesNan) { return Ok(true); }
+        if (sub) {
+            # base - offset must be -inf
+            if (less) { return Ok(NUMERIC_IS_NINF(val)); }
+            return Ok(true);
+        }
+        # base + offset must be +inf
+        if (less) { return Ok(true); }
+        return Ok(NUMERIC_IS_PINF(val));
+    }
+    # val and/or base infinite: the (finite) offset cannot affect the conclusion
+    if (NUMERIC_IS_SPECIAL(val)) {
+        if (NUMERIC_IS_PINF(val)) {
+            if (NUMERIC_IS_PINF(base)) { return Ok(true); }
+            return Ok(not less);
+        }
+        if (NUMERIC_IS_NINF(base)) { return Ok(true); }
+        return Ok(less);
+    }
+    if (NUMERIC_IS_SPECIAL(base)) {
+        if (NUMERIC_IS_NINF(base)) { return Ok(not less); }
+        return Ok(less);
+    }
+    let valv = init_var_from_num(val);
+    let basev = init_var_from_num(base);
+    let offsetv = init_var_from_num(offset);
+    var sum = NumericVar();
+    if (sub) {
+        sum = sub_var(basev, offsetv);
+    } else {
+        sum = add_var(basev, offsetv);
+    }
+    if (less) { return Ok(cmp_var(valv, sum) <= 0); }
+    return Ok(cmp_var(valv, sum) >= 0);
+}
+
+# The bytes of digits [start, start + len) as int16s in little-endian order (the hashed memory).
+func digit_bytes(digits: list[int], start: int, len: int): list[int] {
+    var out: list[int] = [];
+    for (var i = 0; i < len; i = i + 1) {
+        let d = digits[start + i];
+        out.push(d & 255);
+        out.push((d >> 8) & 255);
+    }
+    return out;
+}
+
+## hash_numeric(): the hash of the value, independent of the display scale (an int4).
+pub func hash_numeric(key: Numeric): int {
+    if (NUMERIC_IS_SPECIAL(key)) { return 0; }
+    var weight = key.weight;
+    var start_offset = 0;
+    var end_offset = 0;
+    let nd = key.digits.length();
+    # omit any leading or trailing zeros from the input to the hash
+    for (var i = 0; i < nd; i = i + 1) {
+        if (key.digits[i] != 0) { break; }
+        start_offset = start_offset + 1;
+        weight = weight - 1;
+    }
+    # no nonzero digits: the value is zero, whatever the other fields (PG_RETURN_UINT32(-1))
+    if (nd == start_offset) { return -1; }
+    for (var i = nd - 1; i >= 0; i = i - 1) {
+        if (key.digits[i] != 0) { break; }
+        end_offset = end_offset + 1;
+    }
+    let hash_len = nd - start_offset - end_offset;
+    let digit_hash = hash_bytes(digit_bytes(key.digits, start_offset, hash_len));
+    # mix in the weight, via XOR (the int4 result is the low 32 bits)
+    var result = (digit_hash ^ weight) & 4294967295;
+    if (result >= 2147483648) { result = result - 4294967296; }
+    return result;
+}
+
+## hash_numeric_extended(): the 64-bit hash with a seed (an int8).
+pub func hash_numeric_extended(key: Numeric, seed: int): int {
+    if (NUMERIC_IS_SPECIAL(key)) { return seed; }
+    var weight = key.weight;
+    var start_offset = 0;
+    var end_offset = 0;
+    let nd = key.digits.length();
+    for (var i = 0; i < nd; i = i + 1) {
+        if (key.digits[i] != 0) { break; }
+        start_offset = start_offset + 1;
+        weight = weight - 1;
+    }
+    if (nd == start_offset) { return int.wrappingSub(seed, 1); }
+    for (var i = nd - 1; i >= 0; i = i - 1) {
+        if (key.digits[i] != 0) { break; }
+        end_offset = end_offset + 1;
+    }
+    let hash_len = nd - start_offset - end_offset;
+    let digit_hash = hash_bytes_extended(digit_bytes(key.digits, start_offset, hash_len), seed);
+    return digit_hash ^ weight;
+}
+
+# ---------------------------------------------------------------- arithmetic
+
+## numeric_add(): num1 + num2.
+pub func numeric_add(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NAN(num1) or NUMERIC_IS_NAN(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+        if (NUMERIC_IS_PINF(num1)) {
+            if (NUMERIC_IS_NINF(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+            return Ok(make_special(NUMERIC_PINF));
+        }
+        if (NUMERIC_IS_NINF(num1)) {
+            if (NUMERIC_IS_PINF(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+            return Ok(make_special(NUMERIC_NINF));
+        }
+        # num1 is finite, so num2 is not
+        if (NUMERIC_IS_PINF(num2)) { return Ok(make_special(NUMERIC_PINF)); }
+        return Ok(make_special(NUMERIC_NINF));
+    }
+    return make_result_safe(add_var(init_var_from_num(num1), init_var_from_num(num2)));
+}
+
+## numeric_sub(): num1 - num2.
+pub func numeric_sub(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NAN(num1) or NUMERIC_IS_NAN(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+        if (NUMERIC_IS_PINF(num1)) {
+            if (NUMERIC_IS_PINF(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+            return Ok(make_special(NUMERIC_PINF));
+        }
+        if (NUMERIC_IS_NINF(num1)) {
+            if (NUMERIC_IS_NINF(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+            return Ok(make_special(NUMERIC_NINF));
+        }
+        if (NUMERIC_IS_PINF(num2)) { return Ok(make_special(NUMERIC_NINF)); }
+        return Ok(make_special(NUMERIC_PINF));
+    }
+    return make_result_safe(sub_var(init_var_from_num(num1), init_var_from_num(num2)));
+}
+
+# The special result of multiplying an infinity of sign `infSign` (1 or -1) by a finite value's sign.
+func inf_times(infSign: int, s: int): Numeric {
+    if (s == 0) { return make_special(NUMERIC_NAN); }
+    if (infSign * s > 0) { return make_special(NUMERIC_PINF); }
+    return make_special(NUMERIC_NINF);
+}
+
+## numeric_mul(): num1 * num2, exact (rounded only beyond NUMERIC_DSCALE_MAX digits).
+pub func numeric_mul(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NAN(num1) or NUMERIC_IS_NAN(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+        if (NUMERIC_IS_PINF(num1)) { return Ok(inf_times(1, numeric_sign_internal(num2))); }
+        if (NUMERIC_IS_NINF(num1)) { return Ok(inf_times(-1, numeric_sign_internal(num2))); }
+        if (NUMERIC_IS_PINF(num2)) { return Ok(inf_times(1, numeric_sign_internal(num1))); }
+        return Ok(inf_times(-1, numeric_sign_internal(num1)));
+    }
+    let arg1 = init_var_from_num(num1);
+    let arg2 = init_var_from_num(num2);
+    var result = mul_var(arg1, arg2, arg1.dscale + arg2.dscale);
+    if (result.dscale > NUMERIC_DSCALE_MAX) { round_var(edits: result, NUMERIC_DSCALE_MAX); }
+    return make_result_safe(result);
+}
+
+## numeric_div(): num1 / num2 to select_div_scale's scale.
+pub func numeric_div(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NAN(num1) or NUMERIC_IS_NAN(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+        if (NUMERIC_IS_INF(num1)) {
+            if (NUMERIC_IS_SPECIAL(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+            let s = numeric_sign_internal(num2);
+            if (s == 0) { return Err(division_by_zero(3247, "numeric_div_safe")); }
+            if (NUMERIC_IS_PINF(num1)) { return Ok(inf_times(1, s)); }
+            return Ok(inf_times(-1, s));
+        }
+        # num1 is finite, so num2 is not: zero (numeric does not underflow)
+        return make_result(const_zero());
+    }
+    let arg1 = init_var_from_num(num1);
+    let arg2 = init_var_from_num(num2);
+    let rscale = select_div_scale(arg1, arg2);
+    if (arg2.ndigits == 0 or dg(arg2, 0) == 0) { return Err(division_by_zero(3247, "numeric_div_safe")); }
+    let result = div_var(arg1, arg2, rscale, true, true)?;
+    return make_result_safe(result);
+}
+
+## numeric_div_trunc(): num1 / num2 truncated to an integer (div()).
+pub func numeric_div_trunc(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NAN(num1) or NUMERIC_IS_NAN(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+        if (NUMERIC_IS_INF(num1)) {
+            if (NUMERIC_IS_SPECIAL(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+            let s = numeric_sign_internal(num2);
+            if (s == 0) {
+                if (NUMERIC_IS_PINF(num1)) { return Err(division_by_zero(3282, "numeric_div_trunc")); }
+                return Err(division_by_zero(3300, "numeric_div_trunc"));
+            }
+            if (NUMERIC_IS_PINF(num1)) { return Ok(inf_times(1, s)); }
+            return Ok(inf_times(-1, s));
+        }
+        return make_result(const_zero());
+    }
+    let result = div_var(init_var_from_num(num1), init_var_from_num(num2), 0, false, true)?;
+    return make_result(result);
+}
+
+## numeric_mod(): num1 modulo num2 (the remainder has num1's sign).
+pub func numeric_mod(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NAN(num1) or NUMERIC_IS_NAN(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+        if (NUMERIC_IS_INF(num1)) {
+            if (numeric_sign_internal(num2) == 0) { return Err(division_by_zero(3412, "numeric_mod_safe")); }
+            # Inf % any nonzero = NaN
+            return Ok(make_special(NUMERIC_NAN));
+        }
+        # num2 is [-]Inf: the result is num1
+        return Ok(num1);
+    }
+    let arg2 = init_var_from_num(num2);
+    if (arg2.ndigits == 0 or dg(arg2, 0) == 0) { return Err(division_by_zero(3412, "numeric_mod_safe")); }
+    let result = mod_var(init_var_from_num(num1), arg2)?;
+    return make_result_safe(result);
+}
+
+## numeric_inc(): num + 1.
+pub func numeric_inc(num: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) { return Ok(num); }
+    return make_result(add_var(init_var_from_num(num), const_one()));
+}
+
+pub func numeric_smaller(num1: Numeric, num2: Numeric): Numeric {
+    if (cmp_numerics(num1, num2) < 0) { return num1; }
+    return num2;
+}
+
+pub func numeric_larger(num1: Numeric, num2: Numeric): Numeric {
+    if (cmp_numerics(num1, num2) > 0) { return num1; }
+    return num2;
+}
+
+# ---------------------------------------------------------------- advanced math
+
+## numeric_gcd(): the greatest common divisor (NaN for any special input).
+pub func numeric_gcd(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+    let result = gcd_var(init_var_from_num(num1), init_var_from_num(num2))?;
+    return make_result(result);
+}
+
+## numeric_lcm(): the least common multiple (NaN for any special input).
+pub func numeric_lcm(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+    let arg1 = init_var_from_num(num1);
+    let arg2 = init_var_from_num(num2);
+    var result = NumericVar();
+    # lcm(x, y) = abs(x / gcd(x, y) * y), zero if either input is zero
+    if (arg1.ndigits == 0 or arg2.ndigits == 0) {
+        result = const_zero();
+    } else {
+        result = gcd_var(arg1, arg2)?;
+        result = div_var(arg1, result, 0, false, true)?;
+        result = mul_var(arg2, result, arg2.dscale);
+        result.sign = NUMERIC_POS;
+    }
+    result.dscale = imax(arg1.dscale, arg2.dscale);
+    return make_result(result);
+}
+
+## numeric_fac(): factorial(num).
+pub func numeric_fac(num: int): Result[Numeric, ErrorData] {
+    if (num < 0) {
+        return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "factorial of a negative number is undefined", 3619,
+            "numeric_fac"));
+    }
+    if (num <= 1) { return make_result(const_one()); }
+    # fail immediately if the result would overflow
+    if (num > 32177) {
+        return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value overflows numeric format", 3629, "numeric_fac"));
+    }
+    var result = int64_to_numericvar(num);
+    var k = num - 1;
+    while (k > 1) {
+        result = mul_var(result, int64_to_numericvar(k), 0);
+        k = k - 1;
+    }
+    return make_result(result);
+}
+
+## numeric_sqrt(): the square root, to at least NUMERIC_MIN_SIG_DIGITS significant digits.
+pub func numeric_sqrt(num: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        # error should match that in sqrt_var()
+        if (NUMERIC_IS_NINF(num)) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION, "cannot take square root of a negative number",
+                3679, "numeric_sqrt"));
+        }
+        return Ok(num);
+    }
+    let arg = init_var_from_num(num);
+    # the result has at least sweight = floor(arg.weight * DEC_DIGITS / 2 + 1) digits before the point
+    let sweight = arg.weight * DEC_DIGITS / 2 + 1;
+    var rscale = NUMERIC_MIN_SIG_DIGITS - sweight;
+    rscale = imax(rscale, arg.dscale);
+    rscale = imax(rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    rscale = imin(rscale, NUMERIC_MAX_DISPLAY_SCALE);
+    let result = sqrt_var(arg, rscale)?;
+    return make_result(result);
+}
+
+## numeric_exp(): e ^ num.
+pub func numeric_exp(num: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        # per POSIX, exp(-Inf) is zero
+        if (NUMERIC_IS_NINF(num)) { return make_result(const_zero()); }
+        return Ok(num);
+    }
+    let arg = init_var_from_num(num);
+    # the input as a float8 (overflow ignored) times log10(e): the result's approximate decimal weight
+    var val = numericvar_to_double_no_overflow(arg)?;
+    val = val * 0.434294481903252;
+    # limit to something that won't cause integer overflow
+    if (val < -(NUMERIC_MAX_RESULT_SCALE as float)) { val = -(NUMERIC_MAX_RESULT_SCALE as float); }
+    if (val > (NUMERIC_MAX_RESULT_SCALE as float)) { val = NUMERIC_MAX_RESULT_SCALE as float; }
+    var rscale = NUMERIC_MIN_SIG_DIGITS - (val as int);
+    rscale = imax(rscale, arg.dscale);
+    rscale = imax(rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    rscale = imin(rscale, NUMERIC_MAX_DISPLAY_SCALE);
+    let result = exp_var(arg, rscale)?;
+    return make_result(result);
+}
+
+## numeric_ln(): the natural logarithm.
+pub func numeric_ln(num: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_NINF(num)) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_LOG, "cannot take logarithm of a negative number", 3817,
+                "numeric_ln"));
+        }
+        return Ok(num);
+    }
+    let arg = init_var_from_num(num);
+    let ln_dweight = estimate_ln_dweight(arg);
+    var rscale = NUMERIC_MIN_SIG_DIGITS - ln_dweight;
+    rscale = imax(rscale, arg.dscale);
+    rscale = imax(rscale, NUMERIC_MIN_DISPLAY_SCALE);
+    rscale = imin(rscale, NUMERIC_MAX_DISPLAY_SCALE);
+    let result = ln_var(arg, rscale)?;
+    return make_result(result);
+}
+
+## numeric_log(): the logarithm of num2 in base num1.
+pub func numeric_log(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        if (NUMERIC_IS_NAN(num1) or NUMERIC_IS_NAN(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+        # fail on negative inputs including -Inf, and on zero inputs, as log_var would
+        let sign1 = numeric_sign_internal(num1);
+        let sign2 = numeric_sign_internal(num2);
+        if (sign1 < 0 or sign2 < 0) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_LOG, "cannot take logarithm of a negative number", 3874,
+                "numeric_log"));
+        }
+        if (sign1 == 0 or sign2 == 0) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_LOG, "cannot take logarithm of zero", 3879, "numeric_log"));
+        }
+        if (NUMERIC_IS_PINF(num1)) {
+            # log(Inf, Inf) reduces to Inf/Inf, so it's NaN; log(Inf, finite-positive) is zero
+            if (NUMERIC_IS_PINF(num2)) { return Ok(make_special(NUMERIC_NAN)); }
+            return make_result(const_zero());
+        }
+        # log(finite-positive, Inf) is Inf
+        return Ok(make_special(NUMERIC_PINF));
+    }
+    let result = log_var(init_var_from_num(num1), init_var_from_num(num2))?;
+    return make_result(result);
+}
+
+## numeric_power(): num1 ^ num2.
+pub func numeric_power(num1: Numeric, num2: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num1) or NUMERIC_IS_SPECIAL(num2)) {
+        # POSIX pow(3): NaN ^ 0 = 1 and 1 ^ NaN = 1; other NaN inputs give NaN
+        if (NUMERIC_IS_NAN(num1)) {
+            if (not NUMERIC_IS_SPECIAL(num2)) {
+                if (cmp_var(init_var_from_num(num2), const_zero()) == 0) { return make_result(const_one()); }
+            }
+            return Ok(make_special(NUMERIC_NAN));
+        }
+        if (NUMERIC_IS_NAN(num2)) {
+            if (not NUMERIC_IS_SPECIAL(num1)) {
+                if (cmp_var(init_var_from_num(num1), const_one()) == 0) { return make_result(const_one()); }
+            }
+            return Ok(make_special(NUMERIC_NAN));
+        }
+        # at least one input is infinite, but error rules still apply
+        let sign1 = numeric_sign_internal(num1);
+        let sign2 = numeric_sign_internal(num2);
+        if (sign1 == 0 and sign2 < 0) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION, "zero raised to a negative power is undefined",
+                3967, "numeric_power"));
+        }
+        if (sign1 < 0 and not numeric_is_integral(num2)) {
+            return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
+                "a negative number raised to a non-integer power yields a complex result", 3971, "numeric_power"));
+        }
+        # for any value of y, if x is +1, 1.0 shall be returned
+        if (not NUMERIC_IS_SPECIAL(num1)) {
+            if (cmp_var(init_var_from_num(num1), const_one()) == 0) { return make_result(const_one()); }
+        }
+        # for any value of x, if y is [-]0, 1.0 shall be returned
+        if (sign2 == 0) { return make_result(const_one()); }
+        # x is [-]0 and y > 0: +0
+        if (sign1 == 0 and sign2 > 0) { return make_result(const_zero()); }
+        # y is [-]Inf: 1 for x = -1, else by |x| against 1
+        if (NUMERIC_IS_INF(num2)) {
+            var abs_x_gt_one = true;
+            if (not NUMERIC_IS_SPECIAL(num1)) {
+                var arg1 = init_var_from_num(num1);
+                if (cmp_var(arg1, const_minus_one()) == 0) { return make_result(const_one()); }
+                arg1.sign = NUMERIC_POS;
+                abs_x_gt_one = cmp_var(arg1, const_one()) > 0;
+            }
+            if (abs_x_gt_one == (sign2 > 0)) { return Ok(make_special(NUMERIC_PINF)); }
+            return make_result(const_zero());
+        }
+        # x is +Inf: +Inf for y > 0, +0 for y < 0
+        if (NUMERIC_IS_PINF(num1)) {
+            if (sign2 > 0) { return Ok(make_special(NUMERIC_PINF)); }
+            return make_result(const_zero());
+        }
+        # x is -Inf: 0 for y < 0; for y > 0, -Inf for an odd integer y, else +Inf
+        if (sign2 < 0) { return make_result(const_zero()); }
+        let arg2 = init_var_from_num(num2);
+        if (arg2.ndigits > 0 and arg2.ndigits == arg2.weight + 1 and (dg(arg2, arg2.ndigits - 1) & 1) != 0) {
+            return Ok(make_special(NUMERIC_NINF));
+        }
+        return Ok(make_special(NUMERIC_PINF));
+    }
+    # the SQL spec's SQLSTATE for 0 ^ negative (not division by zero)
+    let sign1 = numeric_sign_internal(num1);
+    let sign2 = numeric_sign_internal(num2);
+    if (sign1 == 0 and sign2 < 0) {
+        return Err(nerr(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION, "zero raised to a negative power is undefined",
+            4079, "numeric_power"));
+    }
+    let result = power_var(init_var_from_num(num1), init_var_from_num(num2))?;
+    return make_result(result);
+}
+
+## numeric_scale(): the display scale (None, i.e. NULL, for NaN and infinities).
+pub func numeric_scale(num: Numeric): Option[int] {
+    if (NUMERIC_IS_SPECIAL(num)) { return None; }
+    return Some(num.dscale);
+}
+
+# get_min_scale(): the minimum scale that represents the value without loss.
+func get_min_scale(v: NumericVar): int {
+    var last_digit_pos = v.ndigits - 1;
+    while (last_digit_pos >= 0 and dg(v, last_digit_pos) == 0) { last_digit_pos = last_digit_pos - 1; }
+    if (last_digit_pos < 0) { return 0; }
+    # min_scale assuming that the last digit has no zeroes
+    var min_scale = (last_digit_pos - v.weight) * DEC_DIGITS;
+    if (min_scale <= 0) { return 0; }
+    # reduce min_scale for trailing decimal zeroes in the last digit
+    var last_digit = dg(v, last_digit_pos);
+    while (last_digit % 10 == 0) {
+        min_scale = min_scale - 1;
+        last_digit = last_digit / 10;
+    }
+    return min_scale;
+}
+
+## numeric_min_scale(): the minimum scale of the value (NULL for NaN and infinities).
+pub func numeric_min_scale(num: Numeric): Option[int] {
+    if (NUMERIC_IS_SPECIAL(num)) { return None; }
+    return Some(get_min_scale(init_var_from_num(num)));
+}
+
+## numeric_trim_scale(): the value with its scale reduced to the minimum.
+pub func numeric_trim_scale(num: Numeric): Result[Numeric, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) { return Ok(num); }
+    var result = init_var_from_num(num);
+    result.dscale = get_min_scale(result);
+    return make_result(result);
+}
+
+# ---------------------------------------------------------------- type conversions
+
+## int64_to_numeric(): an int8 as a numeric.
+pub func int64_to_numeric(val: int): Numeric {
+    return make_const(int64_to_numericvar(val));
+}
+
+## int64_div_fast_to_numeric(): val1 / 10^log10val2 as a numeric, exactly.
+pub func int64_div_fast_to_numeric(val1: int, log10val2: int): Result[Numeric, ErrorData] {
+    var rscale = log10val2;
+    if (rscale < 0) { rscale = 0; }
+    # how much to decrease the weight by, and how much is left to divide by
+    var w = log10val2 / DEC_DIGITS;
+    var m = log10val2 % DEC_DIGITS;
+    if (m < 0) {
+        m = m + DEC_DIGITS;
+        w = w - 1;
+    }
+    var result = NumericVar();
+    if (m > 0) {
+        # multiply the dividend by 10^(DEC_DIGITS - m) and shift the weight by one more; a product beyond
+        # int64 (upstream: int128) goes through a numeric multiplication, exactly
+        var factor = 1;
+        for (var i = 0; i < DEC_DIGITS - m; i = i + 1) { factor = factor * 10; }
+        let lim = PG_INT64_MAX / factor;
+        if (val1 > lim or val1 < -lim) {
+            result = mul_var(int64_to_numericvar(val1), int64_to_numericvar(factor), 0);
+        } else {
+            result = int64_to_numericvar(val1 * factor);
+        }
+        w = w + 1;
+    } else {
+        result = int64_to_numericvar(val1);
+    }
+    result.weight = result.weight - w;
+    result.dscale = rscale;
+    return make_result(result);
+}
+
+pub func int4_numeric(val: int): Numeric { return int64_to_numeric(val); }
+pub func int8_numeric(val: int): Numeric { return int64_to_numeric(val); }
+pub func int2_numeric(val: int): Numeric { return int64_to_numeric(val); }
+
+## numeric_int4(): rounded to the nearest int4.
+pub func numeric_int4(num: Numeric): Result[int, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_NAN(num)) {
+            return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert NaN to integer", 4383, "numeric_int4_safe"));
+        }
+        return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert infinity to integer", 4387,
+            "numeric_int4_safe"));
+    }
+    match numericvar_to_int64(init_var_from_num(num)) {
+        Some(v) => {
+            if (v >= PG_INT32_MIN and v <= PG_INT32_MAX) { return Ok(v); }
+        }
+        None => {}
+    }
+    return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range", 4396, "numeric_int4_safe"));
+}
+
+## numeric_int8(): rounded to the nearest int8.
+pub func numeric_int8(num: Numeric): Result[int, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_NAN(num)) {
+            return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert NaN to bigint", 4459, "numeric_int8_safe"));
+        }
+        return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert infinity to bigint", 4463,
+            "numeric_int8_safe"));
+    }
+    match numericvar_to_int64(init_var_from_num(num)) {
+        Some(v) => { return Ok(v); }
+        None => {}
+    }
+    return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range", 4472, "numeric_int8_safe"));
+}
+
+## numeric_int2(): rounded to the nearest int2.
+pub func numeric_int2(num: Numeric): Result[int, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_NAN(num)) {
+            return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert NaN to smallint", 4514, "numeric_int2"));
+        }
+        return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert infinity to smallint", 4518, "numeric_int2"));
+    }
+    match numericvar_to_int64(init_var_from_num(num)) {
+        Some(v) => {
+            if (v < PG_INT16_MIN or v > PG_INT16_MAX) {
+                return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "smallint out of range", 4532, "numeric_int2"));
+            }
+            return Ok(v);
+        }
+        None => {
+            return Err(nerr(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "smallint out of range", 4527, "numeric_int2"));
+        }
+    }
+}
+
+## float8_numeric(): the double through "%.*g" with DBL_DIG (15) digits, as upstream converts it.
+pub func float8_numeric(val: float): Result[Numeric, ErrorData] {
+    if (isnan(val)) { return Ok(make_special(NUMERIC_NAN)); }
+    if (isinf(val)) {
+        if (val < 0.0) { return Ok(make_special(NUMERIC_NINF)); }
+        return Ok(make_special(NUMERIC_PINF));
+    }
+    let buf = pg_strfromd(15, val);
+    let p = set_var_from_str(buf, buf, 0)?;
+    return make_result(p.value);
+}
+
+## numeric_float8(): numeric_out, then float8in.
+pub func numeric_float8(num: Numeric): Result[float, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_PINF(num)) { return Ok(get_float8_infinity()); }
+        if (NUMERIC_IS_NINF(num)) { return Ok(-get_float8_infinity()); }
+        return Ok(get_float8_nan());
+    }
+    return float8in(numeric_out(num));
+}
+
+## numeric_float8_no_overflow(): to float8; +/- HUGE_VAL when out of range.
+pub func numeric_float8_no_overflow(num: Numeric): Result[float, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_PINF(num)) { return Ok(get_float8_infinity()); }
+        if (NUMERIC_IS_NINF(num)) { return Ok(-get_float8_infinity()); }
+        return Ok(get_float8_nan());
+    }
+    return numericvar_to_double_no_overflow(init_var_from_num(num));
+}
+
+## float4_numeric(): the float through "%.*g" with FLT_DIG (6) digits.
+pub func float4_numeric(val: float32): Result[Numeric, ErrorData] {
+    let d = val as float;
+    if (isnan(d)) { return Ok(make_special(NUMERIC_NAN)); }
+    if (isinf(d)) {
+        if (d < 0.0) { return Ok(make_special(NUMERIC_NINF)); }
+        return Ok(make_special(NUMERIC_PINF));
+    }
+    let buf = pg_strfromd(6, d);
+    let p = set_var_from_str(buf, buf, 0)?;
+    return make_result(p.value);
+}
+
+## numeric_float4(): numeric_out, then float4in.
+pub func numeric_float4(num: Numeric): Result[float32, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_PINF(num)) { return Ok(get_float4_infinity()); }
+        if (NUMERIC_IS_NINF(num)) { return Ok(-get_float4_infinity()); }
+        return Ok(get_float4_nan());
+    }
+    return float4in(numeric_out(num));
+}
+
+## numeric_pg_lsn(): the value as a pg_lsn (a uint64, as its int64 bit pattern).
+pub func numeric_pg_lsn(num: Numeric): Result[int, ErrorData] {
+    if (NUMERIC_IS_SPECIAL(num)) {
+        if (NUMERIC_IS_NAN(num)) {
+            return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert NaN to pg_lsn", 4723, "numeric_pg_lsn"));
+        }
+        return Err(nerr(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot convert infinity to pg_lsn", 4727, "numeric_pg_lsn"));
+    }
+    match numericvar_to_uint64(init_var_from_num(num)) {
+        Some(v) => { return Ok(v); }
+        None => {
+            return Err(nerr(ERRCODE_INVALID_PARAMETER_VALUE, "pg_lsn out of range", 4736, "numeric_pg_lsn"));
+        }
+    }
+}
+
+## int8_sum(): the obsolete sum(int8) transition function (not strict: NULL is None).
+pub func int8_sum(oldsum: Option[Numeric], newval: Option[int]): Result[Option[Numeric], ErrorData] {
+    match oldsum {
+        None => {
+            match newval {
+                None => { return Ok(None); }
+                Some(v) => { return Ok(Some(int64_to_numeric(v))); }
+            }
+        }
+        Some(s) => {
+            match newval {
+                None => { return Ok(Some(s)); }
+                Some(v) => {
+                    let r = numeric_add(s, int64_to_numeric(v))?;
+                    return Ok(Some(r));
+                }
+            }
+        }
+    }
+}

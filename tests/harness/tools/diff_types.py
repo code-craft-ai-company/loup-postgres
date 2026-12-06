@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Differential corpus for the built-in types bool, int2, int4, int8, oid (roadmap E09.1) and, with
---float, float4 and float8 (E09.2).
+--float, float4 and float8 (E09.2), and with --numeric, numeric and money (E09.3).
 
 Runs every case of a corpus -- type input strings, and calls of the types' built-in functions on
 boundary values -- through a reference PostgreSQL 19.0 server over the wire protocol, and prints the
@@ -12,6 +12,8 @@ location (file, line, routine).
     python3 -I tests/harness/tools/diff_types.py --port 55020 --emit-loup tests/unit/adt
                                                      # also write tests/unit/adt/generated_*_test.lpscr
     python3 -I tests/harness/tools/diff_types.py --port 55040 --float --quiet --emit-loup tests/unit/adt
+    python3 -I tests/harness/tools/diff_types.py --port 55100 --numeric --quiet --emit-loup tests/unit/adt \
+        --emit-native tests/native/numeric
 
 The generated unit tests call the Loup functions through source/backend/utils/fmgr/builtins_int.loup
 (by prosrc name) and the vector functions directly, and compare value, SQLSTATE, message, file, line
@@ -808,6 +810,713 @@ def emit_float_loup(groups, outdir):
     return written
 
 
+
+# ---------------------------------------------------------------- numeric / money (roadmap E09.3)
+#
+# Cases call the functions of builtins_numeric.loup by prosrc. Each argument is encoded for the Loup
+# side as `N:text` (a numeric, read with numeric_in), `W:int` (a by-value Datum: integers, bool 0/1,
+# money as its int64, float8/float4 as bit patterns), `S:text` (cstring) or `Z:` (NULL). A plain string
+# argument is sent to the server as the literal 'text'::type, so the server's value is the one the Loup
+# side reads; an NExpr argument is an SQL expression whose value the server computes first (its text
+# output, which keeps the display scale, is then the literal on both sides).
+
+
+class NExpr:
+    def __init__(self, sql):
+        self.sql = sql
+
+
+NUM_BIN = ["0", "0.00", "1", "-1", "2", "-3.75", "0.5", "7", "10", "0.1", "0.9", "1.1", "4.2", "12.345", "-17.5",
+           "9999.9999", "10000", "100000000", "1e20", "-1e-20", "0.000001", "123456789.123456789",
+           "99999999999999999999", "12345678901234567890.0987654321", "3.14159265358979323846", "1e-100",
+           "-2.5e50", "NaN", "Infinity", "-Infinity"]
+NUM_CMP = ["0", "0.000", "1", "1.0", "-1", "0.5", "-0.5", "1e20", "-1e20", "1e-20", "99999999.99999999",
+           "100000000", "NaN", "Infinity", "-Infinity", "-0"]
+NUM_POW = ["0", "1", "-1", "2", "-2", "0.5", "3.7", "-3", "10", "0.001", "1.000001", "123.456", "1e10", "2.5",
+           "-0.5", "NaN", "Infinity", "-Infinity"]
+NUM_EXTRA = ["0.0", "-0.0", "0.00000001", "0.99999999", "1.00000001", "5.5", "-5.5", "6.5", "-6.5", "0.05", "0.15",
+             "0.25", "0.35", "2.675", "9.995", "99.5", "999.5", "9999.5", "99999.5", "-99999.5", "0.00005",
+             "0.000049999", "1234567.891", "4.5e131071", "5.5e131071", "9.9e131071", "5e-16383", "1e-16383",
+             "1e131071", "-1e131071", "32767.5", "-32768.5", "32767.4", "-32768.4", "2147483647.5",
+             "-2147483648.5", "2147483647.4", "-2147483648.4", "9223372036854775807.4", "9223372036854775807.5",
+             "-9223372036854775808.4", "-9223372036854775808.5", "18446744073709551615", "18446744073709551616",
+             "-0.4", "-0.6", "4294967295.5", "1e308", "1e309", "-1e309", "1e-400", "2.2250738585072014e-308",
+             "3.4028235e38", "3.4028236e38", "1e39", "1e-46", "123456789012345678", "0.1234567890123456789",
+             "9.999999999999999999", "1.234567e-89", "1.2345678e-28", "590489.45235237", "6000", "6001", "-6000",
+             "5999.9", "-5000", "-10000", "1234.5678", "32.999", "-32.999", "123.456", "-123.456",
+             "1.000000000000003", "1.000000000000004", "96627521408608.56340355805", "96627521408608.56340355806",
+             "515549506212297735.073688290367", "515549506212297735.073688290368",
+             "8015491789940783531003294973900306", "8015491789940783531003294973900307",
+             "0.349873948359354029493948309745709580730482050975", "0.99949452", "1.00049687395",
+             "1234.567890123456789", "5.80397490724e5", "9.342536355e34", "3.4634998359873254962349856073435545",
+             "10.00000000000000000", "10.00000000000000001", "110123.12475871856128",
+             "-1123.12471856128", "-13.000000000000000", "1.1000", "1e100", "1.1234500",
+             "110123.12475871856128000", "-1123.124718561280000000", "-13.00000000000000000000"]
+NUM_SCALES = ["-131073", "-131072", "-131071", "-1000000", "-3", "-1", "0", "1", "2", "5", "20", "16381", "16382",
+              "16383", "1000000"]
+# (precision, scale) of the typmod tests
+NUM_TYPMODS = [(3, -6), (3, -3), (3, 0), (3, 3), (3, 6), (4, 4), (5, 2), (10, 0), (1, 0), (1000, 800),
+               (1000, 1000), (2, -1), (1, -1000), (1000, -1000), (15, 5)]
+NUM_TYPMOD_VALUES = ["123456", "654321", "2345678", "7654321", "12345678", "87654321", "123456789", "987654321",
+                     "123", "654", "2345", "7654", "12345", "87654", "123456", "987654", "0.123", "0.654", "2.345",
+                     "7.654", "12.345", "87.654", "123.456", "987.654", "0.000123", "0.000654", "0.002345",
+                     "0.007654", "0.012345", "0.087654", "0.123456", "0.987654", "0.000000123", "0.000000654",
+                     "0.000002345", "0.000007654", "0.000012345", "0.000087654", "0.000123456", "0.000987654",
+                     "NaN", "inf", "-inf", "999500000", "999500", "999.5", "0.9995", "0.0009995", "0.0", "0.1",
+                     "1.0", "-0.9999", "0.99994", "0.99995", "0.00001", "0.00017", "0", "-0.0", "1e-1001",
+                     "9.99999e999", "12345.678901", "-99999.995", "1e-20"]
+NUM_INPUTS = [" 123", "   3245874    ", "  -93853", "555.50", "-555.50", "NaN ", "        nan", " inf ", " +inf ",
+              " -inf ", " Infinity ", " +inFinity ", " -INFINITY ", "12_000_000_000", "12_000.123_456",
+              "23_000_000_000e-1_0", ".000_000_000_123e1_0", ".000_000_000_123e+1_1", "0b10001110111100111100001001010",
+              "  -0B_1010_1011_0101_0100_1010_1001_1000_1100_1110_1011_0001_1111_0000_1010_1101_0010  ",
+              "  +0o112402761777 ", "-0O0012_5524_5230_6334_3167_0261", "-0x0000000000000000000000000deadbeef",
+              " 0X_30b1_F33a_6DF0_bD4E_64DF_9BdA_7D15 ", "     ", "   1234   %", "xyz", "- 1234", "5 . 0",
+              "5. 0   ", "", " N aN ", "+NaN", "-NaN", "+ infinity", "_123", "123_", "12__34", "123_.456",
+              "123._456", "1.2e_34", "1.2e34_", "1.2e3__4", "0b1112", "0c1112", "0o12345678", "0x1eg", "0x12.34",
+              "0x__1234", "0x1234_", "0x12__34", "34.5", "34xyz", "1e400000", "1234.567", "0x1234.567",
+              "1e1073741823", "1e1073741824", "1e-1073741824", "1e-16383", "1e-16384", "1e131071", "1e131072",
+              "1e-16382", "9e131071", ".5", "5.", ".", "-.", "+.5", "-.5e-3", "1e", "1e+", "1e-", "e5", "1.2.3",
+              "Infinityx", "infinit", "Inf", "-Inf", "INF", "iNfInItY", "NAN", "nAn", "nanx", "na", "  nan  x",
+              "0x", "0o", "0b", "-0x", "0xg", "0x_", "0X1F", "0B101", "0O17", "+0x10", "-0b1", "0x7FFFFFFFFFFFFFFF",
+              "0x8000000000000000", "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "0b" + "1" * 200, "0o" + "7" * 120,
+              "0x" + "f" * 200, "00000000000000000000123.4500000",
+              "-0", "-0.000", "+0.0e10", "0e-5", "1_0", "1_0.0_1", "1_0e1_0", "\t\n12.5\r\x0b\x0c", "1.5é",
+              "é1", "1 2", "12 ", " 12", "12e2 ", "99999999999999999999999999999999999999999999999999.5",
+              "1.000000000000000000000000000000000000000000000000000000000001", "0.0000000000000000000000000001",
+              "123456789012345678901234567890.123456789012345678901234567890"]
+MONEY_INPUTS = ["123", "123.45", "$123.45", "$123.451", "$123.454", "$123.455", "$123.456", "$123.459",
+                "1234567890", "12345678901234567", "123456789012345678", "9223372036854775807", "-12345",
+                "-1234567890", "-12345678901234567", "-123456789012345678", "-9223372036854775808", "(1)",
+                "($123,456.78)", "\\x0001", "192233720368547758.07", "-92233720368547758.08", "92233720368547758.07",
+                "-92233720368547758.09", "92233720368547758.08", "-92233720368547758.085", "92233720368547758.075",
+                "-92233720368547758.084", "92233720368547758.074", "", "   ", "x", "$", "-", "$-1", "-$1", "$ -1",
+                "- $ 1", "1-", "1+", "1$", "1 )", "1 x", "+1", "+$1", "$+1", "1,000,000.00", "1,,2", ",5", ".5",
+                "5.", "0.005", "-0.005", "0.004", "1.2.3", "1e5", "  $1.99  ", "$1.999", "$0.995", "12.34 -",
+                "(12.34)", "((1))", "1.0.0", "$$1", "--1", "1_000", "é", "1 2", "12.345678"]
+MONEY_VALUES = ["0", "1", "-1", "123.45", "-0.01", "0.5", "878.08", "92233720368547758.07", "-92233720368547758.08",
+                "12345678901234567", "-12345678901234567", "90000000000000099.00", "1000000", "100", "1001.01"]
+MONEY_FLOATS = ["2", "0.5", "-1", "11", "1e-300", "Infinity", "-Infinity", "NaN", "1e20", "1.175494e-38", "3", "0",
+                "-0", "1.5", "0.1"]
+MONEY_INTS = {"int8": ["2", "-1", "0", "11", "10", "9223372036854775807", "-9223372036854775808"],
+              "int4": ["2", "-1", "0", "11", "10", "2147483647", "-2147483648"],
+              "int2": ["2", "-1", "0", "11", "10", "32767", "-32768"]}
+NUM_INTS = {"int2": ["0", "1", "-1", "42", "32767", "-32768"],
+            "int4": ["0", "1", "-1", "42", "2147483647", "-2147483648", "10000", "99999999"],
+            "int8": ["0", "1", "-1", "42", "9223372036854775807", "-9223372036854775808", "10000",
+                     "100000000", "999999999999"]}
+NUM_FACT = ["-1", "0", "1", "2", "3", "5", "10", "20", "25", "100", "1000", "32178", "9223372036854775807",
+            "-9223372036854775808"]
+NUM_WIDTH_BUCKET = [["5.0", "3.0", "4.0", "0"], ["5.0", "3.0", "4.0", "-5"], ["3.5", "3.0", "3.0", "888"],
+                    ["NaN", "3.0", "4.0", "888"], ["0", "NaN", "4.0", "888"], ["2.0", "3.0", "-inf", "888"],
+                    ["0.0", "Infinity", "5", "10"], ["0.0", "5", "-Infinity", "20"], ["Infinity", "1", "10", "10"],
+                    ["-Infinity", "1", "10", "10"], ["0", "-1e100", "1", "10"], ["1", "1e100", "0", "10"],
+                    ["1", "0", "1", "2147483647"], ["0", "1", "0", "2147483647"], ["10", "0", "10", "2147483647"],
+                    ["-5.2", "-5", "10", "4"], ["-5", "-5", "10", "4"], ["4.9999", "-5", "10", "4"],
+                    ["10", "-5", "10", "4"], ["10.0000001", "10", "-5", "4"], ["-5.0000001", "10", "-5", "4"],
+                    ["3.2", "10", "-5", "4"], ["1.5", "1.2", "5", "3"], ["3.3", "1.1", "5.5", "4"],
+                    ["1e15", "0", "1e16", "10"], ["5.5", "0", "10", "7"], ["1.234567890123456789", "1", "2", "100"],
+                    ["-2147483648", "-2147483648", "2147483647", "2147483647"], ["9", "10", "100", "9"],
+                    ["100", "10", "100", "9"], ["55", "10", "100", "9"], ["55", "100", "10", "9"]]
+NUM_IN_RANGE = {"val": ["0", "-5", "2.5", "NaN", "Infinity", "-Infinity"],
+                "base": ["-5", "1e10", "NaN", "Infinity", "-Infinity"],
+                "offset": ["0", "3", "-1", "NaN", "Infinity", "-Infinity"]}
+NUM_HASH_SEEDS = ["0", "1", "-1", "4242424242424242"]
+NUM_FLOAT8 = ["0", "-0", "1", "-1", "0.1", "0.5", "1e15", "1.2345678901234567", "123456789012345678",
+              "1.7976931348623157e308", "2.2250738585072014e-308", "5e-324", "-34.84", "1004.3", "3.141592653589793",
+              "1e22", "1e23", "9007199254740993", "0.30000000000000004", "NaN", "Infinity", "-Infinity", "4.35",
+              "1.2345678901234e+200", "1.2345678901234e-200", "999999999999999.5", "0.000123456789012345678"]
+NUM_FLOAT4 = ["0", "-0", "1", "-1", "0.1", "0.5", "1e15", "1.2345679e+20", "1.2345679e-20", "3.4028235e+38",
+              "1.1754944e-38", "1e-45", "-34.84", "1004.3", "16777217", "NaN", "Infinity", "-Infinity", "4.35",
+              "123456.7", "999999.5"]
+NUM_LSN = ["0", "1", "-1", "18446744073709551615", "18446744073709551616", "18446744073709551615.4",
+           "18446744073709551615.5", "4294967296", "4294967295.5", "-0.4", "-0.5", "NaN", "Infinity", "-Infinity",
+           "9223372036854775808", "1e19", "1e20"]
+
+
+def numeric_table_prosrcs():
+    text = open(os.path.join(ROOT, "source", "backend", "utils", "fmgr", "builtins_numeric.loup"),
+                encoding="utf-8").read()
+    return re.findall(r'NumericBuiltin\(prosrc = "(\w+)"', text)
+
+
+def make_typmod(p, s):
+    return ((p << 16) | (s & 0x7FF)) + 4
+
+
+def regress_numeric_values():
+    """Numeric constants of the vendored numeric.sql and numeric_big.sql: quoted literals that look numeric
+    and bare numeric constants, in order of appearance, without duplicates."""
+    sqldir = os.path.join(ROOT, "tests", "upstream", "src", "test", "regress", "sql")
+    seen, out = set(), []
+    looks = re.compile(r"^\s*[-+]?\s*(\d|\.\d|0[xXoObB]|[nN][aA][nN]|[iI][nN][fF])")
+    bare = re.compile(r"(?<![\w.'\"])-?(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?![\w.'\"])")
+    for name in ("numeric.sql", "numeric_big.sql"):
+        text = open(os.path.join(sqldir, name), encoding="utf-8").read()
+        text = re.sub(r"--[^\n]*", "", text)
+        for m in re.finditer(r"'([^'\n]*)'|" + bare.pattern, text):
+            lit = m.group(1) if m.group(1) is not None else m.group(0)
+            if not looks.match(lit) or "|" in lit or "~" in lit or len(lit) > 1300 or lit in seen:
+                continue
+            seen.add(lit)
+            out.append(lit)
+    return out
+
+
+class NumericRunner:
+    def __init__(self, conn):
+        self.conn = conn
+        self.procs = pg_proc_entries()
+        self.cache = {}
+        conn.query("SET extra_float_digits = 3")
+        conn.query("SET lc_monetary = 'C'")
+
+    def scalar(self, sql):
+        status, value = self.conn.query(sql)
+        assert status == "ok", (sql, value)
+        return value
+
+    def arg(self, typ, a):
+        """(Loup encoding, SQL literal) of argument `a` of SQL type `typ`."""
+        if a is None:
+            return "Z:", "NULL::" + typ
+        key = (typ, a.sql if isinstance(a, NExpr) else a, isinstance(a, NExpr))
+        if key in self.cache:
+            return self.cache[key]
+        if typ == "cstring":
+            r = ("S:" + a, sql_literal(a) + "::cstring")
+        else:
+            lit = a
+            if isinstance(a, NExpr):
+                lit = self.scalar("SELECT ({})::{}::text".format(a.sql, typ))
+            sqllit = sql_literal(lit) + "::" + typ
+            if typ == "numeric":
+                r = ("N:" + lit, sqllit)
+            elif typ in ("float4", "float8"):
+                r = ("W:" + send_bits(self.conn, typ, lit), sqllit)
+            elif typ == "money":
+                v = int(self.scalar("SELECT cash_send({})".format(sqllit))[2:], 16)
+                r = ("W:" + str(v - (1 << 64) if v >= 1 << 63 else v), sqllit)
+            elif typ == "bool":
+                r = ("W:" + {"t": "1", "f": "0", "true": "1", "false": "0"}[lit], sqllit)
+            else:
+                r = ("W:" + self.scalar("SELECT {}::text".format(sqllit)), sqllit)
+        self.cache[key] = r
+        return r
+
+    def case(self, prosrc, args):
+        proname, argtypes, rettype = self.procs[prosrc]
+        enc = [self.arg(t, a) for t, a in zip(argtypes, args)]
+        call = '"{}"({})'.format(proname, ", ".join(e[1] for e in enc))
+        if rettype in ("float4", "float8"):
+            call = "{}send({})".format(rettype, call)
+        status, value = self.conn.query("SELECT " + call)
+        rcode = {"numeric": "N", "money": "M", "text": "S", "cstring": "S"}.get(rettype, "W")
+        line = [prosrc, rcode, "~".join(e[0] for e in enc)]
+        if status == "ok":
+            if value is None:
+                value = "null"
+            elif rettype in ("float4", "float8"):
+                v = int(value[2:], 16)
+                if rettype == "float8" and v >= 1 << 63:
+                    v -= 1 << 64
+                value = str(v)
+            elif rettype == "bool":
+                value = {"t": "1", "f": "0"}[value]
+            elif rettype == "pg_lsn":
+                hi, lo = value.split("/")
+                v = (int(hi, 16) << 32) | int(lo, 16)
+                value = str(v - (1 << 64) if v >= 1 << 63 else v)
+            line += ["ok", value]
+        else:
+            line += ["err", value["C"], value["F"], value["L"], value["R"], value["M"]]
+            if value.get("D"):
+                line.append(value["D"])
+        assert all("|" not in f for f in line[:3]), line
+        return line
+
+
+def run_numeric(conn):
+    """Numeric and money corpus: returns case lines grouped by family."""
+    r = NumericRunner(conn)
+    listed = set(numeric_table_prosrcs())
+    groups = {}
+
+    def add(family, prosrc, args):
+        assert prosrc in listed, prosrc
+        line = r.case(prosrc, args)
+        # cases with huge texts (e.g. -1e131071 printed in full) only where they are the point
+        cap = 300000 if family.startswith("numeric_big") else 20000 if family == "numeric_corner" else 3000
+        if len("|".join(line)) <= cap:
+            groups.setdefault(family, []).append(line)
+
+    regress = regress_numeric_values()
+    short = [v for v in regress if len(v) <= 40]
+    longer = [v for v in regress if len(v) > 40]
+    # input, with and without typmods, and typmod coercion
+    for s in NUM_INPUTS + [v for v in short + longer[::25] if v not in NUM_INPUTS]:
+        add("numeric_input", "numeric_in", [s, "0", "-1"])
+    for p, s in NUM_TYPMODS:
+        tm = str(make_typmod(p, s))
+        add("numeric_typmod", "numerictypmodout", [tm])
+        for v in NUM_TYPMOD_VALUES:
+            add("numeric_typmod", "numeric_in", [v, "0", tm])
+            if v not in ("inf", "-inf", "NaN") or p == 3:
+                add("numeric_typmod", "numeric", [v, tm])
+    for tm in ["-1", "0", "3", "4", "5"]:
+        add("numeric_typmod", "numerictypmodout", [tm])
+        add("numeric_typmod", "numeric", ["12.345", tm])
+    # arithmetic and comparison
+    for prosrc in ("numeric_add", "numeric_sub", "numeric_mul", "numeric_div", "numeric_mod", "numeric_div_trunc"):
+        for a in NUM_BIN:
+            for b in NUM_BIN:
+                add("numeric_arith", prosrc, [a, b])
+    for prosrc in ("numeric_cmp", "numeric_eq", "numeric_ne", "numeric_lt", "numeric_le", "numeric_gt",
+                   "numeric_ge", "numeric_smaller", "numeric_larger"):
+        for a in NUM_CMP:
+            for b in NUM_CMP:
+                add("numeric_cmp", prosrc, [a, b])
+    for prosrc in ("numeric_power", "numeric_log", "numeric_gcd", "numeric_lcm"):
+        for a in NUM_POW:
+            for b in NUM_POW:
+                add("numeric_pow", prosrc, [a, b])
+    # unary functions on the regress values and extras
+    values = []
+    for v in NUM_BIN + NUM_EXTRA + short[::8] + longer[::40]:
+        if v not in values and r.conn.query("SELECT {}::numeric".format(sql_literal(v)))[0] == "ok":
+            values.append(v)
+    cheap = ("numeric_abs", "numeric_uminus", "numeric_uplus", "numeric_sign", "numeric_ceil", "numeric_floor",
+             "numeric_inc", "numeric_scale", "numeric_min_scale", "numeric_trim_scale", "numeric_int2",
+             "numeric_int4", "numeric_int8", "numeric_float4", "numeric_float8", "hash_numeric", "numeric_cash")
+    for v in values:
+        for prosrc in cheap:
+            add("numeric_func", prosrc, [v])
+        add("numeric_func", "hash_numeric_extended", [v, "0"])
+        if v in NUM_BIN or v in NUM_EXTRA:
+            for sc in NUM_SCALES:
+                add("numeric_round", "numeric_round", [v, sc])
+                add("numeric_round", "numeric_trunc", [v, sc])
+        # (the transcendental functions of values near the limits are slow when interpreted; the
+        # numeric_corner family has a few)
+        if len(v) <= 160 and "e131071" not in v and "e-16383" not in v:
+            for prosrc in ("numeric_sqrt", "numeric_exp", "numeric_ln"):
+                add("numeric_math", prosrc, [v])
+            add("numeric_math", "numeric_log", ["10", v])
+    # the transcendental cases of numeric.sql / numeric_big.sql
+    for b, p in [("10.0", "-2147483648"), ("10.0", "-2147483647"), ("10.0", "2147483647"),
+                 ("117743296169.0", "1000000000"), ("3.789", "21.0000000000000000"), ("3.789", "35.0000000000000000"),
+                 ("1.2", "345"), ("0.12", "-20"), ("1.000000000123", "-2147483648"), ("0.9999999999", "23300000000000"),
+                 ("0.12", "-25"), ("0.5678", "-85"), ("0.9999999999", "70000000000000"), ("-1.0", "2147483646"),
+                 ("-1.0", "2147483647"), ("-1.0", "2147483648"), ("-1.0", "1000000000000000"),
+                 ("-1.0", "1000000000000001"), ("0.0", "0.0"), ("-12.34", "0.0"), ("12.34", "0.0"), ("0.0", "12.34"),
+                 ("0.0", "-12.34"), ("-12.34", "1.2"), ("32.1", "9.8"), ("32.1", "-9.8"), ("12.3", "45.6"),
+                 ("12.3", "-45.6"), ("1.234", "5678"), ("0", "-1"), ("-2", "3"),
+                 ("-2", "3.3"), ("-2", "-1"), ("-2", "-1.5"), ("NaN", "0"), ("1", "NaN"), ("0", "NaN"),
+                 ("NaN", "1"), ("1.0000000000000000001", "1e18"), ("2", "-1074"), ("9.99", "-0.5")]:
+        add("numeric_power", "numeric_power", [b, p])
+    for n in range(-20, 21):
+        add("numeric_power", "numeric_power", ["10.0", str(n)])
+        add("numeric_power", "numeric_power", ["0.084738", str(n)])
+        add("numeric_power", "numeric_power", ["37.821637", str(n)])
+        if n != 0:
+            add("numeric_power", "numeric_power", ["0.06933247", "{}.342987".format(n)])
+            add("numeric_power", "numeric_power", ["27.234987", "{}.230957".format(n)])
+        else:
+            add("numeric_power", "numeric_power", ["0.06933247", "0.342987"])
+            add("numeric_power", "numeric_power", ["27.234987", "0.230957"])
+        add("numeric_exp", "numeric_exp", ["{}.29837".format(n) if n else "0.29837"])
+    for x in ["0.0", "1.0", "-5000", "-10000", "32.999", "-32.999", "123.456", "-123.456", "1234.5678", "5999",
+              "-5999", "6000", "-6000", "0.000000001", "-0.000000001", "1e-100", "45.6789"]:
+        add("numeric_exp", "numeric_exp", [x])
+    add("numeric_exp", "numeric_exp", [NExpr("1.0::numeric(71,70)")])
+    for p in range(1, 41):
+        add("numeric_ln", "numeric_ln", ["1.0e-{}".format(p)])
+        add("numeric_ln", "numeric_ln", [NExpr("1.0-'1.0e-{}'::numeric".format(p))])
+        add("numeric_ln", "numeric_ln", [NExpr("1.0+'1.0e-{}'::numeric".format(p))])
+        add("numeric_ln", "numeric_ln", ["1.0e{}".format(p)])
+    for p in range(1, 11):
+        add("numeric_ln", "numeric_ln", ["1.0e{}00".format(p)])
+    for n in range(1, 101, 3):
+        add("numeric_log", "numeric_log", ["10", "1e-{}".format(n)])
+        add("numeric_log", "numeric_log", ["10", "1e{}".format(n)])
+    for p in range(1, 51, 7):
+        for d in (9, 6, 3):
+            add("numeric_log", "numeric_log", ["10", "{}.0e-{}".format(d, p)])
+            if p <= 40:
+                add("numeric_log", "numeric_log", ["10", NExpr("1.0-'{}.0e-{}'::numeric".format(d, p))])
+                add("numeric_log", "numeric_log", ["10", NExpr("1.0+'{}.0e-{}'::numeric".format(d, p))])
+    for p in range(10, 51, 7):
+        for d in (2, 5, 8):
+            add("numeric_log", "numeric_log", ["10", "{}.0e{}".format(d, p)])
+    for b, x in [("-12.34", "56.78"), ("-12.34", "-56.78"), ("12.34", "-56.78"), ("0.0", "12.34"), ("12.34", "0.0"),
+                 ("1.0", "12.34"), ("1.23e-89", "6.4689e45"), ("0.99923", "4.58934e34"), ("1.000016", "8.452010e18"),
+                 ("3.1954752e47", "9.4792021e-73"), ("0", "10"), ("10", "0"), ("-inf", "10"), ("10", "-inf"),
+                 ("inf", "0"), ("inf", "-inf"), ("-inf", "inf"), ("inf", "inf"), ("inf", "10"), ("10", "inf"),
+                 ("2", "1024"), ("2", "1e-300")]:
+        add("numeric_log", "numeric_log", [b, x])
+    # the num_data tables of numeric.sql (numeric(210,10)) and numeric_big.sql (numeric(1000,800))
+    for name, typmod, family in (("numeric.sql", "210,10", "numeric_data"),
+                                 ("numeric_big.sql", "1000,800", "numeric_big")):
+        text = open(os.path.join(ROOT, "tests", "upstream", "src", "test", "regress", "sql", name),
+                    encoding="utf-8").read()
+        data = re.findall(r"INSERT INTO num_data VALUES \(\d+, '([^']*)'\);", text)
+        vals = [NExpr("{}::numeric({})".format(sql_literal(v), typmod)) for v in data]
+        for i, a in enumerate(vals):
+            for j, b in enumerate(vals):
+                fam = family if family == "numeric_data" else "{}_{}".format(family, i // 2)
+                add(fam, "numeric_add", [a, b])
+                add(fam, "numeric_sub", [a, b])
+                add(fam, "numeric_mul", [a, b])
+                if data[j] not in ("0", "0.0"):
+                    add(fam, "numeric_div", [a, b])
+            fam = family if family == "numeric_data" else "{}_math".format(family)
+            absv = NExpr("abs({}::numeric({}))".format(sql_literal(data[i]), typmod))
+            add(fam, "numeric_sqrt", [absv])
+            if data[i] not in ("0", "0.0"):
+                add(fam, "numeric_ln", [absv])
+                add(fam, "numeric_log", ["10", absv])
+                add(fam, "numeric_power", ["10", NExpr("ln(abs(round({}::numeric({}), 1000)))".format(
+                    sql_literal(data[i]), typmod))])
+    # corner cases of numeric.sql
+    for prosrc, args in [("numeric_mul", ["4790999999999999999999999999999999999999999999999999999999999999999999999"
+                                          "999999999999999", "9999999999999999999999999999999999999999999999999999"
+                                          "999999999999999999999999999999999999"]),
+                         ("numeric_mul", ["4789999999999999999999999999999999999999999999999999999999999999999999999"
+                                          "999999999999999", "9999999999999999999999999999999999999999999999999999"
+                                          "999999999999999999999999999999999999"]),
+                         ("numeric_mul", ["4770999999999999999999999999999999999999999999999999999999999999999999999"
+                                          "999999999999999", "9999999999999999999999999999999999999999999999999999"
+                                          "999999999999999999999999999999999999"]),
+                         ("numeric_mul", ["4769999999999999999999999999999999999999999999999999999999999999999999999"
+                                          "999999999999999", "9999999999999999999999999999999999999999999999999999"
+                                          "999999999999999999999999999999999999"]),
+                         ("numeric_mul", [NExpr("0.1 - 2e-16383"), NExpr("0.1 - 3e-16383")]),
+                         ("numeric_div", ["999999999999999999999", "1000000000000000000000"]),
+                         ("numeric_div_trunc", ["999999999999999999999", "1000000000000000000000"]),
+                         ("numeric_mod", ["999999999999999999999", "1000000000000000000000"]),
+                         ("numeric_div_trunc", ["-9999999999999999999999", "1000000000000000000000"]),
+                         ("numeric_mod", ["-9999999999999999999999", "1000000000000000000000"]),
+                         ("numeric_mod", ["70.0", "70"]), ("numeric_div_trunc", ["70.0", "70"]),
+                         ("numeric_div", ["70.0", "70"]), ("numeric_mod", ["12345678901234567890", "123"]),
+                         ("numeric_div", ["12345678901234567890", "123"]),
+                         ("numeric_div_trunc", ["12345678901234567890", "123"]),
+                         ("numeric_div_trunc", [NExpr("8e18000 - 1"), NExpr("9e9000 - 1")]),
+                         ("numeric_div_trunc", ["53705623790171816463", "7328412092"]),
+                         ("numeric_div_trunc", ["539913372912345678", "539913372912345678"]),
+                         ("numeric_div", ["1", "3"]), ("numeric_div", ["2", "3"]), ("numeric_div", ["1", "7e-1000"]),
+                         ("numeric_div", ["1e-1000", "7"]), ("numeric_div", ["1", "9999999999999999.99999999"]),
+                         ("numeric_div", ["123456789012345678901234567890", "1234567890123"]),
+                         ("numeric_div", ["123456789012345678901234567890", "-98765432109876"]),
+                         ("numeric_div", ["-1", "99999999999999999999999999999999999999999"]),
+                         ("numeric_div", ["1.000000000000000000000001", "1.000000000000000000000002"]),
+                         ("numeric_div", ["1e131071", "1e-16383"]), ("numeric_div", ["1e-16383", "1e131071"]),
+                         ("numeric_mul", ["1e131071", "10"]), ("numeric_mul", ["1e-16383", "1e-16383"]),
+                         ("numeric_mul", [NExpr("1e-8000::numeric(1000,0) + 1e-8000"), "1e-8000"]),
+                         ("numeric_add", ["9.9e131071", "1e131071"]),
+                         ("numeric_mod", ["1e100", "7"]), ("numeric_mod", ["-1e100", "7.5"]),
+                         ("numeric_mod", ["0.000001", "0.0000003"]),
+                         ("numeric_gcd", ["9223372036854775807", "-9223372036854775808"]),
+                         ("numeric_gcd", ["330.000", "462"]), ("numeric_lcm", ["423282", "13176942"]),
+                         ("numeric_lcm", ["9999999999999999999999999999999999999999999999999999",
+                                          "9999999999999999999999999999999999999999999999999998"]),
+                         ("numeric_lcm", [NExpr("10::numeric ^ 131068"), NExpr("9::numeric * 10::numeric ^ 131068")]),
+                         ("numeric_sqrt", ["-1"]), ("numeric_sqrt", ["-inf"]), ("numeric_sqrt", ["1e-1000"]),
+                         ("numeric_sqrt", ["1e131071"]), ("numeric_sqrt", ["0.0000000000000000001"]),
+                         ("numeric_sqrt", ["99999999999999999999999999999999999999999999999999.99"]),
+                         ("numeric_sqrt", ["1234567890123456789012345678901234567890123456789012345678901234567890"]),
+                         ("numeric_ln", ["-12.34"]), ("numeric_ln", ["0.0"]), ("numeric_ln", ["-inf"]),
+                         ("numeric_ln", ["1e-16383"]), ("numeric_ln", ["9.9e131071"])]:
+        add("numeric_corner", prosrc, args)
+    for args in NUM_WIDTH_BUCKET:
+        add("numeric_cast", "width_bucket_numeric", args)
+    for v in NUM_IN_RANGE["val"]:
+        for b in NUM_IN_RANGE["base"]:
+            for o in NUM_IN_RANGE["offset"]:
+                for sub in ("t", "f"):
+                    for less in ("t", "f"):
+                        add("numeric_in_range", "in_range_numeric_numeric", [v, b, o, sub, less])
+    for typ, vals in NUM_INTS.items():
+        for v in vals:
+            add("numeric_cast", typ + "_numeric", [v])
+    for v in NUM_FLOAT8:
+        add("numeric_cast", "float8_numeric", [v])
+    for v in NUM_FLOAT4:
+        add("numeric_cast", "float4_numeric", [v])
+    for v in NUM_LSN:
+        add("numeric_cast", "numeric_pg_lsn", [v])
+    for v in NUM_FACT:
+        add("numeric_cast", "numeric_fac", [v])
+    for v in ["0", "1.5", "-12.345", "1e-20", "123456789012345678901234567890", "NaN", "Infinity", "-0.0"]:
+        for seed in NUM_HASH_SEEDS:
+            add("numeric_cast", "hash_numeric_extended", [v, seed])
+    for a in [None, "1.5", "9223372036854775807.5", "NaN"]:
+        for b in [None, "5", "9223372036854775807", "-9223372036854775808"]:
+            add("numeric_cast", "int8_sum", [a, b])
+    # money
+    for s in MONEY_INPUTS:
+        add("money", "cash_in", [s])
+    for v in MONEY_VALUES:
+        add("money", "cash_out", [v])
+        add("money", "cash_words", [v])
+        add("money", "cash_numeric", [v])
+        for prosrc in ("cash_eq", "cash_ne", "cash_lt", "cash_le", "cash_gt", "cash_ge", "cash_cmp", "cash_pl",
+                       "cash_mi", "cash_div_cash", "cashlarger", "cashsmaller"):
+            for w in MONEY_VALUES[:9]:
+                add("money", prosrc, [v, w])
+        for f in MONEY_FLOATS:
+            add("money", "cash_mul_flt8", [v, f])
+            add("money", "cash_div_flt8", [v, f])
+            add("money", "flt8_mul_cash", [f, v])
+            if f != "1e-300":
+                add("money", "cash_mul_flt4", [v, f])
+                add("money", "cash_div_flt4", [v, f])
+                add("money", "flt4_mul_cash", [f, v])
+        for typ, ints in MONEY_INTS.items():
+            for i in ints:
+                add("money", "cash_mul_" + typ, [v, i])
+                add("money", typ + "_mul_cash", [i, v])
+                add("money", "cash_div_" + typ, [v, i])
+    for v in ["0", "1.005", "-1.005", "12345678901234567", "92233720368547758.07", "92233720368547758.075",
+              "-92233720368547758.08", "-92233720368547758.085", "NaN", "Infinity", "-Infinity", "0.004999"]:
+        add("money", "numeric_cash", [v])
+    for v in NUM_INTS["int4"]:
+        add("money", "int4_cash", [v])
+    for v in NUM_INTS["int8"] + ["92233720368547758", "92233720368547759", "-92233720368547758",
+                                 "-92233720368547759"]:
+        add("money", "int8_cash", [v])
+    for v in ["-92233720368547758.08", "92233720368547758.07", "1.00", "1.01", "0.01", "-0.01", "20.00", "10000.00",
+              "1234567.89", "11.00", "11.10", "11.11", "19.99", "20.17", "1000000000000000.00", "100.21", "999.99",
+              "1000000000.13", "100000000000000.00", "110.00", "120.30", "700"]:
+        add("money", "cash_words", [v])
+    return groups
+
+
+NUMERIC_LOUP_HEADER = """@mode(host.scripted)
+
+# GENERATED by tests/harness/tools/diff_types.py --numeric from a PostgreSQL 19.0 reference server:
+# expected results of {what}. Regenerate; do not edit.
+# Case: prosrc|R|args|ok|value  or  prosrc|R|args|err|sqlstate|file|line|routine|message[|detail]: the
+# function with that prosrc through builtins_numeric.loup. Arguments are `~`-separated: N:text (numeric
+# read by numeric_in), W:int (int, bool 0/1, money, float bit pattern), S:text (cstring), Z: (NULL).
+# R says how to show the result: N numeric_out, M cash_out, W the word, S the string; NULL is `null`.
+
+from debug.assert import (expectEq);
+from backend.utils.error.elog import (ErrorData);
+from backend.utils.fmgr.builtins_numeric import (NumDatum, NumericBuiltin, numericBuiltins, findNumericBuiltin,
+    callNumeric);
+from backend.utils.adt.numeric import (numeric_in, numeric_out);
+from backend.utils.adt.cash import (cash_out);
+
+func errText(e: ErrorData): string {{
+    var s = e.sqlstate + "|" + e.file + "|" + e.line.to_string() + "|" + e.routine + "|" + e.message;
+    if (e.detail != "") {{ s = s + "|" + e.detail; }}
+    return s;
+}}
+
+func joinFrom(parts: list[string], start: int): string {{
+    var out = "";
+    for (var i = start; i < parts.length(); i = i + 1) {{
+        if (i > start) {{ out = out + "|"; }}
+        out = out + parts[i];
+    }}
+    return out;
+}}
+
+func argOf(a: string): NumDatum {{
+    let t = a.substring(0, 1);
+    let v = a.substring(2, a.length());
+    if (t == "N") {{
+        match numeric_in(v, 0, -1) {{
+            Ok(n) => {{ return NumDatum.Num(n); }}
+            Err(e) => {{ return NumDatum.Str("bad numeric argument " + v); }}
+        }}
+    }}
+    if (t == "W") {{ return NumDatum.Word(int.parse(v)); }}
+    if (t == "S") {{ return NumDatum.Str(v); }}
+    return NumDatum.Null;
+}}
+
+func shown(d: NumDatum, r: string): string {{
+    match d {{
+        NumDatum.Null => {{ return "null"; }}
+        NumDatum.Word(v) => {{
+            if (r == "M") {{ return cash_out(v); }}
+            return v.to_string();
+        }}
+        NumDatum.Str(v) => {{ return v; }}
+        NumDatum.Num(v) => {{ return numeric_out(v); }}
+    }}
+}}
+
+func checkCases(cases: list[string]) {{
+    let table = numericBuiltins();
+    for (c in cases) {{
+        let parts = c.split("|");
+        let f = findNumericBuiltin(table, parts[0])!;
+        var args: list[NumDatum] = [];
+        if (parts[2] != "") {{
+            for (a in parts[2].split("~")) {{ args.push(argOf(a)); }}
+        }}
+        var actual = "";
+        match callNumeric(f, args) {{
+            Ok(d) => {{ actual = "ok|" + shown(d, parts[1]); }}
+            Err(e) => {{ actual = "err|" + errText(e); }}
+        }}
+        expectEq(actual, joinFrom(parts, 3), c);
+    }}
+}}
+"""
+
+# The interpreted unit tests take a sample of the corpus, chosen to stay cheap (the whole numeric
+# addition to tests/unit is budgeted at about a minute of CPU): per unit file, the families it samples
+# with their stride. Every case, including the slow ones (thousands of digits; exp, ln, log and power
+# at high precision), is in the native check that --emit-native writes (tools/numeric_native_check.sh).
+NUMERIC_UNIT_FILES = {
+    "generated_numeric_input": {"numeric_input": 1, "numeric_typmod": 2},
+    "generated_numeric_arith": {"numeric_arith": 2, "numeric_cmp": 4, "numeric_data": 1},
+    "generated_numeric_func": {"numeric_func": 2, "numeric_round": 2},
+    "generated_numeric_misc": {"numeric_cast": 1, "numeric_in_range": 2, "numeric_math": 6, "numeric_pow": 6},
+    "generated_money": {"money": 2},
+}
+NUMERIC_UNIT_SKIP = ("numeric_fac|N|W:1000|",)
+NUMERIC_UNIT_SLOW = ("numeric_ln", "numeric_log", "numeric_power", "numeric_exp", "numeric_sqrt", "numeric_fac")
+
+
+def numeric_unit_case(family, line):
+    text = "|".join(line)
+    if family == "numeric_data":
+        return line[0] in ("numeric_add", "numeric_sub", "numeric_mul", "numeric_div", "numeric_sqrt")
+    if family == "numeric_cast":
+        return not any(text.startswith(p) for p in NUMERIC_UNIT_SKIP)
+    if line[0] in NUMERIC_UNIT_SLOW:
+        # transcendental functions: only small arguments
+        return len(line[2]) <= 24
+    return True
+
+
+def emit_numeric_loup(groups, outdir):
+    written = []
+    what = {"generated_numeric_input": "numeric_in on a corpus of input strings (with those of numeric.sql and "
+                                       "numeric_big.sql), with typmods, numeric(p,s) and numerictypmodout",
+            "generated_numeric_arith": "numeric arithmetic and comparison, and the num_data arithmetic of "
+                                       "numeric.sql",
+            "generated_numeric_func": "the unary numeric functions, round and trunc",
+            "generated_numeric_misc": "numeric casts, width_bucket, in_range, hashing, and a sample of the "
+                                      "transcendental functions",
+            "generated_money": "the money functions (lc_monetary C)"}
+    per_fn = 300
+    for name, plan in NUMERIC_UNIT_FILES.items():
+        lines = []
+        for family, stride in plan.items():
+            picked = [l for l in groups.get(family, []) if numeric_unit_case(family, l)]
+            lines += picked[::stride]
+        out = [NUMERIC_LOUP_HEADER.format(what=what[name] + " (a sample; tools/numeric_native_check.sh runs "
+                                                             "the whole corpus)")]
+        for i in range(0, len(lines), per_fn):
+            n = i // per_fn
+            out.append("func cases{}(): list[string] {{".format(n))
+            out.append("    return [")
+            part = lines[i:i + per_fn]
+            for j, line in enumerate(part):
+                out.append("        " + loup_string("|".join(line)) + ("," if j < len(part) - 1 else ""))
+            out.append("    ];")
+            out.append("}")
+            out.append("")
+            out.append("func test_{}_{}() {{".format(name[len("generated_"):], n))
+            out.append("    checkCases(cases{}());".format(n))
+            out.append("}")
+            out.append("")
+        path = os.path.join(outdir, name + "_test.lpscr")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(out))
+        written.append((path, len(lines)))
+    return written
+
+
+NUMERIC_NATIVE_LPPKG = """name = "numeric-native-check"
+version = "0.1.0"
+loup = "1.36.0"
+authors = []
+
+[build]
+entry = "main.loup"
+delivery = "native"
+profile = "release"
+strict_deps = false
+separate = false
+
+[dependencies]
+
+[permissions]
+grant = []
+"""
+
+
+def emit_numeric_native(groups, outdir):
+    """The whole corpus as a native program (built and run by tools/numeric_native_check.sh)."""
+    header = NUMERIC_LOUP_HEADER.format(what="the whole numeric/money corpus, run natively")
+    header = header.replace("@mode(host.scripted)", "@mode(host.native)").replace(
+        "from debug.assert import (expectEq);\n", "")
+    header = header[:header.index("func checkCases")]
+    out = [header]
+    lines = [l for family in sorted(groups) for l in groups[family]]
+    chunk = 400
+    nchunks = (len(lines) + chunk - 1) // chunk
+    for n in range(nchunks):
+        part = lines[n * chunk:(n + 1) * chunk]
+        out.append("func cases{}(): list[string] {{".format(n))
+        out.append("    return [")
+        for j, line in enumerate(part):
+            out.append("        " + loup_string("|".join(line)) + ("," if j < len(part) - 1 else ""))
+        out.append("    ];")
+        out.append("}")
+        out.append("")
+    out.append("""# Checks one chunk; returns the number of failures.
+func checkChunk(table: list[NumericBuiltin], cases: list[string]): int {
+    var failed = 0;
+    for (c in cases) {
+        let parts = c.split("|");
+        var actual = "";
+        match findNumericBuiltin(table, parts[0]) {
+            Some(f) => {
+                var args: list[NumDatum] = [];
+                if (parts[2] != "") {
+                    for (a in parts[2].split("~")) { args.push(argOf(a)); }
+                }
+                match callNumeric(f, args) {
+                    Ok(d) => { actual = "ok|" + shown(d, parts[1]); }
+                    Err(e) => { actual = "err|" + errText(e); }
+                }
+            }
+            None => { actual = "no builtin " + parts[0]; }
+        }
+        if (actual != joinFrom(parts, 3)) {
+            failed = failed + 1;
+            println("FAIL " + c);
+            println("  got " + actual);
+        }
+    }
+    return failed;
+}
+
+func main() {
+    let table = numericBuiltins();
+    var failed = 0;
+    var total = 0;""")
+    for n in range(nchunks):
+        out.append("    let c{0} = cases{0}();".format(n))
+        out.append("    total = total + c{0}.length();".format(n))
+        out.append("    failed = failed + checkChunk(table, c{0});".format(n))
+    out.append("""    println("numeric native check: " + total.to_string() + " cases, " + failed.to_string() + " failed");
+    if (failed > 0) { exit(1); }
+}""")
+    os.makedirs(outdir, exist_ok=True)
+    with open(os.path.join(outdir, "main.loup"), "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    with open(os.path.join(outdir, "numeric_native_check.lppkg"), "w", encoding="utf-8") as f:
+        f.write(NUMERIC_NATIVE_LPPKG)
+    return os.path.join(outdir, "main.loup"), len(lines)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--host", default="127.0.0.1")
@@ -818,9 +1527,29 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="do not print each case")
     ap.add_argument("--float", action="store_true",
                     help="run the float4/float8 corpus (E09.2) instead; --emit-loup writes generated_float_*_test.lpscr")
+    ap.add_argument("--numeric", action="store_true",
+                    help="run the numeric/money corpus (E09.3) instead; --emit-loup writes "
+                         "generated_numeric_*_test.lpscr and generated_money_test.lpscr")
+    ap.add_argument("--emit-native", metavar="DIR",
+                    help="with --numeric: write the whole corpus as a native check program into DIR "
+                         "(tests/native/numeric; run by tools/numeric_native_check.sh)")
     opts = ap.parse_args()
 
     conn = Conn(opts.host, opts.port, opts.user, opts.database)
+    if opts.numeric:
+        groups = run_numeric(conn)
+        if not opts.quiet:
+            for lines in groups.values():
+                for line in lines:
+                    print("|".join(line))
+        print("{} cases".format(sum(len(v) for v in groups.values())), file=sys.stderr)
+        if opts.emit_loup:
+            for path, n in emit_numeric_loup(groups, opts.emit_loup):
+                print("wrote {} ({} cases)".format(os.path.relpath(path, ROOT), n), file=sys.stderr)
+        if opts.emit_native:
+            path, n = emit_numeric_native(groups, opts.emit_native)
+            print("wrote {} ({} cases)".format(os.path.relpath(path, ROOT), n), file=sys.stderr)
+        return 0
     if opts.float:
         groups = run_float(conn)
         if not opts.quiet:
