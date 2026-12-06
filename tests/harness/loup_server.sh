@@ -4,6 +4,8 @@
 #   tests/harness/loup_server.sh stop  [PORT]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# LOUPPATH lets the server find the share directory (time zone files) from a checkout: port/sharedir.loup
+. tools/env.sh
 cmd="${1:?start|stop}"; port="${2:-54333}"
 dir="tests/harness/tmp_check"; mkdir -p "$dir"
 pidfile="$dir/loup-$port.pid"; log="$dir/loup-$port.log"
