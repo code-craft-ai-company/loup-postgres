@@ -51,7 +51,7 @@ FMGR = os.path.join(UTILS, "fmgr")
 
 # family -> the ADT modules whose functions its adapter module wraps (first module wins on a duplicate name)
 FAMILIES = [
-    ("int", ["bool", "int", "int8", "oid"]),
+    ("int", ["bool", "int", "int8", "oid", "xid"]),
     ("float", ["float"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
     ("numeric", ["numeric", "cash"]),
