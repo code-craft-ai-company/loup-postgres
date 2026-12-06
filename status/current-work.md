@@ -7,12 +7,13 @@
   Scoreboard: regress 0/243, isolation 0/139 (reference 243/243, 139/139).
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
-  - E09.4 text/varchar/char/name + string functions (in progress)
   - E09.3 numeric + money (in progress)
   - E09.2 follow-up: pure-Loup libm matching glibc bit for bit on the native lane (in progress)
   - E02.6 node types: gen_node_support port, nodeToString/stringToNode (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
   - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
+  - E09.4 text/varchar/char/name/"char" + string functions: merged (10,884 reference cases, native = interpreted).
+    Value types to unify before the executor: builtins' VarDatum vs catstore's Datum.
   - E09.2 float4/float8: merged (Ryu output, correctly rounded input, 26,927 reference cases). Native math functions
     still differ from glibc (follow-up running).
   - E02.3/E02.5 grammar engine merged: bison's tables (verified 3 ways), syntax errors = reference on 46,469

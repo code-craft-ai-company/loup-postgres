@@ -49,3 +49,6 @@
   (`tests/harness/tools/diff_syntax.py`). Native parse ~0.16 ms for a 26-token query.
 - Server parses every simple query: lexical/syntax errors and scanner NOTICEs over the wire identical to the reference
   (`tests/harness/diff_psql.sh`, 21 cases).
+- **E09.4** text, varchar(n), char(n), name, "char" and the string functions (format(), quoting, md5, padding/trim,
+  case mapping under C, ...) with collation-OID-aware comparisons (C/POSIX/default now); 10,884 reference-derived cases
+  pass interpreted and native. Open: send/recv, hashing, LIKE/regex, array-returning functions.
