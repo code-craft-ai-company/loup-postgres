@@ -7,7 +7,8 @@
   Scoreboard: regress 0/243, isolation 0/139 (reference 243/243, 139/139).
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
-  - E09.3 numeric + money (in progress)
+  - E09.3 numeric + money (in progress; moving onto the new fmgr)
+  - E09.7/E09.8 date/time types + time-zone library (in progress)
   - E09.2 follow-up: pure-Loup libm matching glibc bit for bit on the native lane (in progress)
   - E02.3/E02.4 gram.y semantic actions → raw parse trees, diffed against debug_print_raw_parse (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
