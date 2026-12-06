@@ -33,3 +33,9 @@
   from kwlist.h with bison token numbering (527 codes = reference gram.h), `pg_get_keywords()` identical (499 rows).
   Every scan.l error checked against the reference (SQLSTATE, message, hint, position, location). All 244 regress .sql
   files lex identically interpreted and native (780,771 tokens; native 0.9 s).
+- **E03.2/E03.4 (slice)** in-memory catalog store (`source/backend/catalog/catstore.loup`, `catboot.loup`): after
+  bootstrap all 64 catalogs (12,788 rows) equal a bootstrap-only reference cluster column for column (except on-disk
+  relpages/relallvisible/relallfrozen); syscache/lsyscache/namespace lookups; shared immutable versions + per-transaction
+  overlay (fix A5 design, `specs/catalog-store.md`). Native bootstrap 0.33 s, 50 MB. Post-bootstrap initdb SQL rows need
+  the executor.
+- `tools/errcodes/gen_errcodes.py`: all 269 SQLSTATEs in `backend.utils.errcodes`, identical to upstream errcodes.h.
