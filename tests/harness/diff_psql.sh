@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run each line of a case file as one psql -c command (VERBOSITY=verbose) against a private reference 19.0
+# cluster and the Loup server, and diff the outputs. Exit 0 when identical.
+#   tests/harness/diff_psql.sh tests/compat/wire/syntax-errors.cases
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+. tools/env.sh
+cases="${1:?case file}"
+R=third_party/pg-ref/bin
+work="$LOUP_PG_SCRATCH/diff_psql"; mkdir -p "$work"
+data="$work/ref-data"; refport=55091; loupport=54337
+if [ ! -f "$data/PG_VERSION" ]; then
+    "$R/initdb" -D "$data" --no-locale -E UTF8 -A trust >/dev/null
+    printf "listen_addresses='127.0.0.1'\nport=%s\nunix_socket_directories=''\n" "$refport" >> "$data/postgresql.conf"
+fi
+"$R/pg_ctl" -D "$data" -l "$work/ref.log" -w start >/dev/null
+tests/harness/loup_server.sh start "$loupport" >/dev/null
+trap 'tests/harness/loup_server.sh stop "$loupport" >/dev/null; "$R/pg_ctl" -D "$data" -w stop >/dev/null' EXIT
+run() {
+    while IFS= read -r q || [ -n "$q" ]; do
+        case "$q" in ''|'#'*) continue ;; esac
+        echo "-- $q"
+        "$R/psql" -X -h 127.0.0.1 -p "$1" -d postgres -v VERBOSITY=verbose -c "$q" 2>&1 || true
+    done < "$cases"
+}
+run "$refport" > "$work/ref.out"
+run "$loupport" > "$work/loup.out"
+if diff -u "$work/ref.out" "$work/loup.out"; then echo "diff_psql: identical ($(grep -c '^-- ' "$work/ref.out") cases)"; else exit 1; fi

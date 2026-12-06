@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""
+Generate the function manager's table of built-in functions: the port of upstream's
+src/backend/utils/Gen_fmgrtab.pl (fmgrtab.c, fmgroids.h). Stdlib only; run with `python3 -I`.
+
+Inputs: upstream PostgreSQL 19.0's pg_proc.dat and pg_type.dat (read through tools/catalog's model), and the
+signatures of the Loup ADT modules that implement pg_proc.prosrc names (source/backend/utils/adt/*.loup).
+
+Outputs (all under source/backend/utils/):
+  fmgr/fmgrtab_<family>.loup  one adapter per implemented prosrc, in the fmgr calling convention
+                              (backend.utils.fmgr.fmgrapi): it reads the arguments out of the
+                              FunctionCallInfo's lanes, calls the ADT function, and stores its result
+  fmgr/fmgrtab.loup           fmgr_builtins: every internal-language, non-aggregate pg_proc entry (OID,
+                              nargs, strict, retset, prosrc) with its adapter, or none yet; the OID index;
+                              the bootstrap types' I/O data (typinput, typoutput, typlen, typbyval, ...)
+  fmgroids.loup               F_<PRONAME>[_<ARGTYPES>] constants, named and numbered as fmgroids.h
+
+An ADT function is taken when its name is the prosrc of an internal pg_proc entry and its Loup signature
+maps onto that entry's SQL argument and result types (the table in ARG / RET below). A parameter named
+`collid` receives the call's collation; a trailing `list[Option[string]]` the VARIADIC "any" arguments as
+text. A function declared `(edits fc: FunctionCallInfo): int` is already in the fmgr convention (the
+set-returning functions are) and is used as is.
+
+    python3 -I tools/fmgr/gen_fmgrtab.py              # rewrite the generated modules
+    python3 -I tools/fmgr/gen_fmgrtab.py --check      # exit 1 if any generated module is out of date
+    python3 -I tools/fmgr/gen_fmgrtab.py --report     # implemented / missing pg_proc entries by type
+    python3 -I tools/fmgr/gen_fmgrtab.py --verify-fmgroids [fmgroids.h]
+                                                      # compare F_* with the reference build's fmgroids.h
+
+Adding a type family (e.g. numeric, E09.3): add its ADT modules to FAMILIES, and, if it has a new Loup value
+type, a Datum variant in source/backend/utils/fmgr/datum.loup plus its rows in ARG / RET / COMPAT below.
+"""
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tools", "catalog"))
+import catalog_model as cm  # noqa: E402
+
+UTILS = os.path.join(ROOT, "source", "backend", "utils")
+ADT = os.path.join(UTILS, "adt")
+FMGR = os.path.join(UTILS, "fmgr")
+
+# family -> the ADT modules whose functions its adapter module wraps (first module wins on a duplicate name)
+FAMILIES = [
+    ("int", ["bool", "int", "int8", "oid"]),
+    ("float", ["float"]),
+    ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
+    # ("numeric", ["numeric"]),   # E09.3: add the Datum.Numeric variant first (datum.loup)
+]
+
+# Loup parameter type -> expression reading SQL argument {i} out of `fc`
+ARG = {
+    "int": "fc.args[{i}]",
+    "bool": "fc.args[{i}] != 0",
+    "float": "bits_to_double(fc.args[{i}])",
+    "float32": "bits_to_float(fc.args[{i}])",
+    "string": "datumText(fc.argref[{i}])",
+    "bytes": "datumBytes(fc.argref[{i}])",
+    "Option[string]": "argOptText(fc, {i})",
+    "list[int]": "datumIntArray(fc.argref[{i}])",
+    "list[string]": "datumTextArray(fc.argref[{i}])",
+    "Numeric": "datumNumeric(fc.argref[{i}])",
+}
+
+# Loup result type -> statements returning value {v} from the adapter
+RET = {
+    "int": ["return {v};"],
+    "bool": ["return BoolGetDatum({v});"],
+    "float": ["return double_to_bits({v});"],
+    "float32": ["return float_to_bits({v});"],
+    "string": ["safe {{ fc.setResult(Datum.Text({v})); }}", "return 0;"],
+    "bytes": ["safe {{ fc.setResult(Datum.Bytes({v})); }}", "return 0;"],
+    "list[int]": ["safe {{ fc.setResult(Datum.IntArray({v})); }}", "return 0;"],
+    "list[string]": ["safe {{ fc.setResult(Datum.TextArray({v})); }}", "return 0;"],
+    "Numeric": ["safe {{ fc.setResult(Datum.Numeric({v})); }}", "return 0;"],
+}
+
+# SQL types a string / int-array / text-array Loup value stands for
+STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown"}
+INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
+TEXTARRAY_TYPES = {"_cstring", "_text"}
+PSEUDO_ANY = {"any", "anyelement", "internal"}
+
+
+def upstream_dir():
+    """third_party/postgresql-19.0 of this checkout, or of the main checkout when this is a git worktree."""
+    here = os.path.join(ROOT, "third_party", "postgresql-19.0")
+    if os.path.isdir(here):
+        return here
+    common = subprocess.run(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True).stdout.strip()
+    return os.path.join(os.path.dirname(common), "third_party", "postgresql-19.0")
+
+
+def reference_fmgroids():
+    rel = os.path.join("third_party", "pg-ref-build", "src", "backend", "utils", "fmgroids.h")
+    here = os.path.join(ROOT, rel)
+    if os.path.exists(here):
+        return here
+    return os.path.join(os.path.dirname(os.path.dirname(upstream_dir())), rel)
+
+
+def load_catalog(name):
+    inc = os.path.join(upstream_dir(), "src", "include", "catalog")
+    schema = cm.parse_header(os.path.join(inc, name + ".h"))["columns"]
+    return cm.parse_data(os.path.join(inc, name + ".dat"), schema)
+
+
+# ---------------------------------------------------------------------------------------------- catalogs
+
+class TypeInfo:
+    def __init__(self, row, proc_oid_by_name):
+        self.oid = int(row["oid"])
+        self.name = row["typname"]
+        byval = row["typbyval"]
+        self.byval = byval == "t" or byval == "FLOAT8PASSBYVAL"
+        typlen = row["typlen"]
+        self.typlen = {"NAMEDATALEN": 64, "SIZEOF_POINTER": 8}.get(typlen)
+        if self.typlen is None:
+            self.typlen = int(typlen)
+        self.typtype = row["typtype"]
+        self.category = row["typcategory"]
+        self.elem_name = row.get("typelem") or "0"
+        self.input = proc_oid_by_name.get(row["typinput"], 0)
+        self.output = proc_oid_by_name.get(row["typoutput"], 0)
+        self.receive = proc_oid_by_name.get(row.get("typreceive", "-"), 0)
+        self.send = proc_oid_by_name.get(row.get("typsend", "-"), 0)
+        self.elem = 0
+
+
+class Proc:
+    def __init__(self, row):
+        self.oid = int(row["oid"])
+        self.name = row["proname"]
+        self.lang = row.get("prolang", "internal")
+        self.kind = row.get("prokind", "f")
+        self.strict = row.get("proisstrict", "t") == "t"
+        self.retset = row.get("proretset", "f") == "t"
+        self.args = row.get("proargtypes", "")
+        self.argtypes = cm.perl_split_ws(self.args) if self.args else []
+        self.nargs = len(self.argtypes)
+        self.rettype = row["prorettype"]
+        self.variadic = row.get("provariadic", "0")
+        self.prosrc = row.get("prosrc") or self.name
+
+
+def catalogs():
+    procs = [Proc(r) for r in load_catalog("pg_proc")]
+    by_name = {}
+    for p in procs:
+        by_name.setdefault(p.name, []).append(p.oid)
+    proc_oid_by_name = {name: oids[0] for name, oids in by_name.items() if len(oids) == 1}
+    types = [TypeInfo(r, proc_oid_by_name) for r in load_catalog("pg_type")]
+    by_typname = {t.name: t for t in types}
+    for t in types:
+        if t.elem_name != "0":
+            t.elem = by_typname[t.elem_name].oid
+    return procs, types, by_typname
+
+
+# ---------------------------------------------------------------------------------------------- Loup side
+
+SIG = re.compile(r"^pub func (\w+)\(([^)]*)\): ([^{]+?)\s*\{", re.M)
+
+
+def module_functions(module):
+    """name -> (params [(name, type)], return type) of the module's `pub func`s."""
+    text = open(os.path.join(ADT, module + ".loup"), encoding="utf-8").read()
+    out = {}
+    for m in SIG.finditer(text):
+        name, params, ret = m.group(1), m.group(2), m.group(3).strip()
+        ps = []
+        for p in split_params(params):
+            pname, ptype = p.split(":", 1)
+            ps.append((pname.strip(), ptype.strip()))
+        out.setdefault(name, (ps, ret))
+    return out
+
+
+def split_params(params):
+    parts, depth, cur = [], 0, ""
+    for ch in params:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            if cur.strip():
+                parts.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur.strip())
+    return parts
+
+
+def result_inner(ret):
+    m = re.fullmatch(r"Result\[(.+), ErrorData\]", ret)
+    return m.group(1) if m else None
+
+
+def option_inner(t):
+    m = re.fullmatch(r"Option\[(.+)\]", t)
+    return m.group(1) if m else None
+
+
+def compatible(loup_type, sqltype, types):
+    """Can a Loup value of `loup_type` stand for an SQL value of type `sqltype` (a type name)?"""
+    t = types.get(sqltype)
+    if loup_type in ("int", "bool", "float", "float32") and sqltype in PSEUDO_ANY:
+        return True
+    if t is None:
+        return False
+    if loup_type == "int":
+        return t.byval and sqltype not in ("bool", "float4", "float8")
+    if loup_type == "bool":
+        return sqltype == "bool"
+    if loup_type == "float":
+        return sqltype == "float8"
+    if loup_type == "float32":
+        return sqltype == "float4"
+    if loup_type in ("string", "Option[string]"):
+        return sqltype in STRING_TYPES
+    if loup_type == "bytes":
+        return sqltype == "bytea"
+    if loup_type == "list[int]":
+        return sqltype in INTARRAY_TYPES
+    if loup_type == "list[string]":
+        return sqltype in TEXTARRAY_TYPES
+    if loup_type == "Numeric":
+        return sqltype == "numeric"
+    return False
+
+
+def plan(proc, fn, types):
+    """The adapter body for `proc` implemented by Loup function `fn` = (name, params, ret), or a reason
+    string why the signature does not fit."""
+    name, params, ret = fn
+    if len(params) == 1 and params[0] == ("edits fc", "FunctionCallInfo") and ret == "int":
+        return ("native", None)
+    if proc.retset:
+        return "set-returning function not in the fmgr convention"
+    args = []
+    i = 0
+    for k, (pname, ptype) in enumerate(params):
+        if pname == "collid" and ptype == "int":
+            args.append("fc.fncollation")
+            continue
+        if ptype == "list[Option[string]]" and k == len(params) - 1:
+            if proc.variadic != "any":
+                return "variadic list parameter but provariadic is %s" % proc.variadic
+            args.append("variadicTexts(fc, {})".format(i))
+            i = proc.nargs
+            continue
+        if ptype not in ARG:
+            return "parameter type %s" % ptype
+        if i >= proc.nargs:
+            return "more parameters than pg_proc arguments"
+        if not compatible(ptype, proc.argtypes[i], types):
+            return "parameter %d: %s for SQL %s" % (i + 1, ptype, proc.argtypes[i])
+        args.append(ARG[ptype].format(i=i))
+        i += 1
+    call = "{}({})".format(name, ", ".join(args))
+    inner = result_inner(ret)
+    value_type = inner if inner is not None else ret
+    opt = option_inner(value_type)
+    base = opt if opt is not None else value_type
+    if base not in RET:
+        return "result type %s" % ret
+    if not compatible(base, proc.rettype, types) and not (base == "int" and proc.rettype == "void"):
+        return "result: %s for SQL %s" % (base, proc.rettype)
+
+    def emit_value(v, indent):
+        if opt is not None:
+            lines = ["match {} {{".format(v),
+                     "    Some(r) => {"]
+            lines += ["        " + s.format(v="r") for s in RET[base]]
+            lines += ["    }",
+                      "    None => {",
+                      "        safe { fc.setNull(); }",
+                      "        return 0;",
+                      "    }",
+                      "}"]
+        else:
+            lines = [s.format(v=v) for s in RET[base]]
+        return [indent + l for l in lines]
+
+    if inner is not None:
+        body = ["match {} {{".format(call),
+                "    Ok(v) => {"]
+        body += emit_value("v", "        ")
+        body += ["    }",
+                 "    Err(e) => { return fmgrError(edits: fc, e); }",
+                 "}"]
+    else:
+        body = emit_value(call, "")
+    return ("adapter", body)
+
+
+# ---------------------------------------------------------------------------------------------- emission
+
+GEN_NOTE = ("# GENERATED by tools/fmgr/gen_fmgrtab.py from pg_proc.dat, pg_type.dat and the ADT modules' signatures;\n"
+            "# edit the generator or the modules, not this file.\n")
+
+
+def emit_family(family, modules, adapters, natives):
+    """fmgrtab_<family>.loup: the adapters and the family's (prosrc, function) list."""
+    out = []
+    w = out.append
+    w("@mode(host.dual)")
+    w("")
+    w("# The fmgr adapters of the {} family's built-in functions ({}).".format(
+        family, ", ".join(m + ".loup" for m in modules)))
+    w(GEN_NOTE.rstrip("\n"))
+    w("# Upstream counterpart: the PG_FUNCTION_ARGS wrappers of the functions in fmgrtab.c's fmgr_builtins[].")
+    w("# Each adapter reads its arguments out of the FunctionCallInfo lanes, calls the ADT function and stores")
+    w("# the result (backend.utils.fmgr.fmgrapi has the convention).")
+    w("")
+    w("from backend.utils.fmgr.datum import (Datum, BoolGetDatum, datumText, datumBytes, datumIntArray, "
+      "datumTextArray);")
+    w("from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FmgrAdapter, fmgrError, argOptText, "
+      "variadicTexts);")
+    w("from common.ryu_common import (double_to_bits, bits_to_double, float_to_bits, bits_to_float);")
+    imports = {}
+    for prosrc, (module, body) in adapters.items():
+        imports.setdefault(module, []).append(prosrc)
+    for prosrc, module in natives.items():
+        imports.setdefault(module, []).append(prosrc)
+    for module in modules:
+        if module in imports:
+            w("from backend.utils.adt.{} import ({});".format(module, ", ".join(sorted(set(imports[module])))))
+    for prosrc in sorted(adapters):
+        module, body = adapters[prosrc]
+        w("")
+        w("func fmgr_{}(edits fc: FunctionCallInfo): int {{".format(prosrc))
+        for line in body:
+            w("    " + line)
+        w("}")
+    w("")
+    w("pub func fmgrAdapters_{}(): list[FmgrAdapter] {{".format(family))
+    w("    return [")
+    names = sorted([(p, "fmgr_" + p) for p in adapters] + [(p, p) for p in natives])
+    for k, (prosrc, fname) in enumerate(names):
+        sep = "," if k < len(names) - 1 else ""
+        w('        FmgrAdapter(prosrc = "{}", addr = {}){}'.format(prosrc, fname, sep))
+    w("    ];")
+    w("}")
+    return "\n".join(out) + "\n"
+
+
+def emit_fmgrtab(procs, types, families_present):
+    out = []
+    w = out.append
+    w("@mode(host.dual)")
+    w("")
+    w("# The function manager's table of built-in functions (upstream fmgrtab.c, written by Gen_fmgrtab.pl):")
+    w("# every internal-language, non-aggregate pg_proc entry in OID order, with the adapter that implements it")
+    w("# (fmgrtab_<family>.loup) or none yet; and the I/O data of the bootstrap types (pg_type.dat).")
+    w(GEN_NOTE.rstrip("\n"))
+    w("")
+    w("from backend.utils.fmgr.fmgrapi import (FmgrAdapter);")
+    for fam in families_present:
+        w("from backend.utils.fmgr.fmgrtab_{0} import (fmgrAdapters_{0});".format(fam))
+    w("")
+    w("## One fmgr_builtins[] entry (FmgrBuiltin).")
+    w("pub struct FmgrBuiltinRow {")
+    w("    pub let foid: int;")
+    w("    pub let nargs: int;")
+    w("    pub let strict: bool;")
+    w("    pub let retset: bool;")
+    w("    pub let funcName: string;")
+    w("    ## VARIADIC \"any\" (provariadic = any): the call site sets up its arguments' output functions.")
+    w("    pub let variadicAny: bool = false;")
+    w("}")
+    w("")
+    w("## The I/O data of one bootstrap type (the pg_type columns getTypeIOData reads).")
+    w("pub struct FmgrTypeRow {")
+    w("    pub let oid: int;")
+    w("    pub let typname: string;")
+    w("    pub let typlen: int;")
+    w("    pub let typbyval: bool;")
+    w("    pub let typtype: string;")
+    w("    pub let typelem: int;")
+    w("    pub let typinput: int;")
+    w("    pub let typoutput: int;")
+    w("}")
+    w("")
+    rows = sorted((p for p in procs if p.lang == "internal" and p.kind != "a"), key=lambda p: p.oid)
+    w("pub const fmgr_last_builtin_oid: int = {};".format(rows[-1].oid))
+    w("")
+    w("pub func fmgrBuiltinRows(): list[FmgrBuiltinRow] {")
+    w("    return [")
+    for k, p in enumerate(rows):
+        sep = "," if k < len(rows) - 1 else ""
+        va = ", variadicAny = true" if p.variadic == "any" else ""
+        w('        FmgrBuiltinRow(foid = {}, nargs = {}, strict = {}, retset = {}, funcName = "{}"{}){}'.format(
+            p.oid, p.nargs, "true" if p.strict else "false", "true" if p.retset else "false", p.prosrc, va, sep))
+    w("    ];")
+    w("}")
+    w("")
+    w("## The implemented built-ins' entry points, every family's.")
+    w("pub func fmgrAdapters(): list[FmgrAdapter] {")
+    w("    var out: list[FmgrAdapter] = [];")
+    for fam in families_present:
+        w("    for (a in fmgrAdapters_{}()) {{ out.push(a); }}".format(fam))
+    w("    return out;")
+    w("}")
+    w("")
+    w("pub func fmgrTypeRows(): list[FmgrTypeRow] {")
+    w("    return [")
+    ts = sorted(types, key=lambda t: t.oid)
+    for k, t in enumerate(ts):
+        sep = "," if k < len(ts) - 1 else ""
+        w('        FmgrTypeRow(oid = {}, typname = "{}", typlen = {}, typbyval = {}, typtype = "{}", typelem = {}, '
+          'typinput = {}, typoutput = {}){}'.format(t.oid, t.name, t.typlen, "true" if t.byval else "false",
+                                                   t.typtype, t.elem, t.input, t.output, sep))
+    w("    ];")
+    w("}")
+    return "\n".join(out) + "\n"
+
+
+def fmgroid_names(procs):
+    counts = {}
+    for p in procs:
+        counts[p.name] = counts.get(p.name, 0) + 1
+    out = []
+    for p in sorted(procs, key=lambda p: p.oid):
+        sqlname = p.name
+        if counts[p.name] > 1:
+            sqlname += "_" + p.args
+        sqlname = re.sub(r"\s+", "_", sqlname)
+        out.append(("F_" + sqlname.upper(), p.oid))
+    return out
+
+
+def emit_fmgroids(procs):
+    out = ["@mode(host.dual)", "",
+           "# The OIDs of the built-in functions (upstream utils/fmgroids.h, written by Gen_fmgrtab.pl): F_XXX is",
+           "# named after proname; when that is not unique, proargtypes is appended with spaces replaced by",
+           "# underscores (F_OIDEQ, but F_POW_FLOAT8_FLOAT8).",
+           GEN_NOTE.rstrip("\n"), ""]
+    for name, oid in fmgroid_names(procs):
+        out.append("pub const {}: int = {};".format(name, oid))
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------------------------------------- main
+
+def build():
+    procs, types, by_typname = catalogs()
+    internal = [p for p in procs if p.lang == "internal" and p.kind != "a"]
+    prosrcs = {p.prosrc for p in internal}
+    fam_adapters = {}
+    fam_natives = {}
+    implemented = {}   # proc oid -> family
+    missing = {}       # proc oid -> reason
+    defined = {}       # prosrc -> (family, module, fn)
+    for family, modules in FAMILIES:
+        for module in modules:
+            for name, (params, ret) in module_functions(module).items():
+                if name in prosrcs and name not in defined:
+                    defined[name] = (family, module, (name, params, ret))
+    for p in internal:
+        if p.prosrc not in defined:
+            missing[p.oid] = "no Loup function"
+            continue
+        family, module, fn = defined[p.prosrc]
+        r = plan(p, fn, by_typname)
+        if isinstance(r, str):
+            missing[p.oid] = r
+            continue
+        kind, body = r
+        if kind == "native":
+            fam_natives.setdefault(family, {})[p.prosrc] = module
+        else:
+            prev = fam_adapters.setdefault(family, {}).get(p.prosrc)
+            if prev is not None and prev[1] != body:
+                missing[p.oid] = "prosrc shared with an entry of other argument types"
+                continue
+            fam_adapters[family][p.prosrc] = (module, body)
+        implemented[p.oid] = family
+    files = {}
+    present = []
+    for family, modules in FAMILIES:
+        if family in fam_adapters or family in fam_natives:
+            present.append(family)
+            files[os.path.join(FMGR, "fmgrtab_{}.loup".format(family))] = emit_family(
+                family, modules, fam_adapters.get(family, {}), fam_natives.get(family, {}))
+    files[os.path.join(FMGR, "fmgrtab.loup")] = emit_fmgrtab(procs, types, present)
+    files[os.path.join(UTILS, "fmgroids.loup")] = emit_fmgroids(procs)
+    return files, procs, internal, implemented, missing, by_typname
+
+
+def report(procs, internal, implemented, missing, by_typname):
+    def family_of_type(p):
+        names = set(p.argtypes + [p.rettype])
+        for t in ("numeric", "float8", "float4", "int8", "int4", "int2", "oid", "bool", "text", "varchar",
+                  "bpchar", "name", "char", "bytea", "cstring"):
+            if t in names:
+                return t
+        return "other"
+    by = {}
+    for p in internal:
+        k = family_of_type(p)
+        d = by.setdefault(k, [0, 0])
+        d[0 if p.oid in implemented else 1] += 1
+    print("internal, non-aggregate pg_proc entries: {} ({} implemented, {} missing)".format(
+        len(internal), len(implemented), len(missing)))
+    print("by type (first of numeric, float8, float4, int8, int4, int2, oid, bool, text, varchar, bpchar, name,")
+    print("char, bytea, cstring in the signature):")
+    for k in sorted(by, key=lambda k: -by[k][0]):
+        print("  {:10} {:5} implemented {:5} missing".format(k, by[k][0], by[k][1]))
+    reasons = {}
+    for oid, r in missing.items():
+        if r != "no Loup function":
+            reasons.setdefault(r, []).append(oid)
+    if reasons:
+        print("prosrc found but signature not mapped:")
+        byoid = {p.oid: p for p in internal}
+        for r, oids in sorted(reasons.items()):
+            print("  {}: {}".format(r, ", ".join("{}({})".format(byoid[o].prosrc, o) for o in sorted(oids))))
+    nofn = sorted({p.prosrc for p in internal if missing.get(p.oid) == "no Loup function"})
+    print("prosrc names with no Loup function: {}".format(len(nofn)))
+    if "--missing" in sys.argv[1:]:
+        print("  " + " ".join(nofn))
+
+
+def verify_fmgroids(procs, path):
+    ref = {}
+    for line in open(path, encoding="utf-8"):
+        m = re.match(r"#define (F_\w+) (\d+)$", line.strip())
+        if m:
+            ref[m.group(1)] = int(m.group(2))
+    ours = dict(fmgroid_names(procs))
+    bad = [(n, ours.get(n), ref.get(n)) for n in sorted(set(ref) | set(ours)) if ours.get(n) != ref.get(n)]
+    print("fmgroids: {} ours, {} in {}, {} differ".format(len(ours), len(ref), path, len(bad)))
+    for n, a, b in bad[:20]:
+        print("  {}: ours {} reference {}".format(n, a, b))
+    return 1 if bad else 0
+
+
+def main():
+    argv = sys.argv[1:]
+    files, procs, internal, implemented, missing, by_typname = build()
+    if "--verify-fmgroids" in argv:
+        k = argv.index("--verify-fmgroids")
+        path = argv[k + 1] if k + 1 < len(argv) and not argv[k + 1].startswith("--") else reference_fmgroids()
+        return verify_fmgroids(procs, path)
+    if "--report" in argv:
+        report(procs, internal, implemented, missing, by_typname)
+        return 0
+    if "--check" in argv:
+        stale = [p for p, text in files.items()
+                 if not os.path.exists(p) or open(p, encoding="utf-8").read() != text]
+        for p in stale:
+            print("gen_fmgrtab.py: {} is out of date".format(os.path.relpath(p, ROOT)), file=sys.stderr)
+        return 1 if stale else 0
+    for p, text in files.items():
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        print("wrote {}".format(os.path.relpath(p, ROOT)))
+    print("{} of {} internal pg_proc entries implemented".format(len(implemented), len(internal)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

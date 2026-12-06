@@ -17,7 +17,8 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
   match upstream byte for byte. Improvements follow the classes in `specs/postgresql-improvements.md`.
 - Toolchain: Loup Lite 1.36.0 in `~/.loup` (installed with `--no-modify-path`); run `. tools/env.sh` first in every shell.
-  `loup-bootstrap init <name>` shows the 1.36.0 `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`, `loup test --strict tests/unit`.
+  `loup-bootstrap init <name>` shows the 1.36.0 `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
+  (skips the large reference-derived files, ~30 s).
 - Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.0 route that lowers both net.tcp and
   runtime.entropy()). Run it: `build/postgres -p 54333`; it listens on 127.0.0.1 only (no Unix sockets in Loup yet). Modules import by path under `source/` (`from common.pg_version import (...)`);
   `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.0 facts learned the hard way: `for (x in xs)` needs parentheses; lists use
@@ -26,11 +27,13 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   aliases the field's list (use-after-free when the object dies): copy into a fresh local list first.
   `int` arithmetic is checked (overflow throws): decide SQL overflow first (`source/common/int.loup`). `bnot INT64_MIN`
   throws under `loup run` (write `-1 - x`); calling a fn-typed struct field on a value bound from `opt!` does not lower
-  natively (read the field into a local first). Repros in `status/loup-asks/`. A method that writes a `var` field must be `modifier`, and calling one on anything but `self` needs `safe { }` (or a `safe func`;
+  natively (read the field into a local first). `from` and `safe` are reserved words (not usable as parameter or
+  variable names). Repros in `status/loup-asks/`. A method that writes a `var` field must be `modifier`, and calling one on anything but `self` needs `safe { }` (or a `safe func`;
   a parameter it mutates is `edits p` / `f(edits: x)`). A module-level `let` initialised from an IMPORTED const sees
   None (status/loup-asks/module-let-imported-const.md): build such tables lazily. Floats: never call `core.math` directly, use `source/port/libm.loup`
   (integer-exponent `pow` is inexact and huge exponents throw; the libOS lane's sin/exp/... are not glibc's);
-  widen `float32` with an explicit `x as float` (implicit widening keeps the float32 bits under `reinterpret`). Repros in `status/loup-asks/`. Verify user-visible text against upstream by compiling the upstream C
+  widen `float32` with an explicit `x as float` (implicit widening keeps the float32 bits under `reinterpret`). Natively every `Result`/`Option`
+  return heap-allocates (115-180 ns a call against 7 ns for a plain return): mind it on per-row paths (specs/fmgr.md). Repros in `status/loup-asks/`. Verify user-visible text against upstream by compiling the upstream C
   function in isolation and diffing (see how `--help` was checked in status/just-completed.md).
 - Module modes: logic shared by the server and unit tests is `@mode(host.dual)` (runs interpreted under `loup test` and
   compiles native); `portable` forbids lists/classes; only I/O glue (postmaster, pqcomm, main) is `host.native`.

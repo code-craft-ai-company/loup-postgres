@@ -39,3 +39,25 @@
   overlay (fix A5 design, `specs/catalog-store.md`). Native bootstrap 0.33 s, 50 MB. Post-bootstrap initdb SQL rows need
   the executor.
 - `tools/errcodes/gen_errcodes.py`: all 269 SQLSTATEs in `backend.utils.errcodes`, identical to upstream errcodes.h.
+- **E09.2** float4/float8 (`source/backend/utils/adt/float.loup`): Ryu shortest output (d2s/f2s), strtod/strtof
+  with direct decimal→binary32 rounding, %g output for extra_float_digits <= 0, all float.c errors with upstream
+  locations; 26,927 reference-derived cases (outputs at extra_float_digits 1, 0, -15, 3, -1, -5). Native lane: all
+  pass except math functions (Loup's native libm; follow-up agent porting exact implementations).
+- **E02.3/E02.5 (engine)** `source/backend/parser/gram.loup` runs bison 3.8.2's tables for gram.y (verified equal to an
+  independent LALR(1) build, bison's XML report and the reference gram.c: 6,574 states, 3,477 rules); syntax errors,
+  positions and statement splitting identical to the reference on 46,469 regress queries and 200,000 mutations
+  (`tests/harness/tools/diff_syntax.py`). Native parse ~0.16 ms for a 26-token query.
+- Server parses every simple query: lexical/syntax errors and scanner NOTICEs over the wire identical to the reference
+  (`tests/harness/diff_psql.sh`, 21 cases).
+- **E09.4** text, varchar(n), char(n), name, "char" and the string functions (format(), quoting, md5, padding/trim,
+  case mapping under C, ...) with collation-OID-aware comparisons (C/POSIX/default now); 10,884 reference-derived cases
+  pass interpreted and native. Open: send/recv, hashing, LIKE/regex, array-returning functions.
+- **E02.6** `tools/nodes/gen_node_support.py` (port of gen_node_support.pl): all 11 upstream outputs byte-identical;
+  Loup node classes (upstream field names, NodeList, Bitmapset, value nodes) with one generated `walk` per node driving
+  nodeToString/stringToNode/copyObject/equal; 874 pg_node_tree / debug_print trees (248 node types) round-trip byte for
+  byte natively. Server build with nodes linked: ~104 s, ~990 MB peak.
+- `tools/test.sh` (parallel unit tests, `--quick` ~30 s, full ~2 min).
+- **E12.1** function manager (`source/backend/utils/fmgr/{datum,fmgrapi,fmgr}.loup`): one Datum (by-value int word,
+  by-ref enum, NULL flag apart — chosen by native benchmark), generated `fmgrtab` by pg_proc OID replacing the per-type
+  tables (`tools/fmgr/gen_fmgrtab.py --check/--report/--verify-fmgroids`), fmgroids identical to upstream (3,415),
+  soft errors via InputFunctionCallSafe, value-per-call SRFs (generate_series int4/int8). `specs/fmgr.md`.
