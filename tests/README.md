@@ -31,3 +31,12 @@ after changing its corpus, against a private trust cluster (initdb -A trust, the
 ```
 python3 -I tests/harness/tools/diff_types.py --port 55020 --quiet --emit-loup tests/unit/adt
 ```
+
+The character-string corpus (text, varchar, bpchar, name, "char" and the string functions, E09.4) lives in
+`tests/harness/tools/diff_text.py` and runs with `--text`; it needs a `--no-locale -E UTF8` cluster (the
+database default collation must be C, as in the regression database) and writes
+`generated_text_*_test.lpscr`, which call the functions by prosrc through `builtins_text.loup`:
+
+```
+python3 -I tests/harness/tools/diff_types.py --port 55080 --text --quiet --emit-loup tests/unit/adt
+```

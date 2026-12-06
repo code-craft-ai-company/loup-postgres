@@ -818,9 +818,24 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="do not print each case")
     ap.add_argument("--float", action="store_true",
                     help="run the float4/float8 corpus (E09.2) instead; --emit-loup writes generated_float_*_test.lpscr")
+    ap.add_argument("--text", action="store_true",
+                    help="run the character-string corpus (E09.4, tests/harness/tools/diff_text.py) instead; "
+                         "--emit-loup writes generated_text_*_test.lpscr")
     opts = ap.parse_args()
 
     conn = Conn(opts.host, opts.port, opts.user, opts.database)
+    if opts.text:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import diff_text
+        results = diff_text.run_text(conn)
+        if not opts.quiet:
+            for c, status, value in results:
+                print(diff_text.describe(c, status, value))
+        print("{} cases".format(len(results)), file=sys.stderr)
+        if opts.emit_loup:
+            for path, n in diff_text.emit_text_loup(results, opts.emit_loup):
+                print("wrote {} ({} cases)".format(os.path.relpath(path, ROOT), n), file=sys.stderr)
+        return 0
     if opts.float:
         groups = run_float(conn)
         if not opts.quiet:
