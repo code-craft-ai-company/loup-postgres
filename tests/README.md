@@ -65,6 +65,25 @@ Run the native check after changing numeric.loup or cash.loup (the interpreted s
 cases, and the native lane's libm differs from the interpreter's). The case format is the same in both:
 `prosrc|R|args|ok|value` or `prosrc|R|args|err|sqlstate|file|line|routine|message[|detail]`.
 
+## Date/time corpus
+
+The date/time types (E09.7) are checked against cases recorded from the reference server by
+`tests/harness/tools/diff_datetime.py`: every case calls one built-in by prosrc under a (DateStyle, IntervalStyle,
+TimeZone) triple, on arguments recorded as binary values (the types' send functions), with the expected result as
+binary value, output text or error (SQLSTATE, upstream file/line/routine, message, detail, hint). The cases are data
+files, `tests/unit/adt/data/datetime_<area>.txt` (an interpreted-sized subset of each area, run by
+`tests/unit/adt/generated_datetime_<area>_test.lpscr`, which `tools/test.sh --quick` skips) and
+`datetime_heavy_<area>.txt` (the rest, run only natively). Inputs include every date/time literal of the regression
+tests' SQL (date, time, timetz, timestamp, timestamptz, interval, horology). Needs a `--no-locale -E UTF8` trust cluster;
+takes under a minute:
+
+```
+python3 -I tests/harness/tools/diff_datetime.py --port 55120 --quiet --emit tests/unit/adt
+python3 -I tests/harness/tools/diff_datetime.py --emit tests/unit/adt --runners-only   # rewrite the runners only
+tools/datetime/check.sh                     # native: build tools/datetime/check (libOS) and run ALL data files
+tools/datetime/check.sh --show=30 tests/unit/adt/data/datetime_heavy_trunc.txt
+```
+
 ## Function manager
 
 Every generated test calls the functions through the function manager (E12.1): `fmgr_info` by the pg_proc OID

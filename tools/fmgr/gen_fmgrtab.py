@@ -17,7 +17,8 @@ Outputs (all under source/backend/utils/):
 
 An ADT function is taken when its name is the prosrc of an internal pg_proc entry and its Loup signature
 maps onto that entry's SQL argument and result types (the table in ARG / RET below). A parameter named
-`collid` receives the call's collation; a trailing `list[Option[string]]` the VARIADIC "any" arguments as
+`collid` receives the call's collation, one named `dts` (a DateTimeSettings) the session's date/time
+settings; a trailing `list[Option[string]]` the VARIADIC "any" arguments as
 text. A function declared `(edits fc: FunctionCallInfo): int` is already in the fmgr convention (the
 set-returning functions are) and is used as is.
 
@@ -51,6 +52,7 @@ FAMILIES = [
     ("float", ["float"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
     ("numeric", ["numeric", "cash"]),
+    ("datetime", ["date", "timestamp"]),
 ]
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
@@ -67,6 +69,8 @@ ARG = {
     "list[int]": "datumIntArray(fc.argref[{i}])",
     "list[string]": "datumTextArray(fc.argref[{i}])",
     "Numeric": "datumNumeric(fc.argref[{i}])",
+    "Interval": "datumInterval(fc.argref[{i}])",
+    "TimeTzADT": "datumTimeTz(fc.argref[{i}])",
 }
 
 # Loup result type -> statements returning value {v} from the adapter
@@ -80,6 +84,8 @@ RET = {
     "list[int]": ["safe {{ fc.setResult(Datum.IntArray({v})); }}", "return 0;"],
     "list[string]": ["safe {{ fc.setResult(Datum.TextArray({v})); }}", "return 0;"],
     "Numeric": ["safe {{ fc.setResult(Datum.Numeric({v})); }}", "return 0;"],
+    "Interval": ["safe {{ fc.setResult(Datum.Interval({v})); }}", "return 0;"],
+    "TimeTzADT": ["safe {{ fc.setResult(Datum.TimeTz({v})); }}", "return 0;"],
 }
 
 # SQL types a string / int-array / text-array Loup value stands for
@@ -241,6 +247,10 @@ def compatible(loup_type, sqltype, types):
         return sqltype in TEXTARRAY_TYPES
     if loup_type == "Numeric":
         return sqltype == "numeric"
+    if loup_type == "Interval":
+        return sqltype == "interval"
+    if loup_type == "TimeTzADT":
+        return sqltype == "timetz"
     return False
 
 
@@ -257,6 +267,10 @@ def plan(proc, fn, types):
     for k, (pname, ptype) in enumerate(params):
         if pname == "collid" and ptype == "int":
             args.append("fc.fncollation")
+            continue
+        if pname == "dts" and ptype == "DateTimeSettings":
+            # the session's DateStyle, IntervalStyle, TimeZone, ... (date/time functions)
+            args.append("fcDateTimeSettings(fc)")
             continue
         if ptype == "list[Option[string]]" and k == len(params) - 1:
             if proc.variadic != "any":
@@ -333,6 +347,9 @@ def emit_family(family, modules, adapters, natives):
     w("from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FmgrAdapter, fmgrError, argOptText, "
       "argOptWord, argOptNumeric, variadicTexts);")
     w("from common.ryu_common import (double_to_bits, bits_to_double, float_to_bits, bits_to_float);")
+    if family == "datetime":
+        w("from backend.utils.fmgr.datum import (datumInterval, datumTimeTz);")
+        w("from backend.utils.fmgr.fmgrapi import (fcDateTimeSettings);")
     imports = {}
     for prosrc, (module, body) in adapters.items():
         imports.setdefault(module, []).append(prosrc)

@@ -1,0 +1,1127 @@
+@mode(host.dual)
+
+# Conversion of pg_time_t (int64 seconds since the Unix epoch) to broken-down time in a time zone, the reading of
+# compiled time zone files (TZif) and POSIX TZ strings, and the queries datetime.c makes about a zone.
+# Upstream: src/timezone/localtime.c (from the IANA tz code), with private.h's constants.
+#
+# Differences from upstream that cannot be observed:
+# - tzloadbody takes the file's bytes (pgtz.loup opens the file: pg_open_tzfile), so this module needs no file
+#   access and does not import pgtz.loup.
+# - gmtload: upstream tries tzload("GMT") and falls back to tzparse("GMT", lastditch). The GMT state only feeds
+#   timesub (its leap seconds) and tm_zone ("GMT"); the installed GMT file has neither leap seconds nor another
+#   abbreviation, so tzparse is used directly.
+# - The result of pg_localtime/pg_gmtime is a fresh PgTm, not a static struct; None where upstream returns NULL.
+# - Where upstream's int64 arithmetic would overflow (undefined behaviour in C, only for |t| near 2^63, far beyond
+#   any timestamp), the extrapolation in localsub / pg_next_dst_boundary fails (None / -1) instead.
+# Loup's int is 64 bits and checked; C `int` ranges (tm_year, increment_overflow) are checked against INT_MIN/MAX.
+
+from timezone.pgtime import (PgTm, DstBoundary, AbbrevOffset, AbbrevKnown);
+from timezone.tzstate import (TzState, PgTz, TZ_MAX_TIMES, TZ_MAX_TYPES, TZ_MAX_CHARS, TZ_MAX_LEAPS, TZ_CHARS_SIZE,
+    init_ttinfo, copy_ttinfo, move_ttinfo);
+from common.int import (pg_mul_s64_overflow, pg_add_s64_overflow, pg_sub_s64_overflow);
+
+const INT_MIN: int = -2147483648;
+const INT_MAX: int = 2147483647;
+const TIME_T_MIN: int = -9223372036854775808;
+const TIME_T_MAX: int = 9223372036854775807;
+
+const YEARSPERREPEAT: int = 400;
+const SECSPERMIN: int = 60;
+const MINSPERHOUR: int = 60;
+const HOURSPERDAY: int = 24;
+const DAYSPERWEEK: int = 7;
+const DAYSPERNYEAR: int = 365;
+const DAYSPERLYEAR: int = 366;
+const SECSPERHOUR: int = 3600;
+const SECSPERDAY: int = 86400;
+const MONSPERYEAR: int = 12;
+const TM_YEAR_BASE: int = 1900;
+const EPOCH_YEAR: int = 1970;
+const EPOCH_WDAY: int = 4;
+const AVGSECSPERYEAR: int = 31556952;
+const SECSPERREPEAT: int = 12622780800;
+const TZHEADSIZE: int = 44;
+
+## WILDABBR: tm_zone of gmtsub with a nonzero offset.
+const WILDABBR: string = "   ";
+
+# rule types (enum r_type)
+const JULIAN_DAY: int = 0;
+const DAY_OF_YEAR: int = 1;
+const MONTH_NTH_DAY_OF_WEEK: int = 2;
+
+func isleap(y: int): bool { return (y % 4) == 0 and ((y % 100) != 0 or (y % 400) == 0); }
+
+func year_length(leap: bool): int {
+    if (leap) { return DAYSPERLYEAR; }
+    return DAYSPERNYEAR;
+}
+
+func mon_length(leap: bool, m: int): int {
+    if (m == 1) {
+        if (leap) { return 29; }
+        return 28;
+    }
+    if (m == 3 or m == 5 or m == 8 or m == 10) { return 30; }
+    return 31;
+}
+
+## The sum of mon_lengths[leap][0 .. m-1].
+const CUMDAYS: list[int] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+
+func days_before_month(leap: bool, m: int): int {
+    var d = CUMDAYS[m];
+    if (leap and m >= 2) { d = d + 1; }
+    return d;
+}
+
+func is_digit(c: int): bool { return c >= 48 and c <= 57; }
+
+# ---------------------------------------------------------------- reading TZif data
+
+## detzcode: a big-endian signed 32-bit number at b[pos].
+func detzcode(b: bytes, pos: int): int {
+    var result = b[pos] & 127;
+    for (var i = 1; i < 4; i = i + 1) { result = (result << 8) | (b[pos + i] & 255); }
+    if ((b[pos] & 128) != 0) { result = result - 2147483648; }
+    return result;
+}
+
+## detzcode64: a big-endian signed 64-bit number at b[pos].
+func detzcode64(b: bytes, pos: int): int {
+    var result = b[pos] & 127;
+    for (var i = 1; i < 8; i = i + 1) { result = (result << 8) | (b[pos + i] & 255); }
+    if ((b[pos] & 128) != 0) { result = result + TIME_T_MIN; }
+    return result;
+}
+
+## differ_by_repeat.
+func differ_by_repeat(t1: int, t0: int): bool {
+    # t1 - t0 == SECSPERREPEAT without overflowing
+    return t0 <= TIME_T_MAX - SECSPERREPEAT and t1 == t0 + SECSPERREPEAT;
+}
+
+## The abbreviations at chars[a] and chars[b] of `sp` are equal (strcmp == 0).
+func charsEqual(sp: TzState, a: int, b: int): bool {
+    var i = 0;
+    while (true) {
+        let ca = if (a + i < TZ_CHARS_SIZE) { sp.chars[a + i] } else { 0 };
+        let cb = if (b + i < TZ_CHARS_SIZE) { sp.chars[b + i] } else { 0 };
+        if (ca != cb) { return false; }
+        if (ca == 0) { return true; }
+        i = i + 1;
+    }
+    return true;
+}
+
+## strcmp(sp.chars + idx, s) == 0 for the bytes of `s`.
+func charsEqualString(sp: TzState, idx: int, s: string): bool {
+    let n = s.byteLength();
+    for (var i = 0; i < n; i = i + 1) {
+        if (idx + i >= TZ_CHARS_SIZE) { return false; }
+        if (sp.chars[idx + i] != s.byteAt(i)) { return false; }
+    }
+    return idx + n < TZ_CHARS_SIZE and sp.chars[idx + n] == 0;
+}
+
+## Load tz data from the contents `buf` of a compiled tz file into `sp`; read the extended format (the POSIX TZ
+## footer) if `doextend`. Returns 0 on success, else an errno value (EINVAL 22), as upstream's tzloadbody after
+## the file is opened and read.
+pub func tzloadbody(buf: bytes, edits sp: TzState, doextend: bool): int {
+    let EINVAL = 22;
+    sp.goback = false;
+    sp.goahead = false;
+    var nread = buf.length();
+    if (nread < TZHEADSIZE) { return EINVAL; }
+    # `base` is where upstream's buffer starts after its memmove of the consumed bytes
+    var base = 0;
+    var stored = 4;
+    while (stored <= 8) {
+        let ttisstdcnt = detzcode(buf, base + 24);
+        let ttisutcnt = detzcode(buf, base + 20);
+        var prevtr = 0;
+        var prevcorr = 0;
+        var leapcnt = detzcode(buf, base + 28);
+        var timecnt = detzcode(buf, base + 32);
+        let typecnt = detzcode(buf, base + 36);
+        let charcnt = detzcode(buf, base + 40);
+        var p = base + TZHEADSIZE;
+
+        if (not (0 <= leapcnt and leapcnt < TZ_MAX_LEAPS and 0 <= typecnt and typecnt < TZ_MAX_TYPES
+                and 0 <= timecnt and timecnt < TZ_MAX_TIMES and 0 <= charcnt and charcnt < TZ_MAX_CHARS
+                and (ttisstdcnt == typecnt or ttisstdcnt == 0) and (ttisutcnt == typecnt or ttisutcnt == 0))) {
+            return EINVAL;
+        }
+        if (nread < TZHEADSIZE + timecnt * stored + timecnt + typecnt * 6 + charcnt + leapcnt * (stored + 4)
+                + ttisstdcnt + ttisutcnt) {
+            return EINVAL;
+        }
+        sp.leapcnt = leapcnt;
+        sp.timecnt = timecnt;
+        sp.typecnt = typecnt;
+        sp.charcnt = charcnt;
+
+        # Read transitions, discarding those out of pg_time_t range (none: pg_time_t is int64).
+        timecnt = 0;
+        for (var i = 0; i < sp.timecnt; i = i + 1) {
+            let at = if (stored == 4) { detzcode(buf, p) } else { detzcode64(buf, p) };
+            sp.types[i] = 1;
+            let attime = at;
+            if (timecnt > 0 and attime <= sp.ats[timecnt - 1]) {
+                if (attime < sp.ats[timecnt - 1]) { return EINVAL; }
+                sp.types[i - 1] = 0;
+                timecnt = timecnt - 1;
+            }
+            sp.ats[timecnt] = attime;
+            timecnt = timecnt + 1;
+            p = p + stored;
+        }
+
+        timecnt = 0;
+        for (var i = 0; i < sp.timecnt; i = i + 1) {
+            let typ = buf[p];
+            p = p + 1;
+            if (sp.typecnt <= typ) { return EINVAL; }
+            if (sp.types[i] != 0) {
+                sp.types[timecnt] = typ;
+                timecnt = timecnt + 1;
+            }
+        }
+        sp.timecnt = timecnt;
+        for (var i = 0; i < sp.typecnt; i = i + 1) {
+            sp.tt_utoff[i] = detzcode(buf, p);
+            p = p + 4;
+            let isdst = buf[p];
+            p = p + 1;
+            if (not (isdst < 2)) { return EINVAL; }
+            sp.tt_isdst[i] = isdst != 0;
+            let desigidx = buf[p];
+            p = p + 1;
+            if (not (desigidx < sp.charcnt)) { return EINVAL; }
+            sp.tt_desigidx[i] = desigidx;
+        }
+        var ci = 0;
+        while (ci < sp.charcnt) {
+            sp.chars[ci] = buf[p];
+            p = p + 1;
+            ci = ci + 1;
+        }
+        sp.chars[ci] = 0;
+
+        # Read leap seconds, discarding those out of pg_time_t range.
+        leapcnt = 0;
+        for (var i = 0; i < sp.leapcnt; i = i + 1) {
+            let tr = if (stored == 4) { detzcode(buf, p) } else { detzcode64(buf, p) };
+            let corr = detzcode(buf, p + stored);
+            p = p + stored + 4;
+            if (tr < 0) { return EINVAL; }
+            if (tr - prevtr < 28 * SECSPERDAY - 1 or (corr != prevcorr - 1 and corr != prevcorr + 1)) {
+                return EINVAL;
+            }
+            prevtr = tr;
+            prevcorr = corr;
+            sp.ls_trans[leapcnt] = tr;
+            sp.ls_corr[leapcnt] = corr;
+            leapcnt = leapcnt + 1;
+        }
+        sp.leapcnt = leapcnt;
+
+        for (var i = 0; i < sp.typecnt; i = i + 1) {
+            if (ttisstdcnt == 0) {
+                sp.tt_ttisstd[i] = false;
+            } else {
+                if (buf[p] != 1 and buf[p] != 0) { return EINVAL; }
+                sp.tt_ttisstd[i] = buf[p] != 0;
+                p = p + 1;
+            }
+        }
+        for (var i = 0; i < sp.typecnt; i = i + 1) {
+            if (ttisutcnt == 0) {
+                sp.tt_ttisut[i] = false;
+            } else {
+                if (buf[p] != 1 and buf[p] != 0) { return EINVAL; }
+                sp.tt_ttisut[i] = buf[p] != 0;
+                p = p + 1;
+            }
+        }
+
+        # If this is an old file, we're done.
+        if (buf[base + 4] == 0) { break; }
+        nread = nread - (p - base);
+        base = p;
+        stored = stored * 2;
+    }
+    if (doextend and nread > 2 and buf[base] == 10 and buf[base + nread - 1] == 10
+            and sp.typecnt + 2 <= TZ_MAX_TYPES) {
+        var footer: list[int] = [];
+        for (var i = base + 1; i < base + nread - 1; i = i + 1) { footer.push(buf[i]); }
+        var ts = TzState();
+        if (tzparseBytes(footer, edits: ts, false)) {
+            # Attempt to reuse existing abbreviations.
+            var gotabbr = 0;
+            var charcnt = sp.charcnt;
+            for (var i = 0; i < ts.typecnt; i = i + 1) {
+                let tsidx = ts.tt_desigidx[i];
+                let tsabbr = ts.charsAt(tsidx);
+                var j = 0;
+                var found = false;
+                while (j < charcnt) {
+                    if (charsEqualString(sp, j, tsabbr)) {
+                        ts.tt_desigidx[i] = j;
+                        gotabbr = gotabbr + 1;
+                        found = true;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if (not found) {
+                    let tsabbrlen = tsabbr.byteLength();
+                    if (j + tsabbrlen < TZ_MAX_CHARS) {
+                        for (var k = 0; k < tsabbrlen; k = k + 1) { sp.chars[j + k] = tsabbr.byteAt(k); }
+                        sp.chars[j + tsabbrlen] = 0;
+                        charcnt = j + tsabbrlen + 1;
+                        ts.tt_desigidx[i] = j;
+                        gotabbr = gotabbr + 1;
+                    }
+                }
+            }
+            if (gotabbr == ts.typecnt) {
+                sp.charcnt = charcnt;
+                # Ignore any trailing, no-op transitions generated by zic.
+                while (1 < sp.timecnt and sp.types[sp.timecnt - 1] == sp.types[sp.timecnt - 2]) {
+                    sp.timecnt = sp.timecnt - 1;
+                }
+                var i = 0;
+                while (i < ts.timecnt) {
+                    if (sp.timecnt == 0 or sp.ats[sp.timecnt - 1] < ts.ats[i] + leapcorr(sp, ts.ats[i])) { break; }
+                    i = i + 1;
+                }
+                while (i < ts.timecnt and sp.timecnt < TZ_MAX_TIMES) {
+                    sp.ats[sp.timecnt] = ts.ats[i] + leapcorr(sp, ts.ats[i]);
+                    sp.types[sp.timecnt] = sp.typecnt + ts.types[i];
+                    sp.timecnt = sp.timecnt + 1;
+                    i = i + 1;
+                }
+                for (var k = 0; k < ts.typecnt; k = k + 1) {
+                    copy_ttinfo(edits: sp, sp.typecnt, ts, k);
+                    sp.typecnt = sp.typecnt + 1;
+                }
+            }
+        }
+    }
+    if (sp.typecnt == 0) { return EINVAL; }
+    if (sp.timecnt > 1) {
+        for (var i = 1; i < sp.timecnt; i = i + 1) {
+            # (both tests are pure; the cheap one first)
+            if (differ_by_repeat(sp.ats[i], sp.ats[0]) and typesequiv(sp, sp.types[i], sp.types[0])) {
+                sp.goback = true;
+                break;
+            }
+        }
+        var i = sp.timecnt - 2;
+        while (i >= 0) {
+            if (differ_by_repeat(sp.ats[sp.timecnt - 1], sp.ats[i])
+                    and typesequiv(sp, sp.types[sp.timecnt - 1], sp.types[i])) {
+                sp.goahead = true;
+                break;
+            }
+            i = i - 1;
+        }
+    }
+
+    # Infer sp.defaulttype from the data.
+    var i = 0;
+    while (i < sp.timecnt) {
+        if (sp.types[i] == 0) { break; }
+        i = i + 1;
+    }
+    i = if (i < sp.timecnt) { -1 } else { 0 };
+    if (i < 0 and sp.timecnt > 0 and sp.tt_isdst[sp.types[0]]) {
+        i = sp.types[0];
+        i = i - 1;
+        while (i >= 0) {
+            if (not sp.tt_isdst[i]) { break; }
+            i = i - 1;
+        }
+    }
+    if (i < 0) {
+        i = 0;
+        while (sp.tt_isdst[i]) {
+            i = i + 1;
+            if (i >= sp.typecnt) {
+                i = 0;
+                break;
+            }
+        }
+    }
+    sp.defaulttype = i;
+    sp.finish();
+    return 0;
+}
+
+## typesequiv.
+func typesequiv(sp: TzState, a: int, b: int): bool {
+    if (a < 0 or a >= sp.typecnt or b < 0 or b >= sp.typecnt) { return false; }
+    return sp.tt_utoff[a] == sp.tt_utoff[b] and sp.tt_isdst[a] == sp.tt_isdst[b]
+        and sp.tt_ttisstd[a] == sp.tt_ttisstd[b] and sp.tt_ttisut[a] == sp.tt_ttisut[b]
+        and charsEqual(sp, sp.tt_desigidx[a], sp.tt_desigidx[b]);
+}
+
+# ---------------------------------------------------------------- POSIX TZ strings
+# The string is a NUL-terminated list of bytes `s`; positions are indexes into it, -1 standing for upstream's NULL.
+
+## getzname: scan to the first byte that cannot be in an unquoted abbreviation.
+func getzname(s: list[int], p: int): int {
+    var q = p;
+    while (true) {
+        let c = s[q];
+        if (c == 0 or is_digit(c) or c == 44 or c == 45 or c == 43) { break; }
+        q = q + 1;
+    }
+    return q;
+}
+
+## getqzname: scan to the delimiter `delim` (or the end).
+func getqzname(s: list[int], p: int, delim: int): int {
+    var q = p;
+    while (s[q] != 0 and s[q] != delim) { q = q + 1; }
+    return q;
+}
+
+## A number scanned by getnum and friends: the position after it (-1 for NULL) and its value.
+struct Scanned {
+    pub let pos: int;
+    pub let value: int;
+}
+
+func failed(): Scanned { return Scanned(pos = -1, value = 0); }
+
+## getnum: a decimal number in [min, max].
+func getnum(s: list[int], p: int, min: int, max: int): Scanned {
+    if (p < 0 or not is_digit(s[p])) { return failed(); }
+    var num = 0;
+    var q = p;
+    var c = s[q];
+    while (true) {
+        num = num * 10 + (c - 48);
+        if (num > max) { return failed(); }
+        q = q + 1;
+        c = s[q];
+        if (not is_digit(c)) { break; }
+    }
+    if (num < min) { return failed(); }
+    return Scanned(pos = q, value = num);
+}
+
+## getsecs: hh[:mm[:ss]] as seconds.
+func getsecs(s: list[int], p: int): Scanned {
+    let h = getnum(s, p, 0, HOURSPERDAY * DAYSPERWEEK - 1);
+    if (h.pos < 0) { return failed(); }
+    var secs = h.value * SECSPERHOUR;
+    var q = h.pos;
+    if (s[q] == 58) {
+        let m = getnum(s, q + 1, 0, MINSPERHOUR - 1);
+        if (m.pos < 0) { return failed(); }
+        secs = secs + m.value * SECSPERMIN;
+        q = m.pos;
+        if (s[q] == 58) {
+            let sec = getnum(s, q + 1, 0, SECSPERMIN);
+            if (sec.pos < 0) { return failed(); }
+            secs = secs + sec.value;
+            q = sec.pos;
+        }
+    }
+    return Scanned(pos = q, value = secs);
+}
+
+## getoffset: [+-]hh[:mm[:ss]].
+func getoffset(s: list[int], p: int): Scanned {
+    var neg = false;
+    var q = p;
+    if (s[q] == 45) {
+        neg = true;
+        q = q + 1;
+    } else if (s[q] == 43) {
+        q = q + 1;
+    }
+    let r = getsecs(s, q);
+    if (r.pos < 0) { return failed(); }
+    if (neg) { return Scanned(pos = r.pos, value = -r.value); }
+    return r;
+}
+
+## struct rule.
+struct Rule {
+    pub let r_type: int;
+    pub let r_day: int;
+    pub let r_week: int;
+    pub let r_mon: int;
+    pub let r_time: int;
+}
+
+## getrule's result: the position after the rule (-1 for NULL) and the rule.
+struct ScannedRule {
+    pub let pos: int;
+    pub let rule: Rule;
+}
+
+func noRule(): ScannedRule {
+    return ScannedRule(pos = -1, rule = Rule(r_type = 0, r_day = 0, r_week = 0, r_mon = 0, r_time = 0));
+}
+
+## getrule: date[/time].
+func getrule(s: list[int], p: int): ScannedRule {
+    var rtype = 0;
+    var day = 0;
+    var week = 0;
+    var mon = 0;
+    var q = p;
+    if (s[q] == 74) {
+        # Julian day
+        rtype = JULIAN_DAY;
+        let d = getnum(s, q + 1, 1, DAYSPERNYEAR);
+        q = d.pos;
+        day = d.value;
+    } else if (s[q] == 77) {
+        # Month, week, day
+        rtype = MONTH_NTH_DAY_OF_WEEK;
+        let m = getnum(s, q + 1, 1, MONSPERYEAR);
+        if (m.pos < 0) { return noRule(); }
+        mon = m.value;
+        q = m.pos;
+        if (s[q] != 46) { return noRule(); }
+        let w = getnum(s, q + 1, 1, 5);
+        if (w.pos < 0) { return noRule(); }
+        week = w.value;
+        q = w.pos;
+        if (s[q] != 46) { return noRule(); }
+        let d = getnum(s, q + 1, 0, DAYSPERWEEK - 1);
+        q = d.pos;
+        day = d.value;
+    } else if (is_digit(s[q])) {
+        # Day of year
+        rtype = DAY_OF_YEAR;
+        let d = getnum(s, q, 0, DAYSPERLYEAR - 1);
+        q = d.pos;
+        day = d.value;
+    } else {
+        return noRule();
+    }
+    if (q < 0) { return noRule(); }
+    var rtime = 2 * SECSPERHOUR;
+    if (s[q] == 47) {
+        let t = getoffset(s, q + 1);
+        q = t.pos;
+        rtime = t.value;
+    }
+    return ScannedRule(pos = q, rule = Rule(r_type = rtype, r_day = day, r_week = week, r_mon = mon, r_time = rtime));
+}
+
+## transtime: the year-relative time at which `rule` takes effect in `year`, given the UT offset in effect then.
+func transtime(year: int, rule: Rule, offset: int): int {
+    var value = 0;
+    let leapyear = isleap(year);
+    if (rule.r_type == JULIAN_DAY) {
+        value = (rule.r_day - 1) * SECSPERDAY;
+        if (leapyear and rule.r_day >= 60) { value = value + SECSPERDAY; }
+    } else if (rule.r_type == DAY_OF_YEAR) {
+        value = rule.r_day * SECSPERDAY;
+    } else {
+        # Zeller's Congruence: day-of-week of the first day of the month
+        let m1 = (rule.r_mon + 9) % 12 + 1;
+        let yy0 = if (rule.r_mon <= 2) { year - 1 } else { year };
+        let yy1 = yy0 / 100;
+        let yy2 = yy0 % 100;
+        var dow = ((26 * m1 - 2) / 10 + 1 + yy2 + yy2 / 4 + yy1 / 4 - 2 * yy1) % 7;
+        if (dow < 0) { dow = dow + DAYSPERWEEK; }
+        var d = rule.r_day - dow;
+        if (d < 0) { d = d + DAYSPERWEEK; }
+        for (var i = 1; i < rule.r_week; i = i + 1) {
+            if (d + DAYSPERWEEK >= mon_length(leapyear, rule.r_mon - 1)) { break; }
+            d = d + DAYSPERWEEK;
+        }
+        value = d * SECSPERDAY + days_before_month(leapyear, rule.r_mon - 1) * SECSPERDAY;
+    }
+    return value + rule.r_time + offset;
+}
+
+## increment_overflow_time: would t + j leave the pg_time_t range?
+func time_overflows(t: int, j: int): bool {
+    if (j < 0) { return not (TIME_T_MIN - j <= t); }
+    return not (t <= TIME_T_MAX - j);
+}
+
+## tzparse: fill `sp` from the POSIX TZ string `name`. Returns false if it is not one.
+pub func tzparse(name: string, edits sp: TzState, lastditch: bool): bool {
+    var s: list[int] = [];
+    for (var i = 0; i < name.byteLength(); i = i + 1) { s.push(name.byteAt(i)); }
+    return tzparseBytes(s, edits: sp, lastditch);
+}
+
+## tzparse on the bytes of the string (no terminator; a NUL inside ends it, as in C).
+func tzparseBytes(raw: list[int], edits sp: TzState, lastditch: bool): bool {
+    var s: list[int] = [];
+    for (b in raw) { s.push(b); }
+    s.push(0);
+    var p = 0;
+    var stdname = 0;
+    var stdlen = 0;
+    var dstname = 0;
+    var dstlen = 0;
+    var stdoffset = 0;
+    var dstoffset = 0;
+    var dstsrc: list[int] = s;
+    if (lastditch) {
+        # Unlike IANA, don't assume name is exactly "GMT"
+        while (s[p] != 0) { p = p + 1; }
+        stdlen = p;
+        stdoffset = 0;
+    } else {
+        if (s[p] == 60) {
+            p = p + 1;
+            stdname = p;
+            p = getqzname(s, p, 62);
+            if (s[p] != 62) { return false; }
+            stdlen = p - stdname;
+            p = p + 1;
+        } else {
+            p = getzname(s, p);
+            stdlen = p - stdname;
+        }
+        if (s[p] == 0) { return false; }
+        let off = getoffset(s, p);
+        if (off.pos < 0) { return false; }
+        p = off.pos;
+        stdoffset = off.value;
+    }
+    var charcnt = stdlen + 1;
+    if (TZ_CHARS_SIZE < charcnt) { return false; }
+
+    sp.goback = false;
+    sp.goahead = false;
+    sp.leapcnt = 0;
+
+    if (s[p] != 0) {
+        if (s[p] == 60) {
+            p = p + 1;
+            dstname = p;
+            p = getqzname(s, p, 62);
+            if (s[p] != 62) { return false; }
+            dstlen = p - dstname;
+            p = p + 1;
+        } else {
+            dstname = p;
+            p = getzname(s, p);
+            dstlen = p - dstname;
+        }
+        if (dstlen == 0) { return false; }
+        charcnt = charcnt + dstlen + 1;
+        if (TZ_CHARS_SIZE < charcnt) { return false; }
+        if (s[p] != 0 and s[p] != 44 and s[p] != 59) {
+            let off = getoffset(s, p);
+            if (off.pos < 0) { return false; }
+            p = off.pos;
+            dstoffset = off.value;
+        } else {
+            dstoffset = stdoffset - SECSPERHOUR;
+        }
+        # The rules: the string's, or TZDEFRULESTRING (US rules) when it has none.
+        var r = s;
+        var q = p;
+        if (s[p] == 0) {
+            r = [44, 77, 51, 46, 50, 46, 48, 44, 77, 49, 49, 46, 49, 46, 48, 0];
+            q = 0;
+        }
+        if (r[q] == 44 or r[q] == 59) {
+            let sr = getrule(r, q + 1);
+            if (sr.pos < 0) { return false; }
+            let start = sr.rule;
+            q = sr.pos;
+            if (r[q] != 44) { return false; }
+            let er = getrule(r, q + 1);
+            if (er.pos < 0) { return false; }
+            let end = er.rule;
+            q = er.pos;
+            if (r[q] != 0) { return false; }
+            sp.typecnt = 2;
+            init_ttinfo(edits: sp, 0, -stdoffset, false, 0);
+            init_ttinfo(edits: sp, 1, -dstoffset, true, stdlen + 1);
+            sp.defaulttype = 0;
+            var timecnt = 0;
+            var janfirst = 0;
+            var janoffset = 0;
+            var yearbeg = EPOCH_YEAR;
+            while (true) {
+                let yearsecs = year_length(isleap(yearbeg - 1)) * SECSPERDAY;
+                yearbeg = yearbeg - 1;
+                if (time_overflows(janfirst, -yearsecs)) {
+                    janoffset = -yearsecs;
+                    break;
+                }
+                janfirst = janfirst - yearsecs;
+                if (not (EPOCH_YEAR - YEARSPERREPEAT / 2 < yearbeg)) { break; }
+            }
+            var yearlim = yearbeg + YEARSPERREPEAT + 1;
+            var year = yearbeg;
+            while (year < yearlim) {
+                var starttime = transtime(year, start, stdoffset);
+                var endtime = transtime(year, end, dstoffset);
+                let yearsecs = year_length(isleap(year)) * SECSPERDAY;
+                let reversed = endtime < starttime;
+                if (reversed) {
+                    let swap = starttime;
+                    starttime = endtime;
+                    endtime = swap;
+                }
+                if (reversed or (starttime < endtime and (endtime - starttime < yearsecs + (stdoffset - dstoffset)))) {
+                    if (TZ_MAX_TIMES - 2 < timecnt) { break; }
+                    sp.ats[timecnt] = janfirst;
+                    if (not time_overflows(janfirst, janoffset + starttime)) {
+                        sp.ats[timecnt] = janfirst + janoffset + starttime;
+                        sp.types[timecnt] = if (reversed) { 0 } else { 1 };
+                        timecnt = timecnt + 1;
+                    }
+                    sp.ats[timecnt] = janfirst;
+                    if (not time_overflows(janfirst, janoffset + endtime)) {
+                        sp.ats[timecnt] = janfirst + janoffset + endtime;
+                        sp.types[timecnt] = if (reversed) { 1 } else { 0 };
+                        timecnt = timecnt + 1;
+                        yearlim = year + YEARSPERREPEAT + 1;
+                    }
+                }
+                if (time_overflows(janfirst, janoffset + yearsecs)) { break; }
+                janfirst = janfirst + janoffset + yearsecs;
+                janoffset = 0;
+                year = year + 1;
+            }
+            sp.timecnt = timecnt;
+            if (timecnt == 0) {
+                move_ttinfo(edits: sp, 0, 1);
+                sp.typecnt = 1;
+            } else if (YEARSPERREPEAT < year - yearbeg) {
+                sp.goback = true;
+                sp.goahead = true;
+            }
+        } else {
+            # Upstream's other branch adjusts transitions loaded from TZDEFRULES, which it never loads: it can
+            # only be reached with trailing garbage, and then fails.
+            return false;
+        }
+    } else {
+        dstlen = 0;
+        sp.typecnt = 1;
+        sp.timecnt = 0;
+        init_ttinfo(edits: sp, 0, -stdoffset, false, 0);
+        sp.defaulttype = 0;
+    }
+    sp.charcnt = charcnt;
+    var cp = 0;
+    for (var i = 0; i < stdlen; i = i + 1) {
+        sp.chars[cp] = s[stdname + i];
+        cp = cp + 1;
+    }
+    sp.chars[cp] = 0;
+    cp = cp + 1;
+    if (dstlen != 0) {
+        for (var i = 0; i < dstlen; i = i + 1) { sp.chars[cp + i] = s[dstname + i]; }
+        sp.chars[cp + dstlen] = 0;
+    }
+    sp.finish();
+    return true;
+}
+
+# ---------------------------------------------------------------- conversion
+
+var gmtState: Option[TzState] = None;
+
+## The private GMT state of gmtsub (built on first use; see the header for gmtload).
+func gmtStateGet(): TzState {
+    match gmtState {
+        Some(st) => { return st; }
+        None => {
+            var st = TzState();
+            tzparse("GMT", edits: st, true);
+            gmtState = Some(st);
+            return st;
+        }
+    }
+}
+
+## localsub.
+func localsub(sp: TzState, t: int): Option[PgTm] {
+    if ((sp.goback and t < sp.ats[0]) or (sp.goahead and t > sp.ats[sp.timecnt - 1])) {
+        var newt = t;
+        var seconds = 0;
+        if (t < sp.ats[0]) {
+            seconds = sp.ats[0] - t;
+        } else {
+            seconds = t - sp.ats[sp.timecnt - 1];
+        }
+        seconds = seconds - 1;
+        let years = (seconds / SECSPERREPEAT + 1) * YEARSPERREPEAT;
+        match pg_mul_s64_overflow(years, AVGSECSPERYEAR) {
+            None => { return None; }
+            Some(v) => { seconds = v; }
+        }
+        let moved = if (t < sp.ats[0]) { pg_add_s64_overflow(newt, seconds) } else { pg_sub_s64_overflow(newt, seconds) };
+        match moved {
+            None => { return None; }
+            Some(v) => { newt = v; }
+        }
+        if (newt < sp.ats[0] or newt > sp.ats[sp.timecnt - 1]) { return None; }
+        match localsub(sp, newt) {
+            None => { return None; }
+            Some(result) => {
+                var newy = result.tm_year;
+                if (t < sp.ats[0]) {
+                    newy = newy - years;
+                } else {
+                    newy = newy + years;
+                }
+                if (not (INT_MIN <= newy and newy <= INT_MAX)) { return None; }
+                safe { result.tm_year = newy; }
+                return Some(result);
+            }
+        }
+    }
+    var i = 0;
+    if (sp.timecnt == 0 or t < sp.ats[0]) {
+        i = sp.defaulttype;
+    } else {
+        var lo = 1;
+        var hi = sp.timecnt;
+        while (lo < hi) {
+            let mid = (lo + hi) >> 1;
+            if (t < sp.ats[mid]) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        i = sp.types[lo - 1];
+    }
+    var tm = PgTm();
+    if (not timesub(t, sp.tt_utoff[i], sp, edits: tm)) { return None; }
+    safe {
+        tm.tm_isdst = if (sp.tt_isdst[i]) { 1 } else { 0 };
+        tm.tm_zone = Some(sp.tt_abbr[i]);
+    }
+    return Some(tm);
+}
+
+## pg_localtime: `timep` in zone `tz`; None if the year does not fit (upstream NULL).
+pub func pg_localtime(timep: int, tz: PgTz): Option[PgTm] {
+    return localsub(tz.state, timep);
+}
+
+## gmtsub.
+func gmtsub(t: int, offset: int): Option[PgTm] {
+    let gmt = gmtStateGet();
+    var tm = PgTm();
+    if (not timesub(t, offset, gmt, edits: tm)) { return None; }
+    let zone = if (offset != 0) { WILDABBR } else { gmt.tt_abbr[0] };
+    safe { tm.tm_zone = Some(zone); }
+    return Some(tm);
+}
+
+## pg_gmtime.
+pub func pg_gmtime(timep: int): Option[PgTm] {
+    return gmtsub(timep, 0);
+}
+
+## The number of leap years through the end of year y (0 for year 0).
+func leaps_thru_end_of_nonneg(y: int): int { return y / 4 - y / 100 + y / 400; }
+
+func leaps_thru_end_of(y: int): int {
+    if (y < 0) { return -1 - leaps_thru_end_of_nonneg(-1 - y); }
+    return leaps_thru_end_of_nonneg(y);
+}
+
+## timesub: fill `tmp` for `t` at UT offset `offset`; false when out of range (upstream NULL, EOVERFLOW).
+func timesub(t: int, offset: int, sp: TzState, edits tmp: PgTm): bool {
+    var corr = 0;
+    var hit = false;
+    var i = sp.leapcnt - 1;
+    while (i >= 0) {
+        if (t >= sp.ls_trans[i]) {
+            corr = sp.ls_corr[i];
+            let prev = if (i == 0) { 0 } else { sp.ls_corr[i - 1] };
+            hit = t == sp.ls_trans[i] and prev < corr;
+            break;
+        }
+        i = i - 1;
+    }
+    var y = EPOCH_YEAR;
+    var tdays = t / SECSPERDAY;
+    var rem = t % SECSPERDAY;
+    while (tdays < 0 or tdays >= year_length(isleap(y))) {
+        let tdelta = tdays / DAYSPERLYEAR;
+        if (not (INT_MIN <= tdelta and tdelta <= INT_MAX)) { return false; }
+        var idelta = tdelta;
+        if (idelta == 0) { idelta = if (tdays < 0) { -1 } else { 1 }; }
+        let newy = y + idelta;
+        if (newy < INT_MIN or newy > INT_MAX) { return false; }
+        let leapdays = leaps_thru_end_of(newy - 1) - leaps_thru_end_of(y - 1);
+        tdays = tdays - (newy - y) * DAYSPERNYEAR;
+        tdays = tdays - leapdays;
+        y = newy;
+    }
+    var idays = tdays;
+    rem = rem + offset - corr;
+    while (rem < 0) {
+        rem = rem + SECSPERDAY;
+        idays = idays - 1;
+    }
+    while (rem >= SECSPERDAY) {
+        rem = rem - SECSPERDAY;
+        idays = idays + 1;
+    }
+    while (idays < 0) {
+        if (y - 1 < INT_MIN) { return false; }
+        y = y - 1;
+        idays = idays + year_length(isleap(y));
+    }
+    while (idays >= year_length(isleap(y))) {
+        idays = idays - year_length(isleap(y));
+        if (y + 1 > INT_MAX) { return false; }
+        y = y + 1;
+    }
+    if (y - TM_YEAR_BASE < INT_MIN) { return false; }
+    tmp.tm_year = y - TM_YEAR_BASE;
+    tmp.tm_yday = idays;
+    var wday = EPOCH_WDAY + ((y - EPOCH_YEAR) % DAYSPERWEEK) * (DAYSPERNYEAR % DAYSPERWEEK)
+        + leaps_thru_end_of(y - 1) - leaps_thru_end_of(EPOCH_YEAR - 1) + idays;
+    wday = wday % DAYSPERWEEK;
+    if (wday < 0) { wday = wday + DAYSPERWEEK; }
+    tmp.tm_wday = wday;
+    tmp.tm_hour = rem / SECSPERHOUR;
+    rem = rem % SECSPERHOUR;
+    tmp.tm_min = rem / SECSPERMIN;
+    tmp.tm_sec = rem % SECSPERMIN + (if (hit) { 1 } else { 0 });
+    let leap = isleap(y);
+    var mon = 0;
+    while (idays >= mon_length(leap, mon)) {
+        idays = idays - mon_length(leap, mon);
+        mon = mon + 1;
+    }
+    tmp.tm_mon = mon;
+    tmp.tm_mday = idays + 1;
+    tmp.tm_isdst = 0;
+    tmp.tm_gmtoff = offset;
+    return true;
+}
+
+## leapcorr.
+func leapcorr(sp: TzState, t: int): int {
+    var i = sp.leapcnt - 1;
+    while (i >= 0) {
+        if (t >= sp.ls_trans[i]) { return sp.ls_corr[i]; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+func isdstInt(b: bool): int {
+    if (b) { return 1; }
+    return 0;
+}
+
+## pg_next_dst_boundary: the next DST transition in `tz` after `timep` (see DstBoundary in pgtime.loup).
+pub func pg_next_dst_boundary(timep: int, tz: PgTz): DstBoundary {
+    let sp = tz.state;
+    let t = timep;
+    if (sp.timecnt == 0) {
+        # non-DST zone, use the defaulttype
+        let d = sp.defaulttype;
+        return DstBoundary(result = 0, before_gmtoff = sp.tt_utoff[d], before_isdst = isdstInt(sp.tt_isdst[d]));
+    }
+    if ((sp.goback and t < sp.ats[0]) or (sp.goahead and t > sp.ats[sp.timecnt - 1])) {
+        # For values outside the transition table, extrapolate
+        var seconds = 0;
+        if (t < sp.ats[0]) {
+            seconds = sp.ats[0] - t;
+        } else {
+            seconds = t - sp.ats[sp.timecnt - 1];
+        }
+        seconds = seconds - 1;
+        let icycles = seconds / YEARSPERREPEAT / AVGSECSPERYEAR + 1;
+        match pg_mul_s64_overflow(icycles, YEARSPERREPEAT * AVGSECSPERYEAR) {
+            None => { return DstBoundary(result = -1); }
+            Some(v) => { seconds = v; }
+        }
+        let moved = if (t < sp.ats[0]) { pg_add_s64_overflow(t, seconds) } else { pg_sub_s64_overflow(t, seconds) };
+        var newt = 0;
+        match moved {
+            None => { return DstBoundary(result = -1); }
+            Some(v) => { newt = v; }
+        }
+        if (newt < sp.ats[0] or newt > sp.ats[sp.timecnt - 1]) { return DstBoundary(result = -1); }
+        let r = pg_next_dst_boundary(newt, tz);
+        let b = if (t < sp.ats[0]) { r.boundary - seconds } else { r.boundary + seconds };
+        if (r.result != 1) {
+            # upstream adjusts *boundary even when it was not set; the caller ignores it then
+            return DstBoundary(result = r.result, before_gmtoff = r.before_gmtoff, before_isdst = r.before_isdst);
+        }
+        return DstBoundary(result = r.result, before_gmtoff = r.before_gmtoff, before_isdst = r.before_isdst,
+            boundary = b, after_gmtoff = r.after_gmtoff, after_isdst = r.after_isdst);
+    }
+    if (t >= sp.ats[sp.timecnt - 1]) {
+        # No known transition > t, so use last known segment's type
+        let i = sp.types[sp.timecnt - 1];
+        return DstBoundary(result = 0, before_gmtoff = sp.tt_utoff[i], before_isdst = isdstInt(sp.tt_isdst[i]));
+    }
+    if (t < sp.ats[0]) {
+        # For "before", use the defaulttype; for "after", the first segment's type
+        let d = sp.defaulttype;
+        let i = sp.types[0];
+        return DstBoundary(result = 1, before_gmtoff = sp.tt_utoff[d], before_isdst = isdstInt(sp.tt_isdst[d]),
+            boundary = sp.ats[0], after_gmtoff = sp.tt_utoff[i], after_isdst = isdstInt(sp.tt_isdst[i]));
+    }
+    # Else search to find the boundary following t
+    var lo = 1;
+    var hi = sp.timecnt - 1;
+    while (lo < hi) {
+        let mid = (lo + hi) >> 1;
+        if (t < sp.ats[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let i = lo;
+    let j0 = sp.types[i - 1];
+    let j1 = sp.types[i];
+    return DstBoundary(result = 1, before_gmtoff = sp.tt_utoff[j0], before_isdst = isdstInt(sp.tt_isdst[j0]),
+        boundary = sp.ats[i], after_gmtoff = sp.tt_utoff[j1], after_isdst = isdstInt(sp.tt_isdst[j1]));
+}
+
+## The index of `abbrev` in the zone's abbreviation list (chars), or -1.
+func abbrevIndex(sp: TzState, abbrev: string): int {
+    var abbrind = 0;
+    while (abbrind < sp.charcnt) {
+        if (charsEqualString(sp, abbrind, abbrev)) { return abbrind; }
+        while (sp.chars[abbrind] != 0) { abbrind = abbrind + 1; }
+        abbrind = abbrind + 1;
+    }
+    return -1;
+}
+
+## pg_interpret_timezone_abbrev: the meaning (UT offset, isdst) of `abbrev` in `tz` at or most recently before
+## `timep`, else its first meaning after; found false if the zone never uses it. Matched case-sensitively.
+pub func pg_interpret_timezone_abbrev(abbrev: string, timep: int, tz: PgTz): AbbrevOffset {
+    let sp = tz.state;
+    let t = timep;
+    let abbrind = abbrevIndex(sp, abbrev);
+    if (abbrind < 0) { return AbbrevOffset(found = false); }
+    var lo = 0;
+    var hi = sp.timecnt;
+    while (lo < hi) {
+        let mid = (lo + hi) >> 1;
+        if (t < sp.ats[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let cutoff = lo;
+    var i = cutoff - 1;
+    while (i >= 0) {
+        let k = sp.types[i];
+        if (sp.tt_desigidx[k] == abbrind) {
+            return AbbrevOffset(found = true, gmtoff = sp.tt_utoff[k], isdst = isdstInt(sp.tt_isdst[k]));
+        }
+        i = i - 1;
+    }
+    let d = sp.defaulttype;
+    if (sp.tt_desigidx[d] == abbrind) {
+        return AbbrevOffset(found = true, gmtoff = sp.tt_utoff[d], isdst = isdstInt(sp.tt_isdst[d]));
+    }
+    i = cutoff;
+    while (i < sp.timecnt) {
+        let k = sp.types[i];
+        if (sp.tt_desigidx[k] == abbrind) {
+            return AbbrevOffset(found = true, gmtoff = sp.tt_utoff[k], isdst = isdstInt(sp.tt_isdst[k]));
+        }
+        i = i + 1;
+    }
+    return AbbrevOffset(found = false);
+}
+
+## pg_timezone_abbrev_is_known: whether `abbrev` is used in `tz` at all, and whether with one meaning only.
+pub func pg_timezone_abbrev_is_known(abbrev: string, tz: PgTz): AbbrevKnown {
+    let sp = tz.state;
+    let abbrind = abbrevIndex(sp, abbrev);
+    if (abbrind < 0) { return AbbrevKnown(known = false); }
+    var result = false;
+    var isfixed = false;
+    var gmtoff = 0;
+    var isdst = 0;
+    for (var i = 0; i < sp.typecnt; i = i + 1) {
+        if (sp.tt_desigidx[i] == abbrind) {
+            if (not result) {
+                isfixed = true;
+                gmtoff = sp.tt_utoff[i];
+                isdst = isdstInt(sp.tt_isdst[i]);
+                result = true;
+            } else if (gmtoff != sp.tt_utoff[i] or isdst != isdstInt(sp.tt_isdst[i])) {
+                isfixed = false;
+                break;
+            }
+        }
+    }
+    if (not result) { return AbbrevKnown(known = false); }
+    return AbbrevKnown(known = true, isfixed = isfixed, gmtoff = gmtoff, isdst = isdst);
+}
+
+## pg_get_next_timezone_abbrev's results: the abbreviation at the index and the index of the next one.
+pub struct NextAbbrev {
+    pub let abbrev: string;
+    pub let next: int;
+}
+
+## pg_get_next_timezone_abbrev: the abbreviation at `indx` (start at 0) and the next index; None past the end.
+pub func pg_get_next_timezone_abbrev(indx: int, tz: PgTz): Option[NextAbbrev] {
+    let sp = tz.state;
+    if (indx < 0 or indx >= sp.charcnt) { return None; }
+    let result = sp.charsAt(indx);
+    var abbrind = indx;
+    while (sp.chars[abbrind] != 0) { abbrind = abbrind + 1; }
+    return Some(NextAbbrev(abbrev = result, next = abbrind + 1));
+}
+
+## All abbreviations of the zone, in pg_get_next_timezone_abbrev's order.
+pub func pg_timezone_abbrev_list(tz: PgTz): list[string] {
+    var out: list[string] = [];
+    var indx = 0;
+    while (true) {
+        match pg_get_next_timezone_abbrev(indx, tz) {
+            None => { break; }
+            Some(n) => {
+                out.push(n.abbrev);
+                indx = n.next;
+            }
+        }
+    }
+    return out;
+}
+
+## pg_get_timezone_offset: the zone's UT offset (seconds east) if it only ever uses one.
+pub func pg_get_timezone_offset(tz: PgTz): Option[int] {
+    let sp = tz.state;
+    for (var i = 1; i < sp.typecnt; i = i + 1) {
+        if (sp.tt_utoff[i] != sp.tt_utoff[0]) { return None; }
+    }
+    return Some(sp.tt_utoff[0]);
+}
+
+## pg_get_timezone_name.
+pub func pg_get_timezone_name(tz: PgTz): string { return tz.TZname; }
+
+## pg_tz_acceptable: reject leap-second-aware zones (2000-01-01 00:00:00 UTC must have tm_sec 0).
+pub func pg_tz_acceptable(tz: PgTz): bool {
+    let time2000 = (2451545 - 2440588) * 86400;
+    match pg_localtime(time2000, tz) {
+        None => { return false; }
+        Some(tt) => { return tt.tm_sec == 0; }
+    }
+}
