@@ -15,7 +15,8 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   `source/backend/parser`. Read the upstream file in `third_party/postgresql-19.0/` for the
   behaviour to match.
 - Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
-  match upstream byte for byte. Improvements follow the classes in `specs/postgresql-improvements.md`.
+  match upstream byte for byte. An error's `file`/`line` (LOCATION under VERBOSITY=verbose) is the line where
+  `ereport(` / `elog(` starts in `third_party/postgresql-19.0`, not the line of its `errmsg(`. Improvements follow the classes in `specs/postgresql-improvements.md`.
 - Toolchain: Loup Lite 1.36.1 in `~/.loup` (a symlink to `~/.loup-1.36.1/…`; 1.36.0 kept in `~/.loup-1.36.0`; user switched 2026-12-06: better perf and memory); run `. tools/env.sh` first in every shell.
   `loup-bootstrap init <name>` shows the `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
   (skips the large reference-derived files, ~30 s).
