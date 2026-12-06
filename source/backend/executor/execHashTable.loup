@@ -1,0 +1,476 @@
+@mode(host.dual)
+
+# The hash join's hash table (HashJoinTable), private (not parallel) case: buckets of chained tuples, tuples
+# packed into 32 kB chunks, the batch split when the inner side outgrows work_mem * hash_mem_multiplier, and
+# the batch "files" holding the rows of later batches. Rows come out in upstream's order: bucket chains are
+# pushed at the head, the bucket array grows (ExecHashIncreaseNumBuckets) and batches split
+# (ExecHashIncreaseNumBatches) by walking the chunks newest first exactly as upstream does, with each row
+# charged its MinimalTuple size (execTupleSize.loup).
+# Upstream: src/backend/executor/nodeHash.c (ExecHashTableCreate, ExecChooseHashTableSize,
+# ExecHashIncreaseBatchSize, ExecHashIncreaseNumBatches, ExecHashIncreaseNumBuckets, ExecHashTableInsert,
+# ExecHashGetBucketAndBatch, ExecHashTableReset, ExecHashTableResetMatchFlags, dense_alloc),
+# src/include/executor/hashjoin.h, nodeHashjoin.c (ExecHashJoinSaveTuple, ExecHashJoinGetSavedTuple).
+# Batch files are kept in memory, in write order. The skew optimization (ExecHashBuildSkewHash) needs
+# pg_statistic MCVs, which this catalog has none of: no skew buckets are ever built.
+
+from backend.utils.fmgr.datum import (Datum, noRef);
+from port.libm import (ceil);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot, slot_getallattrs);
+
+## MAXALIGN(sizeof(HashJoinTupleData)): the chain pointer and the hash value.
+pub const HJTUPLE_OVERHEAD: int = 16;
+const HASH_CHUNK_SIZE: int = 32768;
+const HASH_CHUNK_THRESHOLD: int = 8192;
+const BLCKSZ: int = 8192;
+const SKEW_HASH_MEM_PERCENT: int = 2;
+## MAXALIGN(sizeof(HashSkewBucket)).
+const SKEW_BUCKET_OVERHEAD: int = 16;
+const MaxAllocSize: int = 1073741823;
+const INT_MAX: int = 2147483647;
+
+func maxalign(n: int): int { return ((n + 7) / 8) * 8; }
+
+## pg_nextpower2_32 / pg_nextpower2_size_t (n >= 1).
+pub func nextPower2(n: int): int {
+    var p = 1;
+    while (p < n) { p = p * 2; }
+    return p;
+}
+
+## pg_prevpower2_size_t (n >= 1).
+func prevPower2(n: int): int {
+    var p = 1;
+    while (p * 2 <= n) { p = p * 2; }
+    return p;
+}
+
+pub func ceilLog2(n: int): int {
+    var l = 0;
+    var p = 1;
+    while (p < n) {
+        p = p * 2;
+        l = l + 1;
+    }
+    return l;
+}
+
+## ExecChooseHashTableSize's results.
+pub struct HashTableSize {
+    pub let spaceAllowed: int;
+    pub let nbuckets: int;
+    pub let nbatch: int;
+    pub let numSkewMcvs: int;
+}
+
+## ExecChooseHashTableSize (not parallel).
+pub func ExecChooseHashTableSize(ntuples0: float, tupwidth: int, useskew: bool, hashMemLimit: int): HashTableSize {
+    var ntuples = ntuples0;
+    if (ntuples <= 0.0) { ntuples = 1000.0; }
+    let tupsize = HJTUPLE_OVERHEAD + maxalign(15) + maxalign(tupwidth);
+    let innerRelBytes = ntuples * (tupsize as float);
+    var hashTableBytes = hashMemLimit;
+    var numSkewMcvs = 0;
+    if (useskew) {
+        let bytesPerMcv = tupsize + 8 * 8 + 4 + SKEW_BUCKET_OVERHEAD;
+        var skewMcvs = hashTableBytes / bytesPerMcv;
+        skewMcvs = (skewMcvs * SKEW_HASH_MEM_PERCENT) / 100;
+        if (skewMcvs > INT_MAX) { skewMcvs = INT_MAX; }
+        numSkewMcvs = skewMcvs;
+        if (skewMcvs > 0) { hashTableBytes = hashTableBytes - skewMcvs * bytesPerMcv; }
+    }
+    var spaceAllowed = hashTableBytes;
+    var maxPointers = hashTableBytes / 8;
+    if (maxPointers > MaxAllocSize / 8) { maxPointers = MaxAllocSize / 8; }
+    maxPointers = prevPower2(maxPointers);
+    if (maxPointers > INT_MAX / 2 + 1) { maxPointers = INT_MAX / 2 + 1; }
+    var dbuckets = ceil(ntuples);
+    if (dbuckets > (maxPointers as float)) { dbuckets = maxPointers as float; }
+    var nbuckets = dbuckets as int;
+    if (nbuckets < 1024) { nbuckets = 1024; }
+    nbuckets = nextPower2(nbuckets);
+    var bucketBytes = 8 * nbuckets;
+    var nbatch = 1;
+    if (innerRelBytes + (bucketBytes as float) > (hashTableBytes as float)) {
+        let bucketSize = tupsize + 8;
+        var sbuckets = 1;
+        if (hashTableBytes > bucketSize) { sbuckets = nextPower2(hashTableBytes / bucketSize); }
+        if (sbuckets > maxPointers) { sbuckets = maxPointers; }
+        nbuckets = nextPower2(sbuckets);
+        bucketBytes = nbuckets * 8;
+        var dbatch = ceil(innerRelBytes / ((hashTableBytes - bucketBytes) as float));
+        if (dbatch > (maxPointers as float)) { dbatch = maxPointers as float; }
+        var minbatch = dbatch as int;
+        if (minbatch < 2) { minbatch = 2; }
+        nbatch = nextPower2(minbatch);
+    }
+    while (nbatch > 1) {
+        if (nbuckets > MaxAllocSize / 8 / 2) { break; }
+        if (nbatch < spaceAllowed / BLCKSZ) { break; }
+        nbuckets = nbuckets * 2;
+        numSkewMcvs = numSkewMcvs * 2;
+        spaceAllowed = spaceAllowed * 2;
+        nbatch = nbatch / 2;
+    }
+    return HashTableSize(spaceAllowed = spaceAllowed, nbuckets = nbuckets, nbatch = nbatch, numSkewMcvs = numSkewMcvs);
+}
+
+## Rows kept flat, row-major, in three lanes (values / refs / isnull) with a hash value and a MinimalTuple
+## length per row: a batch file, or the tuple storage of the in-memory table.
+pub class HashRows {
+    pub let ncols: int;
+    pub let hasRefs: bool;
+    pub let byval: list[bool];
+    pub var nrows: int = 0;
+    pub var values: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var isnull: list[bool] = [];
+    pub var hashes: list[int] = [];
+    pub var tlens: list[int] = [];
+    ## The read position (a batch file being read back).
+    pub var readpos: int = 0;
+
+    pub func constructor(ncols: int, hasRefs: bool, byval: list[bool]) {
+        self.ncols = ncols;
+        self.hasRefs = hasRefs;
+        self.byval = byval;
+    }
+
+    ## A store with the same shape and no rows.
+    pub func emptyLike(): HashRows { return HashRows(self.ncols, self.hasRefs, self.byval); }
+
+    ## Append the row in `slot` (all columns valid).
+    pub safe modifier func putSlot(slot: TupleTableSlot, hash: int, tlen: int): int {
+        for (var i = 0; i < self.ncols; i = i + 1) {
+            self.values.push(slot.values[i]);
+            self.isnull.push(slot.isnull[i]);
+            if (self.hasRefs) {
+                if (self.byval[i]) { self.refs.push(noRef()); } else { self.refs.push(slot.refs[i]); }
+            }
+        }
+        self.hashes.push(hash);
+        self.tlens.push(tlen);
+        self.nrows = self.nrows + 1;
+        return self.nrows - 1;
+    }
+
+    ## Append row `row` of `src`.
+    pub safe modifier func putRow(src: HashRows, row: int): int {
+        let base = row * self.ncols;
+        for (var i = 0; i < self.ncols; i = i + 1) {
+            self.values.push(src.values[base + i]);
+            self.isnull.push(src.isnull[base + i]);
+            if (self.hasRefs) { self.refs.push(src.refs[base + i]); }
+        }
+        self.hashes.push(src.hashes[row]);
+        self.tlens.push(src.tlens[row]);
+        self.nrows = self.nrows + 1;
+        return self.nrows - 1;
+    }
+
+    ## Row `row` into `slot`.
+    pub safe func storeRow(row: int, edits slot: TupleTableSlot): void {
+        let base = row * self.ncols;
+        for (var i = 0; i < self.ncols; i = i + 1) {
+            slot.values[i] = self.values[base + i];
+            slot.isnull[i] = self.isnull[base + i];
+            if (self.hasRefs) { slot.refs[i] = self.refs[base + i]; }
+        }
+        slot.storeVirtual();
+    }
+}
+
+## Rows of the shape of `desc`.
+pub func hashRowsFor(desc: TupleDesc): HashRows {
+    var any = false;
+    for (b in desc.attbyval) { if (not b) { any = true; } }
+    return HashRows(desc.natts, any, desc.attbyval);
+}
+
+## A dense_alloc chunk: the rows allocated in it, in allocation order, and the bytes used.
+pub class HashChunk {
+    pub var rows: list[int] = [];
+    pub var used: int = 0;
+    pub let maxlen: int;
+
+    pub func constructor(maxlen: int) { self.maxlen = maxlen; }
+
+    pub safe modifier func add(row: int, size: int): void {
+        self.rows.push(row);
+        self.used = self.used + size;
+    }
+}
+
+## HashJoinTableData (the fields the private, skew-less case uses).
+pub class HashJoinTable {
+    pub var nbuckets: int;
+    pub var log2_nbuckets: int;
+    pub var nbuckets_original: int;
+    pub var nbuckets_optimal: int;
+    pub var log2_nbuckets_optimal: int;
+    pub var nbatch: int;
+    pub var curbatch: int = 0;
+    pub var nbatch_original: int;
+    pub var nbatch_outstart: int;
+    pub var growEnabled: bool = true;
+    pub var totalTuples: float = 0.0;
+    pub var spaceUsed: int = 0;
+    pub var spacePeak: int = 0;
+    pub var spaceAllowed: int;
+    ## Bucket heads and chains: row numbers into `store`, -1 for none.
+    pub var buckets: list[int] = [];
+    pub var next: list[int] = [];
+    pub var matched: list[bool] = [];
+    pub var store: HashRows;
+    ## The chunks, newest LAST (upstream's list head is the last element here).
+    pub var chunks: list[HashChunk] = [];
+    ## Batch files (None-less: an empty HashRows with `present` false stands for no file).
+    pub var innerBatch: list[HashRows] = [];
+    pub var innerPresent: list[bool] = [];
+    pub var outerBatch: list[HashRows] = [];
+    pub var outerPresent: list[bool] = [];
+    let innerShape: HashRows;
+    let outerShape: HashRows;
+
+    pub func constructor(size: HashTableSize, innerDesc: TupleDesc, outerDesc: TupleDesc) {
+        self.nbuckets = size.nbuckets;
+        self.nbuckets_original = size.nbuckets;
+        self.nbuckets_optimal = size.nbuckets;
+        self.log2_nbuckets = ceilLog2(size.nbuckets);
+        self.log2_nbuckets_optimal = self.log2_nbuckets;
+        self.nbatch = size.nbatch;
+        self.nbatch_original = size.nbatch;
+        self.nbatch_outstart = size.nbatch;
+        self.spaceAllowed = size.spaceAllowed;
+        self.store = hashRowsFor(innerDesc);
+        self.innerShape = hashRowsFor(innerDesc);
+        self.outerShape = hashRowsFor(outerDesc);
+        for (var i = 0; i < size.nbuckets; i = i + 1) { self.buckets.push(-1); }
+        for (var b = 0; b < size.nbatch; b = b + 1) {
+            self.innerBatch.push(self.innerShape.emptyLike());
+            self.innerPresent.push(false);
+            self.outerBatch.push(self.outerShape.emptyLike());
+            self.outerPresent.push(false);
+        }
+    }
+
+    ## ExecHashGetBucketAndBatch: the bucket number.
+    pub func bucketOf(hash: int): int { return hash & (self.nbuckets - 1); }
+
+    ## ExecHashGetBucketAndBatch: the batch number (rotate the hash right by log2_nbuckets).
+    pub func batchOf(hash: int): int {
+        if (self.nbatch <= 1) { return 0; }
+        let r = self.log2_nbuckets & 31;
+        var rot = hash;
+        if (r != 0) { rot = ((hash >> r) | (hash << (32 - r))) & 4294967295; }
+        return rot & (self.nbatch - 1);
+    }
+
+    ## dense_alloc's chunk bookkeeping for a new row of `size` bytes (MAXALIGNed here).
+    safe modifier func denseAlloc(row: int, size0: int): void {
+        let size = maxalign(size0);
+        let n = self.chunks.length();
+        if (size > HASH_CHUNK_THRESHOLD) {
+            var c = HashChunk(size);
+            c.add(row, size);
+            if (n > 0) {
+                # inserted second in upstream's list: just before the head
+                let head = self.chunks[n - 1];
+                self.chunks[n - 1] = c;
+                self.chunks.push(head);
+            } else {
+                self.chunks.push(c);
+            }
+            return;
+        }
+        if (n == 0 or self.chunks[n - 1].maxlen - self.chunks[n - 1].used < size) {
+            var c = HashChunk(HASH_CHUNK_SIZE);
+            c.add(row, size);
+            self.chunks.push(c);
+            return;
+        }
+        var head = self.chunks[n - 1];
+        head.add(row, size);
+    }
+
+    ## A row into the in-memory table: storage, chunk, bucket chain head.
+    safe modifier func addInMemory(row: int, bucketno: int): void {
+        self.next.push(self.buckets[bucketno]);
+        self.matched.push(false);
+        self.buckets[bucketno] = row;
+        self.denseAlloc(row, HJTUPLE_OVERHEAD + self.store.tlens[row]);
+    }
+
+    ## ExecHashJoinSaveTuple into an inner batch file.
+    safe modifier func saveInner(batchno: int, slot: TupleTableSlot, hash: int, tlen: int): void {
+        self.innerPresent[batchno] = true;
+        var f = self.innerBatch[batchno];
+        f.putSlot(slot, hash, tlen);
+    }
+
+    ## ExecHashJoinSaveTuple into an outer batch file.
+    pub safe modifier func saveOuter(batchno: int, slot: TupleTableSlot, hash: int): void {
+        self.outerPresent[batchno] = true;
+        var f = self.outerBatch[batchno];
+        f.putSlot(slot, hash, 0);
+    }
+
+    ## ExecHashTableInsert: `slot` holds the row (all columns valid), `tlen` its MinimalTuple length.
+    pub safe modifier func insert(slot: TupleTableSlot, hash: int, tlen: int): void {
+        let bucketno = self.bucketOf(hash);
+        let batchno = self.batchOf(hash);
+        if (batchno == self.curbatch) {
+            let row = self.store.putSlot(slot, hash, tlen);
+            self.addInMemory(row, bucketno);
+            if (self.nbatch == 1 and self.totalTuples > (self.nbuckets_optimal as float)) {
+                if (self.nbuckets_optimal <= INT_MAX / 2 and self.nbuckets_optimal * 2 <= MaxAllocSize / 8) {
+                    self.nbuckets_optimal = self.nbuckets_optimal * 2;
+                    self.log2_nbuckets_optimal = self.log2_nbuckets_optimal + 1;
+                }
+            }
+            self.spaceUsed = self.spaceUsed + HJTUPLE_OVERHEAD + tlen;
+            if (self.spaceUsed > self.spacePeak) { self.spacePeak = self.spaceUsed; }
+            if (self.spaceUsed + self.nbuckets_optimal * 8 > self.spaceAllowed) { self.increaseNumBatches(); }
+        } else {
+            self.saveInner(batchno, slot, hash, tlen);
+        }
+    }
+
+    ## ExecHashTableInsert of row `row` of a batch file being reloaded.
+    pub safe modifier func insertSaved(src: HashRows, row: int): void {
+        let hash = src.hashes[row];
+        let tlen = src.tlens[row];
+        let bucketno = self.bucketOf(hash);
+        let batchno = self.batchOf(hash);
+        if (batchno == self.curbatch) {
+            let r = self.store.putRow(src, row);
+            self.addInMemory(r, bucketno);
+            if (self.nbatch == 1 and self.totalTuples > (self.nbuckets_optimal as float)) {
+                if (self.nbuckets_optimal <= INT_MAX / 2 and self.nbuckets_optimal * 2 <= MaxAllocSize / 8) {
+                    self.nbuckets_optimal = self.nbuckets_optimal * 2;
+                    self.log2_nbuckets_optimal = self.log2_nbuckets_optimal + 1;
+                }
+            }
+            self.spaceUsed = self.spaceUsed + HJTUPLE_OVERHEAD + tlen;
+            if (self.spaceUsed > self.spacePeak) { self.spacePeak = self.spaceUsed; }
+            if (self.spaceUsed + self.nbuckets_optimal * 8 > self.spaceAllowed) { self.increaseNumBatches(); }
+        } else {
+            self.innerPresent[batchno] = true;
+            var f = self.innerBatch[batchno];
+            f.putRow(src, row);
+        }
+    }
+
+    ## ExecHashIncreaseBatchSize: double the memory allowed instead when the batch files' buffers would use
+    ## more than the table.
+    safe modifier func increaseBatchSize(): bool {
+        let batchSpace = self.nbatch * 2 * BLCKSZ;
+        if (self.spaceAllowed <= batchSpace) {
+            self.spaceAllowed = self.spaceAllowed * 2;
+            return true;
+        }
+        return false;
+    }
+
+    ## ExecHashIncreaseNumBatches.
+    safe modifier func increaseNumBatches(): void {
+        let oldnbatch = self.nbatch;
+        if (not self.growEnabled) { return; }
+        if (oldnbatch > INT_MAX / 2 or oldnbatch > MaxAllocSize / 16) { return; }
+        if (self.increaseBatchSize()) { return; }
+        let nbatch = oldnbatch * 2;
+        for (var b = oldnbatch; b < nbatch; b = b + 1) {
+            self.innerBatch.push(self.innerShape.emptyLike());
+            self.innerPresent.push(false);
+            self.outerBatch.push(self.outerShape.emptyLike());
+            self.outerPresent.push(false);
+        }
+        self.nbatch = nbatch;
+        var ninmemory = 0;
+        var nfreed = 0;
+        if (self.nbuckets_optimal != self.nbuckets) {
+            self.nbuckets = self.nbuckets_optimal;
+            self.log2_nbuckets = self.log2_nbuckets_optimal;
+        }
+        var nb: list[int] = [];
+        for (var i = 0; i < self.nbuckets; i = i + 1) { nb.push(-1); }
+        self.buckets = nb;
+        let old = self.store;
+        let oldchunks = self.chunks;
+        self.store = old.emptyLike();
+        self.chunks = [];
+        self.next = [];
+        self.matched = [];
+        var ci = oldchunks.length() - 1;
+        while (ci >= 0) {
+            let ch = oldchunks[ci];
+            for (row in ch.rows) {
+                ninmemory = ninmemory + 1;
+                let hash = old.hashes[row];
+                let bucketno = self.bucketOf(hash);
+                let batchno = self.batchOf(hash);
+                if (batchno == self.curbatch) {
+                    let r = self.store.putRow(old, row);
+                    self.addInMemory(r, bucketno);
+                } else {
+                    self.innerPresent[batchno] = true;
+                    var f = self.innerBatch[batchno];
+                    f.putRow(old, row);
+                    self.spaceUsed = self.spaceUsed - (HJTUPLE_OVERHEAD + old.tlens[row]);
+                    nfreed = nfreed + 1;
+                }
+            }
+            ci = ci - 1;
+        }
+        if (nfreed == 0 or nfreed == ninmemory) { self.growEnabled = false; }
+    }
+
+    ## ExecHashIncreaseNumBuckets: rebuild the chains over the larger bucket array, walking the chunks newest
+    ## first.
+    pub safe modifier func increaseNumBuckets(): void {
+        if (self.nbuckets >= self.nbuckets_optimal) { return; }
+        self.nbuckets = self.nbuckets_optimal;
+        self.log2_nbuckets = self.log2_nbuckets_optimal;
+        var nb: list[int] = [];
+        for (var i = 0; i < self.nbuckets; i = i + 1) { nb.push(-1); }
+        self.buckets = nb;
+        var ci = self.chunks.length() - 1;
+        while (ci >= 0) {
+            let ch = self.chunks[ci];
+            for (row in ch.rows) {
+                let b = self.bucketOf(self.store.hashes[row]);
+                self.next[row] = self.buckets[b];
+                self.buckets[b] = row;
+            }
+            ci = ci - 1;
+        }
+    }
+
+    ## ExecHashTableReset: an empty table for the next batch (same bucket count).
+    pub safe modifier func reset(): void {
+        var nb: list[int] = [];
+        for (var i = 0; i < self.nbuckets; i = i + 1) { nb.push(-1); }
+        self.buckets = nb;
+        self.spaceUsed = 0;
+        self.store = self.store.emptyLike();
+        self.chunks = [];
+        self.next = [];
+        self.matched = [];
+    }
+
+    ## ExecHashTableResetMatchFlags.
+    pub safe modifier func resetMatchFlags(): void {
+        for (var i = 0; i < self.matched.length(); i = i + 1) { self.matched[i] = false; }
+    }
+
+    pub safe modifier func setMatched(row: int): void { self.matched[row] = true; }
+
+    pub safe modifier func closeInner(batchno: int): void {
+        self.innerPresent[batchno] = false;
+        self.innerBatch[batchno] = self.innerShape.emptyLike();
+    }
+
+    pub safe modifier func closeOuter(batchno: int): void {
+        self.outerPresent[batchno] = false;
+        self.outerBatch[batchno] = self.outerShape.emptyLike();
+    }
+}

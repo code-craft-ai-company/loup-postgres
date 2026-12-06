@@ -13,9 +13,13 @@
 #
 # tuplesort_sort_memtuples: 40 rows or more whose first key compares as an integer (the sort support of int4
 # and date: ssup_datum_int32_cmp; of int8, timestamp and timestamptz: ssup_datum_signed_cmp) are radix sorted
-# (radix_sort_tuple / radix_sort_recursive), others quicksorted. Abbreviated keys (text, name, bytea, uuid,
-# numeric, ...) are not made: such sorts are quicksorted on the full values, so rows whose keys are all equal
-# may come out in another order than upstream's when there are 40 rows or more.
+# (radix_sort_tuple / radix_sort_recursive), others quicksorted. A first key of text, varchar or bpchar (C
+# collation), bytea or uuid is abbreviated to its first 8 bytes (varstr_abbrev_convert, bytea_abbrev_convert,
+# uuid_abbrev_convert; compared as ssup_datum_unsigned_cmp, so radix sorted too) unless the sort is bounded or
+# the abbreviation is aborted (consider_abort_common with varstr_abbrev_abort / bytea_abbrev_abort /
+# uuid_abbrev_abort, over the same HyperLogLog estimates). The abbreviation only decides the radix sort's
+# partitions: comparisons give the same results with it or without. Not abbreviated: inet, macaddr (their sorts
+# are quicksorted, so equal keys among 40 rows or more may come out in another order).
 
 from backend.utils.fmgr.datum import (Datum);
 from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
@@ -23,6 +27,8 @@ from backend.utils.cache.syscache import (SysCache);
 from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
 from backend.executor.execCompare import (SortComparator, sortComparator);
 from backend.executor.execTuplestore import (Tuplestore);
+from backend.lib.hyperloglog import (HyperLogLog);
+from common.hashfn import (hash_bytes, hash_uint32);
 
 ## Below this many rows quicksort is used rather than radix sort (QSORT_THRESHOLD).
 const QSORT_THRESHOLD: int = 40;
@@ -44,8 +50,20 @@ pub class Tuplesort {
     var keyNullsFirst: list[bool] = [];
     var keyWord: list[bool] = [];
     var keyByRef: list[bool] = [];
-    ## The radix kind of each key: 0 none, 1 ssup_datum_int32_cmp, 2 ssup_datum_signed_cmp.
+    ## The radix kind of each key: 0 none, 1 ssup_datum_int32_cmp, 2 ssup_datum_signed_cmp, 3 an abbreviated
+    ## key (ssup_datum_unsigned_cmp).
     var keyRadix: list[int] = [];
+    ## The first key's abbreviation (abbrev_converter): 0 none, 1 text, 2 bpchar, 3 bytea, 4 uuid.
+    var abbrevKind: int = 0;
+    ## The abbreviated key of each row (by row number) as two big-endian 32-bit halves.
+    var abbrevHi: list[int] = [];
+    var abbrevLo: list[int] = [];
+    var abbrevNext: int = 10;
+    var abbrCard: HyperLogLog = HyperLogLog(10);
+    var fullCard: HyperLogLog = HyperLogLog(10);
+    var propCard: float = 0.20;
+    var uuidInputCount: int = 0;
+    var uuidEstimating: bool = true;
     ## radix sort's per-tuple byte (SortTuple.curbyte), by row number.
     var curbyte: list[int] = [];
     var nkeys: int = 0;
@@ -54,6 +72,8 @@ pub class Tuplesort {
     var bounded: bool = false;
     var bound: int = 0;
     var isBoundedHeap: bool = false;
+    ## tuplesort_used_bound: the sort kept only the bound's rows in a heap.
+    pub var boundUsed: bool = false;
     var readpos: int = 0;
 
     pub func constructor(desc: TupleDesc) { self.store = Tuplestore(desc); }
@@ -75,14 +95,142 @@ pub class Tuplesort {
         } else if (fname == "btint8cmp" or fname == "timestamp_cmp") {
             radix = 2;
         }
+        if (self.nkeys == 0) {
+            # sortKey->abbreviate for the first key; varstr_sortsupport abbreviates only in the C collation
+            let collC = collation == 100 or collation == 950 or collation == 951;
+            var kind = 0;
+            if ((fname == "bttextcmp" and collC) or fname == "bttext_pattern_cmp") {
+                kind = 1;
+            } else if ((fname == "bpcharcmp" and collC) or fname == "btbpchar_pattern_cmp") {
+                kind = 2;
+            } else if (fname == "byteacmp") {
+                kind = 3;
+            } else if (fname == "uuid_cmp") {
+                kind = 4;
+            }
+            if (kind != 0) {
+                self.abbrevKind = kind;
+                radix = 3;
+            }
+        }
         self.keyRadix.push(radix);
         self.nkeys = self.nkeys + 1;
     }
 
     ## tuplesort_set_bound.
     pub modifier func setBound(n: int): void {
+        if (n > 1073741823) { return; }
         self.bounded = true;
         self.bound = n;
+        # bounded sorts do not abbreviate
+        if (self.abbrevKind != 0) {
+            self.abbrevKind = 0;
+            self.keyRadix[0] = 0;
+        }
+    }
+
+    # ------------------------------------------------------------ abbreviated keys
+
+    ## The bytes the first key's abbreviation and hashes see, or None when the value is not of a known form.
+    func keyBytes(d: Datum): list[int]? {
+        var out: list[int] = [];
+        match d {
+            Datum.Text(v) => {
+                var n = v.byteLength();
+                if (self.abbrevKind == 2) {
+                    while (n > 0 and v.byteAt(n - 1) == 32) { n = n - 1; }
+                }
+                for (var i = 0; i < n; i = i + 1) { out.push(v.byteAt(i) as int); }
+            }
+            Datum.Bytes(v) => {
+                let n = v.length();
+                for (var i = 0; i < n; i = i + 1) { out.push(v[i] as int); }
+            }
+            _ => { return None; }
+        }
+        return Some(out);
+    }
+
+    ## consider_abort_common, with memtupcount rows already kept: true when the abbreviation is to stop.
+    modifier func considerAbort(): bool {
+        if (self.memtupcount < self.abbrevNext) { return false; }
+        self.abbrevNext = self.abbrevNext * 2;
+        if (self.abbrevKind == 4) {
+            # uuid_abbrev_abort
+            if (self.memtupcount < 10000 or self.uuidInputCount < 10000 or not self.uuidEstimating) { return false; }
+            let card = self.abbrCard.estimate();
+            if (card > 100000.0) {
+                self.uuidEstimating = false;
+                return false;
+            }
+            return card < (self.uuidInputCount as float) / 2000.0 + 0.5;
+        }
+        # varstr_abbrev_abort / bytea_abbrev_abort
+        if (self.memtupcount < 100) { return false; }
+        var abbrevDistinct = self.abbrCard.estimate();
+        var keyDistinct = self.fullCard.estimate();
+        if (abbrevDistinct < 1.0) { abbrevDistinct = 1.0; }
+        if (keyDistinct < 1.0) { keyDistinct = 1.0; }
+        if (abbrevDistinct > keyDistinct * self.propCard) {
+            if (self.memtupcount > 10000) { self.propCard = self.propCard * 0.65; }
+            return false;
+        }
+        return true;
+    }
+
+    ## The abbreviated key of the row just stored (the abbrev_converter, with its cardinality bookkeeping).
+    safe modifier func abbreviate(row: int): void {
+        while (self.abbrevHi.length() < row) {
+            self.abbrevHi.push(0);
+            self.abbrevLo.push(0);
+        }
+        let p = row * self.store.ncols + self.keyCol[0];
+        if (self.store.isnull[p]) {
+            self.abbrevHi.push(0);
+            self.abbrevLo.push(0);
+            return;
+        }
+        var kb: list[int] = [];
+        match self.keyBytes(self.store.refs[p]) {
+            Some(b) => { kb = b; }
+            None => {
+                self.abbrevKind = 0;
+                self.keyRadix[0] = 0;
+                return;
+            }
+        }
+        if (self.considerAbort()) {
+            self.abbrevKind = 0;
+            self.keyRadix[0] = 0;
+            return;
+        }
+        let len = kb.length();
+        var pre: list[int] = [];
+        for (var i = 0; i < 8; i = i + 1) {
+            if (i < len) { pre.push(kb[i]); } else { pre.push(0); }
+        }
+        let hi = ((pre[0] * 256 + pre[1]) * 256 + pre[2]) * 256 + pre[3];
+        let lo = ((pre[4] * 256 + pre[5]) * 256 + pre[6]) * 256 + pre[7];
+        self.abbrevHi.push(hi);
+        self.abbrevLo.push(lo);
+        # DatumGetUInt32(res) ^ (DatumGetUInt64(res) >> 32) of the little-endian Datum holding the prefix
+        let w0 = ((pre[3] * 256 + pre[2]) * 256 + pre[1]) * 256 + pre[0];
+        let w1 = ((pre[7] * 256 + pre[6]) * 256 + pre[5]) * 256 + pre[4];
+        let tmp = w0 ^ w1;
+        if (self.abbrevKind == 4) {
+            self.uuidInputCount = self.uuidInputCount + 1;
+            if (self.uuidEstimating) { self.abbrCard.add(hash_uint32(tmp)); }
+            return;
+        }
+        var hb = kb;
+        if (len > 64) {
+            hb = [];
+            for (var i = 0; i < 64; i = i + 1) { hb.push(kb[i]); }
+        }
+        var h = hash_bytes(hb);
+        if (len > 64) { h = h ^ (hash_uint32(len) & 4294967295); }
+        self.fullCard.add(h);
+        self.abbrCard.add(hash_uint32(tmp));
     }
 
     ## comparetup_heap: ApplySortComparator over the keys.
@@ -136,6 +284,7 @@ pub class Tuplesort {
     pub safe modifier func putSlot(edits slot: TupleTableSlot): void {
         self.store.putSlot(edits: slot);
         let row = self.store.nrows - 1;
+        if (self.abbrevKind != 0) { self.abbreviate(row); }
         if (self.isBoundedHeap) {
             # TSS_BOUNDED: keep the row only if it sorts before the heap's top (the largest kept)
             if (self.compare(row, self.memtuples[0]) <= 0) {
@@ -178,13 +327,29 @@ pub class Tuplesort {
     ## tuplesort_rescan.
     pub modifier func rescan(): void { self.readpos = 0; }
 
+    ## tuplesort_markpos / tuplesort_restorepos (in memory: the read position).
+    var markpos: int = 0;
+    pub modifier func markPos(): void { self.markpos = self.readpos; }
+    pub modifier func restorePos(): void { self.readpos = self.markpos; }
+
     # ------------------------------------------------------------ radix sort
 
     ## current_byte(normalize_datum(datum1), level) of row `row`'s first key (not NULL).
     func radixByte(row: int, level: int): int {
-        let w = self.store.values[row * self.store.ncols + self.keyCol[0]];
         var b = 0;
-        if (self.keyRadix[0] == 1) {
+        let kind = self.keyRadix[0];
+        if (kind == 3) {
+            # the abbreviated key's bytes, most significant first
+            if (level < 4) {
+                b = (self.abbrevHi[row] / pow256(3 - level)) % 256;
+            } else {
+                b = (self.abbrevLo[row] / pow256(7 - level)) % 256;
+            }
+            if (self.keyReverse[0]) { b = 255 - b; }
+            return b;
+        }
+        let w = self.store.values[row * self.store.ncols + self.keyCol[0]];
+        if (kind == 1) {
             # uint32 + PG_INT32_MAX + 1 in the low four bytes
             if (level >= 4) {
                 var u = w % 4294967296;
@@ -273,8 +438,8 @@ pub class Tuplesort {
                     } else {
                         self.radixSortRecursive(begin + startOffset, num, nextLevel);
                     }
-                } else if (self.nkeys > 1) {
-                    # comparetup_tiebreak: the other keys (the first is equal)
+                } else if (self.nkeys > 1 or self.keyRadix[0] == 3) {
+                    # comparetup_tiebreak: the full first key when abbreviated, then the other keys
                     self.qsort(begin + startOffset, num);
                 }
             }
@@ -316,7 +481,7 @@ pub class Tuplesort {
             notNullStart = d1;
             notNullCount = d2;
         }
-        if (self.nkeys > 1 and nullCount > 1) { self.qsort(nullStart, nullCount); }
+        if ((self.nkeys > 1 or self.keyRadix[0] == 3) and nullCount > 1) { self.qsort(nullStart, nullCount); }
         if (notNullCount < QSORT_THRESHOLD) {
             self.qsort(notNullStart, notNullCount);
         } else {
@@ -358,6 +523,7 @@ pub class Tuplesort {
         self.memtupcount = tupcount;
         self.reversed = not self.reversed;
         self.isBoundedHeap = false;
+        self.boundUsed = true;
     }
 
     safe modifier func heapInsert(t: int): void {

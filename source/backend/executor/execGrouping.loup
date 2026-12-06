@@ -1,0 +1,432 @@
+@mode(host.dual)
+
+# Grouping support: comparing rows on grouping columns (execTuplesMatch) and the tuple hash table hashed
+# aggregation, hashed set operations and hashed subplans keep their groups in. The table is a port of
+# simplehash.h (open addressing, linear probing with Robin Hood displacement, growth by doubling) keyed on
+# TupleHashTableHash's murmurhash32 of the combined key hashes, so walking it (tuplehash_iterate) yields the
+# groups in upstream's order.
+# Upstream: src/backend/executor/execGrouping.c (execTuplesMatchPrepare, execTuplesHashPrepare,
+# BuildTupleHashTable, LookupTupleHashEntry, FindTupleHashEntry, TupleHashTableHash_internal,
+# TupleHashTableMatch, ResetTupleHashTable), src/include/lib/simplehash.h (SH_CREATE, SH_GROW,
+# SH_INSERT_HASH_INTERNAL, SH_LOOKUP_HASH_INTERNAL, SH_START_ITERATE, SH_ITERATE), common/hashfn.h
+# (murmurhash32), execExpr.c (ExecBuildHash32FromAttrs, ExecBuildGroupingEqual).
+
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
+from backend.utils.fmgr.fmgr import (fmgr_info);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.lsyscache import (get_opcode);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot, slot_getallattrs, execError);
+from backend.executor.execHashKeys import (get_op_hash_functions);
+from backend.executor.execHashTable import (HashRows, hashRowsFor);
+
+const UINT32_MASK: int = 4294967295;
+const SH_FILLFACTOR: float = 0.9;
+const SH_MAX_FILLFACTOR: float = 0.98;
+const SH_GROW_MAX_DIB: int = 25;
+const SH_GROW_MAX_MOVE: int = 150;
+const SH_GROW_MIN_FILLFACTOR: float = 0.1;
+const SH_MAX_SIZE: int = 4294967296;
+
+## (a * b) mod 2^32 for a, b < 2^32 (without overflowing 64 bits).
+pub func mul32(a: int, b: int): int {
+    return ((a * (b & 65535)) + (((a * (b >> 16)) & 65535) << 16)) & UINT32_MASK;
+}
+
+## murmurhash32: the finalizer TupleHashTableHash applies to the combined key hash.
+pub func murmurhash32(data: int): int {
+    var h = data & UINT32_MASK;
+    h = h ^ (h >> 16);
+    h = mul32(h, 2246822507);
+    h = h ^ (h >> 13);
+    h = mul32(h, 3266489909);
+    h = h ^ (h >> 16);
+    return h;
+}
+
+pub func rotl32(h: int): int { return ((h << 1) | (h >> 31)) & UINT32_MASK; }
+
+## Comparing rows on key columns with equality functions (ExecBuildGroupingEqual: NULL equals NULL).
+pub class TupleMatcher {
+    pub let cols: list[int];
+    var eqFc: list[FunctionCallInfo] = [];
+    var byref: list[bool] = [];
+
+    ## `cols` 0-based; `eqfuncs` the equality functions; `colls` the collations; `desc` the rows' type.
+    pub func constructor(cols: list[int], eqfuncs: list[int], colls: list[int], desc: TupleDesc) {
+        self.cols = cols;
+        for (var i = 0; i < cols.length(); i = i + 1) {
+            self.eqFc.push(FunctionCallInfo(fmgr_info(eqfuncs[i]), 2, colls[i], None, None));
+            self.byref.push(not desc.attbyval[cols[i]]);
+        }
+    }
+
+    ## Whether the first `n` key columns of rows a and b match (last column compared first, as upstream).
+    pub safe modifier func matchSlots(edits a: TupleTableSlot, edits b: TupleTableSlot, n: int): bool {
+        var i = n - 1;
+        while (i >= 0) {
+            let c = self.cols[i];
+            let n1 = a.isnull[c];
+            let n2 = b.isnull[c];
+            if (n1 != n2) { return false; }
+            if (not n1) {
+                if (self.byref[i]) {
+                    setArgRef(edits: self.eqFc[i], 0, a.refs[c]);
+                    setArgRef(edits: self.eqFc[i], 1, b.refs[c]);
+                } else {
+                    setArg(edits: self.eqFc[i], 0, a.values[c]);
+                    setArg(edits: self.eqFc[i], 1, b.values[c]);
+                }
+                let eq = FunctionCallInvoke(edits: self.eqFc[i]);
+                if (self.eqFc[i].isnull or eq == 0) { return false; }
+            }
+            i = i - 1;
+        }
+        return true;
+    }
+
+    ## Whether key column i of stored row `row` matches column `probeCol` of `slot`.
+    pub safe modifier func matchStored(rows: HashRows, row: int, edits slot: TupleTableSlot, probeCols: list[int]): bool {
+        let base = row * rows.ncols;
+        var i = self.cols.length() - 1;
+        while (i >= 0) {
+            let c = self.cols[i];
+            let pc = probeCols[i];
+            let n1 = rows.isnull[base + c];
+            let n2 = slot.isnull[pc];
+            if (n1 != n2) { return false; }
+            if (not n1) {
+                if (self.byref[i]) {
+                    setArgRef(edits: self.eqFc[i], 0, rows.refs[base + c]);
+                    setArgRef(edits: self.eqFc[i], 1, slot.refs[pc]);
+                } else {
+                    setArg(edits: self.eqFc[i], 0, rows.values[base + c]);
+                    setArg(edits: self.eqFc[i], 1, slot.values[pc]);
+                }
+                let eq = FunctionCallInvoke(edits: self.eqFc[i]);
+                if (self.eqFc[i].isnull or eq == 0) { return false; }
+            }
+            i = i - 1;
+        }
+        return true;
+    }
+}
+
+## A plan's 1-based column numbers (grpColIdx, uniqColIdx, ...) made 0-based.
+pub func zeroBasedCols(l: list[int]?): list[int] {
+    var r: list[int] = [];
+    match l {
+        Some(x) => { for (c in x) { r.push(c - 1); } }
+        None => {}
+    }
+    return r;
+}
+
+## An optional plan array, [] for none.
+pub func intsOr(l: list[int]?): list[int] {
+    match l {
+        Some(x) => { return x; }
+        None => { return []; }
+    }
+}
+
+## The equality functions of equality operators (get_opcode).
+pub func eqFunctions(cache: SysCache, eqOperators: list[int]): list[int] {
+    var r: list[int] = [];
+    for (op in eqOperators) { r.push(get_opcode(cache, op)); }
+    return r;
+}
+
+## execTuplesHashPrepare's hash functions: the right-hand hash function of each equality operator.
+pub func hashFunctions(cache: SysCache, eqOperators: list[int]): list[int] {
+    var r: list[int] = [];
+    for (op in eqOperators) {
+        let fns = get_op_hash_functions(cache, op);
+        if (fns.length() == 0) {
+            throw execError("could not find hash function for hash operator " + op.to_string(), "execGrouping.c",
+                0, "execTuplesHashPrepare");
+        }
+        r.push(fns[1]);
+    }
+    return r;
+}
+
+## Hashing key columns (ExecBuildHash32FromAttrs, non-strict: a NULL key contributes 0).
+pub class KeyHasher {
+    let cols: list[int];
+    var fcs: list[FunctionCallInfo] = [];
+    var byref: list[bool] = [];
+    let initValue: int;
+
+    pub func constructor(cols: list[int], hashfuncs: list[int], colls: list[int], byref: list[bool], initValue: int) {
+        self.cols = cols;
+        self.initValue = initValue;
+        for (var i = 0; i < cols.length(); i = i + 1) {
+            self.fcs.push(FunctionCallInfo(fmgr_info(hashfuncs[i]), 1, colls[i], None, None));
+            self.byref.push(byref[i]);
+        }
+    }
+
+    ## The combined hash of the key columns of `slot` (all columns valid).
+    pub safe modifier func hash(edits slot: TupleTableSlot): int {
+        var h = self.initValue;
+        for (var i = 0; i < self.cols.length(); i = i + 1) {
+            let c = self.cols[i];
+            if (i > 0 or self.initValue != 0) { h = rotl32(h); }
+            if (slot.isnull[c]) {
+                if (i == 0 and self.initValue == 0) { h = 0; }
+                continue;
+            }
+            if (self.byref[i]) {
+                setArgRef(edits: self.fcs[i], 0, slot.refs[c]);
+            } else {
+                setArg(edits: self.fcs[i], 0, slot.values[c]);
+            }
+            let hv = FunctionCallInvoke(edits: self.fcs[i]) & UINT32_MASK;
+            if (i == 0 and self.initValue == 0) { h = hv; } else { h = h ^ hv; }
+        }
+        return h;
+    }
+}
+
+## BuildTupleHashTable's bucket count for an expected number of entries.
+pub func tupleHashBuckets(nelements: float, additionalsize: int, hashMemLimit: int): int {
+    if (nelements != nelements or nelements <= 0.0) { return 1; }
+    var nbuckets = 0;
+    if (nelements >= 4294967295.0) { nbuckets = 4294967295; } else { nbuckets = nelements as int; }
+    let entrysize = 16 + additionalsize;
+    let limit = hashMemLimit / entrysize;
+    if (nbuckets > limit) { nbuckets = limit; }
+    return nbuckets;
+}
+
+## TupleHashTable: groups keyed on their key columns. Entry `e` is row `e` of `rows` (the group's first row,
+## all columns) with hash `rows.hashes[e]`; callers keep per-entry state indexed by entry number.
+pub class TupleHashTable {
+    pub var rows: HashRows;
+    let keyCols: list[int];
+    var matcher: TupleMatcher;
+    var hasher: KeyHasher;
+    ## simplehash: the bucket array (entry number, -1 empty), its size, mask, members and growth threshold.
+    var data: list[int] = [];
+    pub var size: int = 0;
+    var sizemask: int = 0;
+    pub var members: int = 0;
+    var growThreshold: int = 0;
+    ## The iterator (SH_ITERATOR).
+    var iterCur: int = 0;
+    var iterEnd: int = 0;
+    var iterDone: bool = true;
+    let initialSize: int;
+
+    pub func constructor(desc: TupleDesc, keyCols: list[int], eqfuncs: list[int], hashfuncs: list[int],
+            colls: list[int], nbuckets: int) {
+        self.rows = hashRowsFor(desc);
+        self.keyCols = keyCols;
+        self.matcher = TupleMatcher(keyCols, eqfuncs, colls, desc);
+        var byref: list[bool] = [];
+        for (c in keyCols) { byref.push(not desc.attbyval[c]); }
+        self.hasher = KeyHasher(keyCols, hashfuncs, colls, byref, 0);
+        # SH_CREATE: nelements / fillfactor, at least 2, next power of 2
+        var sz = ((nbuckets as float) / SH_FILLFACTOR) as int;
+        if (sz > SH_MAX_SIZE) { sz = SH_MAX_SIZE; }
+        self.initialSize = sz;
+        self.allocate(sz);
+    }
+
+    ## SH_COMPUTE_SIZE + SH_UPDATE_PARAMETERS + a zeroed bucket array.
+    safe modifier func allocate(newsize: int): void {
+        var size = newsize;
+        if (size < 2) { size = 2; }
+        var p = 1;
+        while (p < size) { p = p * 2; }
+        self.size = p;
+        self.sizemask = p - 1;
+        if (p == SH_MAX_SIZE) {
+            self.growThreshold = ((p as float) * SH_MAX_FILLFACTOR) as int;
+        } else {
+            self.growThreshold = ((p as float) * SH_FILLFACTOR) as int;
+        }
+        var d: list[int] = [];
+        for (var i = 0; i < p; i = i + 1) { d.push(-1); }
+        self.data = d;
+    }
+
+    ## TupleHashTableHash: murmurhash32 of the combined key hashes of `slot`.
+    pub safe modifier func hashSlot(edits slot: TupleTableSlot): int {
+        slot_getallattrs(edits: slot);
+        return murmurhash32(self.hasher.hash(edits: slot));
+    }
+
+    func distance(optimal: int, bucket: int): int {
+        if (optimal <= bucket) { return bucket - optimal; }
+        return (self.size + bucket) - optimal;
+    }
+
+    ## SH_GROW.
+    safe modifier func grow(newsize: int): void {
+        let oldsize = self.size;
+        let olddata = self.data;
+        self.allocate(newsize);
+        var startelem = 0;
+        for (var i = 0; i < oldsize; i = i + 1) {
+            let e = olddata[i];
+            if (e < 0) {
+                startelem = i;
+                break;
+            }
+            let optimal = self.rows.hashes[e] & self.sizemask;
+            if (optimal == i) {
+                startelem = i;
+                break;
+            }
+        }
+        var copyelem = startelem;
+        for (var i = 0; i < oldsize; i = i + 1) {
+            let e = olddata[copyelem];
+            if (e >= 0) {
+                var cur = self.rows.hashes[e] & self.sizemask;
+                while (self.data[cur] >= 0) { cur = (cur + 1) & self.sizemask; }
+                self.data[cur] = e;
+            }
+            copyelem = copyelem + 1;
+            if (copyelem >= oldsize) { copyelem = 0; }
+        }
+    }
+
+    ## LookupTupleHashEntry with isnew: the entry of `slot`'s key (all columns valid), inserted (the slot's row
+    ## copied) when new; `isnew[0]` says which. Returns the entry number.
+    pub safe modifier func lookupInsert(edits slot: TupleTableSlot, hash: int, edits isnew: list[bool]): int {
+        while (true) {
+            var insertdist = 0;
+            if (self.members >= self.growThreshold) {
+                if (self.size == SH_MAX_SIZE) {
+                    throw execError("hash table size exceeded", "simplehash.h", 0, "SH_INSERT_HASH_INTERNAL");
+                }
+                self.grow(self.size * 2);
+            }
+            let startelem = hash & self.sizemask;
+            var curelem = startelem;
+            var restart = false;
+            while (true) {
+                let e = self.data[curelem];
+                if (e < 0) {
+                    self.members = self.members + 1;
+                    let ne = self.rows.putSlot(slot, hash, 0);
+                    self.data[curelem] = ne;
+                    isnew[0] = true;
+                    return ne;
+                }
+                if (self.rows.hashes[e] == hash and self.matcher.matchStored(self.rows, e, edits: slot, self.keyCols)) {
+                    isnew[0] = false;
+                    return e;
+                }
+                let curoptimal = self.rows.hashes[e] & self.sizemask;
+                let curdist = self.distance(curoptimal, curelem);
+                if (insertdist > curdist) {
+                    # Robin Hood: shift the entries from here to the next empty bucket one place on
+                    var emptyelem = curelem;
+                    var emptydist = 0;
+                    var full = false;
+                    while (true) {
+                        emptyelem = (emptyelem + 1) & self.sizemask;
+                        if (self.data[emptyelem] < 0) { break; }
+                        emptydist = emptydist + 1;
+                        if (emptydist > SH_GROW_MAX_MOVE
+                                and (self.members as float) / (self.size as float) >= SH_GROW_MIN_FILLFACTOR) {
+                            full = true;
+                            break;
+                        }
+                    }
+                    if (full) {
+                        self.growThreshold = 0;
+                        restart = true;
+                        break;
+                    }
+                    var moveelem = emptyelem;
+                    while (moveelem != curelem) {
+                        let prev = (moveelem - 1) & self.sizemask;
+                        self.data[moveelem] = self.data[prev];
+                        moveelem = prev;
+                    }
+                    self.members = self.members + 1;
+                    let ne = self.rows.putSlot(slot, hash, 0);
+                    self.data[curelem] = ne;
+                    isnew[0] = true;
+                    return ne;
+                }
+                curelem = (curelem + 1) & self.sizemask;
+                insertdist = insertdist + 1;
+                if (insertdist > SH_GROW_MAX_DIB
+                        and (self.members as float) / (self.size as float) >= SH_GROW_MIN_FILLFACTOR) {
+                    self.growThreshold = 0;
+                    restart = true;
+                    break;
+                }
+            }
+            if (not restart) { break; }
+        }
+        return -1;
+    }
+
+    ## LookupTupleHashEntry without isnew (SH_LOOKUP_HASH): the entry of `slot`'s key, -1 when absent.
+    pub safe modifier func lookup(edits slot: TupleTableSlot, hash: int): int {
+        var curelem = hash & self.sizemask;
+        while (true) {
+            let e = self.data[curelem];
+            if (e < 0) { return -1; }
+            if (self.rows.hashes[e] == hash and self.matcher.matchStored(self.rows, e, edits: slot, self.keyCols)) {
+                return e;
+            }
+            curelem = (curelem + 1) & self.sizemask;
+        }
+        return -1;
+    }
+
+    ## SH_LOOKUP_HASH with an outside matcher (FindTupleHashEntry: the probe's own hash and equality
+    ## functions, its key columns `probeCols`); -1 when absent.
+    pub safe modifier func lookupWith(edits slot: TupleTableSlot, hash: int, edits m: TupleMatcher, probeCols: list[int]):
+            int {
+        var curelem = hash & self.sizemask;
+        while (true) {
+            let e = self.data[curelem];
+            if (e < 0) { return -1; }
+            if (self.rows.hashes[e] == hash and m.matchStored(self.rows, e, edits: slot, probeCols)) { return e; }
+            curelem = (curelem + 1) & self.sizemask;
+        }
+        return -1;
+    }
+
+    ## SH_START_ITERATE: from the first empty bucket, walking backwards.
+    pub modifier func startIterate(): void {
+        var start = 0;
+        for (var i = 0; i < self.size; i = i + 1) {
+            if (self.data[i] < 0) {
+                start = i;
+                break;
+            }
+        }
+        self.iterCur = start;
+        self.iterEnd = start;
+        self.iterDone = false;
+    }
+
+    ## SH_ITERATE: the next entry number, -1 at the end.
+    pub modifier func iterate(): int {
+        while (not self.iterDone) {
+            let e = self.data[self.iterCur];
+            self.iterCur = (self.iterCur - 1) & self.sizemask;
+            if ((self.iterCur & self.sizemask) == (self.iterEnd & self.sizemask)) { self.iterDone = true; }
+            if (e >= 0) { return e; }
+        }
+        return -1;
+    }
+
+    ## ResetTupleHashTable: no entries (the bucket array keeps its size).
+    pub safe modifier func reset(): void {
+        for (var i = 0; i < self.size; i = i + 1) { self.data[i] = -1; }
+        self.members = 0;
+        self.rows = self.rows.emptyLike();
+        self.iterDone = true;
+    }
+}
