@@ -87,6 +87,13 @@ Maximum RSS (`/usr/bin/time -f %M`, `./strleak <mode> <n>`):
 
 Expected: all flat.
 
-Workaround: none applied in the node classes yet (renaming the generated class, as `List` became `NodeList`,
-touches every module that names `String`). diff_rawparse.py runs its native checker over the corpus in batches
-so that the leak stays bounded.
+Narrowed (memleak investigation): the leak needs a function DECLARED to return `String` whose result goes
+straight into `Some(...)` or a list (`string-opt`, `string-list`). The same function's result bound to a
+`String` local first (`string-let`), `Some(String())` with no function in between, and a function declared to
+return the base class or `Option[...]` are all freed.
+
+Workaround applied: `makeString` (backend/nodes/value.loup), the only function that returned `String`, is
+now declared to return `Node`. That and the other parser fixes (native-same-name-function-leak.md,
+native-struct-field-method-arg-leak.md, native-downcast-call-result-leak.md) took native raw parsing from
+~21 KB per query to flat: `LOUP_ARC_LIVE` ends at `total=0 vobj=0` after six passes over 2,021 regress
+queries, and tools/leakcheck.sh's `parse` subsystem checks it stays that way.

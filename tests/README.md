@@ -113,3 +113,53 @@ The script builds that program on the server's lane and runs it, printing the fa
 `native_test: <passed>/<total> checks, <n> failures` line. It exits with status 1 if a check or a build
 failed. Each build takes about a minute; run one at a time. Only test files whose assertions are
 `expectEq` and `expect` are supported, which includes all generated differential tests.
+
+## Native memory leak check
+
+The server is long-running, so its native code must not grow per query. On the libOS lane, memory is
+reference counted and the compiler decides statically what to free, and some code patterns make it free
+nothing (CLAUDE.md, "Native leaks"). To check:
+
+```
+tools/leakcheck.sh                     # every subsystem: parse backend numeric datetime float
+tools/leakcheck.sh parse backend       # just those
+PASSES=8 MAX_KB=128 tools/leakcheck.sh # more passes or another limit (defaults: 5 passes, 64 KB)
+NOBUILD=1 tools/leakcheck.sh parse     # reuse the last build
+```
+
+For each subsystem the script builds a native program in `$LOUP_PG_SCRATCH/leakcheck/<name>/`. The program
+runs the same work `PASSES` times and prints its RSS after each pass. The subsystem fails if RSS grew from
+pass 2 to the last pass by more than `MAX_KB`; pass 1 is left out because it fills caches and the
+allocator's pools. Each build takes 1-3 minutes and up to about 1.5 GB, so run one at a time.
+
+| subsystem | program | one pass |
+| --- | --- | --- |
+| `parse` | `tests/native/leakcheck/parse/main.loup` | `raw_parser` and `nodeToStringWithLocations` over about 3,000 statements of the regress suite (`tools/leakcheck/queries.py`) |
+| `backend` | `tests/native/leakcheck/backend/main.loup` | catalog bootstrap; then 20,000 rounds of syscache, lsyscache and namespace lookups, and of fmgr calls (`int4pl`, `texteq`, `text_lt`, `lower`, and an unsupported collation's error) |
+| `numeric` | `tests/native/numeric/main.loup` | `tools/numeric_native_check.sh`'s cases |
+| `datetime` | `tools/datetime/check/main.loup` | `tools/datetime/check.sh` over `tests/unit/adt/data/datetime_*.txt` |
+| `float` | `generated_float_math_test.lpscr`, made native as `tools/native_test.sh` does | its checks |
+
+`tools/leakcheck/wrap.py` turns a program's `main` into one pass of that loop. That is how the existing
+checkers are reused unchanged.
+
+Status at the time of writing (5 passes):
+- `parse` passes: 4 KB over passes 2-5.
+- The other four fail, because loup-llvm never frees the payloads of `Result` or fmgr's `Datum` in these
+  programs (status/loup-asks/native-result-payload-release-disabled.md):
+  - `backend`: 21 MB per pass. About 18 MB of that is the catalog bootstrap. Measured one at a time, its
+    lookups and fmgr calls are 0 bytes a call, except `lower()` at 72 bytes, the result string.
+  - `numeric`: 68 MB per pass.
+  - `datetime`: 96 MB per pass.
+  - `float`: 66 KB per pass.
+
+Re-run them when that is fixed in Loup. Until then, use them to compare a change against the numbers above.
+
+`python3 -I tools/leakcheck/dupfuncs.py [path filter]` lists top-level functions that more than one module
+defines under the same name. Natively, such a collision can stop the release of a call's arguments or
+result (status/loup-asks/native-same-name-function-leak.md); prefer distinct names.
+
+The script finds growth but does not say where it comes from. To locate a leak, run a pass with
+`LOUP_ARC_LIVE=1`: at exit it prints `[arc-live] total=<objects> vobj=<value blocks>`, the counts still
+alive. Then cut the work down: run one query or one call per pass and find the one that leaves objects
+behind.
