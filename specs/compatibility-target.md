@@ -43,7 +43,15 @@ The vendored upstream tests are the measure, and their expected output is never 
 
 ## Open questions
 
-- **On-disk and physical-replication compatibility.** Must a PostgreSQL 19.0 data directory and
-  WAL stream be readable (pg_upgrade from real PostgreSQL, a streaming standby of a real
-  primary)? The answer decides whether internal storage fixes, such as 64-bit transaction IDs,
-  are allowed. See `specs/postgresql-improvements.md`.
+- (none open)
+
+## Decided: on-disk format (user, 2026-12-06)
+
+Data files and WAL are NOT byte-compatible with PostgreSQL 19.0 on disk: no reading upstream data
+directories, no pg_waldump of our WAL, no physical replication with a real PostgreSQL primary or standby.
+What stays upstream's exactly is everything a client can observe: the heap PAGE LAYOUT as seen through
+ctid, sequential-scan order, relpages/reltuples (plan costs, EXPLAIN) and pageinspect output; SQL results,
+errors, catalogs, GUCs and the wire protocol. Persistence (file and WAL bytes) is ours; `specs/storage.md`
+describes the smgr seam where it plugs in. Logical replication and pg_dump/pg_restore stay compatible (they
+speak SQL and the protocol). Internal storage fixes in `specs/postgresql-improvements.md` (e.g. 64-bit
+transaction IDs internally) are allowed when no client-visible behaviour changes.
