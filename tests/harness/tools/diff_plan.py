@@ -12,8 +12,9 @@ for byte (costs included). The parse analysis is not needed: the Loup side start
     compare   run the plan runner (tests/harness/tools/plan_runner/) over a corpus and report identical /
               different counts and the gap categories. --runner is an executable taking the input file (and the
               optional stats file): the libOS native build of the runner, or a script that does
-              `loup run main.loup "$@"` in that folder. Under Loup 1.36.0 the native build frees Paths that
-              are still in use (status/loup-asks/libos-path-over-release.md), so use the interpreter.
+              `loup run main.loup "$@"` in that folder. Prefer the native build (~2.4 s for the regress corpus
+              vs ~160 s interpreted); it gives identical output since the optimizer binds forced unwraps with
+              explicit types (status/loup-asks/libos-path-over-release.md).
 
 Classes: `tablefree` (no relation in any range table, at any level), `catalog` (only relations with OIDs
 below FirstNormalObjectId), `user` (anything else: skipped). Statements whose trees mention any object
