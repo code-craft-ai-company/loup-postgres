@@ -1559,9 +1559,25 @@ def main():
     ap.add_argument("--text", action="store_true",
                     help="run the character-string corpus (E09.4, tests/harness/tools/diff_text.py) instead; "
                          "--emit-loup writes generated_text_*_test.lpscr")
+    ap.add_argument("--bytea", action="store_true",
+                    help="run the bytea / bit / uuid / reg* corpus (E09.5, E09.14, tests/harness/tools/diff_bytea.py) "
+                         "instead; --emit-loup writes data/bytea_*.txt and generated_bytea_*_test.lpscr")
     opts = ap.parse_args()
 
     conn = Conn(opts.host, opts.port, opts.user, opts.database)
+    if opts.bytea:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import diff_bytea
+        groups = diff_bytea.run_bytea(conn)
+        if not opts.quiet:
+            for group, session, results in groups:
+                for c, status, value in results:
+                    print(diff_bytea.describe(c, status, value))
+        print("{} cases".format(sum(len(r) for g, s, r in groups)), file=sys.stderr)
+        if opts.emit_loup:
+            for path, n in diff_bytea.emit_bytea_loup(groups, opts.emit_loup):
+                print("wrote {} ({} cases)".format(os.path.relpath(path, ROOT), n), file=sys.stderr)
+        return 0
     if opts.numeric:
         groups = run_numeric(conn)
         if not opts.quiet:

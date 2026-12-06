@@ -41,6 +41,19 @@ database default collation must be C, as in the regression database) and writes
 python3 -I tests/harness/tools/diff_types.py --port 55080 --text --quiet --emit-loup tests/unit/adt
 ```
 
+The bytea / bit / bit varying / uuid corpus (E09.5, with encode / decode, md5 / sha2 / crc32 of bytea) and the OID
+alias types regproc .. regdatabase (E09.14) live in `tests/harness/tools/diff_bytea.py` and run with `--bytea`. The
+reg* cases use objects of the bootstrap catalog, so the cluster must be a fresh `initdb -U postgres --no-locale -E
+UTF8` one. It writes the data files `data/bytea_{bytea,varbit,uuid,reg}.txt` and their runners
+`generated_bytea_*_test.lpscr`; `tools/bytea/check.sh` runs the same data files natively
+(`tools/bytea/check/main.loup`). The random and clock-based generators (gen_random_uuid, uuidv7) are checked by
+property in `bytea_api_test.lpscr`.
+
+```
+python3 -I tests/harness/tools/diff_types.py --port 55180 --user postgres --bytea --quiet --emit-loup tests/unit/adt
+tools/bytea/check.sh                        # native: build tools/bytea/check (libOS) and run the data files
+```
+
 ### numeric and money (E09.3): a sampled unit corpus plus a native check
 
 `--numeric` takes about 27,700 cases from the reference server: numeric input with typmods, arithmetic,
