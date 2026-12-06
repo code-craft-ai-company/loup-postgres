@@ -1,0 +1,774 @@
+@mode(host.dual)
+
+# The pattern-match estimators of like_support.c: likesel / nlikesel / iclikesel / icnlikesel, regexeqsel /
+# regexnesel / icregexeqsel / icregexnesel, prefixsel (patternsel_common), their join forms (constant
+# defaults), and the machinery they use: the fixed prefix of a LIKE / ILIKE pattern or a regular expression,
+# the heuristic selectivity of the rest of a pattern, prefix_selectivity and make_greater_string.
+#
+# Databases here are UTF8 with the C collation (as the reference cluster's): make_greater_string compares with
+# the original string and increments the last character with pg_utf8_increment; ILIKE treats only ASCII letters
+# as cased (pg_iswcased for the C locale).
+#
+# Regular expressions: upstream compiles the pattern and reads the fixed prefix off the compiled automaton
+# (pg_regprefix). There is no regex engine in this server yet, so regexFixedPrefix derives the same answer
+# directly from the pattern text for the forms whose automaton is evident: `^`, then literal characters
+# (backslash-escaped punctuation included) and capture parentheses without alternation, ending at the end of
+# the pattern, at `$` (an exact match), or at a construct that admits more than one character (`.`, a bracket
+# expression of several characters, `*` / `?` dropping the preceding character, `+` keeping it). Anything else
+# (alternation inside the prefix, `{m,n}`, class escapes, embedded options, non-ASCII characters in the prefix)
+# raises a planner gap rather than guess.
+#
+# The estimators evaluate the pattern operator on MCVs and histogram entries through fmgr (textlike, namelike,
+# textregexeq, ...), as upstream; those built-ins must exist for a column with statistics.
+#
+# Upstream: src/backend/utils/adt/like_support.c, src/backend/utils/adt/regexp.c (regexp_fixed_prefix),
+# src/backend/regex/regprefix.c, src/backend/utils/mb/mbutils.c (pg_utf8_increment).
+
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.generated.nodetags import (T_Const);
+from backend.nodes.generated.primnodes import (Const);
+from backend.catalog.generated.pg_type_d import (TEXTOID, NAMEOID, BPCHAROID, BYTEAOID);
+from backend.catalog.generated.pg_operator_d import (TextEqualOperator, TextLessOperator, TextGreaterEqualOperator,
+    NameEqualTextOperator, NameLessTextOperator, NameGreaterEqualTextOperator, BpcharEqualOperator,
+    BpcharLessOperator, BpcharGreaterEqualOperator, ByteaEqualOperator, ByteaLessOperator,
+    ByteaGreaterEqualOperator);
+from backend.utils.cache.lsyscache import (get_opcode, get_negator);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.adt.encode import (bytesToInts, intsToBytes);
+from backend.utils.error.elog import (PgError, ErrorData, makeError);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INDETERMINATE_COLLATION);
+from backend.optimizer.util.optnodes import (notYet, planError);
+from backend.optimizer.util.plancore import (PRoot);
+from backend.optimizer.util.datumimage import (constDatum, stringOf);
+from backend.utils.adt.selfuncs_stats import (VarStat, OpProc, get_restriction_variable, statNullFrac, hasStats,
+    clampProb, opProcOf, opCall, DEFAULT_MATCH_SEL);
+from backend.utils.adt.selfuncs_restrict import (var_eq_const, mcv_selectivity, histogram_selectivity,
+    ineq_histogram_selectivity);
+from port.libm import (pow);
+
+# Pattern_Type
+pub const Pattern_Type_Like: int = 0;
+pub const Pattern_Type_Like_IC: int = 1;
+pub const Pattern_Type_Regex: int = 2;
+pub const Pattern_Type_Regex_IC: int = 3;
+pub const Pattern_Type_Prefix: int = 4;
+
+# Pattern_Prefix_Status
+pub const Pattern_Prefix_None: int = 0;
+pub const Pattern_Prefix_Partial: int = 1;
+pub const Pattern_Prefix_Exact: int = 2;
+
+const FIXED_CHAR_SEL: float = 0.20;
+const CHAR_RANGE_SEL: float = 0.25;
+const ANY_CHAR_SEL: float = 0.9;
+const FULL_WILDCARD_SEL: float = 5.0;
+const PARTIAL_WILDCARD_SEL: float = 2.0;
+
+# ---------------------------------------------------------------- prefix constants
+
+## A prefix Const of like_support.c: the bytes of the string (text, name, bpchar) or of the bytea value, and the
+## type it is of.
+pub class PrefixConst {
+    pub var typid: int = 0;
+    pub var bytes: list[int] = [];
+
+    pub func constructor() { }
+}
+
+safe func prefixConst(typid: int, b: list[int]): PrefixConst {
+    var p = PrefixConst();
+    p.typid = typid;
+    p.bytes = b;
+    return p;
+}
+
+## The fmgr datum of a prefix constant (string_to_datum).
+pub func prefixDatum(p: PrefixConst): Datum {
+    if (p.typid == BYTEAOID) {
+        var c: list[int] = [];
+        for (x in p.bytes) { c.push(x); }
+        return Datum.Bytes(intsToBytes(c));
+    }
+    var n = p.bytes.length();
+    # namein truncates to NAMEDATALEN - 1 bytes (at a character boundary)
+    if (p.typid == NAMEOID and n > 63) { n = pg_mbcliplen(p.bytes, n, 63); }
+    return Datum.Text(stringOf(p.bytes, 0, n));
+}
+
+## The bytes of a text / bytea pattern constant.
+func patternBytes(root: PRoot, c: Const): list[int] {
+    match (constDatum(root.env.cache, c)) {
+        Datum.Text(s) => {
+            var out: list[int] = [];
+            let n = s.byteLength();
+            var i = 0;
+            while (i < n) {
+                out.push(s.byteAt(i));
+                i = i + 1;
+            }
+            return out;
+        }
+        Datum.Bytes(b) => { return bytesToInts(b); }
+        _ => { throw planError("unexpected pattern datum", "like_support.c", 1000, "pattern_fixed_prefix"); }
+    }
+}
+
+## strlen of a C string held as bytes (up to the first NUL).
+func cstrlen(b: list[int]): int {
+    var n = 0;
+    while (n < b.length() and b[n] != 0) { n = n + 1; }
+    return n;
+}
+
+# ---------------------------------------------------------------- fixed prefixes
+
+## The result of pattern_fixed_prefix: status, prefix (None for none) and the selectivity of the rest.
+pub class FixedPrefix {
+    pub var status: int = 0;
+    pub var prefix: PrefixConst? = None;
+    pub var rest_selec: float = 0.0;
+
+    pub func constructor() { }
+}
+
+## like_fixed_prefix(patt_const, &prefix_const, &rest_selec).
+safe func like_fixed_prefix(typeid: int, patt0: list[int]): FixedPrefix {
+    var patt = patt0;
+    var pattlen = patt.length();
+    if (typeid != BYTEAOID) { pattlen = cstrlen(patt); }
+    var matchb: list[int] = [];
+    var pos = 0;
+    while (pos < pattlen) {
+        if (patt[pos] == 37 or patt[pos] == 95) { break; }
+        if (patt[pos] == 92) {
+            pos = pos + 1;
+            if (pos >= pattlen) { break; }
+        }
+        matchb.push(patt[pos]);
+        pos = pos + 1;
+    }
+    var r = FixedPrefix();
+    if (typeid != BYTEAOID) {
+        r.prefix = Some(prefixConst(typeid, matchb));
+    } else {
+        r.prefix = Some(prefixConst(BYTEAOID, matchb));
+    }
+    r.rest_selec = like_selectivity(patt, pos, pattlen);
+    if (pos == pattlen) { r.status = Pattern_Prefix_Exact; }
+    else if (matchb.length() > 0) { r.status = Pattern_Prefix_Partial; }
+    else { r.status = Pattern_Prefix_None; }
+    return r;
+}
+
+## The code points of UTF-8 bytes (pg_mb2wchar_with_len).
+func utf8Decode(b: list[int], n: int): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < n) {
+        let c = b[i];
+        var len = 1;
+        var cp = c;
+        if (c >= 240) { len = 4; cp = c & 7; }
+        else if (c >= 224) { len = 3; cp = c & 15; }
+        else if (c >= 192) { len = 2; cp = c & 31; }
+        var k = 1;
+        while (k < len and i + k < n) {
+            cp = (cp << 6) | (b[i + k] & 63);
+            k = k + 1;
+        }
+        out.push(cp);
+        i = i + len;
+    }
+    return out;
+}
+
+## UTF-8 bytes of code points (pg_wchar2mb_with_len).
+func utf8Encode(w: list[int], from0: int, to: int): list[int] {
+    var out: list[int] = [];
+    var i = from0;
+    while (i < to) {
+        let c = w[i];
+        if (c < 128) {
+            out.push(c);
+        } else if (c < 2048) {
+            out.push(192 | (c >> 6));
+            out.push(128 | (c & 63));
+        } else if (c < 65536) {
+            out.push(224 | (c >> 12));
+            out.push(128 | ((c >> 6) & 63));
+            out.push(128 | (c & 63));
+        } else {
+            out.push(240 | (c >> 18));
+            out.push(128 | ((c >> 12) & 63));
+            out.push(128 | ((c >> 6) & 63));
+            out.push(128 | (c & 63));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+## pg_iswcased for the C locale: an ASCII letter.
+func iswcasedC(wc: int): bool {
+    return (wc >= 65 and wc <= 90) or (wc >= 97 and wc <= 122);
+}
+
+## like_fixed_prefix_ci(patt_const, collation, &prefix_const, &rest_selec).
+safe func like_fixed_prefix_ci(typeid: int, patt: list[int], collation: int): FixedPrefix {
+    if (typeid == BYTEAOID) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "case insensitive matching not supported on type bytea",
+            "like_support.c", 1072, "like_fixed_prefix_ci"));
+    }
+    if (collation == 0) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INDETERMINATE_COLLATION,
+            message = "could not determine which collation to use for ILIKE",
+            hint = "Use the COLLATE clause to set the collation explicitly.", file = "like_support.c", line = 1081,
+            routine = "like_fixed_prefix_ci"));
+    }
+    let wpatt = utf8Decode(patt, patt.length());
+    let wpattlen = wpatt.length();
+    var wmatch: list[int] = [];
+    var wpos = 0;
+    while (wpos < wpattlen) {
+        if (wpatt[wpos] == 37 or wpatt[wpos] == 95) { break; }
+        if (wpatt[wpos] == 92) {
+            wpos = wpos + 1;
+            if (wpos >= wpattlen) { break; }
+        }
+        if (iswcasedC(wpatt[wpos])) { break; }
+        wmatch.push(wpatt[wpos]);
+        wpos = wpos + 1;
+    }
+    var r = FixedPrefix();
+    r.prefix = Some(prefixConst(TEXTOID, utf8Encode(wmatch, 0, wmatch.length())));
+    var restpos = wpos;
+    if (restpos > wpattlen) { restpos = wpattlen; }
+    let rest = utf8Encode(wpatt, restpos, wpattlen);
+    r.rest_selec = like_selectivity(rest, 0, rest.length());
+    if (wpos == wpattlen) { r.status = Pattern_Prefix_Exact; }
+    else if (wmatch.length() > 0) { r.status = Pattern_Prefix_Partial; }
+    else { r.status = Pattern_Prefix_None; }
+    return r;
+}
+
+## like_selectivity(patt + from, pattlen - from, case_insensitive).
+func like_selectivity(patt: list[int], from0: int, pattlen: int): float {
+    var sel = 1.0;
+    var pos = from0;
+    while (pos < pattlen) {
+        if (patt[pos] != 37 and patt[pos] != 95) { break; }
+        pos = pos + 1;
+    }
+    while (pos < pattlen) {
+        let c = patt[pos];
+        if (c == 37) {
+            sel = sel * FULL_WILDCARD_SEL;
+        } else if (c == 95) {
+            sel = sel * ANY_CHAR_SEL;
+        } else if (c == 92) {
+            pos = pos + 1;
+            if (pos >= pattlen) { break; }
+            sel = sel * FIXED_CHAR_SEL;
+        } else {
+            sel = sel * FIXED_CHAR_SEL;
+        }
+        pos = pos + 1;
+    }
+    if (sel > 1.0) { sel = 1.0; }
+    return sel;
+}
+
+## The byte at `i`, or 0 past `end` (C string reads).
+func at0(p: list[int], i: int, end: int): int {
+    if (i < end) { return p[i]; }
+    return 0;
+}
+
+## regex_selectivity_sub(patt + start, end - start, case_insensitive).
+func regex_selectivity_sub(patt: list[int], start: int, end: int): float {
+    var sel = 1.0;
+    var paren_depth = 0;
+    var paren_pos = 0;
+    var pos = start;
+    while (pos < end) {
+        let c = patt[pos];
+        if (c == 40) {
+            if (paren_depth == 0) { paren_pos = pos; }
+            paren_depth = paren_depth + 1;
+        } else if (c == 41 and paren_depth > 0) {
+            paren_depth = paren_depth - 1;
+            if (paren_depth == 0) { sel = sel * regex_selectivity_sub(patt, paren_pos + 1, pos); }
+        } else if (c == 124 and paren_depth == 0) {
+            sel = sel + regex_selectivity_sub(patt, pos + 1, end);
+            break;
+        } else if (c == 91) {
+            var negclass = false;
+            pos = pos + 1;
+            if (at0(patt, pos, end) == 94) {
+                negclass = true;
+                pos = pos + 1;
+            }
+            if (at0(patt, pos, end) == 93) { pos = pos + 1; }
+            while (pos < end and patt[pos] != 93) { pos = pos + 1; }
+            if (paren_depth == 0) {
+                if (negclass) { sel = sel * (1.0 - CHAR_RANGE_SEL); } else { sel = sel * CHAR_RANGE_SEL; }
+            }
+        } else if (c == 46) {
+            if (paren_depth == 0) { sel = sel * ANY_CHAR_SEL; }
+        } else if (c == 42 or c == 63 or c == 43) {
+            if (paren_depth == 0) { sel = sel * PARTIAL_WILDCARD_SEL; }
+        } else if (c == 123) {
+            while (pos < end and patt[pos] != 125) { pos = pos + 1; }
+            if (paren_depth == 0) { sel = sel * PARTIAL_WILDCARD_SEL; }
+        } else if (c == 92) {
+            pos = pos + 1;
+            if (pos >= end) { break; }
+            if (paren_depth == 0) { sel = sel * FIXED_CHAR_SEL; }
+        } else {
+            if (paren_depth == 0) { sel = sel * FIXED_CHAR_SEL; }
+        }
+        pos = pos + 1;
+    }
+    if (sel > 1.0) { sel = 1.0; }
+    return sel;
+}
+
+## regex_selectivity(patt, pattlen, case_insensitive, fixed_prefix_len).
+func regex_selectivity(patt: list[int], pattlen: int, fixed_prefix_len: int): float {
+    var sel = 0.0;
+    if (pattlen > 0 and patt[pattlen - 1] == 36 and (pattlen == 1 or patt[pattlen - 2] != 92)) {
+        sel = regex_selectivity_sub(patt, 0, pattlen - 1);
+    } else {
+        sel = regex_selectivity_sub(patt, 0, pattlen);
+        sel = sel * FULL_WILDCARD_SEL;
+    }
+    if (fixed_prefix_len > 0) {
+        let prefixsel = pow(FIXED_CHAR_SEL, fixed_prefix_len as float);
+        if (prefixsel > 0.0) { sel = sel / prefixsel; }
+    }
+    return clampProb(sel);
+}
+
+## regexp_fixed_prefix's answer: `kind` 0 no prefix (REG_NOMATCH), 1 a prefix (REG_PREFIX), 2 exact (REG_EXACT).
+class RegexPrefix {
+    pub var kind: int = 0;
+    pub var prefix: list[int] = [];
+
+    pub func constructor() { }
+}
+
+func regexGap(why: string): Exception {
+    return notYet("regular-expression fixed prefix (" + why + ")");
+}
+
+## Whether `c` is an ARE metacharacter that ends a literal run.
+func isRegexMeta(c: int): bool {
+    # . [ ( ) * + ? { | ^ $ \
+    return c == 46 or c == 91 or c == 40 or c == 41 or c == 42 or c == 43 or c == 63 or c == 123 or c == 124
+        or c == 94 or c == 36 or c == 92;
+}
+
+func isAlnum(c: int): bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+}
+
+## Whether the group opened at `open` (a `(`) contains a `|` at its own level.
+func groupHasAlternation(p: list[int], open: int): bool {
+    var depth = 0;
+    var i = open;
+    while (i < p.length()) {
+        let c = p[i];
+        if (c == 92) {
+            i = i + 2;
+            continue;
+        }
+        if (c == 91) {
+            # skip a bracket expression
+            i = i + 1;
+            if (i < p.length() and p[i] == 94) { i = i + 1; }
+            if (i < p.length() and p[i] == 93) { i = i + 1; }
+            while (i < p.length() and p[i] != 93) { i = i + 1; }
+        } else if (c == 40) {
+            depth = depth + 1;
+        } else if (c == 41) {
+            depth = depth - 1;
+            if (depth == 0) { return false; }
+        } else if (c == 124) {
+            return true;
+        }
+        i = i + 1;
+    }
+    throw regexGap("unbalanced parentheses");
+}
+
+## The fixed prefix of an advanced regular expression (pg_regprefix on the compiled pattern, for the forms
+## described in the header).
+safe func regexFixedPrefix(p: list[int], case_insensitive: bool): RegexPrefix {
+    var r = RegexPrefix();
+    let n = p.length();
+    if (n >= 3 and p[0] == 42 and p[1] == 42 and p[2] == 42) { throw regexGap("director"); }
+    if (n == 0 or p[0] != 94) {
+        # not anchored at the start: no fixed prefix (a leading group is looked at no further)
+        if (n > 0 and p[0] == 40) { throw regexGap("pattern starting with a group"); }
+        return r;
+    }
+    var out: list[int] = [];
+    var i = 1;
+    var depth = 0;
+    var stopped = false;
+    while (i < n and not stopped) {
+        let c = p[i];
+        if (c == 40) {
+            if (i + 1 < n and p[i + 1] == 63) { throw regexGap("(? group"); }
+            if (groupHasAlternation(p, i)) {
+                throw regexGap("alternation");
+            }
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == 41) {
+            if (depth == 0) { throw regexGap("unbalanced parentheses"); }
+            if (i + 1 < n and (p[i + 1] == 42 or p[i + 1] == 43 or p[i + 1] == 63 or p[i + 1] == 123)) {
+                throw regexGap("quantified group");
+            }
+            depth = depth - 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == 36) {
+            # `$`: exact when only closing parentheses follow
+            var j = i + 1;
+            while (j < n and p[j] == 41) { j = j + 1; }
+            if (j < n) { throw regexGap("$ inside the pattern"); }
+            r.kind = 2;
+            r.prefix = out;
+            return r;
+        }
+        if (c == 124) { throw regexGap("alternation"); }
+        if (c == 94) { throw regexGap("^ inside the pattern"); }
+        if (c == 46) { stopped = true; break; }
+        if (c == 91) {
+            # a bracket expression of one plain character is a literal to the automaton
+            var j = i + 1;
+            if (j < n and p[j] != 94 and p[j] != 93 and p[j] != 91 and p[j] != 92 and j + 1 < n and p[j + 1] == 93) {
+                throw regexGap("single-character bracket expression");
+            }
+            stopped = true;
+            break;
+        }
+        if (c == 42 or c == 43 or c == 63 or c == 123) { throw regexGap("quantifier without operand"); }
+        var lit = c;
+        var adv = 1;
+        if (c == 92) {
+            if (i + 1 >= n) { throw regexGap("trailing backslash"); }
+            lit = p[i + 1];
+            if (isAlnum(lit)) { throw regexGap("backslash escape"); }
+            adv = 2;
+        }
+        if (lit >= 128) { throw regexGap("non-ASCII character"); }
+        if (case_insensitive and iswcasedC(lit)) { stopped = true; break; }
+        # a quantifier applying to this character
+        let q = at0(p, i + adv, n);
+        if (q == 123) { throw regexGap("bounded repetition"); }
+        if (q == 42 or q == 63) { stopped = true; break; }
+        out.push(lit);
+        if (q == 43) { stopped = true; break; }
+        i = i + adv;
+    }
+    if (not stopped) {
+        if (depth != 0) { throw regexGap("unbalanced parentheses"); }
+    }
+    r.prefix = out;
+    if (out.length() > 0) { r.kind = 1; } else { r.kind = 0; }
+    return r;
+}
+
+## regex_fixed_prefix(patt_const, case_insensitive, collation, &prefix_const, &rest_selec).
+safe func regex_fixed_prefix(typeid: int, patt: list[int], case_insensitive: bool): FixedPrefix {
+    if (typeid == BYTEAOID) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "regular-expression matching not supported on type bytea", "like_support.c", 1150, "regex_fixed_prefix"));
+    }
+    let pattlen = cstrlen(patt);
+    let rp = regexFixedPrefix(patt, case_insensitive);
+    var r = FixedPrefix();
+    if (rp.kind == 0) {
+        r.prefix = None;
+        r.rest_selec = regex_selectivity(patt, pattlen, 0);
+        r.status = Pattern_Prefix_None;
+        return r;
+    }
+    r.prefix = Some(prefixConst(typeid, rp.prefix));
+    if (rp.kind == 2) {
+        r.rest_selec = 1.0;
+        r.status = Pattern_Prefix_Exact;
+    } else {
+        r.rest_selec = regex_selectivity(patt, pattlen, cstrlen(rp.prefix));
+        r.status = Pattern_Prefix_Partial;
+    }
+    return r;
+}
+
+## pattern_fixed_prefix(patt, ptype, collation, &prefix, &rest_selec).
+safe func pattern_fixed_prefix(typeid: int, patt: list[int], ptype: int, collation: int): FixedPrefix {
+    if (ptype == Pattern_Type_Like) { return like_fixed_prefix(typeid, patt); }
+    if (ptype == Pattern_Type_Like_IC) { return like_fixed_prefix_ci(typeid, patt, collation); }
+    if (ptype == Pattern_Type_Regex) { return regex_fixed_prefix(typeid, patt, false); }
+    if (ptype == Pattern_Type_Regex_IC) { return regex_fixed_prefix(typeid, patt, true); }
+    if (ptype == Pattern_Type_Prefix) {
+        var r = FixedPrefix();
+        r.status = Pattern_Prefix_Partial;
+        r.prefix = Some(prefixConst(typeid, patt));
+        r.rest_selec = 1.0;
+        return r;
+    }
+    throw planError("unrecognized ptype: " + ptype.to_string(), "like_support.c", 1300, "pattern_fixed_prefix");
+}
+
+# ---------------------------------------------------------------- make_greater_string
+
+## pg_mbcliplen(mbstr, len, limit) for UTF-8: the longest whole-character prefix of at most `limit` bytes.
+func pg_mbcliplen(b: list[int], len: int, limit: int): int {
+    var clen = 0;
+    while (clen < len and clen < b.length() and b[clen] != 0) {
+        let c = b[clen];
+        var l = 1;
+        if ((c & 128) == 0) { l = 1; }
+        else if ((c & 224) == 192) { l = 2; }
+        else if ((c & 240) == 224) { l = 3; }
+        else if ((c & 248) == 240) { l = 4; }
+        if (clen + l > limit) { break; }
+        clen = clen + l;
+        if (clen == limit) { break; }
+    }
+    return clen;
+}
+
+## pg_utf8_increment(charptr, length) on b[at .. at + length).
+func pg_utf8_increment(edits bb: list[int], at: int, length: int): bool {
+    if (length > 4 or length < 1) { return false; }
+    var k = length;
+    while (k >= 1) {
+        if (k == 4 or k == 3) {
+            let a = bb[at + k - 1];
+            if (a < 191) {
+                bb[at + k - 1] = a + 1;
+                return true;
+            }
+        } else if (k == 2) {
+            let a = bb[at + 1];
+            var limit = 191;
+            if (bb[at] == 237) { limit = 159; }
+            else if (bb[at] == 244) { limit = 143; }
+            if (a < limit) {
+                bb[at + 1] = a + 1;
+                return true;
+            }
+        } else {
+            let a = bb[at];
+            if (a == 127 or a == 223 or a == 239 or a == 244) { return false; }
+            bb[at] = a + 1;
+            return true;
+        }
+        k = k - 1;
+    }
+    return true;
+}
+
+## make_greater_string(str_const, ltproc, collation): None when no greater string was found.
+safe func make_greater_string(str_const: PrefixConst, ltproc: OpProc, collation: int): PrefixConst? {
+    let datatype = str_const.typid;
+    var workstr: list[int] = [];
+    var len = 0;
+    if (datatype == BYTEAOID) {
+        for (x in str_const.bytes) { workstr.push(x); }
+        len = workstr.length();
+    } else {
+        var n = cstrlen(str_const.bytes);
+        if (datatype == NAMEOID and n > 63) { n = pg_mbcliplen(str_const.bytes, n, 63); }
+        var i = 0;
+        while (i < n) {
+            workstr.push(str_const.bytes[i]);
+            i = i + 1;
+        }
+        len = n;
+    }
+    # the C collation: compare with the string itself
+    let cmpstr = prefixDatum(str_const);
+    while (len > 0) {
+        var charlen = 1;
+        if (datatype != BYTEAOID) { charlen = len - pg_mbcliplen(workstr, len, len - 1); }
+        let at = len - charlen;
+        while (true) {
+            var ok = false;
+            if (datatype == BYTEAOID) {
+                if (workstr[at] < 255) {
+                    workstr[at] = workstr[at] + 1;
+                    ok = true;
+                }
+            } else {
+                ok = pg_utf8_increment(edits: workstr, at, charlen);
+            }
+            if (not ok) { break; }
+            var cur: list[int] = [];
+            var i = 0;
+            while (i < len) {
+                cur.push(workstr[i]);
+                i = i + 1;
+            }
+            let cand = prefixConst(datatype, cur);
+            if (opCall(ltproc, cmpstr, prefixDatum(cand))) { return Some(cand); }
+        }
+        len = len - charlen;
+        var trimmed: list[int] = [];
+        var i = 0;
+        while (i < len) {
+            trimmed.push(workstr[i]);
+            i = i + 1;
+        }
+        workstr = trimmed;
+    }
+    return None;
+}
+
+# ---------------------------------------------------------------- the estimators
+
+## prefix_selectivity(root, vardata, eqopr, ltopr, geopr, collation, prefixcon).
+safe func prefix_selectivity(root: PRoot, vd: VarStat, eqopr: int, ltopr: int, geopr: int, collation: int,
+    prefixcon: PrefixConst): float {
+    let geproc = opProcOf(root.env, geopr, collation);
+    let pdatum = prefixDatum(prefixcon);
+    var prefixsel = ineq_histogram_selectivity(root, vd, geopr, geproc, true, true, collation, pdatum,
+        prefixcon.typid);
+    if (prefixsel < 0.0) { return DEFAULT_MATCH_SEL; }
+    let ltproc = opProcOf(root.env, ltopr, collation);
+    match (make_greater_string(prefixcon, ltproc, collation)) {
+        Some(g) => {
+            let topsel = ineq_histogram_selectivity(root, vd, ltopr, ltproc, false, false, collation,
+                prefixDatum(g), g.typid);
+            prefixsel = topsel + prefixsel - 1.0;
+        }
+        None => { }
+    }
+    let eq_sel = var_eq_const(root, vd, eqopr, collation, pdatum, false, true, false);
+    if (eq_sel > prefixsel) { prefixsel = eq_sel; }
+    return prefixsel;
+}
+
+## patternsel_common(root, oprid, opfuncid, args, varRelid, collation, ptype, negate).
+pub safe func patternsel_common(root: PRoot, oprid: int, opfuncid0: int, args: NodeList?, varRelid: int,
+    collation: int, ptype: int, negate: bool): float {
+    var result = DEFAULT_MATCH_SEL;
+    if (negate) { result = 1.0 - DEFAULT_MATCH_SEL; }
+    match (get_restriction_variable(root, args, varRelid)) {
+        Some(rv) => {
+            if (not rv.varonleft or rv.other == None or rv.other!.tag != T_Const) { return result; }
+            let c: Const = rv.other! as Const;
+            if (c.constisnull) { return 0.0; }
+            let consttype = c.consttype;
+            if (consttype != TEXTOID and consttype != BYTEAOID) { return result; }
+            let vd = rv.vd;
+            let vartype = vd.vartype;
+            var eqopr = 0;
+            var ltopr = 0;
+            var geopr = 0;
+            var rdatatype = 0;
+            if (vartype == TEXTOID) {
+                eqopr = TextEqualOperator;
+                ltopr = TextLessOperator;
+                geopr = TextGreaterEqualOperator;
+                rdatatype = TEXTOID;
+            } else if (vartype == NAMEOID) {
+                eqopr = NameEqualTextOperator;
+                ltopr = NameLessTextOperator;
+                geopr = NameGreaterEqualTextOperator;
+                rdatatype = TEXTOID;
+            } else if (vartype == BPCHAROID) {
+                eqopr = BpcharEqualOperator;
+                ltopr = BpcharLessOperator;
+                geopr = BpcharGreaterEqualOperator;
+                rdatatype = BPCHAROID;
+            } else if (vartype == BYTEAOID) {
+                eqopr = ByteaEqualOperator;
+                ltopr = ByteaLessOperator;
+                geopr = ByteaGreaterEqualOperator;
+                rdatatype = BYTEAOID;
+            } else {
+                return result;
+            }
+            let nullfrac = statNullFrac(vd);
+            let patt = patternBytes(root, c);
+            let fp = pattern_fixed_prefix(consttype, patt, ptype, collation);
+            var prefix: PrefixConst? = fp.prefix;
+            if (prefix != None and prefix!.typid != rdatatype) {
+                var pc: PrefixConst = prefix!;
+                pc.typid = rdatatype;
+            }
+            if (fp.status == Pattern_Prefix_Exact) {
+                let pc: PrefixConst = prefix!;
+                result = var_eq_const(root, vd, eqopr, collation, prefixDatum(pc), false, true, false);
+            } else {
+                var opfuncid = opfuncid0;
+                if (opfuncid == 0) { opfuncid = get_opcode(root.env.cache, oprid); }
+                # the operator function is only called on statistics values: without statistics it is not
+                # looked up (so a pattern operator not implemented yet still gets its heuristic estimate)
+                var selec = -1.0;
+                var hist_size = 0.0;
+                var mcvsel = 0.0;
+                var sumcommon = 0.0;
+                if (hasStats(vd)) {
+                    let opproc = OpProc(opfuncid, collation);
+                    let constval = constDatum(root.env.cache, c);
+                    let h = histogram_selectivity(vd, opproc, constval, true, 10, 1);
+                    selec = h[0];
+                    hist_size = h[1];
+                    let m = mcv_selectivity(vd, opproc, constval, true);
+                    mcvsel = m[0];
+                    sumcommon = m[1];
+                }
+                if (hist_size < 100.0) {
+                    var prefixsel = 1.0;
+                    if (fp.status == Pattern_Prefix_Partial) {
+                        let pc: PrefixConst = prefix!;
+                        prefixsel = prefix_selectivity(root, vd, eqopr, ltopr, geopr, collation, pc);
+                    }
+                    let heursel = prefixsel * fp.rest_selec;
+                    if (selec < 0.0) {
+                        selec = heursel;
+                    } else {
+                        let hist_weight = hist_size / 100.0;
+                        selec = selec * hist_weight + heursel * (1.0 - hist_weight);
+                    }
+                }
+                if (selec < 0.0001) { selec = 0.0001; }
+                else if (selec > 0.9999) { selec = 0.9999; }
+                selec = selec * (1.0 - nullfrac - sumcommon);
+                selec = selec + mcvsel;
+                result = selec;
+            }
+            if (negate) { result = 1.0 - result - nullfrac; }
+            return clampProb(result);
+        }
+        None => { return result; }
+    }
+}
+
+## patternsel(fcinfo, ptype, negate).
+pub safe func patternsel(root: PRoot, opno: int, args: NodeList?, collation: int, varRelid: int, ptype: int,
+    negate: bool): float {
+    var oper = opno;
+    if (negate) {
+        oper = get_negator(root.env.cache, oper);
+        if (oper == 0) {
+            throw planError("patternsel called for operator without a negator", "like_support.c", 1370, "patternsel");
+        }
+    }
+    return patternsel_common(root, oper, 0, args, varRelid, collation, ptype, negate);
+}
+
+## patternjoinsel(fcinfo, ptype, negate).
+pub func patternjoinsel(negate: bool): float {
+    if (negate) { return 1.0 - DEFAULT_MATCH_SEL; }
+    return DEFAULT_MATCH_SEL;
+}
