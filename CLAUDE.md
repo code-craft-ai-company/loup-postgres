@@ -31,7 +31,8 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   a parameter it mutates is `edits p` / `f(edits: x)`). A module-level `let` initialised from an IMPORTED const sees
   None (status/loup-asks/module-let-imported-const.md): build such tables lazily. Floats: never call `core.math` directly, use `source/port/libm.loup`
   (integer-exponent `pow` is inexact and huge exponents throw; the libOS lane's sin/exp/... are not glibc's);
-  widen `float32` with an explicit `x as float` (implicit widening keeps the float32 bits under `reinterpret`). Repros in `status/loup-asks/`. Verify user-visible text against upstream by compiling the upstream C
+  widen `float32` with an explicit `x as float` (implicit widening keeps the float32 bits under `reinterpret`). Natively every `Result`/`Option`
+  return heap-allocates (115-180 ns a call against 7 ns for a plain return): mind it on per-row paths (specs/fmgr.md). Repros in `status/loup-asks/`. Verify user-visible text against upstream by compiling the upstream C
   function in isolation and diffing (see how `--help` was checked in status/just-completed.md).
 - Module modes: logic shared by the server and unit tests is `@mode(host.dual)` (runs interpreted under `loup test` and
   compiles native); `portable` forbids lists/classes; only I/O glue (postmaster, pqcomm, main) is `host.native`.
