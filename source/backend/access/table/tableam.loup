@@ -1,0 +1,224 @@
+@mode(host.dual)
+
+# The table access method interface the executor's scans use, and its first implementation: the in-memory
+# catalog store (backend/catalog/catstore.loup) read as tables, so `SELECT ... FROM pg_type` runs before the
+# storage engine exists.
+# Upstream: src/include/access/tableam.h (TableScanDesc, table_beginscan, table_scan_getnextslot,
+# table_rescan, table_endscan), src/backend/access/heap/heapam.c for what a heap scan returns, and
+# RelationGetDescr (utils/cache/relcache.c) for a relation's row type.
+#
+# Plugging in the heap AM (E04): give it a TableScanDesc subclass (getNextSlot / rescan / end), a SlotDeformer
+# for its tuples (execnodes.loup), and let `table_beginscan` / `RelationGetDescr` pick it for user relations.
+# Catalog relations will move to it too once the catalogs are stored on disk.
+#
+# The catalog store keeps a relation's tuples in heap insertion order, as bootstrap left them; a scan returns
+# them in that order, without the transaction's deleted tuples and followed by the ones it inserted (the
+# snapshot's overlay).
+
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_UNDEFINED_TABLE);
+from backend.utils.fmgr.datum import (Datum, noRef, Float4GetDatum, Float8GetDatum);
+from backend.utils.cache.syscache import (SysCache);
+from backend.catalog.catstore import (CatTuple, CatRelation, CatalogOverlay);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.catalog_defs import (CatalogDef, CatalogColumn);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot, SlotDeformer, execError);
+
+const CHAROID: int = 18;
+const FLOAT4OID: int = 700;
+const FLOAT8OID: int = 701;
+
+# How a catalog column's stored value becomes a datum.
+const CONV_WORD: int = 0;
+const CONV_BOOL: int = 1;
+const CONV_FLOAT4: int = 2;
+const CONV_FLOAT8: int = 3;
+const CONV_CHAR: int = 4;
+const CONV_REF: int = 5;
+
+## A scan in progress (TableScanDescData).
+pub class TableScanDesc {
+    pub let relid: int;
+
+    pub func constructor(relid: int) { self.relid = relid; }
+
+    ## table_scan_getnextslot: store the next tuple in `slot`; false at the end (the slot is then cleared).
+    pub modifier func getNextSlot(edits slot: TupleTableSlot): bool { return false; }
+
+    ## table_rescan.
+    pub modifier func rescan(): void { }
+
+    ## table_endscan.
+    pub modifier func end(): void { }
+}
+
+## Turns the current catalog tuple into datums, column by column as the slot needs them.
+pub class CatalogSlotDeformer : SlotDeformer {
+    pub var tuple: CatTuple;
+    pub let conv: list[int];
+
+    pub func constructor(tuple: CatTuple, conv: list[int]) {
+        super();
+        self.tuple = tuple;
+        self.conv = conv;
+    }
+
+    pub modifier func setTuple(t: CatTuple): void { self.tuple = t; }
+
+    override pub modifier func deform(edits slot: TupleTableSlot, natts: int): void {
+        var i = slot.nvalid;
+        while (i < natts) {
+            let v = self.tuple.values[i];
+            match v {
+                CatDatum.Null => {
+                    slot.isnull[i] = true;
+                    slot.values[i] = 0;
+                }
+                CatDatum.Int(x) => {
+                    slot.isnull[i] = false;
+                    slot.values[i] = x;
+                }
+                CatDatum.Bool(b) => {
+                    slot.isnull[i] = false;
+                    if (b) { slot.values[i] = 1; } else { slot.values[i] = 0; }
+                }
+                CatDatum.Float(f) => {
+                    slot.isnull[i] = false;
+                    if (self.conv[i] == CONV_FLOAT4) {
+                        slot.values[i] = Float4GetDatum(f as float32);
+                    } else {
+                        slot.values[i] = Float8GetDatum(f);
+                    }
+                }
+                CatDatum.Text(s) => {
+                    slot.isnull[i] = false;
+                    if (self.conv[i] == CONV_CHAR) {
+                        if (s.byteLength() == 0) { slot.values[i] = 0; } else { slot.values[i] = s.byteAt(0); }
+                    } else {
+                        slot.values[i] = 0;
+                        slot.refs[i] = Datum.Text(s);
+                    }
+                }
+                CatDatum.IntArray(a) => {
+                    slot.isnull[i] = false;
+                    slot.values[i] = 0;
+                    slot.refs[i] = Datum.IntArray(a);
+                }
+                CatDatum.TextArray(a) => {
+                    slot.isnull[i] = false;
+                    slot.values[i] = 0;
+                    slot.refs[i] = Datum.TextArray(a);
+                }
+                CatDatum.Acl(a) => {
+                    # aclitem[]: no aclitem type in the function table yet; its output is refused there
+                    slot.isnull[i] = false;
+                    slot.values[i] = 0;
+                    slot.refs[i] = Datum.TextArray([]);
+                }
+            }
+            i = i + 1;
+        }
+        slot.nvalid = natts;
+    }
+}
+
+## A sequential scan of a catalog relation (the catalog store's "heap").
+pub class CatalogTableScan : TableScanDesc {
+    let rel: CatRelation;
+    let overlay: Option[CatalogOverlay];
+    let hasOverlay: bool;
+    var pos: int = 0;
+    var insPos: int = 0;
+    let deformer: CatalogSlotDeformer;
+
+    pub func constructor(rel: CatRelation, overlay: Option[CatalogOverlay], deformer: CatalogSlotDeformer) {
+        super(rel.relid);
+        self.rel = rel;
+        self.overlay = overlay;
+        var has = false;
+        match overlay {
+            Some(o) => { has = true; }
+            None => {}
+        }
+        self.hasOverlay = has;
+        self.deformer = deformer;
+    }
+
+    override pub modifier func getNextSlot(edits slot: TupleTableSlot): bool {
+        while (self.pos < self.rel.tuples.length()) {
+            let p = self.pos;
+            self.pos = self.pos + 1;
+            if (self.hasOverlay and self.isDeleted(self.rel.tuples[p])) { continue; }
+            self.deformer.tuple = self.rel.tuples[p];
+            slot.storeDeformable();
+            return true;
+        }
+        if (self.hasOverlay) {
+            match self.overlay {
+                Some(o) => {
+                    while (self.insPos < o.inserted.length()) {
+                        let q = self.insPos;
+                        self.insPos = self.insPos + 1;
+                        if (o.inserted[q].relid != self.rel.relid) { continue; }
+                        self.deformer.tuple = o.inserted[q];
+                        slot.storeDeformable();
+                        return true;
+                    }
+                }
+                None => {}
+            }
+        }
+        slot.clear();
+        return false;
+    }
+
+    func isDeleted(t: CatTuple): bool {
+        match self.overlay {
+            Some(o) => { return o.isDeleted(t); }
+            None => { return false; }
+        }
+    }
+
+    override pub modifier func rescan(): void {
+        self.pos = 0;
+        self.insPos = 0;
+    }
+}
+
+func catalogRelation(cache: SysCache, relid: int): CatRelation {
+    let v = cache.version();
+    if (not v.hasRelation(relid)) {
+        throw execError("could not open relation with OID " + relid.to_string(), "relation.c", 61, "relation_open");
+    }
+    return v.relation(relid);
+}
+
+## RelationGetDescr: a relation's row type.
+pub func RelationGetDescr(cache: SysCache, relid: int): TupleDesc {
+    let rel = catalogRelation(cache, relid);
+    let desc = TupleDesc();
+    for (c in rel.def.columns) {
+        safe { desc.addAttrRaw(c.name, c.typeOid, -1, c.collation, c.typlen, c.typbyval); }
+    }
+    return desc;
+}
+
+func convKind(typid: int): int {
+    if (typid == 16) { return CONV_BOOL; }
+    if (typid == CHAROID) { return CONV_CHAR; }
+    if (typid == FLOAT4OID) { return CONV_FLOAT4; }
+    if (typid == FLOAT8OID) { return CONV_FLOAT8; }
+    return CONV_WORD;
+}
+
+## table_beginscan: a sequential scan of relation `relid` that stores its tuples into `slot` (the slot gets
+## the AM's deformer).
+pub safe func table_beginscan(cache: SysCache, relid: int, edits slot: TupleTableSlot): TableScanDesc {
+    let rel = catalogRelation(cache, relid);
+    var conv: list[int] = [];
+    for (c in rel.def.columns) { conv.push(convKind(c.typeOid)); }
+    var first: CatTuple = CatTuple(relid, -1, []);
+    let d = CatalogSlotDeformer(first, conv);
+    slot.setDeformer(d);
+    return CatalogTableScan(rel, cache.snapshot.overlay, d);
+}
