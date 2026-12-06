@@ -1,0 +1,217 @@
+@mode(host.dual)
+
+# Catalog changes under transactions: the server's catalog stores (one per database, sharing the shared
+# catalogs), the current transaction's uncommitted catalog changes (a CatalogOverlay per backend, with a saved
+# copy per open subtransaction), and what commit and abort do with them.
+# Upstream: catalog changes are heap tuples (simple_heap_insert / CatalogTupleInsert / CatalogTupleUpdate /
+# CatalogTupleDelete in src/backend/catalog/indexing.c) whose visibility follows the writing transaction; at
+# commit they become visible to every new catalog snapshot (catalog scans use the latest committed state:
+# GetCatalogSnapshot), at abort they vanish, and ROLLBACK TO SAVEPOINT undoes the subtransaction's.
+#
+# Here (specs/catalog-store.md, specs/storage.md): a write goes to the backend's overlay; every statement reads
+# the store's latest published version plus that overlay (refreshCatalogSnapshot); commit folds the overlay into
+# a new published version of the store (and, for the shared catalogs, of every database's store). Tuple ids of
+# new tuples are unique server-wide, so an overlay's deletions stay valid against later versions.
+
+from backend.catalog.catstore import (CatTuple, CatRelation, CatalogVersion, CatalogOverlay, CatalogSnapshot,
+    CatalogStore, Datum);
+from backend.utils.cache.syscache import (SysCache);
+
+## The shared catalogs (relisshared): pg_authid, pg_auth_members, pg_database, pg_db_role_setting,
+## pg_tablespace, pg_shdepend, pg_shdescription, pg_shseclabel, pg_replication_origin, pg_subscription,
+## pg_parameter_acl.
+pub func isSharedCatalog(relid: int): bool {
+    return relid == 1260 or relid == 1261 or relid == 1262 or relid == 2964 or relid == 1213 or relid == 1214
+        or relid == 2396 or relid == 3592 or relid == 6000 or relid == 6100 or relid == 6243;
+}
+
+## One backend's uncommitted catalog changes.
+class CatXact {
+    pub var overlay: CatalogOverlay;
+    pub var active: bool = false;
+    ## The overlay as each open subtransaction found it (index = nesting level - 2).
+    pub var saved: list[CatalogOverlay] = [];
+
+    pub func constructor() { self.overlay = CatalogOverlay(); }
+}
+
+class CatServer {
+    pub var stores: dict[int, CatalogStore] = {};
+    pub var xacts: dict[int, CatXact] = {};
+    pub var nextTid: int = 1099511627776;
+
+    pub func constructor() { }
+}
+
+var SERVER: list[CatServer] = [];
+
+safe func server(): CatServer {
+    if (SERVER.length() == 0) { SERVER.push(CatServer()); }
+    return SERVER[0];
+}
+
+## Install the initdb catalogs: database `dbOid` (and every database created later from it) starts from `base`.
+pub safe func installCatalogStore(dbOid: int, base: CatalogVersion): void {
+    var s = server();
+    s.stores[dbOid] = CatalogStore(base);
+}
+
+pub safe func hasCatalogStore(dbOid: int): bool { return server().stores.contains(dbOid); }
+
+## The catalog store of database `dbOid`.
+pub safe func catalogStore(dbOid: int): CatalogStore { return server().stores[dbOid]; }
+
+## CREATE DATABASE: the new database's catalogs are the template's committed catalogs.
+pub safe func copyCatalogStore(templateOid: int, newOid: int): void {
+    var s = server();
+    let t = s.stores[templateOid];
+    s.stores[newOid] = CatalogStore(t.current);
+}
+
+## DROP DATABASE.
+pub safe func dropCatalogStore(dbOid: int): void {
+    var s = server();
+    if (s.stores.contains(dbOid)) { s.stores.remove(dbOid); }
+}
+
+safe func xactOf(pid: int): CatXact {
+    var s = server();
+    if (not s.xacts.contains(pid)) { s.xacts[pid] = CatXact(); }
+    return s.xacts[pid];
+}
+
+## The catalog snapshot a statement of backend `pid` reads: the latest committed catalogs of its database and
+## the transaction's own changes.
+pub safe func refreshCatalogSnapshot(cache: SysCache, pid: int, dbOid: int): void {
+    if (not hasCatalogStore(dbOid)) { return; }
+    let store = catalogStore(dbOid);
+    let x = xactOf(pid);
+    var c = cache;
+    if (x.active) {
+        c.setSnapshot(CatalogSnapshot(store.current, Some(x.overlay)));
+    } else {
+        c.setSnapshot(CatalogSnapshot(store.current, None));
+    }
+}
+
+safe func ensureActive(cache: SysCache, pid: int): CatXact {
+    var x = xactOf(pid);
+    if (not x.active) {
+        x.active = true;
+        var c = cache;
+        c.setSnapshot(CatalogSnapshot(cache.snapshot.version, Some(x.overlay)));
+    }
+    return x;
+}
+
+## CatalogTupleInsert: a new catalog row, visible to the transaction at once.
+pub safe func CatalogTupleInsert(cache: SysCache, pid: int, relid: int, values: list[Datum]): CatTuple {
+    var s = server();
+    let tid = s.nextTid;
+    s.nextTid = tid + 1;
+    let t = CatTuple(relid, tid, values);
+    let x = ensureActive(cache, pid);
+    x.overlay.insert(t);
+    return t;
+}
+
+## CatalogTupleDelete.
+pub safe func CatalogTupleDelete(cache: SysCache, pid: int, t: CatTuple): void {
+    let x = ensureActive(cache, pid);
+    if (not x.overlay.removeInserted(t.relid, t.tid)) { x.overlay.delete(t.relid, t.tid); }
+}
+
+## CatalogTupleUpdate: the row replaced by one with `values` (a new tuple, as heap_update makes).
+pub safe func CatalogTupleUpdate(cache: SysCache, pid: int, old: CatTuple, values: list[Datum]): CatTuple {
+    CatalogTupleDelete(cache, pid, old);
+    return CatalogTupleInsert(cache, pid, old.relid, values);
+}
+
+## Whether the backend's transaction changed the catalogs.
+pub safe func catalogChanged(pid: int): bool {
+    let x = xactOf(pid);
+    return x.active and not x.overlay.isEmpty();
+}
+
+# Fold `ov`'s changes to the relations it touched (those passing `want`) into a new version of `base`.
+safe func foldInto(base: CatalogVersion, ov: CatalogOverlay, sharedOnly: bool, skipShared: bool): CatalogVersion {
+    var touched: dict[int, bool] = {};
+    for (t in ov.inserted) { touched[t.relid] = true; }
+    for (k in ov.deletedKeys()) {
+        let slash = k.indexOf("/");
+        let relid = k.substring(0, slash).toInt();
+        touched[relid] = true;
+    }
+    var rels: list[CatRelation] = [];
+    var changed = false;
+    for (r in base.relations) {
+        let isShared = isSharedCatalog(r.relid);
+        if (not touched.contains(r.relid) or (sharedOnly and not isShared) or (skipShared and isShared)) {
+            rels.push(r);
+            continue;
+        }
+        let nr = CatRelation(r.def);
+        for (t in r.tuples) { if (not ov.isDeleted(t)) { nr.appendTuple(t); } }
+        for (t in ov.inserted) { if (t.relid == r.relid) { nr.appendTuple(t); } }
+        rels.push(nr);
+        changed = true;
+    }
+    if (not changed) { return base; }
+    return CatalogVersion(base.versionId + 1, rels);
+}
+
+## AtEOXact for the catalogs at commit: publish the transaction's changes.
+pub safe func AtCommit_Catalog(cache: SysCache, pid: int, dbOid: int): void {
+    var x = xactOf(pid);
+    if (x.active and not x.overlay.isEmpty() and hasCatalogStore(dbOid)) {
+        var s = server();
+        var store = s.stores[dbOid];
+        let nv = foldInto(store.current, x.overlay, false, false);
+        if (nv.versionId != store.current.versionId) { store.publish(nv); }
+        # the shared catalogs are the same in every database
+        for (other in s.stores.keys()) {
+            if (other == dbOid) { continue; }
+            var st = s.stores[other];
+            let ov = foldInto(st.current, x.overlay, true, false);
+            if (ov.versionId != st.current.versionId) { st.publish(ov); }
+        }
+    }
+    resetXact(cache, pid, dbOid);
+}
+
+## AtEOXact for the catalogs at abort: the changes vanish.
+pub safe func AtAbort_Catalog(cache: SysCache, pid: int, dbOid: int): void { resetXact(cache, pid, dbOid); }
+
+safe func resetXact(cache: SysCache, pid: int, dbOid: int): void {
+    var s = server();
+    s.xacts[pid] = CatXact();
+    refreshCatalogSnapshot(cache, pid, dbOid);
+}
+
+## A subtransaction starts: remember the overlay as it is.
+pub safe func AtSubStart_Catalog(pid: int): void {
+    var x = xactOf(pid);
+    x.saved.push(x.overlay.copy());
+}
+
+## A subtransaction commits: its changes stay with the parent.
+pub safe func AtSubCommit_Catalog(pid: int): void {
+    var x = xactOf(pid);
+    if (x.saved.length() > 0) { x.saved.pop(); }
+}
+
+## A subtransaction aborts: its changes are undone.
+pub safe func AtSubAbort_Catalog(pid: int): void {
+    var x = xactOf(pid);
+    if (x.saved.length() > 0) {
+        let sv = x.saved[x.saved.length() - 1];
+        x.overlay.restore(sv);
+        x.saved.pop();
+    }
+}
+
+## The backend ended (its transaction, if any, was aborted).
+pub safe func forgetBackend(pid: int): void {
+    var s = server();
+    if (s.xacts.contains(pid)) { s.xacts.remove(pid); }
+}
