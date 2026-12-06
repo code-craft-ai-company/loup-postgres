@@ -1,6 +1,17 @@
-# Current work — 2026-12-05
+# Current work — 2026-12-06
 
 ## NOW
+- 2026-12-06 (lead): toolchain Loup Lite 1.36.1 (user: better perf and memory; 1.36.0 kept in ~/.loup-1.36.0),
+  verified: 149/149 unit files, build 33 min / 7.5 GB peak, wire corpora select-basics/types-session/planner/json/
+  syntax-errors identical, numeric/datetime/bytea/regex native checks 0 mismatches, parse leakcheck ok.
+  Node classes ResultPlan / StringValue (no class takes a Loup built-in name; tools/nodes/node_model.py, enforced
+  by the generator). bin/initdb/initdb.loup: template0 + postgres databases (the storage merge had only template1).
+  Storage clean-up merged: tools/lint/error_locations.py (run by tools/test.sh; baseline holds 178 wrong lines in
+  other areas: optimizer 120, adt 31, executor 13, parser 6, fmgr 4, ...), ErrorData schema/table/column/datatype/
+  constraint fields, xid/cid functions (fmgr 1,284/3,149). tables.cases: left only planner (inlining, RTE_SUBQUERY
+  in INSERT ... SELECT) and executor (IndexScan) gaps.
+  Running: planner 2 (+ helper: inlining, LIKE/regex index quals, table functions); jsonpath/SQL-JSON (jsonpath
+  1,354/1,362 natively but 17-40x slower than upstream; sqljson 362/463; to_timestamp/to_date 4,936/4,936).
 - Committed on main. The server runs table-free SQL end to end (parse → analyze → plan → execute) over the wire,
   byte-identical to the reference on tests/compat/wire/{select-basics (1,633), types-session (23), syntax-errors (21)}.cases
   (`tests/harness/diff_psql.sh`). Transaction blocks, savepoints, SET/SHOW/RESET over 426 generated GUCs.
@@ -21,7 +32,8 @@
   i.e. reading upstream data dirs / pg_waldump / replicating with upstream) waits for the user's decision.
 - Session state for functions: date/time settings and FmgrSession (catalogs, search_path, bytea_output) live in
   "running session" slots installed per statement (statements don't yield). Revisit if statement execution ever awaits.
-- Waiting on the user: on-disk/WAL compatibility (blocks E04 storage, CREATE TABLE, pg_regress); filing Loup asks.
+- Decided by the user 2026-12-06: on-disk format is ours; one native build at a time (tools/bin/loup flock);
+  Loup bugs go to Loup's lead as Link-AI asks.
 
 ## Loup asks
 Filed on Link-AI as asks of project `loup` (user approved 2026-12-06): see status/loup-asks/FILED.md for ask IDs.
