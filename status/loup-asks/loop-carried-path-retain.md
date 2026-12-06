@@ -58,4 +58,6 @@ The same E_OWN_UNKNOWN_TYPE stopped the plan runner build in `build_setop_child_
 (source/backend/optimizer/prep/prepunion.loup): `var subpath = sp;` (sp from `for (sp in pathCells(...))`,
 type inferred) later reassigned from `let s = create_sort_path(...)` (a SortPath) and
 `let s = create_incremental_sort_path(...)`, then `subpath.pathkeys` read (`getfield ... "pathkeys"` of unknown
-type). Workaround: write the types, `var subpath: Path = sp;` and `let s: Path = create_sort_path(...)`.
+type). Writing the types (`var subpath: Path = sp;`, `let s: Path = create_sort_path(...)`) did not help: the
+build stopped with the same four errors. Workaround applied: the sorted path comes from a helper that returns it
+(`setop_child_sorted_path`), bound to a typed `let`, so no path variable is reassigned in the loop.
