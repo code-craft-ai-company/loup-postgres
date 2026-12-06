@@ -8,10 +8,13 @@
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `tools/test.sh` + `tools/build.sh` (+ native checks) on main, resolves the Link-AI item, removes the worktree.
   Running (wave 3, each verified against the reference's debug_print_parse / debug_print_plan / results):
-  - E02.7/E02.8 parse analysis (owns nodes/nodeFuncs.loup)
   - E09.10 arrays (ADT + executor ScalarArrayOp/ArrayExpr/subscripting)
-  - native memory growth (parse ~1-20 KB/query, texteq ~64 B/call) + repeatable leak check
-  Merged so far: planner core (1,408/2,744 regress plans identical incl. costs; native = interpreted after the
+  Merged so far: parse analysis (E02.7/E02.8: 81.9% of 31,999 regress queries give the reference's Query tree or
+  error natively; most of the rest need type input functions: jsonb, regclass, arrays, json, bytea, tsvector...; SQL/JSON
+  not ported; system views missing; var.c for the parser is optimizer/util/vars_parser.loup, the planner's is vars.loup),
+  native memory fixes (parse flat, texteq 0 B/call, catcache lookups 0 B/call; `tools/leakcheck.sh`; numeric/datetime/
+  float/bootstrap still grow: Loup disables Result payload release program-wide — native-result-payload-release-disabled.md),
+  planner core (1,408/2,744 regress plans identical incl. costs; native = interpreted after the
   typed-unwrap workaround; native runner build peaks at 4.9 GB — watch the server build), executor (E07.1/E07.2: 172/204 reference plans identical natively; rest = missing catalog rows,
   functions, arrays, joins, Unique), lexer, grammar (tables + all actions: raw trees identical), node types, catalog generator + store,
   errcodes, fmgr (one Datum, fmgrtab by OID), types: bool/int/oid, float4/8 (+ pure-Loup libm), text family,
@@ -37,13 +40,20 @@
 14. Inherited field read through an aliased class import fails natively (E_OWN_UNKNOWN_TYPE): status/loup-asks/inherited-field-of-aliased-import.md.
 15. libOS over-releases a Path still referenced (planner native unusable): status/loup-asks/libos-path-over-release.md.
 16. Built-in `Result` shadows an imported class named Result: status/loup-asks/imported-class-named-result.md.
+17. Native leak/over-release family: native-result-payload-release-disabled.md (most important), native-same-name-function-leak.md,
+   native-struct-field-method-arg-leak.md, native-downcast-call-result-leak.md, native-for-over-call-result-field-leak.md,
+   native-returned-call-list-literal-leak.md, native-closure-capture-leak.md, native-list-element-store-leak.md,
+   native-reassign-some-upcast.md, native-untyped-let-cast-reassigned.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 
 ## OPEN INVESTIGATIONS
-- Native leak of ~64 B per texteq call, traced by the fmgr agent to pg_newlocale_from_collation (Ok(PgLocale) in a
-  Result, matched with an unused binding). A stand-alone repro of that shape does NOT leak
-  ($LOUP_PG_SCRATCH/lead/leak/pkg). Likely fix regardless: cache one PgLocale per collation as upstream does.
+- Native per-call growth in every fmgr function returning a by-reference Datum (numeric ~2.4 KB/case): loup-llvm turns
+  off Result payload release program-wide once any function trips its analysis
+  (status/loup-asks/native-result-payload-release-disabled.md). Needs a Loup fix; our side cannot avoid the
+  `Ok(n) => Datum.Numeric(n)` shape. 85 same-named top-level functions remain (tools/leakcheck/dupfuncs.py) — rename
+  when touched (same-name functions disable release for their callers).
+- No wall clock on the libOS lane (runtime.clock is interpreted-only): 'now'/'today', now(), statement_timestamp().
 
 ## NEXT
 1. Merge lexer / catalog / float branches as they finish.

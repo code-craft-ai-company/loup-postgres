@@ -77,3 +77,10 @@
   through fmgr, costsize/clausesel/selfuncs; 1,408/2,744 regress-corpus plans byte-identical incl. costs (all table-free;
   `tests/harness/tools/diff_plan.py`). Not yet: joins, pathkeys/sort, aggregates, set ops, CTEs, sublinks, subquery
   pull-up, ProjectSet, windows, catalog scans (need preprocess_relation_rtes + stats), EXPLAIN.
+- **E02.7/E02.8** parse analysis (`source/backend/parser/analyze.loup`, parse_*.loup, nodes/nodeFuncs.loup):
+  25,825 identical Query trees + 369 identical errors of 31,999 regress queries natively
+  (`tests/harness/tools/diff_analyze.py`, checker `tests/harness/tools/analyze_check.lpscr`); ~850 queries/s native.
+  Merge note: both analysis and planner ported var.c/tlist.c; tlist.loup kept the planner's (superset), the analysis
+  var.c port became `optimizer/util/vars_parser.loup` (over nodeFuncs' walkers) — unify the walker families later.
+- **Native memory**: parser leaks fixed (flat over 5 passes of 3,000 statements), PgLocale cached per collation (texteq
+  0 B/call), catcache/syscache lookups 0 B/call; `tools/leakcheck.sh [parse backend numeric datetime float]`; 10 Loup asks.
