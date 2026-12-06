@@ -7,8 +7,8 @@ cd "$(dirname "$0")/../.."
 . tools/env.sh
 cases="${1:?case file}"
 R=third_party/pg-ref/bin
-work="$LOUP_PG_SCRATCH/diff_psql"; mkdir -p "$work"
-data="$work/ref-data"; refport=55091; loupport=54337
+work="${DIFF_PSQL_WORK:-$LOUP_PG_SCRATCH/diff_psql}"; mkdir -p "$work"
+data="$work/ref-data"; refport="${DIFF_PSQL_REFPORT:-55091}"; loupport="${DIFF_PSQL_LOUPPORT:-54337}"
 if [ ! -f "$data/PG_VERSION" ]; then
     "$R/initdb" -D "$data" --no-locale -E UTF8 -A trust >/dev/null
     printf "listen_addresses='127.0.0.1'\nport=%s\nunix_socket_directories=''\n" "$refport" >> "$data/postgresql.conf"

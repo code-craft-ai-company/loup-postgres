@@ -1,0 +1,489 @@
+@mode(host.dual)
+
+# One session's statement processing: the simple query protocol's exec_simple_query, the error recovery of
+# PostgresMain's main loop, and the session state they work on (transaction state, settings, catalog).
+# Everything a Query message produces (NoticeResponse, RowDescription, DataRow, CommandComplete,
+# EmptyQueryResponse, ErrorResponse, ParameterStatus, ReadyForQuery) is appended to an output buffer that
+# the connection code (postgres.loup) sends; statements run to completion without yielding, so one
+# process-wide buffer serves every session.
+# Upstream: src/backend/tcop/postgres.c (exec_simple_query, start_xact_command, finish_xact_command,
+# IsTransactionExitStmt, PostgresMain's sigsetjmp block and ReadyForQuery), src/backend/tcop/pquery.c (the
+# portal strategies: one SELECT, or a utility statement and the rows it returns), src/backend/tcop/dest.c
+# (EndCommand, NullCommand, ReadyForQuery).
+
+import system.time;
+from backend.nodes.nodes import (Node, NodeList, nodeTag);
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.nodetags import (T_TransactionStmt, T_SelectStmt, T_InsertStmt, T_UpdateStmt,
+    T_DeleteStmt, T_MergeStmt, T_DeclareCursorStmt, T_ExplainStmt, T_CreateTableAsStmt, T_CallStmt);
+from backend.nodes.generated.parsenodes import (RawStmt, Query, TransactionStmt, VariableSetStmt, A_Const);
+from backend.nodes.generated.plannodes import (PlannedStmt);
+from backend.nodes.generated.node_enums import (CMD_UTILITY, CMD_SELECT, TRANS_STMT_COMMIT, TRANS_STMT_PREPARE,
+    TRANS_STMT_ROLLBACK, TRANS_STMT_ROLLBACK_TO, VAR_SET_VALUE);
+from backend.nodes.value import (makeString);
+from backend.nodes.list import (makeList);
+from backend.parser.gram import (GramParser, GramNode);
+from backend.parser.gram_actions import (NodeActions);
+from backend.parser.gram_support import (asList);
+from backend.parser.parse_node import (ParseEnv);
+from backend.parser.analyze import (analysisEnv, parse_analyze_fixedparams);
+from backend.optimizer.util.plannerenv import (PlannerEnv, PlannerSettings);
+from backend.optimizer.plan.planner import (standard_planner);
+from backend.executor.execMain import (QueryDesc, ExecutorStart, ExecutorRun, ExecutorEnd);
+from backend.access.common.printtup import (DestReceiver, PrinttupReceiver);
+from backend.access.transam.xact import (Xact, XactCallbacks);
+from backend.catalog.namespaces import (get_namespace_oid);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.error.elog import (ErrorData, PgError, errorMessage);
+from backend.utils.errcodes import (ERRCODE_IN_FAILED_SQL_TRANSACTION, ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.notices import (NoticeSink, sentToClient);
+from backend.utils.adt.datetime_settings import (DateTimeSettings, setSessionDateTimeSettings);
+from backend.utils.adt.float import (set_extra_float_digits);
+from backend.utils.misc.guc import (GucSession);
+from backend.utils.misc.guc_funcs import (GucXactState, ExecSetVariableStmt);
+from backend.libpq.pqformat import (OutMsg);
+from backend.tcop.utility import (UtilityContext, UtilityResult, ProcessUtility, CreateCommandTag);
+
+const CURSOR_OPT_PARALLEL_OK: int = 2048;
+## Seconds from 1970-01-01 to 2000-01-01 (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE days).
+const UNIX_TO_POSTGRES_EPOCH_SECS: int = 946684800;
+
+# ---------------------------------------------------------------- the output buffer
+
+var OUT: list[bytes] = [];
+
+## A message for the client (MessageSink of printtup).
+pub func emitMessage(b: bytes): void { OUT.push(b); }
+
+## The messages produced since the last call, oldest first.
+pub func takeOutput(): list[bytes] {
+    let out = OUT;
+    OUT = [];
+    return out;
+}
+
+## GetCurrentTimestamp: now, in PostgreSQL microseconds (since 2000-01-01 00:00:00 UTC).
+pub func GetCurrentTimestamp(): int {
+    return system.time.realtimeNs() / 1000 - UNIX_TO_POSTGRES_EPOCH_SECS * 1000000;
+}
+
+func readyForQuery(status: string): bytes {
+    let m = OutMsg("Z");
+    m.byte1(status.byteAt(0));
+    return m.finish();
+}
+
+## CommandComplete (EndCommand).
+func commandComplete(tag: string): bytes {
+    let m = OutMsg("C");
+    m.cstring(tag);
+    return m.finish();
+}
+
+## ParameterStatus.
+pub func parameterStatus(name: string, value: string): bytes {
+    let m = OutMsg("S");
+    m.cstring(name);
+    m.cstring(value);
+    return m.finish();
+}
+
+## RowDescription of text columns (a utility statement's result: SHOW).
+func textRowDescription(names: list[string]): bytes {
+    let m = OutMsg("T");
+    m.int16(names.length());
+    for (n in names) {
+        m.cstring(n);
+        m.int32(0);
+        m.int16(0);
+        m.int32(25);
+        m.int16(-1);
+        m.int32(-1);
+        m.int16(0);
+    }
+    return m.finish();
+}
+
+func textDataRow(values: list[string]): bytes {
+    let m = OutMsg("D");
+    m.int16(values.length());
+    for (v in values) {
+        let n = v.byteLength();
+        m.int32(n);
+        var data: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { data.push(v.byteAt(i)); }
+        m.raw(bytesFromInts(data));
+    }
+    return m.finish();
+}
+
+# ---------------------------------------------------------------- transaction callbacks
+
+## What the session does at transaction boundaries: the GUC stack (AtStart_GUC, AtEOXact_GUC,
+## NewGUCNestLevel) and, for AND CHAIN, the previous transaction's characteristics.
+pub class SessionXactCallbacks : XactCallbacks {
+    pub var gucs: GucSession;
+    pub let notices: NoticeSink;
+    pub let catalog: SysCache;
+    var savedIso: string = "";
+    var savedReadOnly: string = "";
+    var savedDeferrable: string = "";
+
+    pub func constructor(gucs: GucSession, notices: NoticeSink, catalog: SysCache) {
+        super();
+        self.gucs = gucs;
+        self.notices = notices;
+        self.catalog = catalog;
+    }
+
+    override pub modifier func startTransaction(chained: bool): void {
+        var g = self.gucs;
+        safe {
+            g.atStartTransaction();
+            if (chained) {
+                self.setLocal("transaction_isolation", self.savedIso);
+                self.setLocal("transaction_read_only", self.savedReadOnly);
+                self.setLocal("transaction_deferrable", self.savedDeferrable);
+            }
+        }
+    }
+
+    ## RestoreTransactionCharacteristics, through the GUCs that hold them.
+    safe func setLocal(name: string, value: string): void {
+        let v = VariableSetStmt();
+        v.kind = VAR_SET_VALUE;
+        v.name = Some(name);
+        let c = A_Const();
+        c.val = Some(makeString(value));
+        c.location = -1;
+        v.args = makeList([Some(c)]);
+        v.is_local = true;
+        ExecSetVariableStmt(self.gucs, v, true, GucXactState(true, false, false), self.notices, self.catalog);
+    }
+
+    override pub modifier func endTransaction(isCommit: bool): void {
+        var g = self.gucs;
+        safe {
+            self.savedIso = g.showOption("transaction_isolation");
+            self.savedReadOnly = g.showOption("transaction_read_only");
+            self.savedDeferrable = g.showOption("transaction_deferrable");
+            g.atEOXact(isCommit, 1);
+        }
+    }
+
+    override pub modifier func startSubTransaction(): int {
+        var g = self.gucs;
+        var lvl = 0;
+        safe { lvl = g.newNestLevel(); }
+        return lvl;
+    }
+
+    override pub modifier func endSubTransaction(isCommit: bool, gucNestLevel: int): void {
+        var g = self.gucs;
+        safe { g.atEOXact(isCommit, gucNestLevel); }
+    }
+}
+
+# ---------------------------------------------------------------- the session
+
+## IsTransactionExitStmt: the statements allowed in an aborted transaction block.
+func IsTransactionExitStmt(stmt: Node?): bool {
+    if (nodeTag(stmt) != T_TransactionStmt) { return false; }
+    let t: TransactionStmt = stmt! as TransactionStmt;
+    return t.kind == TRANS_STMT_COMMIT or t.kind == TRANS_STMT_PREPARE or t.kind == TRANS_STMT_ROLLBACK
+        or t.kind == TRANS_STMT_ROLLBACK_TO;
+}
+
+## analyze_requires_snapshot / stmt_requires_parse_analysis: the statement takes a snapshot.
+func requiresSnapshot(stmt: Node?): bool {
+    let t = nodeTag(stmt);
+    return t == T_SelectStmt or t == T_InsertStmt or t == T_UpdateStmt or t == T_DeleteStmt or t == T_MergeStmt
+        or t == T_DeclareCursorStmt or t == T_ExplainStmt or t == T_CreateTableAsStmt or t == T_CallStmt;
+}
+
+## The GUCs the planner reads (PlannerSettings.set names).
+func plannerGucNames(): list[string] {
+    return ["seq_page_cost", "random_page_cost", "cpu_tuple_cost", "cpu_index_tuple_cost", "cpu_operator_cost",
+        "parallel_tuple_cost", "parallel_setup_cost", "recursive_worktable_factor", "enable_seqscan",
+        "enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan", "enable_tidscan", "enable_sort",
+        "enable_incremental_sort", "enable_hashagg", "enable_nestloop", "enable_material", "enable_memoize",
+        "enable_mergejoin", "enable_hashjoin", "enable_gathermerge", "enable_partitionwise_join",
+        "enable_partitionwise_aggregate", "enable_parallel_append", "enable_parallel_hash",
+        "enable_partition_pruning", "enable_presorted_aggregate", "enable_async_append",
+        "enable_group_by_reordering", "enable_distinct_reordering", "enable_self_join_elimination",
+        "enable_eager_aggregate", "geqo", "geqo_threshold", "from_collapse_limit", "join_collapse_limit",
+        "max_parallel_workers_per_gather", "max_parallel_workers", "parallel_leader_participation",
+        "cursor_tuple_fraction", "default_statistics_target", "jit", "jit_above_cost", "jit_inline_above_cost",
+        "jit_optimize_above_cost", "hash_mem_multiplier", "work_mem", "min_parallel_table_scan_size",
+        "min_parallel_index_scan_size", "effective_cache_size", "constraint_exclusion", "debug_parallel_query"];
+}
+
+## Split a search_path value into its elements (SplitIdentifierString with ','; unquoted names downcased).
+func splitSearchPath(raw: string): list[string] {
+    var out: list[string] = [];
+    let n = raw.byteLength();
+    var p = 0;
+    while (p < n) {
+        while (p < n and (raw.byteAt(p) == 32 or raw.byteAt(p) == 9 or raw.byteAt(p) == 10 or raw.byteAt(p) == 13)) {
+            p = p + 1;
+        }
+        if (p >= n) { break; }
+        var cur: list[int] = [];
+        if (raw.byteAt(p) == 34) {
+            p = p + 1;
+            while (p < n) {
+                if (raw.byteAt(p) == 34) {
+                    if (p + 1 < n and raw.byteAt(p + 1) == 34) {
+                        cur.push(34);
+                        p = p + 2;
+                        continue;
+                    }
+                    p = p + 1;
+                    break;
+                }
+                cur.push(raw.byteAt(p));
+                p = p + 1;
+            }
+        } else {
+            while (p < n and raw.byteAt(p) != 44 and raw.byteAt(p) != 32 and raw.byteAt(p) != 9) {
+                let c = raw.byteAt(p);
+                if (c >= 65 and c <= 90) { cur.push(c + 32); } else { cur.push(c); }
+                p = p + 1;
+            }
+        }
+        out.push(bytesFromInts(cur).toString());
+        while (p < n and raw.byteAt(p) != 44) { p = p + 1; }
+        p = p + 1;
+    }
+    return out;
+}
+
+## One client session's state.
+pub class BackendSession {
+    pub let catalog: SysCache;
+    pub var gucs: GucSession;
+    pub let notices: NoticeSink;
+    pub var xact: Xact;
+    pub let ctx: UtilityContext;
+    pub let user: string;
+    pub let dbname: string;
+    ## postgres.c's xact_started.
+    pub var xactStarted: bool = false;
+    var plannerEnv: PlannerEnv;
+    var plannerGen: int = -1;
+    var searchPathText: string = "\u0001";
+    var searchPathOids: list[int] = [11];
+
+    pub func constructor(catalog: SysCache, gucs: GucSession, user: string, dbname: string) {
+        self.catalog = catalog;
+        self.gucs = gucs;
+        self.notices = NoticeSink();
+        self.user = user;
+        self.dbname = dbname;
+        let cb = SessionXactCallbacks(gucs, self.notices, catalog);
+        self.xact = Xact(cb, self.notices);
+        self.ctx = UtilityContext(self.xact, gucs, self.notices, catalog);
+        self.plannerEnv = PlannerEnv(catalog);
+        var g = gucs;
+        safe { g.catalog = Some(catalog); }
+    }
+
+    ## start_xact_command.
+    safe modifier func startXactCommand(): void {
+        if (not self.xactStarted) {
+            self.xact.StartTransactionCommand();
+            self.xactStarted = true;
+        }
+    }
+
+    ## finish_xact_command.
+    safe modifier func finishXactCommand(): void {
+        if (self.xactStarted) {
+            self.xact.CommitTransactionCommand();
+            self.xactStarted = false;
+        }
+    }
+
+    ## Send the collected NOTICEs and WARNINGs that client_min_messages lets through.
+    safe modifier func flushNotices(): void {
+        # the GUC module's own NOTICEs (identifier truncation of a name-valued setting)
+        if (self.gucs.notices.length() > 0) {
+            for (e in self.gucs.notices) { self.notices.emit(e); }
+            self.gucs.notices = [];
+        }
+        let items = self.notices.take();
+        if (items.length() == 0) { return; }
+        let minLevel = self.gucs.showOption("client_min_messages");
+        for (e in items) {
+            if (sentToClient(e.severity, minLevel)) { emitMessage(errorMessage(e)); }
+        }
+    }
+
+    ## recomputeNamespacePath: the search path as namespace OIDs (pg_catalog first unless listed).
+    safe modifier func activeSearchPath(): list[int] {
+        let text = self.gucs.showOption("search_path");
+        if (text == self.searchPathText) { return self.searchPathOids; }
+        var oids: list[int] = [];
+        for (name in splitSearchPath(text)) {
+            var nsp = name;
+            if (name == "$user") { nsp = self.user; }
+            match get_namespace_oid(self.catalog, nsp, true) {
+                Ok(o) => {
+                    if (o != 0) {
+                        var dup = false;
+                        for (x in oids) { if (x == o) { dup = true; } }
+                        if (not dup) { oids.push(o); }
+                    }
+                }
+                Err(e) => {}
+            }
+        }
+        var hasCatalog = false;
+        for (x in oids) { if (x == 11) { hasCatalog = true; } }
+        if (not hasCatalog) {
+            var withCatalog: list[int] = [11];
+            for (x in oids) { withCatalog.push(x); }
+            oids = withCatalog;
+        }
+        self.searchPathText = text;
+        self.searchPathOids = oids;
+        return oids;
+    }
+
+    ## The planner's view of the settings, rebuilt when a setting changed.
+    safe modifier func plannerEnvNow(): PlannerEnv {
+        let g = self.gucs.generation();
+        if (g != self.plannerGen) {
+            var s = PlannerSettings();
+            for (name in plannerGucNames()) { s.set(name, self.gucs.showOption(name)); }
+            self.plannerEnv.settings = s;
+            self.plannerGen = g;
+        }
+        return self.plannerEnv;
+    }
+
+    ## The process-wide state functions read as upstream's globals: the date/time settings with this
+    ## transaction's timestamps, extra_float_digits.
+    safe modifier func installSessionGlobals(): DateTimeSettings {
+        var dts = self.gucs.dateTimeSettings();
+        dts.setTransactionTimestamps(self.xact.xactStartTimestamp, self.xact.stmtStartTimestamp);
+        setSessionDateTimeSettings(dts);
+        set_extra_float_digits(self.gucs.intValue("extra_float_digits"));
+        return dts;
+    }
+
+    ## exec_simple_query plus PostgresMain's error recovery and ReadyForQuery. The output is collected with
+    ## takeOutput().
+    pub safe modifier func execSimpleQuery(sql: string): void {
+        self.xact.setStatementStartTimestamp(GetCurrentTimestamp());
+        var failed = false;
+        var stmts: list[Node?] = [];
+        try {
+            self.startXactCommand();
+            let acts = NodeActions();
+            var parser = GramParser(sql, acts, 0);
+            var top = GramNode();
+            try {
+                top = parser.parse();
+            } catch (PgError as pe) {
+                for (n in parser.scanner.core.notices) { self.notices.emit(n); }
+                throw pe;
+            }
+            for (n in parser.scanner.core.notices) { self.notices.emit(n); }
+            self.flushNotices();
+            stmts = listCells(asList(top.node));
+            let useImplicitBlock = stmts.length() > 1;
+            var i = 0;
+            while (i < stmts.length()) {
+                let raw: RawStmt = stmts[i]! as RawStmt;
+                self.runStatement(raw, sql, useImplicitBlock, i == stmts.length() - 1);
+                i = i + 1;
+            }
+            self.finishXactCommand();
+        } catch (PgError as e) {
+            self.recoverFromError(e.edata);
+            failed = true;
+        } catch (Exception as x) {
+            self.recoverFromError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR,
+                message = "internal error: " + x.message));
+            failed = true;
+        }
+        if (not failed and stmts.length() == 0) {
+            # NullCommand: EmptyQueryResponse
+            emitMessage(bytesFromInts([73, 0, 0, 0, 4]));
+        }
+        self.sendReadyForQuery();
+    }
+
+    ## PostgresMain's error path: report the error after the pending notices, abort the transaction.
+    safe modifier func recoverFromError(e: ErrorData): void {
+        self.flushNotices();
+        emitMessage(errorMessage(e));
+        try {
+            self.xact.AbortCurrentTransaction();
+        } catch (Exception as x) {
+            printErr("LOG:  AbortCurrentTransaction failed: " + x.message);
+        }
+        self.xactStarted = false;
+        self.flushNotices();
+    }
+
+    ## ReportChangedGUCOptions + ReadyForQuery.
+    pub safe modifier func sendReadyForQuery(): void {
+        let reports = self.gucs.takeChangedReports();
+        var i = 0;
+        while (i + 1 < reports.length()) {
+            emitMessage(parameterStatus(reports[i], reports[i + 1]));
+            i = i + 2;
+        }
+        emitMessage(readyForQuery(self.xact.TransactionBlockStatusCode()));
+    }
+
+    ## One statement of the Query message (the body of exec_simple_query's loop).
+    safe modifier func runStatement(raw: RawStmt, sql: string, useImplicitBlock: bool, isLast: bool): void {
+        let stmt = raw.stmt;
+        if (self.xact.IsAbortedTransactionBlockState() and not IsTransactionExitStmt(stmt)) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_IN_FAILED_SQL_TRANSACTION,
+                message = "current transaction is aborted, commands ignored until end of transaction block",
+                file = "postgres.c", line = 1153, routine = "exec_simple_query"));
+        }
+        self.startXactCommand();
+        if (useImplicitBlock) { self.xact.BeginImplicitTransactionBlock(); }
+        let dts = self.installSessionGlobals();
+        if (requiresSnapshot(stmt)) { self.xact.noteSnapshot(); }
+
+        var env = analysisEnv(self.catalog, self.activeSearchPath());
+        env.dtsettings = Some(dts);
+        env.dbname = self.dbname;
+        env.transform_null_equals = self.gucs.boolValue("transform_null_equals");
+        env.array_nulls = self.gucs.boolValue("array_nulls");
+        let query = parse_analyze_fixedparams(raw, sql, env);
+
+        var completion = "";
+        if (query.commandType == CMD_UTILITY) {
+            let r = ProcessUtility(self.ctx, query.utilityStmt, true);
+            if (r.returnsRows) {
+                emitMessage(textRowDescription(r.colnames));
+                for (row in r.rows) { emitMessage(textDataRow(row)); }
+            }
+            completion = r.tag;
+        } else {
+            let penv = self.plannerEnvNow();
+            let pstmt = standard_planner(penv, query, CURSOR_OPT_PARALLEL_OK);
+            var qd = ExecutorStart(pstmt, self.catalog, None);
+            var dest: DestReceiver = PrinttupReceiver(emitMessage, true, []);
+            let n = ExecutorRun(edits: qd, edits: dest, 0, true);
+            ExecutorEnd(edits: qd, edits: dest);
+            completion = CreateCommandTag(stmt) + " " + n.to_string();
+        }
+
+        if (isLast) {
+            if (useImplicitBlock) { self.xact.EndImplicitTransactionBlock(); }
+            self.finishXactCommand();
+        } else if (nodeTag(stmt) == T_TransactionStmt) {
+            self.finishXactCommand();
+        }
+        self.flushNotices();
+        emitMessage(commandComplete(completion));
+    }
+}

@@ -53,7 +53,8 @@
   (status/loup-asks/native-result-payload-release-disabled.md). Needs a Loup fix; our side cannot avoid the
   `Ok(n) => Datum.Numeric(n)` shape. 85 same-named top-level functions remain (tools/leakcheck/dupfuncs.py) — rename
   when touched (same-name functions disable release for their callers).
-- No wall clock on the libOS lane (runtime.clock is interpreted-only): 'now'/'today', now(), statement_timestamp().
+- Wall clock: `system.time.realtimeNs()` works interpreted and natively on libOS (runtime.clock is interpreted-only);
+  tcop/simple_query.loup GetCurrentTimestamp() feeds now() / statement_timestamp() / 'now' (verified on the native server).
 
 ## NEXT
 1. Merge lexer / catalog / float branches as they finish.

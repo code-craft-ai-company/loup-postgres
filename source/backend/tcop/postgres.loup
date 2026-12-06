@@ -2,7 +2,7 @@
 
 # One client session: the startup handshake, then the frontend message loop.
 # Upstream: src/backend/tcop/backend_startup.c (ProcessStartupPacket), src/backend/utils/init/postinit.c
-# (InitPostgres checks), src/backend/tcop/postgres.c (PostgresMain, exec_simple_query).
+# (InitPostgres checks), src/backend/tcop/postgres.c (PostgresMain; exec_simple_query is in simple_query.loup).
 # Messages must match tests/compat/wire/reference-startup.txt.
 
 from backend.libpq.pqcomm import (PqConn, int32At);
@@ -10,9 +10,11 @@ from backend.libpq.pqformat import (OutMsg, InMsg);
 from backend.utils.error.elog import (ErrorData, errorMessage, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_PROTOCOL_VIOLATION, ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION, ERRCODE_UNDEFINED_DATABASE,
     ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
-from backend.utils.misc.guc import (GucSet, reportOrder);
+from backend.utils.misc.guc import (GucSession);
 from backend.utils.error.elog import (PgError);
-from backend.parser.gram import (GramParser, GramActions, RawStmtSpan);
+from backend.catalog.catstore import (CatalogVersion);
+from backend.utils.cache.syscache import (SysCache, sysCacheFor);
+from backend.tcop.simple_query import (BackendSession, takeOutput, parameterStatus);
 
 # Special startup-packet codes (src/include/libpq/pqcomm.h).
 const CANCEL_REQUEST_CODE: int = 80877102;
@@ -21,18 +23,21 @@ const NEGOTIATE_GSS_CODE: int = 80877104;
 const MAX_STARTUP_PACKET_LENGTH: int = 10000;
 const PG_PROTOCOL_LATEST_MINOR: int = 2;
 
-## What every session shares: the server-wide settings, the bootstrap superuser, the databases, and the
+## What every session shares: the server-wide settings, the bootstrap superuser, the catalog (one immutable
+## version built at startup; each session reads it through its own SysCache, improvement A5), and the
 ## session table that cancel requests are matched against (virtual backend pids, fix A2).
 pub class ServerContext {
-    pub let settings: GucSet;
+    pub let settings: GucSession;
     pub let superuser: string;
+    pub let catalog: CatalogVersion;
     let pids: list[int];
     let keys: list[bytes];
     let nextPid: list[int];
 
-    pub func constructor(settings: GucSet, superuser: string, firstPid: int) {
+    pub func constructor(settings: GucSession, superuser: string, catalog: CatalogVersion, firstPid: int) {
         self.settings = settings;
         self.superuser = superuser;
+        self.catalog = catalog;
         self.pids = [];
         self.keys = [];
         self.nextPid = [firstPid];
@@ -145,6 +150,8 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     var user = "";
     var database = "";
     var unknownOptions: list[string] = [];
+    var optNames: list[string] = [];
+    var optValues: list[string] = [];
     var done = false;
     while (not done and startup.remaining() > 0) {
         let name = startup.cstring();
@@ -161,7 +168,8 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
             } else if (name == "options" or name == "replication") {
                 # command-line options in the startup packet and replication connections: E01.2, E13.1
             } else {
-                gucs.set(name, value);
+                optNames.push(name);
+                optValues.push(value);
             }
         }
     }
@@ -210,13 +218,32 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
         return 0 - 1;
     }
 
+    # process_startup_options: an invalid option ends the session (an ERROR before the main loop is FATAL)
+    var g = gucs;
+    var k = 0;
+    while (k < optNames.length()) {
+        try {
+            safe { g.setStartupOption(optNames[k], optValues[k]); }
+        } catch (PgError as e) {
+            let d = e.edata;
+            await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = d.sqlstate, message = d.message,
+                detail = d.detail, hint = d.hint, file = d.file, line = d.line, routine = d.routine)));
+            return 0 - 1;
+        }
+        k = k + 1;
+    }
+    safe {
+        g.setInternal("session_authorization", user);
+        g.setInternal("is_superuser", "on");
+    }
+
     var out: list[bytes] = [];
-    gucs.set("session_authorization", user);
-    for (name in reportOrder()) {
-        let ps = OutMsg("S");
-        ps.cstring(name);
-        ps.cstring(gucs.get(name));
-        out.push(ps.finish());
+    var reports: list[string] = [];
+    safe { reports = g.startupReports(); }
+    var r = 0;
+    while (r + 1 < reports.length()) {
+        out.push(parameterStatus(reports[r], reports[r + 1]));
+        r = r + 2;
     }
 
     var keyLength = 4;
@@ -228,7 +255,10 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     kd.raw(key);
     out.push(kd.finish());
     out.push(readyForQuery("I"));
-    for (b in out) { await conn.send(b); }
+    await conn.sendAll(out);
+    # drain any ParameterStatus already pending from the startup settings
+    safe { g.takeChangedReports(); }
+    var sess = BackendSession(sysCacheFor(ctx.catalog), g, user, database);
 
     # --- PostgresMain: the frontend message loop ---
     var skipToSync = false;
@@ -256,37 +286,15 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
             return pid;
         } else if (kind == 81) {
             # 'Q' simple query
-            # exec_simple_query: the whole string is parsed first (a lexical or syntax error anywhere means no
-            # statement runs); no statements at all gives EmptyQueryResponse.
             let q = InMsg("Q", body);
             let sql = q.cstring();
-            var stmts: list[RawStmtSpan] = [];
-            var parseError = false;
-            var failure = ErrorData(severity = "ERROR", sqlstate = "", message = "");
-            var parser = GramParser(sql, GramActions());
-            try {
-                safe { stmts = parser.parse().stmts; }
-            } catch (PgError as e) {
-                parseError = true;
-                failure = e.edata;
-            }
-            # The scanner's NOTICEs (identifier truncation) come first: upstream sends each as it is raised.
-            for (n in parser.scanner.core.notices) { await conn.send(errorMessage(n)); }
-            if (parseError) { await conn.send(errorMessage(failure)); }
-            if (not parseError) {
-                if (stmts.length() == 0) {
-                    await conn.send(bytesFromInts([73, 0, 0, 0, 4]));
-                } else {
-                    # Parse analysis and execution are not there yet (E02.7+, E05, E06).
-                    await conn.send(errorMessage(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
-                        message = "the Loup PostgreSQL server cannot execute SQL yet")));
-                }
-            }
-            await conn.send(readyForQuery("I"));
+            safe { sess.execSimpleQuery(sql); }
+            await conn.sendAll(takeOutput());
         } else if (kind == 83) {
             # 'S' Sync
             skipToSync = false;
-            await conn.send(readyForQuery("I"));
+            safe { sess.sendReadyForQuery(); }
+            await conn.sendAll(takeOutput());
         } else if (kind == 72) {
             # 'H' Flush: nothing is buffered
         } else if (kind == 80 or kind == 66 or kind == 68 or kind == 69 or kind == 67 or kind == 70) {

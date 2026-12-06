@@ -1,0 +1,680 @@
+@mode(host.dual)
+
+# The transaction block state machine: what BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE and ROLLBACK TO do to a
+# session's transaction state, and the statuses the frontend sees in ReadyForQuery ('I', 'T', 'E').
+# Upstream: src/backend/access/transam/xact.c (StartTransactionCommand, CommitTransactionCommand,
+# AbortCurrentTransaction, BeginTransactionBlock, EndTransactionBlock, UserAbortTransactionBlock,
+# BeginImplicitTransactionBlock, EndImplicitTransactionBlock, DefineSavepoint, ReleaseSavepoint,
+# RollbackToSavepoint, PreventInTransactionBlock, WarnNoTransactionBlock, RequireTransactionBlock,
+# IsTransactionBlock, TransactionBlockStatusCode).
+#
+# There is no storage yet: a transaction is only its state. What upstream does at transaction start and end
+# (GUC nest levels, the transaction timestamps) goes through XactCallbacks, which the session implements.
+# The TransactionState stack is a list (index 0 the top-level transaction, the last entry the current one)
+# instead of a parent-linked chain.
+
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.notices import (NoticeSink, makeWarning);
+from backend.utils.errcodes import (ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
+    ERRCODE_S_E_INVALID_SPECIFICATION, ERRCODE_INTERNAL_ERROR);
+
+# TBlockState (xact.c).
+pub const TBLOCK_DEFAULT: int = 0;
+pub const TBLOCK_STARTED: int = 1;
+pub const TBLOCK_BEGIN: int = 2;
+pub const TBLOCK_INPROGRESS: int = 3;
+pub const TBLOCK_IMPLICIT_INPROGRESS: int = 4;
+pub const TBLOCK_PARALLEL_INPROGRESS: int = 5;
+pub const TBLOCK_END: int = 6;
+pub const TBLOCK_ABORT: int = 7;
+pub const TBLOCK_ABORT_END: int = 8;
+pub const TBLOCK_ABORT_PENDING: int = 9;
+pub const TBLOCK_PREPARE: int = 10;
+pub const TBLOCK_SUBBEGIN: int = 11;
+pub const TBLOCK_SUBINPROGRESS: int = 12;
+pub const TBLOCK_SUBRELEASE: int = 13;
+pub const TBLOCK_SUBCOMMIT: int = 14;
+pub const TBLOCK_SUBABORT: int = 15;
+pub const TBLOCK_SUBABORT_END: int = 16;
+pub const TBLOCK_SUBABORT_PENDING: int = 17;
+pub const TBLOCK_SUBRESTART: int = 18;
+pub const TBLOCK_SUBABORT_RESTART: int = 19;
+
+# TransState (xact.c).
+pub const TRANS_DEFAULT: int = 0;
+pub const TRANS_START: int = 1;
+pub const TRANS_INPROGRESS: int = 2;
+pub const TRANS_COMMIT: int = 3;
+pub const TRANS_ABORT: int = 4;
+pub const TRANS_PREPARE: int = 5;
+
+## BlockStateAsString.
+pub func BlockStateAsString(b: int): string {
+    let names = ["DEFAULT", "STARTED", "BEGIN", "INPROGRESS", "IMPLICIT_INPROGRESS", "PARALLEL_INPROGRESS", "END",
+        "ABORT", "ABORT_END", "ABORT_PENDING", "PREPARE", "SUBBEGIN", "SUBINPROGRESS", "SUBRELEASE", "SUBCOMMIT",
+        "SUBABORT", "SUBABORT_END", "SUBABORT_PENDING", "SUBRESTART", "SUBABORT_RESTART"];
+    if (b < 0 or b >= names.length()) { return "UNRECOGNIZED"; }
+    return names[b];
+}
+
+## What the session does when transactions start and end (upstream hardwires these calls in xact.c:
+## AtStart_GUC, AtEOXact_GUC, AtSubStart_GUC / NewGUCNestLevel, the timestamps). The defaults do nothing.
+pub class XactCallbacks {
+    pub func constructor() { }
+    ## StartTransaction; `chained` for the new transaction of COMMIT / ROLLBACK AND CHAIN, which keeps the
+    ## previous one's characteristics (RestoreTransactionCharacteristics).
+    pub modifier func startTransaction(chained: bool): void { }
+    ## CommitTransaction (isCommit) or AbortTransaction (not isCommit), for the top-level transaction.
+    pub modifier func endTransaction(isCommit: bool): void { }
+    ## StartSubTransaction: returns the subtransaction's GUC nest level.
+    pub modifier func startSubTransaction(): int { return 0; }
+    ## CommitSubTransaction / AbortSubTransaction of the subtransaction whose GUC nest level is `gucNestLevel`.
+    pub modifier func endSubTransaction(isCommit: bool, gucNestLevel: int): void { }
+}
+
+## TransactionStateData: one level of the transaction stack.
+pub class TransactionStateData {
+    pub var state: int = TRANS_DEFAULT;
+    pub var blockState: int = TBLOCK_DEFAULT;
+    ## The savepoint's name (subtransactions only; "" for none).
+    pub var name: string = "";
+    pub var hasName: bool = false;
+    pub var savepointLevel: int = 0;
+    pub var nestingLevel: int = 1;
+    pub var gucNestLevel: int = 1;
+    pub var chain: bool = false;
+
+    pub func constructor() { }
+}
+
+func xactError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, file = "xact.c",
+        line = line, routine = routine));
+}
+
+## elog(FATAL/ERROR, "<routine>: unexpected state %s"): an internal error (the state machine is broken).
+func unexpected(routine: string, b: int, line: int): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR,
+        message = routine + ": unexpected state " + BlockStateAsString(b), file = "xact.c", line = line,
+        routine = routine));
+}
+
+## A session's transaction state (upstream's CurrentTransactionState stack and the statics around it).
+pub class Xact {
+    ## The stack: [0] the top-level transaction, last the current (sub)transaction.
+    pub var stack: list[TransactionStateData] = [];
+    pub var callbacks: XactCallbacks;
+    pub var notices: NoticeSink;
+    ## XactIsoLevel etc. are GUCs (the session keeps them); MyXactFlags' NEEDIMMEDIATECOMMIT:
+    pub var needImmediateCommit: bool = false;
+    ## FirstSnapshotSet: a statement of the transaction took a snapshot.
+    pub var firstSnapshotSet: bool = false;
+    ## GetCurrentStatementStartTimestamp / GetCurrentTransactionStartTimestamp (PostgreSQL microseconds).
+    pub var stmtStartTimestamp: int = 0;
+    pub var xactStartTimestamp: int = 0;
+    ## currentSavepointLevel source: incremented per subtransaction pushed (upstream: savepointLevel is
+    ## inherited; only procedures' internal subtransactions change it).
+    var nextSubId: int = 1;
+    ## Set while StartTransaction runs for AND CHAIN.
+    pub var chainedStart: bool = false;
+
+    pub func constructor(callbacks: XactCallbacks, notices: NoticeSink) {
+        self.callbacks = callbacks;
+        self.notices = notices;
+        self.stack = [TransactionStateData()];
+    }
+
+    ## CurrentTransactionState.
+    pub func current(): TransactionStateData { return self.stack[self.stack.length() - 1]; }
+
+    pub func blockState(): int { return self.current().blockState; }
+
+    ## IsTransactionBlock.
+    pub func IsTransactionBlock(): bool {
+        let b = self.current().blockState;
+        return b != TBLOCK_DEFAULT and b != TBLOCK_STARTED;
+    }
+
+    ## IsSubTransaction.
+    pub func IsSubTransaction(): bool { return self.stack.length() > 1; }
+
+    ## IsAbortedTransactionBlockState.
+    pub func IsAbortedTransactionBlockState(): bool {
+        let b = self.current().blockState;
+        return b == TBLOCK_ABORT or b == TBLOCK_SUBABORT;
+    }
+
+    ## IsTransactionState: inside a valid transaction (TRANS_INPROGRESS).
+    pub func IsTransactionState(): bool { return self.current().state == TRANS_INPROGRESS; }
+
+    ## TransactionBlockStatusCode: ReadyForQuery's status byte.
+    pub func TransactionBlockStatusCode(): string {
+        let b = self.current().blockState;
+        if (b == TBLOCK_DEFAULT or b == TBLOCK_STARTED) { return "I"; }
+        if (b == TBLOCK_ABORT or b == TBLOCK_SUBABORT or b == TBLOCK_ABORT_END or b == TBLOCK_SUBABORT_END
+            or b == TBLOCK_ABORT_PENDING or b == TBLOCK_SUBABORT_PENDING or b == TBLOCK_SUBRESTART
+            or b == TBLOCK_SUBABORT_RESTART) {
+            return "E";
+        }
+        return "T";
+    }
+
+    ## SetCurrentStatementStartTimestamp.
+    pub modifier func setStatementStartTimestamp(ts: int): void { self.stmtStartTimestamp = ts; }
+
+    ## A statement of this transaction took its snapshot (GetTransactionSnapshot sets FirstSnapshotSet).
+    pub modifier func noteSnapshot(): void { self.firstSnapshotSet = true; }
+
+    # ------------------------------------------------------------ low-level transitions
+
+    safe modifier func StartTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_START;
+        self.xactStartTimestamp = self.stmtStartTimestamp;
+        self.firstSnapshotSet = false;
+        self.needImmediateCommit = false;
+        s.nestingLevel = 1;
+        s.gucNestLevel = 1;
+        s.savepointLevel = 0;
+        s.chain = false;
+        safe { self.callbacks.startTransaction(self.chainedStart); }
+        s.state = TRANS_INPROGRESS;
+    }
+
+    safe modifier func CommitTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_COMMIT;
+        safe { self.callbacks.endTransaction(true); }
+        s.state = TRANS_DEFAULT;
+    }
+
+    safe modifier func AbortTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_ABORT;
+        safe { self.callbacks.endTransaction(false); }
+    }
+
+    safe modifier func CleanupTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_DEFAULT;
+        self.firstSnapshotSet = false;
+    }
+
+    ## PushTransaction: a new subtransaction level in TBLOCK_SUBBEGIN.
+    safe modifier func PushTransaction(): void {
+        let p = self.current();
+        let s = TransactionStateData();
+        safe {
+            s.state = TRANS_DEFAULT;
+            s.blockState = TBLOCK_SUBBEGIN;
+            s.savepointLevel = p.savepointLevel;
+            s.nestingLevel = p.nestingLevel + 1;
+            s.gucNestLevel = p.gucNestLevel;
+        }
+        self.stack.push(s);
+    }
+
+    safe modifier func PopTransaction(): void {
+        if (self.stack.length() > 1) { self.stack.pop(); }
+    }
+
+    safe modifier func StartSubTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_START;
+        var lvl = 0;
+        safe { lvl = self.callbacks.startSubTransaction(); }
+        s.gucNestLevel = lvl;
+        s.state = TRANS_INPROGRESS;
+    }
+
+    safe modifier func CommitSubTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_COMMIT;
+        safe { self.callbacks.endSubTransaction(true, s.gucNestLevel); }
+        s.state = TRANS_DEFAULT;
+        self.PopTransaction();
+    }
+
+    safe modifier func AbortSubTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_ABORT;
+        safe { self.callbacks.endSubTransaction(false, s.gucNestLevel); }
+    }
+
+    safe modifier func CleanupSubTransaction(): void {
+        var s = self.current();
+        s.state = TRANS_DEFAULT;
+        self.PopTransaction();
+    }
+
+    # ------------------------------------------------------------ command-level entry points
+
+    ## StartTransactionCommand.
+    pub safe modifier func StartTransactionCommand(): void {
+        var s = self.current();
+        let b = s.blockState;
+        if (b == TBLOCK_DEFAULT) {
+            self.StartTransaction();
+            s.blockState = TBLOCK_STARTED;
+        } else if (b == TBLOCK_INPROGRESS or b == TBLOCK_IMPLICIT_INPROGRESS or b == TBLOCK_SUBINPROGRESS
+            or b == TBLOCK_ABORT or b == TBLOCK_SUBABORT) {
+            # nothing to do
+        } else {
+            throw unexpected("StartTransactionCommand", b, 3192);
+        }
+    }
+
+    ## CommitTransactionCommand.
+    pub safe modifier func CommitTransactionCommand(): void {
+        while (not self.CommitTransactionCommandInternal()) { }
+    }
+
+    safe modifier func CommitTransactionCommandInternal(): bool {
+        var s = self.current();
+        let b = s.blockState;
+        if (b == TBLOCK_DEFAULT or b == TBLOCK_PARALLEL_INPROGRESS) {
+            throw unexpected("CommitTransactionCommand", b, 3272);
+        } else if (b == TBLOCK_STARTED) {
+            self.CommitTransaction();
+            s.blockState = TBLOCK_DEFAULT;
+        } else if (b == TBLOCK_BEGIN) {
+            s.blockState = TBLOCK_INPROGRESS;
+        } else if (b == TBLOCK_INPROGRESS or b == TBLOCK_IMPLICIT_INPROGRESS or b == TBLOCK_SUBINPROGRESS) {
+            # CommandCounterIncrement
+        } else if (b == TBLOCK_END) {
+            self.CommitTransaction();
+            s.blockState = TBLOCK_DEFAULT;
+            if (s.chain) { self.restartChained(); }
+        } else if (b == TBLOCK_ABORT or b == TBLOCK_SUBABORT) {
+            # stay aborted until ROLLBACK
+        } else if (b == TBLOCK_ABORT_END) {
+            self.CleanupTransaction();
+            s.blockState = TBLOCK_DEFAULT;
+            if (s.chain) { self.restartChained(); }
+        } else if (b == TBLOCK_ABORT_PENDING) {
+            self.AbortTransaction();
+            self.CleanupTransaction();
+            s.blockState = TBLOCK_DEFAULT;
+            if (s.chain) { self.restartChained(); }
+        } else if (b == TBLOCK_PREPARE) {
+            # PrepareTransaction: two-phase commit needs storage; never reached (PREPARE TRANSACTION is refused)
+            self.CommitTransaction();
+            s.blockState = TBLOCK_DEFAULT;
+        } else if (b == TBLOCK_SUBBEGIN) {
+            self.StartSubTransaction();
+            s.blockState = TBLOCK_SUBINPROGRESS;
+        } else if (b == TBLOCK_SUBRELEASE) {
+            while (self.current().blockState == TBLOCK_SUBRELEASE) { self.CommitSubTransaction(); }
+        } else if (b == TBLOCK_SUBCOMMIT) {
+            while (self.current().blockState == TBLOCK_SUBCOMMIT) { self.CommitSubTransaction(); }
+            var top = self.current();
+            if (top.blockState == TBLOCK_END) {
+                self.CommitTransaction();
+                top.blockState = TBLOCK_DEFAULT;
+                if (top.chain) { self.restartChained(); }
+            } else if (top.blockState == TBLOCK_PREPARE) {
+                self.CommitTransaction();
+                top.blockState = TBLOCK_DEFAULT;
+            } else {
+                throw unexpected("CommitTransactionCommand", top.blockState, 3446);
+            }
+        } else if (b == TBLOCK_SUBABORT_END) {
+            self.CleanupSubTransaction();
+            return false;
+        } else if (b == TBLOCK_SUBABORT_PENDING) {
+            self.AbortSubTransaction();
+            self.CleanupSubTransaction();
+            return false;
+        } else if (b == TBLOCK_SUBRESTART or b == TBLOCK_SUBABORT_RESTART) {
+            let name = s.name;
+            let hasName = s.hasName;
+            let level = s.savepointLevel;
+            if (b == TBLOCK_SUBRESTART) { self.AbortSubTransaction(); }
+            self.CleanupSubTransaction();
+            self.DefineSavepointInternal("", false);
+            var n = self.current();
+            n.name = name;
+            n.hasName = hasName;
+            n.savepointLevel = level;
+            self.StartSubTransaction();
+            n.blockState = TBLOCK_SUBINPROGRESS;
+        }
+        return true;
+    }
+
+    ## The AND CHAIN tail of a commit or rollback: a new transaction block with the same characteristics
+    ## (the session restores them in its startTransaction callback when `chained` is set).
+    safe modifier func restartChained(): void {
+        var s = self.current();
+        self.chainedStart = true;
+        self.StartTransaction();
+        self.chainedStart = false;
+        s.blockState = TBLOCK_INPROGRESS;
+        s.chain = false;
+    }
+
+    ## AbortCurrentTransaction.
+    pub safe modifier func AbortCurrentTransaction(): void {
+        while (not self.AbortCurrentTransactionInternal()) { }
+    }
+
+    safe modifier func AbortCurrentTransactionInternal(): bool {
+        var s = self.current();
+        let b = s.blockState;
+        if (b == TBLOCK_DEFAULT) {
+            if (s.state != TRANS_DEFAULT) {
+                if (s.state == TRANS_START) { s.state = TRANS_INPROGRESS; }
+                self.AbortTransaction();
+                self.CleanupTransaction();
+            }
+        } else if (b == TBLOCK_STARTED or b == TBLOCK_IMPLICIT_INPROGRESS or b == TBLOCK_BEGIN or b == TBLOCK_END
+            or b == TBLOCK_ABORT_PENDING or b == TBLOCK_PREPARE) {
+            self.AbortTransaction();
+            self.CleanupTransaction();
+            s.blockState = TBLOCK_DEFAULT;
+        } else if (b == TBLOCK_INPROGRESS or b == TBLOCK_PARALLEL_INPROGRESS) {
+            self.AbortTransaction();
+            s.blockState = TBLOCK_ABORT;
+        } else if (b == TBLOCK_ABORT or b == TBLOCK_SUBABORT) {
+            # already aborted
+        } else if (b == TBLOCK_ABORT_END) {
+            self.CleanupTransaction();
+            s.blockState = TBLOCK_DEFAULT;
+        } else if (b == TBLOCK_SUBINPROGRESS) {
+            self.AbortSubTransaction();
+            s.blockState = TBLOCK_SUBABORT;
+        } else if (b == TBLOCK_SUBBEGIN or b == TBLOCK_SUBRELEASE or b == TBLOCK_SUBCOMMIT
+            or b == TBLOCK_SUBABORT_PENDING or b == TBLOCK_SUBRESTART) {
+            self.AbortSubTransaction();
+            self.CleanupSubTransaction();
+            return false;
+        } else if (b == TBLOCK_SUBABORT_END or b == TBLOCK_SUBABORT_RESTART) {
+            self.CleanupSubTransaction();
+            return false;
+        }
+        return true;
+    }
+
+    # ------------------------------------------------------------ transaction control statements
+
+    ## BeginTransactionBlock (BEGIN / START TRANSACTION).
+    pub safe modifier func BeginTransactionBlock(): void {
+        var s = self.current();
+        let b = s.blockState;
+        if (b == TBLOCK_STARTED or b == TBLOCK_IMPLICIT_INPROGRESS) {
+            s.blockState = TBLOCK_BEGIN;
+        } else if (b == TBLOCK_INPROGRESS or b == TBLOCK_PARALLEL_INPROGRESS or b == TBLOCK_SUBINPROGRESS
+            or b == TBLOCK_ABORT or b == TBLOCK_SUBABORT) {
+            safe {
+                self.notices.emit(makeWarning(ERRCODE_ACTIVE_SQL_TRANSACTION, "there is already a transaction in progress",
+                    "xact.c", 4052, "BeginTransactionBlock"));
+            }
+        } else {
+            throw unexpected("BeginTransactionBlock", b, 4071);
+        }
+    }
+
+    ## EndTransactionBlock (COMMIT / END): true for a commit, false when it rolls back.
+    pub safe modifier func EndTransactionBlock(chain: bool): bool {
+        var s = self.current();
+        let b = s.blockState;
+        var result = false;
+        if (b == TBLOCK_INPROGRESS) {
+            s.blockState = TBLOCK_END;
+            result = true;
+        } else if (b == TBLOCK_IMPLICIT_INPROGRESS) {
+            if (chain) {
+                throw xactError(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, "COMMIT AND CHAIN can only be used in transaction blocks",
+                    4165, "EndTransactionBlock");
+            }
+            safe {
+                self.notices.emit(makeWarning(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress",
+                    "xact.c", 4171, "EndTransactionBlock"));
+            }
+            s.blockState = TBLOCK_END;
+            result = true;
+        } else if (b == TBLOCK_ABORT) {
+            s.blockState = TBLOCK_ABORT_END;
+        } else if (b == TBLOCK_SUBINPROGRESS) {
+            var i = self.stack.length() - 1;
+            while (i > 0) {
+                var x = self.stack[i];
+                if (x.blockState == TBLOCK_SUBINPROGRESS) {
+                    x.blockState = TBLOCK_SUBCOMMIT;
+                } else {
+                    throw unexpected("EndTransactionBlock", x.blockState, 4196);
+                }
+                i = i - 1;
+            }
+            var top = self.stack[0];
+            if (top.blockState == TBLOCK_INPROGRESS) {
+                top.blockState = TBLOCK_END;
+            } else {
+                throw unexpected("EndTransactionBlock", top.blockState, 4203);
+            }
+            result = true;
+        } else if (b == TBLOCK_SUBABORT) {
+            self.markSubAbort("EndTransactionBlock", 4221, 4230);
+        } else if (b == TBLOCK_STARTED) {
+            if (chain) {
+                throw xactError(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, "COMMIT AND CHAIN can only be used in transaction blocks",
+                    4244, "EndTransactionBlock");
+            }
+            safe {
+                self.notices.emit(makeWarning(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress",
+                    "xact.c", 4250, "EndTransactionBlock"));
+            }
+            result = true;
+        } else {
+            throw unexpected("EndTransactionBlock", b, 4280);
+        }
+        var top = self.stack[0];
+        top.chain = chain;
+        return result;
+    }
+
+    ## Mark every open subtransaction for abort and the top level for the end of the block (the COMMIT /
+    ## ROLLBACK of an aborted subtransaction, and ROLLBACK in a subtransaction).
+    safe modifier func markSubAbort(routine: string, lineSub: int, lineTop: int): void {
+        var i = self.stack.length() - 1;
+        while (i > 0) {
+            var x = self.stack[i];
+            if (x.blockState == TBLOCK_SUBINPROGRESS) {
+                x.blockState = TBLOCK_SUBABORT_PENDING;
+            } else if (x.blockState == TBLOCK_SUBABORT) {
+                x.blockState = TBLOCK_SUBABORT_END;
+            } else {
+                throw unexpected(routine, x.blockState, lineSub);
+            }
+            i = i - 1;
+        }
+        var top = self.stack[0];
+        if (top.blockState == TBLOCK_INPROGRESS) {
+            top.blockState = TBLOCK_ABORT_PENDING;
+        } else if (top.blockState == TBLOCK_ABORT) {
+            top.blockState = TBLOCK_ABORT_END;
+        } else {
+            throw unexpected(routine, top.blockState, lineTop);
+        }
+    }
+
+    ## UserAbortTransactionBlock (ROLLBACK / ABORT).
+    pub safe modifier func UserAbortTransactionBlock(chain: bool): void {
+        var s = self.current();
+        let b = s.blockState;
+        if (b == TBLOCK_INPROGRESS) {
+            s.blockState = TBLOCK_ABORT_PENDING;
+        } else if (b == TBLOCK_ABORT) {
+            s.blockState = TBLOCK_ABORT_END;
+        } else if (b == TBLOCK_SUBINPROGRESS or b == TBLOCK_SUBABORT) {
+            self.markSubAbort("UserAbortTransactionBlock", 4340, 4349);
+        } else if (b == TBLOCK_STARTED or b == TBLOCK_IMPLICIT_INPROGRESS) {
+            if (chain) {
+                throw xactError(ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
+                    "ROLLBACK AND CHAIN can only be used in transaction blocks", 4367, "UserAbortTransactionBlock");
+            }
+            safe {
+                self.notices.emit(makeWarning(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress",
+                    "xact.c", 4373, "UserAbortTransactionBlock"));
+            }
+            s.blockState = TBLOCK_ABORT_PENDING;
+        } else {
+            throw unexpected("UserAbortTransactionBlock", b, 4403);
+        }
+        var top = self.stack[0];
+        top.chain = chain;
+    }
+
+    ## BeginImplicitTransactionBlock.
+    pub safe modifier func BeginImplicitTransactionBlock(): void {
+        var s = self.current();
+        if (s.blockState == TBLOCK_STARTED) { s.blockState = TBLOCK_IMPLICIT_INPROGRESS; }
+    }
+
+    ## EndImplicitTransactionBlock.
+    pub safe modifier func EndImplicitTransactionBlock(): void {
+        var s = self.current();
+        if (s.blockState == TBLOCK_IMPLICIT_INPROGRESS) { s.blockState = TBLOCK_STARTED; }
+    }
+
+    ## DefineSavepoint (SAVEPOINT name).
+    pub safe modifier func DefineSavepoint(name: string): void {
+        self.DefineSavepointInternal(name, true);
+    }
+
+    safe modifier func DefineSavepointInternal(name: string, hasName: bool): void {
+        let b = self.current().blockState;
+        if (b == TBLOCK_INPROGRESS or b == TBLOCK_SUBINPROGRESS) {
+            self.PushTransaction();
+            if (hasName) {
+                var s = self.current();
+                s.name = name;
+                s.hasName = true;
+            }
+        } else if (b == TBLOCK_IMPLICIT_INPROGRESS) {
+            throw xactError(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, "SAVEPOINT can only be used in transaction blocks", 4518,
+                "DefineSavepoint");
+        } else {
+            throw unexpected("DefineSavepoint", b, 4543);
+        }
+    }
+
+    ## The stack index of the innermost subtransaction named `name`, or -1.
+    func findSavepoint(name: string): int {
+        var i = self.stack.length() - 1;
+        while (i >= 0) {
+            let x = self.stack[i];
+            if (x.hasName and x.name == name) { return i; }
+            i = i - 1;
+        }
+        return -1;
+    }
+
+    ## ReleaseSavepoint (RELEASE [SAVEPOINT] name).
+    pub safe modifier func ReleaseSavepoint(name: string): void {
+        let s = self.current();
+        let b = s.blockState;
+        if (b == TBLOCK_INPROGRESS) {
+            throw xactError(ERRCODE_S_E_INVALID_SPECIFICATION, "savepoint \"" + name + "\" does not exist", 4580,
+                "ReleaseSavepoint");
+        } else if (b == TBLOCK_IMPLICIT_INPROGRESS) {
+            throw xactError(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, "RELEASE SAVEPOINT can only be used in transaction blocks",
+                4587, "ReleaseSavepoint");
+        } else if (b != TBLOCK_SUBINPROGRESS) {
+            throw unexpected("ReleaseSavepoint", b, 4619);
+        }
+        let t = self.findSavepoint(name);
+        if (t < 0) {
+            throw xactError(ERRCODE_S_E_INVALID_SPECIFICATION, "savepoint \"" + name + "\" does not exist", 4631,
+                "ReleaseSavepoint");
+        }
+        if (self.stack[t].savepointLevel != s.savepointLevel) {
+            throw xactError(ERRCODE_S_E_INVALID_SPECIFICATION,
+                "savepoint \"" + name + "\" does not exist within current savepoint level", 4637, "ReleaseSavepoint");
+        }
+        var i = self.stack.length() - 1;
+        while (i >= t) {
+            var x = self.stack[i];
+            x.blockState = TBLOCK_SUBRELEASE;
+            i = i - 1;
+        }
+    }
+
+    ## RollbackToSavepoint (ROLLBACK TO [SAVEPOINT] name).
+    pub safe modifier func RollbackToSavepoint(name: string): void {
+        let s = self.current();
+        let b = s.blockState;
+        if (b == TBLOCK_INPROGRESS or b == TBLOCK_ABORT) {
+            throw xactError(ERRCODE_S_E_INVALID_SPECIFICATION, "savepoint \"" + name + "\" does not exist", 4691,
+                "RollbackToSavepoint");
+        } else if (b == TBLOCK_IMPLICIT_INPROGRESS) {
+            throw xactError(ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
+                "ROLLBACK TO SAVEPOINT can only be used in transaction blocks", 4698, "RollbackToSavepoint");
+        } else if (b != TBLOCK_SUBINPROGRESS and b != TBLOCK_SUBABORT) {
+            throw unexpected("RollbackToSavepoint", b, 4728);
+        }
+        let t = self.findSavepoint(name);
+        if (t < 0) {
+            throw xactError(ERRCODE_S_E_INVALID_SPECIFICATION, "savepoint \"" + name + "\" does not exist", 4740,
+                "RollbackToSavepoint");
+        }
+        if (self.stack[t].savepointLevel != s.savepointLevel) {
+            throw xactError(ERRCODE_S_E_INVALID_SPECIFICATION,
+                "savepoint \"" + name + "\" does not exist within current savepoint level", 4746, "RollbackToSavepoint");
+        }
+        var i = self.stack.length() - 1;
+        while (i > t) {
+            var x = self.stack[i];
+            if (x.blockState == TBLOCK_SUBINPROGRESS) {
+                x.blockState = TBLOCK_SUBABORT_PENDING;
+            } else if (x.blockState == TBLOCK_SUBABORT) {
+                x.blockState = TBLOCK_SUBABORT_END;
+            } else {
+                throw unexpected("RollbackToSavepoint", x.blockState, 4765);
+            }
+            i = i - 1;
+        }
+        var tg = self.stack[t];
+        if (tg.blockState == TBLOCK_SUBINPROGRESS) {
+            tg.blockState = TBLOCK_SUBRESTART;
+        } else if (tg.blockState == TBLOCK_SUBABORT) {
+            tg.blockState = TBLOCK_SUBABORT_RESTART;
+        } else {
+            throw unexpected("RollbackToSavepoint", tg.blockState, 4777);
+        }
+    }
+
+    # ------------------------------------------------------------ statements that care about blocks
+
+    ## PreventInTransactionBlock(isTopLevel, stmtType).
+    pub safe modifier func PreventInTransactionBlock(isTopLevel: bool, stmtType: string): void {
+        if (self.IsTransactionBlock()) {
+            throw xactError(ERRCODE_ACTIVE_SQL_TRANSACTION, stmtType + " cannot run inside a transaction block", 3751,
+                "PreventInTransactionBlock");
+        }
+        if (self.IsSubTransaction()) {
+            throw xactError(ERRCODE_ACTIVE_SQL_TRANSACTION, stmtType + " cannot run inside a subtransaction", 3761,
+                "PreventInTransactionBlock");
+        }
+        if (not isTopLevel) {
+            throw xactError(ERRCODE_ACTIVE_SQL_TRANSACTION, stmtType + " cannot be executed from a function or procedure",
+                3771, "PreventInTransactionBlock");
+        }
+        self.needImmediateCommit = true;
+    }
+
+    ## WarnNoTransactionBlock / RequireTransactionBlock (CheckTransactionBlock).
+    pub safe modifier func CheckTransactionBlock(isTopLevel: bool, throwError: bool, stmtType: string): void {
+        if (self.IsTransactionBlock() or self.IsSubTransaction() or not isTopLevel) { return; }
+        let msg = stmtType + " can only be used in transaction blocks";
+        if (throwError) { throw xactError(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, msg, 3843, "CheckTransactionBlock"); }
+        safe { self.notices.emit(makeWarning(ERRCODE_NO_ACTIVE_SQL_TRANSACTION, msg, "xact.c", 3843, "CheckTransactionBlock")); }
+    }
+
+    ## IsInTransactionBlock(isTopLevel).
+    pub func IsInTransactionBlock(isTopLevel: bool): bool {
+        if (self.IsTransactionBlock() or self.IsSubTransaction() or not isTopLevel) { return true; }
+        let b = self.current().blockState;
+        return b != TBLOCK_DEFAULT and b != TBLOCK_STARTED;
+    }
+}
