@@ -227,8 +227,17 @@ def build_native():
     return exe
 
 
-def loup_check(queries, exe, batch=3000):
-    """Run the checker over the queries (natively in batches: one process per batch bounds native leaks)."""
+def pg_micros(unix_seconds):
+    """A Unix time as a PostgreSQL TimestampTz (microseconds since 2000-01-01 00:00 UTC)."""
+    return int((unix_seconds - 946684800) * 1000000)
+
+
+def loup_check(queries, exe, batch=3000, xact_time=None):
+    """Run the checker over the queries (natively in batches: one process per batch bounds native leaks).
+    xact_time (Unix seconds) is the transaction start the checker uses for 'today', 'now' etc.: the time the
+    reference outcomes were collected, so date-only constants match."""
+    if xact_time is None:
+        xact_time = time.time()
     qfile = os.path.join(WORK, "queries.bin")
     rfile = os.path.join(WORK, "results.bin")
     t = time.time()
@@ -240,6 +249,7 @@ def loup_check(queries, exe, batch=3000):
             for q in part:
                 f.write(q.encode("utf-8", "surrogateescape") + b"\0")
         cmd = [exe, qfile, rfile] if exe else ["loup", "run", CHECKER, "--", qfile, rfile]
+        cmd.append(str(pg_micros(xact_time)))
         r = subprocess.run(cmd, env=loup_env(), capture_output=True, text=True)
         if r.returncode != 0:
             sys.exit("diff_analyze: checker failed on queries %d..%d:\n%s" % (lo, lo + len(part),
@@ -390,7 +400,8 @@ def main():
     if args.limit:
         corpus = corpus[:args.limit]
     exe = None if args.interpreted else (args.exe or build_native())
-    results = loup_check([e["q"] for e in corpus], exe)
+    collected = time.time() if args.query else os.path.getmtime(f1)
+    results = loup_check([e["q"] for e in corpus], exe, xact_time=collected)
     report = {}
     bad = compare(corpus, results, report)
     if args.query:
