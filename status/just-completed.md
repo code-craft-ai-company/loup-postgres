@@ -69,3 +69,7 @@
 - **E09.3** numeric + money: 27,657 reference cases natively (`tools/numeric_native_check.sh`).
 - **E09.7/E09.8** date/time types + src/timezone port: 83,998 reference cases natively (`tools/datetime/check.sh`);
   zone files from the reference install for now (`specs/timezone.md`).
+- **E07.1/E07.2** executor (`source/backend/executor/`): slots, EState/ExprContext, ExprState step interpreter, Result,
+  ProjectSet, ValuesScan, FunctionScan, SubqueryScan, Limit, Sort (PG19 radix/quick/bounded-heap order), Agg (plain,
+  sorted), Append, SeqScan over the catalog store (`access/table/tableam.loup`), SubPlan/initplans, printtup. Runs the
+  reference's PlannedStmts: 172/204 identical natively (`tests/harness/tools/diff_execute.py`). ~1 µs/row executor-only.

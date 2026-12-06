@@ -9,10 +9,10 @@
   --no-ff, runs `tools/test.sh` + `tools/build.sh` (+ native checks) on main, resolves the Link-AI item, removes the worktree.
   Running (wave 3, each verified against the reference's debug_print_parse / debug_print_plan / results):
   - E02.7/E02.8 parse analysis (owns nodes/nodeFuncs.loup)
-  - E07.1/E07.2 executor framework + ExprState interpreter, catalog seq scan
   - E08.1/E08.3/E08.9 planner core with identical costs
   - native memory growth (parse ~1-20 KB/query, texteq ~64 B/call) + repeatable leak check
-  Merged so far: lexer, grammar (tables + all actions: raw trees identical), node types, catalog generator + store,
+  Merged so far: executor (E07.1/E07.2: 172/204 reference plans identical natively; rest = missing catalog rows,
+  functions, arrays, joins, Unique), lexer, grammar (tables + all actions: raw trees identical), node types, catalog generator + store,
   errcodes, fmgr (one Datum, fmgrtab by OID), types: bool/int/oid, float4/8 (+ pure-Loup libm), text family,
   numeric/money, date/time + time zones.
 
@@ -33,6 +33,7 @@
    status/loup-asks/native-generic-list-leak.md, native-downcast-not-retained.md.
 12. A user class named List/Array/Dict/Tuple/Map is miscompiled natively: status/loup-asks/native-class-named-list.md.
 13. Interpreter resolves a local named `D` in `D | H` as a type: status/loup-asks/interp-local-named-D-bor.md.
+14. Inherited field read through an aliased class import fails natively (E_OWN_UNKNOWN_TYPE): status/loup-asks/inherited-field-of-aliased-import.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 
