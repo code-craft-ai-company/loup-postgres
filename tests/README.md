@@ -115,6 +115,34 @@ python3 -I tests/harness/tools/diff_arrays.py gen --cases <dir>/cases.txt   # te
 `gen` writes the captured cases as unit tests (`runPlanCapture` over the bootstrap catalog against the
 reference's client messages); `tests/unit/adt/array_test.lpscr` has hand-written cases for the helpers.
 
+## Regular expressions, LIKE and aggregate support functions
+
+The regex engine and its SQL functions, SIMILAR TO and LIKE / ILIKE (E09.6) have three corpora, all against a
+`initdb -A trust -U postgres --no-locale -E UTF8` cluster (the default collation C is the only regex locale here):
+
+- `tests/harness/tools/gen_test_regex.py` turns upstream's `src/test/modules/test_regex` (test_regex.sql,
+  test_regex_utf8.sql and their expected outputs) into `tests/unit/regex/data/test_regex{,_utf8,_heavy}.txt`,
+  run through the test_regex() port (`source/test/modules/test_regex/`) by
+  `tests/unit/regex/generated_test_regex_test.lpscr`; the `_heavy` cases (seconds each when interpreted) run only
+  natively. It needs no server; `--check` exits 1 when the files are out of date.
+- `tests/harness/tools/diff_regex.py` calls each regexp.c / like.c built-in (by SQL signature) on literal
+  arguments, including the table-free expressions of regress regex.sql and strings.sql, and records the output
+  text, every row of a set-returning function, or the error (SQLSTATE, file, line, routine, message, DETAIL, HINT):
+  `tests/unit/regex/data/regexp_<group>.txt`. `generated_regexp_test.lpscr` runs a sample of each group.
+- `tests/harness/tools/diff_aggs.py` computes aggregates over literal rows (and, for the moving aggregates, over
+  a window frame whose head has moved) and records the pg_aggregate functions with the result:
+  `tests/unit/adt/data/aggregates.txt`, run whole by `tests/unit/adt/generated_aggregates_test.lpscr` as the Agg
+  node does (strict first-input initialisation, inverse transitions with restart, the release of `internal`
+  states, which the runner checks for leaks).
+
+```
+python3 -I tests/harness/tools/gen_test_regex.py
+python3 -I tests/harness/tools/diff_regex.py --port 55210 --quiet
+python3 -I tests/harness/tools/diff_aggs.py --port 55210 --quiet
+tools/regex/check.sh                     # native: build tools/regex/check (libOS) and run ALL three corpora
+tools/regex/bench.sh 55210               # native regex benchmarks against the same work on the reference server
+```
+
 ## Function manager
 
 Every generated test calls the functions through the function manager (E12.1): `fmgr_info` by the pg_proc OID
