@@ -23,34 +23,11 @@
   "running session" slots installed per statement (statements don't yield). Revisit if statement execution ever awaits.
 - Waiting on the user: on-disk/WAL compatibility (blocks E04 storage, CREATE TABLE, pg_regress); filing Loup asks.
 
-## Loup asks to file (Loup → `loup` repo issues / Link-AI liaison with loup:lead)
-1. libOS lane use-after-free: `bytesFromInts(self.data)` returns bytes sharing a class field's list; when the object is
-   released (loop iteration end), the bytes read freed memory. Repro: OutMsg.finish() before the copy workaround
-   (source/backend/libpq/pqformat.loup). 1.36.0, `loup build --runtime libos`.
-2. net.tcp: Unix-domain socket endpoints ("not supported by this host yet") and IPv6 — PostgreSQL clients default to a
-   Unix socket in /tmp; until then the server listens on 127.0.0.1 only.
-3. Stage0 native build cannot lower net.tcp; the C-companion route of `loup build` cannot lower runtime.entropy().
-4. Native `args()` excludes argv[0]; only `executablePath()` (symlink-resolved) is available.
-5. `bnot` of INT64_MIN throws under `loup run` (Stage0 correct): status/loup-asks/bnot-int64-min.md.
-8. Module-level `let` initialised from an imported const sees None: status/loup-asks/module-let-imported-const.md.
-9. `list.reverse()`, `list[int].join()`, `byteLength()` on a matched Option[string] don't lower natively: status/loup-asks/native-unlowered-list-string-methods.md.
-10. core.math pow inexact / libOS math inaccurate / float32 widening under reinterpret: status/loup-asks/core-math-pow.md,
-   libos-core-math-accuracy.md, reinterpret-widened-float32.md.
-11. Native: objects in a generic class's list[V] never freed; `as`-narrowed values pushed to a list not retained:
-   status/loup-asks/native-generic-list-leak.md, native-downcast-not-retained.md.
-12. A user class named List/Array/Dict/Tuple/Map is miscompiled natively: status/loup-asks/native-class-named-list.md.
-13. Interpreter resolves a local named `D` in `D | H` as a type: status/loup-asks/interp-local-named-D-bor.md.
-14. Inherited field read through an aliased class import fails natively (E_OWN_UNKNOWN_TYPE): status/loup-asks/inherited-field-of-aliased-import.md.
-15. libOS over-releases a Path still referenced (planner native unusable): status/loup-asks/libos-path-over-release.md.
-16. Built-in `Result` shadows an imported class named Result: status/loup-asks/imported-class-named-result.md.
-17. Native leak/over-release family: native-result-payload-release-disabled.md (most important), native-same-name-function-leak.md,
-   native-struct-field-method-arg-leak.md, native-downcast-call-result-leak.md, native-for-over-call-result-field-leak.md,
-   native-returned-call-list-literal-leak.md, native-closure-capture-leak.md, native-list-element-store-leak.md,
-   native-reassign-some-upcast.md, native-untyped-let-cast-reassigned.md.
-18. Native ICE E_OWN_UNKNOWN_TYPE on a Path carried across loop iterations (planner adjust_paths_for_srfs; worked
-   around with a recursive helper): status/loup-asks/loop-carried-path-retain.md.
-7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
-6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
+## Loup asks
+Filed on Link-AI as asks of project `loup` (user approved 2026-12-06): see status/loup-asks/FILED.md for ask IDs.
+25 open (the per-project cap); 13 pending, filed as answers come in (one needs splitting: over 8,000 chars).
+Not yet written up as repro files: net.tcp Unix-domain sockets and IPv6; argv[0] unavailable; Stream.writeAll sends
+part by part and libOS has no TCP_NODELAY (40 ms delayed-ACK stall per response unless buffered).
 
 ## OPEN INVESTIGATIONS
 - Native per-call growth in every fmgr function returning a by-reference Datum (numeric ~2.4 KB/case): loup-llvm turns
