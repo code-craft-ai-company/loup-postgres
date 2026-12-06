@@ -6,9 +6,9 @@
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
   - E02.1/E02.2 lexer + keyword table (in progress)
-  - E03.1 genbki port, byte-identical postgres.bki (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
   - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
+  - E03.1 genbki port: merged; all 70 genbki outputs byte-identical to upstream.
 - Link-AI: workspace paired (`tc-app-server:loup-postgresql`); bot `loup-postgres:lead` enrolled, lead of project
   `loup-postgres`, avatar dynamo. `#coordination` = ch_7Y75DKG7FX6Y, kickoff posted (msg_8R23S11SC813). Stop hook in
   `.claude/settings.json` writes an auto checkpoint each turn. Each session: `persona claim`, then one `monitor` in the background;
@@ -24,6 +24,7 @@
 3. Stage0 native build cannot lower net.tcp; the C-companion route of `loup build` cannot lower runtime.entropy().
 4. Native `args()` excludes argv[0]; only `executablePath()` (symlink-resolved) is available.
 5. `bnot` of INT64_MIN throws under `loup run` (Stage0 correct): status/loup-asks/bnot-int64-min.md.
+7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 
 ## NEXT

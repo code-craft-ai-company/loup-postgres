@@ -25,3 +25,7 @@
 - **E00.10 (part)** isolation suite in `run_regress.py --suite isolation`: reference 139/139 in 33 s.
 - **E09.1** bool/int2/int4/int8/oid (+int2vector/oidvector): I/O, operators, casts, in_range; result-or-ErrorData
   API for soft errors; 10,043 reference-derived expectations (`tests/harness/tools/diff_types.py`). Merged 008a2ea.
+- **E03.1** `tools/catalog/genbki.py` (port of genbki.pl + Catalog.pm): all 70 outputs (postgres.bki, schemapg.h,
+  system_fk_info.h, syscache_*.h, system_constraints.sql, 64 pg_*_d.h) byte-identical to upstream; 1,334 OID constants
+  equal. Loup data in `source/backend/catalog/generated/` (95 modules, 10,812 bootstrap rows as one string per row,
+  1.34 MB); `--check` detects stale files. The Loup data re-renders postgres.bki byte for byte.
