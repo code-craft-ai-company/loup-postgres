@@ -95,4 +95,6 @@
 - **E09.6 regex + LIKE + aggregate support**: Spencer engine port (`source/backend/regex/`), regexp.c functions, LIKE/
   ILIKE/SIMILAR TO, 62 aggregate transition/final/inverse functions (internal states as handles released by Agg);
   fmgr 1,158/3,149; test_regex 694 + diff_regex 29,632 + diff_aggs 1,955 cases identical natively (`tools/regex/check.sh`).
-  Regex is 15-300× slower than upstream natively (`tools/regex/bench.sh`) — performance follow-up running.
+- **Regex/LIKE native speed**: the old bench timed a constant-folded reference; per row, regex is now 1.7-5× the reference
+  (compile 14×: spread over the whole compiler), LIKE 3.3×. Matcher state + DFAs kept per compiled regex, ASCII subjects
+  scanned in place, epoch-based DFA state resets. Numbers in specs/fmgr.md; ask native-per-call-object-costs.md.

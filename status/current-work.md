@@ -17,7 +17,7 @@
 - Running (wave 5): planner (owns optimizer/: relations + catalog SeqScan costs, ECs/pathkeys/Sort, aggregates/
   GROUP BY/DISTINCT/setops/ProjectSet/windows, pull-up/sublinks/CTEs/join search), executor nodes (owns executor/:
   NestLoop/HashJoin/MergeJoin/Material/Memoize, hashed Agg/grouping sets, WindowAgg, Unique/SetOp/MergeAppend/
-  RecursiveUnion/CteScan, verified on the reference's plans), regex/native performance (E09.6 engine 15-300× slower than upstream).
+  RecursiveUnion/CteScan, verified on the reference's plans).
 - Session state for functions: date/time settings and FmgrSession (catalogs, search_path, bytea_output) live in
   "running session" slots installed per statement (statements don't yield). Revisit if statement execution ever awaits.
 - Waiting on the user: on-disk/WAL compatibility (blocks E04 storage, CREATE TABLE, pg_regress); filing Loup asks.
