@@ -8,10 +8,11 @@
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
   - E09.3 numeric + money (in progress)
-  - E12.1 fmgr: one Datum, one built-in table by pg_proc OID (fmgroids), SRF protocol (in progress)
   - E09.2 follow-up: pure-Loup libm matching glibc bit for bit on the native lane (in progress)
   - E02.3/E02.4 gram.y semantic actions → raw parse trees, diffed against debug_print_raw_parse (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
+  - E12.1 fmgr merged: Datum = int word + enum for by-ref values, NULL flag apart; generated fmgrtab by pg_proc OID
+    (468 of 3,149 internal functions implemented); fmgroids identical (3,415). Catalog store not yet on the new Datum.
   - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
   - E09.4 text/varchar/char/name/"char" + string functions: merged (10,884 reference cases, native = interpreted).
     Value types to unify before the executor: builtins' VarDatum vs catstore's Datum.
@@ -47,6 +48,11 @@
 12. A user class named List/Array/Dict/Tuple/Map is miscompiled natively: status/loup-asks/native-class-named-list.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
+
+## OPEN INVESTIGATIONS
+- Native leak of ~64 B per texteq call, traced by the fmgr agent to pg_newlocale_from_collation (Ok(PgLocale) in a
+  Result, matched with an unused binding). A stand-alone repro of that shape does NOT leak
+  ($LOUP_PG_SCRATCH/lead/leak/pkg). Likely fix regardless: cache one PgLocale per collation as upstream does.
 
 ## NEXT
 1. Merge lexer / catalog / float branches as they finish.

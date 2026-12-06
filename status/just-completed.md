@@ -57,3 +57,7 @@
   nodeToString/stringToNode/copyObject/equal; 874 pg_node_tree / debug_print trees (248 node types) round-trip byte for
   byte natively. Server build with nodes linked: ~104 s, ~990 MB peak.
 - `tools/test.sh` (parallel unit tests, `--quick` ~30 s, full ~2 min).
+- **E12.1** function manager (`source/backend/utils/fmgr/{datum,fmgrapi,fmgr}.loup`): one Datum (by-value int word,
+  by-ref enum, NULL flag apart — chosen by native benchmark), generated `fmgrtab` by pg_proc OID replacing the per-type
+  tables (`tools/fmgr/gen_fmgrtab.py --check/--report/--verify-fmgroids`), fmgroids identical to upstream (3,415),
+  soft errors via InputFunctionCallSafe, value-per-call SRFs (generate_series int4/int8). `specs/fmgr.md`.
