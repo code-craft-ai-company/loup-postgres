@@ -29,7 +29,14 @@ Reference cluster (private, stopped when done):
 Catalog scans: upstream estimates a relation's size from pg_class (relpages, reltuples, relallvisible, set by
 initdb's VACUUM / ANALYZE) and its current number of blocks; column widths come from pg_statistic. The catalog
 store has neither yet, so `capture --stats` also writes those figures for the database the corpus ran in, and
-the runner hands them to the planner (PlannerEnv's relation-statistics hook).
+the runner hands them to the planner (PlannerEnv's relation-statistics hook). The tests change the catalogs'
+sizes as they run, so the figures are taken at plan time: capture compiles tests/harness/tools/plan_stats/
+(a planner_hook that logs the pg_class figures, block counts and btree heights of the catalogs a statement
+reads, as they are when it is planned) and loads it by path into the test sessions; each record gets a stats
+section of its own (`<label>/<test>#<k>`) with the figures logged since the previous record, and every test
+ends with a section of the figures read after it (pg_statistic included). `catalog-unstable` still marks the
+records of catalogs whose figures changed during their test (informational: they now plan with the figures
+of their own time).
 """
 
 import argparse
@@ -121,15 +128,24 @@ def log_positions(logdir):
     return out
 
 
+STATS_LOG = 'diff_plan stats: '
+
+
 def pair_entries(entries, label_prefix):
-    """(label, statement, query_text, expected) records: expected is 'PLAN\t<text>' or 'ERROR\t<state>\t<msg>'."""
+    """(statement, query_text, expected, stats lines) records: expected is 'PLAN\t<text>' or
+    'ERROR\t<state>\t<msg>'; the stats lines are the plan_stats module's `rel` lines logged since the
+    previous record (the figures the planner read)."""
     out = []
     pending = {}   # pid -> list of [statement, [query texts], index of the next query to plan]
     counters = {}
+    statlines = {}  # pid -> plan_stats lines not yet attached to a record
     skipped = 0
     for e in entries:
         pid = e.get('pid')
         msg = e.get('message', '')
+        if msg.startswith(STATS_LOG):
+            statlines.setdefault(pid, []).append(msg[len(STATS_LOG):])
+            continue
         if msg == 'rewritten parse tree:' and 'detail' in e:
             t = unformat_node_dump(e['detail'])
             if t is None:
@@ -159,13 +175,18 @@ def pair_entries(entries, label_prefix):
                 skipped += 1
                 continue
             counters[pid] = counters.get(pid, 0) + 1
-            out.append((p[0], q, 'PLAN\t' + t))
+            out.append((p[0], q, 'PLAN\t' + t, statlines.pop(pid, [])))
         elif e.get('error_severity') == 'ERROR':
             p = pending.get(pid)
             if p is not None and p[2] < len(p[1]):
                 q = p[1][p[2]]
-                out.append((p[0], q, 'ERROR\t%s\t%s' % (e.get('state_code', ''), e.get('message', ''))))
+                out.append((p[0], q, 'ERROR\t%s\t%s' % (e.get('state_code', ''), e.get('message', '')),
+                            statlines.pop(pid, [])))
             pending.pop(pid, None)
+    # lines logged after the last record still describe the catalogs from then on
+    rest = [l for ls in statlines.values() for l in ls]
+    if rest:
+        out.append((None, None, None, rest))
     return out, skipped
 
 
@@ -214,6 +235,9 @@ def capture(a):
     env = dict(os.environ)
     env['PGOPTIONS'] = ('-c debug_print_rewritten=on -c debug_print_plan=on -c debug_pretty_print=off '
                         '-c log_min_error_statement=log')
+    if a.stats:
+        # the catalog figures each statement was planned with (tests/harness/tools/plan_stats/)
+        env['PGOPTIONS'] += ' -c session_preload_libraries=' + build_plan_stats(bindir, a.workdir)
     # Catalog statistics after each test: the runner plans a test's records with the figures at its end
     # (`set` sections of the stats file, named by the record labels). A catalog record that reads a catalog
     # whose figures changed during its test saw other figures: it is classed `catalog-unstable`.
@@ -258,15 +282,27 @@ def capture(a):
     for name, es in groups:
         r, sk = pair_entries(es, '')
         skipped += sk
-        for stmt, q, exp in r:
+        for stmt, q, exp, lines in r:
+            if q is None:
+                recs.append((name, None, None, None, lines))
+                continue
             if exp.startswith('PLAN\t') and not same_statement(q, exp[5:]):
                 mispaired += 1
+                recs.append((name, None, None, None, lines))
                 continue
-            recs.append((name, stmt, q, exp))
+            recs.append((name, stmt, q, exp, lines))
     seen = set()
     n = {}
     out = []
-    for name, stmt, q, exp in recs:
+    # plan-time figures: every kept record gets a stats section of its own, `<label>/<test>#<k>`, with the
+    # lines logged since the previous kept record (those of dropped records included)
+    plan_sections = {}
+    carry = []
+    kept_in_test = {}
+    for name, stmt, q, exp, lines in recs:
+        carry.extend(lines)
+        if q is None:
+            continue
         cls = classify(q)
         if cls != 'user' and exp.startswith('PLAN\t') and \
                 q.count('{PARAM :paramkind 0 ') > exp.count('{PARAM :paramkind 0 '):
@@ -283,7 +319,12 @@ def capture(a):
         if key in seen:
             continue
         seen.add(key)
-        out.append((name, cls, stmt, q, exp))
+        k = kept_in_test.get(name, 0)
+        kept_in_test[name] = k + 1
+        rlabel = '%s#%d' % (name, k)
+        plan_sections.setdefault(name, []).append((rlabel, carry))
+        carry = []
+        out.append((rlabel, cls, stmt, q, exp))
     mode = 'a' if a.append else 'w'
     with open(a.output, mode, encoding='utf-8', newline='') as f:
         for name, cls, stmt, q, exp in out:
@@ -292,13 +333,19 @@ def capture(a):
                     sys.exit('unexpected separator')
             f.write(US.join([a.label + '/' + name, cls, stmt, q, exp]) + RS + '\n')
     print('paired %d (%s), %d unwrap failures, %d mispaired dropped; wrote %d distinct' %
-          (len(recs), ', '.join('%s %d' % kv for kv in sorted(n.items())), skipped, mispaired, len(out)))
+          (sum(1 for r in recs if r[1] is not None), ', '.join('%s %d' % kv for kv in sorted(n.items())), skipped, mispaired, len(out)))
     if a.stats:
         # each section lists the lines that changed since the previous one (the first: all of them); the
         # runner applies the sections in order up to the one a record names
         with open(a.stats, 'a' if a.append else 'w', encoding='utf-8') as f:
             last = {}
             for name, st in stats_sets:
+                for rlabel, lines in plan_sections.get(name, []):
+                    f.write('set\t%s/%s\n' % (a.label, rlabel))
+                    for line in lines:
+                        f.write(line + '\n')
+                        # the runner now holds this figure: the end-of-test delta is taken against it
+                        last[tuple(line.split('\t')[:2])] = line
                 f.write('set\t%s/%s\n' % (a.label, name))
                 for line in st:
                     fs = line.split('\t')
@@ -306,6 +353,18 @@ def capture(a):
                     if last.get(key) != line:
                         f.write(line + '\n')
                         last[key] = line
+
+
+def build_plan_stats(bindir, workdir):
+    """Compiles tests/harness/tools/plan_stats/plan_stats.c against the reference's server headers into
+    workdir; returns the module's absolute path (loaded by path, nothing is installed)."""
+    src = os.path.join(HERE, 'plan_stats', 'plan_stats.c')
+    out = os.path.abspath(os.path.join(workdir, 'plan_stats.so'))
+    inc = subprocess.run([os.path.join(bindir, 'pg_config'), '--includedir-server'], capture_output=True,
+                         text=True, check=True).stdout.strip()
+    os.makedirs(workdir, exist_ok=True)
+    subprocess.run(['cc', '-O2', '-fPIC', '-shared', '-I' + inc, src, '-o', out], check=True)
+    return out
 
 
 MARKER = 'diff_plan: end of test '
@@ -543,7 +602,7 @@ def record_settings(recs):
     pos = {}
     out = []
     for label, cls, stmt, q, exp in recs:
-        test = label.split('/', 1)[-1]
+        test = label.split('/', 1)[-1].split('#', 1)[0]
         if test not in tracks:
             path = os.path.join(regress, test + '.sql')
             try:
@@ -649,7 +708,8 @@ def main():
     c.add_argument('--setup', action='append', default=[], help='regress test run first without logging')
     c.add_argument('--label', default='regress')
     c.add_argument('--append', action='store_true')
-    c.add_argument('--stats', help='also write the catalog statistics file')
+    c.add_argument('--stats', help='also write the catalog statistics file (per statement, at plan time)')
+    c.add_argument('--workdir', default=os.environ.get('TMPDIR', '.'), help='where plan_stats.so is built')
     c.add_argument('-o', '--output', required=True)
     c.add_argument('tests', nargs='*')
     p = sub.add_parser('compare')
