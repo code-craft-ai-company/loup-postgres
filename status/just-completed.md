@@ -18,4 +18,10 @@
   `tests/compat/`. Validated: reference 19.0 passes 243/243 in 20 s.
 - Docs: PostgreSQL 19.0 manual as 1,063 markdown pages in `docs/postgresql-19/`; 105 upstream design READMEs + errcodes in
   `specs/upstream-design/`; `docs/external-specs.md` (links only).
-- Link-AI: roadmap proposed (rm_RQ350PHWXCFM), awaiting a person's acceptance; then `build_roadmap.py --link`.
+- Link-AI: roadmap rm_RQ350PHWXCFM accepted; all 202 items linked to segments.
+- **E01.6 (slice)** task-per-connection postmaster, protocol v3 startup (SSL/GSS 'N', cancel, 3.2 negotiation,
+  32-byte keys, auth-then-FATAL order with upstream F/L/R), simple-query framing; upstream psql connects. Golden:
+  `tests/compat/wire/reference-startup.txt`.
+- **E00.10 (part)** isolation suite in `run_regress.py --suite isolation`: reference 139/139 in 33 s.
+- **E09.1** bool/int2/int4/int8/oid (+int2vector/oidvector): I/O, operators, casts, in_range; result-or-ErrorData
+  API for soft errors; 10,043 reference-derived expectations (`tests/harness/tools/diff_types.py`). Merged 008a2ea.

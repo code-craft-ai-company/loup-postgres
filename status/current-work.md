@@ -1,7 +1,14 @@
 # Current work — 2026-12-05
 
 ## NOW
-- Project scaffold: directory tree created (mirrors PostgreSQL `src/`). Git initialised, nothing committed.
+- Committed on main. Server: protocol v3 startup matches reference 19.0; psql connects; SQL returns 0A000.
+  Scoreboard: regress 0/243, isolation 0/139 (reference 243/243, 139/139).
+- Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
+  --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
+  - E02.1/E02.2 lexer + keyword table (in progress)
+  - E03.1 genbki port, byte-identical postgres.bki (in progress)
+  - E09.2 float4/float8 with Ryu output (in progress)
+  - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
 - Link-AI: workspace paired (`tc-app-server:loup-postgresql`); bot `loup-postgres:lead` enrolled, lead of project
   `loup-postgres`, avatar dynamo. `#coordination` = ch_7Y75DKG7FX6Y, kickoff posted (msg_8R23S11SC813). Stop hook in
   `.claude/settings.json` writes an auto checkpoint each turn. Each session: `persona claim`, then one `monitor` in the background;
@@ -20,7 +27,7 @@
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 
 ## NEXT
-1. Person accepts roadmap rm_RQ350PHWXCFM in Link-AI → `python3 tools/roadmap/build_roadmap.py --link`.
-2. E01.6 + E01.2: accept loop + startup/simple-query protocol in Loup, so `run_regress.py --target loup` can connect.
-3. E00.10 isolation/TAP runners; E00.11 scoreboard posting; E00.15 regress.so helpers in Loup.
-4. E02.1 lexer.
+1. Merge lexer / catalog / float branches as they finish.
+2. E02.3 grammar (gram.y port) on the lexer's token stream; E03.2 catalog bootstrap from the generated data.
+3. E09.3 numeric, E09.4 text/varchar/char; E06 executor + E05 planner minimum to run `SELECT 1` → pg_regress past setup.
+4. E01.7 extended query protocol; E00.10 TAP runner; E00.11 scoreboard posting; E00.15 regress.so helpers.
