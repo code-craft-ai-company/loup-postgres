@@ -9,6 +9,10 @@
   --no-ff, runs `tools/test.sh` + `tools/build.sh` (+ native checks) on main, resolves the Link-AI item, removes the worktree.
   Running (wave 3, each verified against the reference's debug_print_parse / debug_print_plan / results):
   - E09.10 arrays (ADT + executor ScalarArrayOp/ArrayExpr/subscripting)
+  - E01.6 server query path: raw_parser → analysis → planner → executor in exec_simple_query, xact block states,
+    SET/SHOW/GUC table, catalog bootstrapped once per postmaster; tests/compat/wire/select-basics.cases
+  - E09.14 reg* types + E09.5 bytea/bit/varbit/uuid (input functions that stop ~1,500 analysis queries)
+  RAM: 15 GB total; native builds peak 5-6 GB → at most 3 agents, each waits for 7 GB available before building.
   Merged so far: parse analysis (E02.7/E02.8: 81.9% of 31,999 regress queries give the reference's Query tree or
   error natively; most of the rest need type input functions: jsonb, regclass, arrays, json, bytea, tsvector...; SQL/JSON
   not ported; system views missing; var.c for the parser is optimizer/util/vars_parser.loup, the planner's is vars.loup),
