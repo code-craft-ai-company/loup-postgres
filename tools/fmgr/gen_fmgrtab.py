@@ -11,8 +11,9 @@ Outputs (all under source/backend/utils/):
                               (backend.utils.fmgr.fmgrapi): it reads the arguments out of the
                               FunctionCallInfo's lanes, calls the ADT function, and stores its result
   fmgr/fmgrtab.loup           fmgr_builtins: every internal-language, non-aggregate pg_proc entry (OID,
-                              nargs, strict, retset, prosrc) with its adapter, or none yet; the OID index;
-                              the bootstrap types' I/O data (typinput, typoutput, typlen, typbyval, ...)
+                              nargs, strict, retset, prosrc) with its adapter, or none yet; the OID index
+  fmgr/fmgrtypes.loup         the bootstrap types' I/O and storage data (typinput, typoutput, typlen, typbyval,
+                              typalign, typdelim, typarray, ...) and their default opclasses' functions
   fmgroids.loup               F_<PRONAME>[_<ARGTYPES>] constants, named and numbered as fmgroids.h
 
 An ADT function is taken when its name is the prosrc of an internal pg_proc entry and its Loup signature
@@ -53,6 +54,8 @@ FAMILIES = [
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
     ("numeric", ["numeric", "cash"]),
     ("datetime", ["date", "timestamp"]),
+    # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
+    ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
 ]
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
@@ -81,8 +84,9 @@ RET = {
     "float32": ["return float_to_bits({v});"],
     "string": ["safe {{ fc.setResult(Datum.Text({v})); }}", "return 0;"],
     "bytes": ["safe {{ fc.setResult(Datum.Bytes({v})); }}", "return 0;"],
-    "list[int]": ["safe {{ fc.setResult(Datum.IntArray({v})); }}", "return 0;"],
-    "list[string]": ["safe {{ fc.setResult(Datum.TextArray({v})); }}", "return 0;"],
+    # {elem} / {lb}: the element type and lower bound of the SQL result type (int2vector / oidvector: 0)
+    "list[int]": ["safe {{ fc.setResult(intArrayDatum({v}, {elem}, {lb})); }}", "return 0;"],
+    "list[string]": ["safe {{ fc.setResult(textArrayDatum({v}, {elem})); }}", "return 0;"],
     "Numeric": ["safe {{ fc.setResult(Datum.Numeric({v})); }}", "return 0;"],
     "Interval": ["safe {{ fc.setResult(Datum.Interval({v})); }}", "return 0;"],
     "TimeTzADT": ["safe {{ fc.setResult(Datum.TimeTz({v})); }}", "return 0;"],
@@ -90,8 +94,9 @@ RET = {
 
 # SQL types a string / int-array / text-array Loup value stands for
 STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown"}
-INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
-TEXTARRAY_TYPES = {"_cstring", "_text"}
+# (a plain list stands for an array only where NULL elements and dimensions cannot occur)
+INTARRAY_TYPES = {"int2vector", "oidvector"}
+TEXTARRAY_TYPES = {"_cstring"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
 
 
@@ -133,7 +138,18 @@ class TypeInfo:
             self.typlen = int(typlen)
         self.typtype = row["typtype"]
         self.category = row["typcategory"]
+        self.preferred = row.get("typispreferred", "f") == "t"
         self.elem_name = row.get("typelem") or "0"
+        self.align = row.get("typalign") or "i"
+        self.delim = row.get("typdelim") or ","
+        self.array_name = row.get("typarray") or "0"
+        self.array = 0
+        # lookup_type_cache: the default btree opclass's comparison function and equality operator's
+        # function, the default hash opclass's hash functions (0: none)
+        self.cmpproc = 0
+        self.eqproc = 0
+        self.hashproc = 0
+        self.hashextproc = 0
         self.input = proc_oid_by_name.get(row["typinput"], 0)
         self.output = proc_oid_by_name.get(row["typoutput"], 0)
         self.receive = proc_oid_by_name.get(row.get("typreceive", "-"), 0)
@@ -168,7 +184,88 @@ def catalogs():
     for t in types:
         if t.elem_name != "0":
             t.elem = by_typname[t.elem_name].oid
+        if t.array_name != "0":
+            t.array = by_typname[t.array_name].oid
+    type_cache(procs, types)
     return procs, types, by_typname
+
+
+def proc_ref(ref, procs_by_name):
+    """The OID of a regproc / regprocedure reference of the .dat files ('int4eq', 'hashint4(int4)')."""
+    m = re.fullmatch(r"(\w+)\((.*)\)", ref)
+    if m is None:
+        return procs_by_name[ref][0].oid
+    args = [a.strip() for a in m.group(2).split(",") if a.strip()]
+    for p in procs_by_name[m.group(1)]:
+        if p.argtypes == args:
+            return p.oid
+    raise KeyError(ref)
+
+
+def type_cache(procs, types):
+    """Fill each type's lookup_type_cache data (typcache.c): the default btree and hash opclasses for the type,
+    or for the one type it is binary-coercible to (GetDefaultOpClass: varchar uses text's)."""
+    procs_by_name = {}
+    for p in procs:
+        procs_by_name.setdefault(p.name, []).append(p)
+    opclasses = load_catalog("pg_opclass")
+    amprocs = load_catalog("pg_amproc")
+    amops = load_catalog("pg_amop")
+    oprcode = {}
+    for o in load_catalog("pg_operator"):
+        oprcode["{}({},{})".format(o["oprname"], o["oprleft"], o["oprright"])] = o["oprcode"]
+    binary = {}
+    for c in load_catalog("pg_cast"):
+        if c["castmethod"] == "b":
+            binary.setdefault(c["castsource"], []).append(c["casttarget"])
+
+    preferred = {t.name for t in types if t.preferred}
+
+    def default_opclass(method, t):
+        def exact(name):
+            for oc in opclasses:
+                if oc["opcmethod"] == method and oc["opcintype"] == name and oc["opcdefault"] == "t":
+                    return oc
+            return None
+        oc = exact(t.name)
+        if oc is not None:
+            return oc
+        if t.elem_name != "0" and t.typlen == -1:
+            # a true array type: the polymorphic anyarray opclass (array_ops)
+            return exact("anyarray")
+        found = [x for x in (exact(n) for n in binary.get(t.name, [])) if x is not None]
+        if len(found) > 1:
+            # GetDefaultOpClass: of several binary-coercible candidates, the preferred type's
+            found = [x for x in found if x["opcintype"] in preferred]
+        return found[0] if len(found) == 1 else None
+
+    def amproc(family, t, num):
+        for r in amprocs:
+            if (r["amprocfamily"] == family and r["amproclefttype"] == t and r["amprocrighttype"] == t
+                    and r["amprocnum"] == str(num)):
+                return proc_ref(r["amproc"], procs_by_name)
+        return 0
+
+    def eq_of(family, it, strategy):
+        for r in amops:
+            if (r["amopfamily"] == family and r["amoplefttype"] == it and r["amoprighttype"] == it
+                    and r["amopstrategy"] == strategy):
+                return proc_ref(oprcode[r["amopopr"]], procs_by_name)
+        return 0
+
+    for t in types:
+        if t.typtype == "p":
+            continue
+        bt = default_opclass("btree", t)
+        if bt is not None:
+            t.cmpproc = amproc(bt["opcfamily"], bt["opcintype"], 1)
+            t.eqproc = eq_of(bt["opcfamily"], bt["opcintype"], "3")
+        h = default_opclass("hash", t)
+        if h is not None:
+            t.hashproc = amproc(h["opcfamily"], h["opcintype"], 1)
+            t.hashextproc = amproc(h["opcfamily"], h["opcintype"], 2)
+            if t.eqproc == 0:
+                t.eqproc = eq_of(h["opcfamily"], h["opcintype"], "1")
 
 
 # ---------------------------------------------------------------------------------------------- Loup side
@@ -176,9 +273,20 @@ def catalogs():
 SIG = re.compile(r"^pub func (\w+)\(([^)]*)\): ([^{]+?)\s*\{", re.M)
 
 
+def module_file(module):
+    """The source file of an ADT module (`varlena`) or of a module path under source/ (`backend.access.hash.hashfunc`)."""
+    if "." in module:
+        return os.path.join(ROOT, "source", *module.split(".")) + ".loup"
+    return os.path.join(ADT, module + ".loup")
+
+
+def module_import(module):
+    return module if "." in module else "backend.utils.adt." + module
+
+
 def module_functions(module):
     """name -> (params [(name, type)], return type) of the module's `pub func`s."""
-    text = open(os.path.join(ADT, module + ".loup"), encoding="utf-8").read()
+    text = open(module_file(module), encoding="utf-8").read()
     out = {}
     for m in SIG.finditer(text):
         name, params, ret = m.group(1), m.group(2), m.group(3).strip()
@@ -296,11 +404,15 @@ def plan(proc, fn, types):
     if not compatible(base, proc.rettype, types) and not (base == "int" and proc.rettype == "void"):
         return "result: %s for SQL %s" % (base, proc.rettype)
 
+    rt = types.get(proc.rettype)
+    elem = rt.elem if rt is not None else 0
+    lb = 0 if proc.rettype in ("int2vector", "oidvector") else 1
+
     def emit_value(v, indent):
         if opt is not None:
             lines = ["match {} {{".format(v),
                      "    Some(r) => {"]
-            lines += ["        " + s.format(v="r") for s in RET[base]]
+            lines += ["        " + s.format(v="r", elem=elem, lb=lb) for s in RET[base]]
             lines += ["    }",
                       "    None => {",
                       "        safe { fc.setNull(); }",
@@ -308,7 +420,7 @@ def plan(proc, fn, types):
                       "    }",
                       "}"]
         else:
-            lines = [s.format(v=v) for s in RET[base]]
+            lines = [s.format(v=v, elem=elem, lb=lb) for s in RET[base]]
         return [indent + l for l in lines]
 
     if inner is not None:
@@ -343,7 +455,7 @@ def emit_family(family, modules, adapters, natives):
     w("# the result (backend.utils.fmgr.fmgrapi has the convention).")
     w("")
     w("from backend.utils.fmgr.datum import (Datum, BoolGetDatum, datumText, datumBytes, datumIntArray, "
-      "datumTextArray, datumNumeric);")
+      "datumTextArray, datumNumeric, intArrayDatum, textArrayDatum);")
     w("from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FmgrAdapter, fmgrError, argOptText, "
       "argOptWord, argOptNumeric, variadicTexts);")
     w("from common.ryu_common import (double_to_bits, bits_to_double, float_to_bits, bits_to_float);")
@@ -357,7 +469,7 @@ def emit_family(family, modules, adapters, natives):
         imports.setdefault(module, []).append(prosrc)
     for module in modules:
         if module in imports:
-            w("from backend.utils.adt.{} import ({});".format(module, ", ".join(sorted(set(imports[module])))))
+            w("from {} import ({});".format(module_import(module), ", ".join(sorted(set(imports[module])))))
     for prosrc in sorted(adapters):
         module, body = adapters[prosrc]
         w("")
@@ -402,18 +514,6 @@ def emit_fmgrtab(procs, types, families_present):
     w("    pub let variadicAny: bool = false;")
     w("}")
     w("")
-    w("## The I/O data of one bootstrap type (the pg_type columns getTypeIOData reads).")
-    w("pub struct FmgrTypeRow {")
-    w("    pub let oid: int;")
-    w("    pub let typname: string;")
-    w("    pub let typlen: int;")
-    w("    pub let typbyval: bool;")
-    w("    pub let typtype: string;")
-    w("    pub let typelem: int;")
-    w("    pub let typinput: int;")
-    w("    pub let typoutput: int;")
-    w("}")
-    w("")
     rows = sorted((p for p in procs if p.lang == "internal" and p.kind != "a"), key=lambda p: p.oid)
     w("pub const fmgr_last_builtin_oid: int = {};".format(rows[-1].oid))
     w("")
@@ -434,6 +534,41 @@ def emit_fmgrtab(procs, types, families_present):
         w("    for (a in fmgrAdapters_{}()) {{ out.push(a); }}".format(fam))
     w("    return out;")
     w("}")
+    return "\n".join(out) + "\n"
+
+
+def emit_fmgrtypes(types):
+    """fmgrtypes.loup: the bootstrap types' rows. A module of its own, which imports nothing, so the modules the
+    function table imports (the array functions) can read element types without an import cycle."""
+    out = []
+    w = out.append
+    w("@mode(host.dual)")
+    w("")
+    w("# The I/O and storage data of the bootstrap types (pg_type.dat), and what lookup_type_cache finds for them in")
+    w("# the bootstrap operator classes (pg_opclass/pg_amop/pg_amproc.dat). Indexed by backend.utils.cache.typcache.")
+    w(GEN_NOTE.rstrip("\n"))
+    w("")
+    w("## The data of one bootstrap type: the pg_type columns get_type_io_data / get_typlenbyvalalign read, and the")
+    w("## functions lookup_type_cache finds (0: none): `cmpproc` the default btree opclass's comparison function,")
+    w("## `eqproc` the function of its equality operator (else of the default hash opclass's), `hashproc` /")
+    w("## `hashextproc` the default hash opclass's hash functions.")
+    w("pub struct FmgrTypeRow {")
+    w("    pub let oid: int;")
+    w("    pub let typname: string;")
+    w("    pub let typlen: int;")
+    w("    pub let typbyval: bool;")
+    w("    pub let typtype: string;")
+    w("    pub let typelem: int;")
+    w("    pub let typinput: int;")
+    w("    pub let typoutput: int;")
+    w("    pub let typalign: string = \"i\";")
+    w("    pub let typdelim: string = \",\";")
+    w("    pub let typarray: int = 0;")
+    w("    pub let cmpproc: int = 0;")
+    w("    pub let eqproc: int = 0;")
+    w("    pub let hashproc: int = 0;")
+    w("    pub let hashextproc: int = 0;")
+    w("}")
     w("")
     w("pub func fmgrTypeRows(): list[FmgrTypeRow] {")
     w("    return [")
@@ -441,8 +576,10 @@ def emit_fmgrtab(procs, types, families_present):
     for k, t in enumerate(ts):
         sep = "," if k < len(ts) - 1 else ""
         w('        FmgrTypeRow(oid = {}, typname = "{}", typlen = {}, typbyval = {}, typtype = "{}", typelem = {}, '
-          'typinput = {}, typoutput = {}){}'.format(t.oid, t.name, t.typlen, "true" if t.byval else "false",
-                                                   t.typtype, t.elem, t.input, t.output, sep))
+          'typinput = {}, typoutput = {}, typalign = "{}", typdelim = "{}", typarray = {}, cmpproc = {}, '
+          'eqproc = {}, hashproc = {}, hashextproc = {}){}'.format(
+              t.oid, t.name, t.typlen, "true" if t.byval else "false", t.typtype, t.elem, t.input, t.output,
+              t.align, t.delim, t.array, t.cmpproc, t.eqproc, t.hashproc, t.hashextproc, sep))
     w("    ];")
     w("}")
     return "\n".join(out) + "\n"
@@ -516,6 +653,7 @@ def build():
             files[os.path.join(FMGR, "fmgrtab_{}.loup".format(family))] = emit_family(
                 family, modules, fam_adapters.get(family, {}), fam_natives.get(family, {}))
     files[os.path.join(FMGR, "fmgrtab.loup")] = emit_fmgrtab(procs, types, present)
+    files[os.path.join(FMGR, "fmgrtypes.loup")] = emit_fmgrtypes(types)
     files[os.path.join(UTILS, "fmgroids.loup")] = emit_fmgroids(procs)
     return files, procs, internal, implemented, missing, by_typname
 

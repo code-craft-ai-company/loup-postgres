@@ -938,7 +938,7 @@ RUNNER = """@mode(host.scripted)
 
 from debug.assert import (expectEq);
 from backend.utils.error.elog import (PgError);
-from backend.utils.fmgr.datum import (Datum, datumText, datumInterval, datumTimeTz);
+from backend.utils.fmgr.datum import (Datum, datumText, datumInterval, datumTimeTz, cstringArrayDatum);
 from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, ReturnSetInfo, InitFunctionCallInfoData, FunctionCallInvoke,
     setArg, setArgRef, setArgNull, SFRM_ValuePerCall, ExprEndResult);
 from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_internal_function);
@@ -1004,7 +1004,7 @@ func setOne(edits fc: FunctionCallInfo, i: int, a: string): bool {{
     }} else if (tag == "ta") {{
         var elems: list[string] = [];
         if (v != "") {{ elems = v.split(","); }}
-        setArgRef(edits: fc, i, Datum.TextArray(elems));
+        setArgRef(edits: fc, i, cstringArrayDatum(elems));
     }} else {{
         setArgRef(edits: fc, i, Datum.Text(unesc(v)));
     }}

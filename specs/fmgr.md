@@ -19,8 +19,14 @@ value-per-call set-returning protocol.
 - A by-value datum is one Loup `int`, with upstream's word semantics: int2/int4/int8/oid their value, bool 0/1,
   `"char"` its byte, float8 its IEEE bit pattern (`Float8GetDatum` / `DatumGetFloat8`), float4 the 32-bit
   pattern. Comparisons and copies are integer operations; no allocation.
-- A by-reference value is `enum Datum { Word, Text, Bytes, IntArray, TextArray, Numeric }`. It is also the
-  stand-alone form of any datum, by-value ones as `Datum.Word`. `Numeric` carries numeric.loup's packed value,
+- A by-reference value is `enum Datum { Word, Text, Bytes, Array, Numeric, ... }`. It is also the
+  stand-alone form of any datum, by-value ones as `Datum.Word`. `Array` carries an `ArrayType` (datum.loup):
+  ndim, dims, lower bounds, element type, and the elements already deconstructed into one lane (`words` for a
+  by-value element type, Datums otherwise, boxed in `refLane` and read by `arrayRefs(a)`: a struct's
+  `list[Datum]` field loses its elements natively, status/loup-asks/native-struct-copy-enum-list.md) plus NULL
+  flags (empty when there are none); int2vector and
+  oidvector are arrays with lower bound 0. arrayfuncs.loup looks up an element type's I/O, equality, comparison
+  and hash functions through `typcache.loup` (generated `fmgrtypes.loup`) and `fmgrapi.fmgrLookup`. `Numeric` carries numeric.loup's packed value,
   a struct (sign, weight, dscale, NBASE digits): an enum whose payload is a class cannot be a struct field
   (E_STRUCT_CLASS_FIELD on `FmgrResult.value`). money is by value (its int8 word).
 - NULL is never a Datum: it is a separate flag (`argnull`, `isnull`, `FmgrResult.isnull`), as upstream.

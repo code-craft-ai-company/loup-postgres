@@ -171,6 +171,11 @@ def read_results(path):
             cur = line[4:].strip()
             res[cur] = []
         elif cur is not None:
+            if line.startswith("E "):
+                # the runner prints the message as it is; the captured reference escapes it (esc)
+                f = line.split("\t")
+                if len(f) >= 4:
+                    line = "\t".join([f[0], esc("\t".join(f[1:-2]))] + f[-2:])
             res[cur].append(line)
     return res
 
