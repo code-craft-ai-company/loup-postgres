@@ -561,12 +561,16 @@ def norm_stmt(t):
 SET_RE = re.compile(r'^SET\s+(?:(SESSION|LOCAL)\s+)?([A-Za-z_][A-Za-z_0-9.]*)\s*(?:=|\s+TO\s+)(.*)$', re.I | re.S)
 RESET_RE = re.compile(r'^RESET\s+([A-Za-z_][A-Za-z_0-9.]*)\s*$', re.I)
 END_RE = re.compile(r'^(COMMIT|ROLLBACK|END|ABORT)\b', re.I)
+BEGIN_RE = re.compile(r'^(BEGIN|START\s+TRANSACTION)\b', re.I)
+ABORT_RE = re.compile(r'^(ROLLBACK|ABORT)\s*(?:WORK|TRANSACTION)?\s*;?\s*$', re.I)
 
 
 def settings_track(stmts):
     """[(normalized statement, settings string)]: the non-default settings in force when each statement ran."""
     session = {}
     local = {}
+    # the session settings at BEGIN: a ROLLBACK undoes the SETs made in the transaction
+    snap = None
     out = []
     for st in stmts:
         cur = dict(session)
@@ -590,7 +594,17 @@ def settings_track(stmts):
             else:
                 session.pop(m.group(1).lower(), None)
             continue
-        if END_RE.match(st):
+        if BEGIN_RE.match(st):
+            snap = dict(session)
+            continue
+        if ABORT_RE.match(st.strip()):
+            if snap is not None:
+                session = snap
+            snap = None
+            local.clear()
+            continue
+        if END_RE.match(st) and not re.match(r'^ROLLBACK\s+(TO|PREPARED)\b', st, re.I):
+            snap = None
             local.clear()
     return out
 
