@@ -14,10 +14,11 @@
   parse analysis (87% of 31,999 regress queries identical natively), planner core (table-free + function/VALUES scans,
   identical costs), executor (Result/ProjectSet/Values/Function/Subquery scans, Limit, Sort, Agg plain+sorted, Append,
   SeqScan over catalogs, SubPlans, array steps), server query path, native memory fixes (`tools/leakcheck.sh`).
-- Running (wave 5): planner (owns optimizer/: relations + catalog SeqScan costs, ECs/pathkeys/Sort, aggregates/
-  GROUP BY/DISTINCT/setops/ProjectSet/windows, pull-up/sublinks/CTEs/join search), executor nodes (owns executor/:
-  NestLoop/HashJoin/MergeJoin/Material/Memoize, hashed Agg/grouping sets, WindowAgg, Unique/SetOp/MergeAppend/
-  RecursiveUnion/CteScan, verified on the reference's plans).
+- Running (wave 6): json/jsonb (E09.15); planner 2 (sublinks/SubPlans, outer joins, set ops, CTEs, SQL-function
+  inlining, LATERAL); storage core in memory (exact 8 KB heap page layout, heap AM, xids/CLOG/snapshots/visibility).
+- Storage decision split: the heap PAGE LAYOUT must be upstream's regardless (ctid, seq-scan order, relpages → plan
+  costs are client-visible), so it is built now, held in memory behind smgr. Only persistence (file bytes, WAL bytes,
+  i.e. reading upstream data dirs / pg_waldump / replicating with upstream) waits for the user's decision.
 - Session state for functions: date/time settings and FmgrSession (catalogs, search_path, bytea_output) live in
   "running session" slots installed per statement (statements don't yield). Revisit if statement execution ever awaits.
 - Waiting on the user: on-disk/WAL compatibility (blocks E04 storage, CREATE TABLE, pg_regress); filing Loup asks.

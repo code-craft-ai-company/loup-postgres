@@ -98,3 +98,10 @@
 - **Regex/LIKE native speed**: the old bench timed a constant-folded reference; per row, regex is now 1.7-5× the reference
   (compile 14×: spread over the whole compiler), LIKE 3.3×. Matcher state + DFAs kept per compiled regex, ASCII subjects
   scanned in place, epoch-based DFA state resets. Numbers in specs/fmgr.md; ask native-per-call-object-costs.md.
+- **E08 planner (wave 5)**: relations + catalog stats, index/bitmap paths and plans (helper), parameterized nestloops,
+  Memoize, pull-up of subqueries/VALUES, aggregates (plain/sorted/hashed), GROUP BY/HAVING, DISTINCT, window functions,
+  ordered aggregates; 8,322/15,328 corpus plans identical (corpus now includes catalog queries and per-test SETs).
+- **E07 executor nodes (wave 5)**: NestLoop, MergeJoin, HashJoin (multi-batch), Material, Agg all modes + grouping sets,
+  WindowAgg (all frames, run conditions), Unique, Group, SetOp, RecursiveUnion/WorkTableScan, CteScan, MergeAppend,
+  IncrementalSort, abbreviated keys + HyperLogLog abort; diff_execute 542/593 (rest: builtins, catalog content).
+  tests/compat/wire/planner.cases 35/35 identical through the server (joins, aggregates, windows end to end).
