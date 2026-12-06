@@ -24,8 +24,10 @@ detail, hint, position, then file:line).
     python3 -I tests/harness/tools/diff_analyze.py --limit 2000    # the first N queries
     python3 -I tests/harness/tools/diff_analyze.py --exe PATH      # an already built native checker
     python3 -I tests/harness/tools/diff_analyze.py --query 'select 1'   # one query: reference vs Loup, unwrapped
+    python3 -I tests/harness/tools/diff_analyze.py --rewritten --query 'insert ...'   # the rewritten query list
+                                                                   # (debug_print_rewritten vs QueryRewrite)
 
-The cluster lives in tests/harness/tmp_check/anaref (port 55130, 127.0.0.1 only, no Unix socket) and is stopped
+The cluster lives in tests/harness/tmp_check/anaref (port 55130, 127.0.0.1 only, no Unix socket; DIFF_ANALYZE_DATA / DIFF_ANALYZE_PORT override both) and is stopped
 afterwards. The corpus, the native checker and the report go to $LOUP_PG_SCRATCH/analyze (tools/env.sh).
 """
 import argparse
@@ -47,8 +49,8 @@ csv.field_size_limit(1 << 30)
 
 ROOT = ds.ROOT
 TMP = ds.TMP
-DATA = os.path.join(TMP, "anaref")
-PORT = 55130
+DATA = os.environ.get("DIFF_ANALYZE_DATA") or os.path.join(TMP, "anaref")
+PORT = int(os.environ.get("DIFF_ANALYZE_PORT") or 55130)
 SCRATCH = os.environ.get("LOUP_PG_SCRATCH")
 WORK = os.path.join(SCRATCH, "analyze") if SCRATCH else os.path.join(TMP, "analyze")
 RAW_CORPUS = os.path.join(SCRATCH, "actions", "rawparse", "corpus-regress.json") if SCRATCH else ""
@@ -58,6 +60,8 @@ C = ds
 OPTIONS = ("-c DateStyle=Postgres,MDY -c TimeZone=America/Los_Angeles -c IntervalStyle=postgres_verbose "
            "-c lc_messages=C")
 RAW_FILES = ds.LEXER_FILES | ds.GRAMMAR_FILES
+# --rewritten: compare the rewritten query list (debug_print_rewritten) instead of the analyzed Query.
+REWRITTEN = False
 
 
 def pg(tool):
@@ -120,7 +124,8 @@ def collect(queries):
     """Each query as a Parse message; its error from the ErrorResponse, its Query tree from the csvlog."""
     start_cluster(fresh=True)
     try:
-        conn = ds.Conn(PORT, getpass.getuser(), "postgres", OPTIONS)
+        conn = ds.Conn(PORT, getpass.getuser(), "postgres",
+                       OPTIONS + (" -c debug_print_rewritten=on" if REWRITTEN else ""))
         errors = {}
         t = time.time()
         for i, q in enumerate(queries):
@@ -136,7 +141,7 @@ def collect(queries):
         stop_cluster()
     trees = {}
     for r in log_rows():
-        if r[C.C_SEVERITY] == "LOG" and r[C.C_MESSAGE] == "parse tree:" and r[C.C_QUERY]:
+        if r[C.C_SEVERITY] == "LOG" and r[C.C_MESSAGE] == ("rewritten parse tree:" if REWRITTEN else "parse tree:") and r[C.C_QUERY]:
             trees.setdefault(r[C.C_QUERY], r[C.C_DETAIL])
     corpus = []
     dropped = {}
@@ -250,6 +255,8 @@ def loup_check(queries, exe, batch=3000, xact_time=None):
                 f.write(q.encode("utf-8", "surrogateescape") + b"\0")
         cmd = [exe, qfile, rfile] if exe else ["loup", "run", CHECKER, "--", qfile, rfile]
         cmd.append(str(pg_micros(xact_time)))
+        if REWRITTEN:
+            cmd.append("rewrite")
         r = subprocess.run(cmd, env=loup_env(), capture_output=True, text=True)
         if r.returncode != 0:
             sys.exit("diff_analyze: checker failed on queries %d..%d:\n%s" % (lo, lo + len(part),
@@ -378,7 +385,13 @@ def main():
     ap.add_argument("--exe", help="use this already built native checker")
     ap.add_argument("--build-only", action="store_true", help="build the native checker and stop")
     ap.add_argument("--query", action="append", help="check these queries only (reference collected on the fly)")
+    ap.add_argument("--rewritten", action="store_true",
+                    help="compare the rewritten query list (with --query; debug_print_rewritten vs QueryRewrite)")
     args = ap.parse_args()
+    global REWRITTEN
+    REWRITTEN = args.rewritten
+    if REWRITTEN and not args.query:
+        sys.exit("diff_analyze: --rewritten needs --query")
     os.makedirs(WORK, exist_ok=True)
     f1 = os.path.join(WORK, "corpus.json")
     if args.build_only:

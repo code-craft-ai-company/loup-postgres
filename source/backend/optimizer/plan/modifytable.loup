@@ -1,0 +1,667 @@
+@mode(host.dual)
+
+# Planning INSERT / UPDATE / DELETE: the ModifyTable step on top of the scan/join plan, for a non-inherited
+# result relation (MERGE, ON CONFLICT, WITH CHECK OPTION, foreign tables and inheritance stay notYet).
+#
+# Upstream, by function:
+#   preprocess_dml_rowmarks             planner.c preprocess_rowmarks (UPDATE/DELETE without FOR UPDATE),
+#                                       select_rowmark_type
+#   preprocess_dml_targetlist           preptlist.c preprocess_targetlist (the DML part),
+#                                       expand_insert_targetlist, extract_update_targetlist_colnos;
+#                                       appendinfo.c add_row_identity_columns / add_row_identity_var
+#   set_result_relids                   planmain.c query_planner's all_result_relids / leaf_result_relids stanzas
+#   add_modifytable_path                planner.c grouping_planner's ModifyTable step; pathnode.c
+#                                       create_modifytable_path; paramassign.c assign_special_exec_param
+#   create_modifytable_plan             createplan.c create_modifytable_plan / make_modifytable
+#   set_modifytable_references          setrefs.c set_plan_refs' ModifyTable case, set_returning_clause_references
+#   set_final_rowmarks                  setrefs.c set_plan_references' PlanRowMark copy
+#   finalize_modifytable                subselect.c finalize_plan's ModifyTable case
+#   SS_identify_outer_params            subselect.c (top level only)
+#   set_result_relation_fields          planner.c standard_planner's resultRelationRelids / rowMarkRelids
+#
+# The planner modules that call in here (planner, planmain, preptlist, createplan, setrefs, subselect_finalize)
+# each hold a single-line hook; the routines that would import back (create_plan_recurse, fix_expr_common,
+# finalize_plan) are passed in as function values.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, listInts, list_length, lappend_oid, makeScalarList);
+from backend.nodes.bitmapset import (bms_make_singleton, bms_add_member, bms_is_member, bms_copy);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.generated.nodetags import (T_Var, T_Param, T_PlaceHolderVar, T_AlternativeSubPlan, T_IntList,
+    T_ModifyTable, T_RangeTblRef, T_FromExpr, T_JoinExpr);
+from backend.nodes.generated.primnodes import (Var, Param, TargetEntry, CoerceToDomain, RangeTblRef, FromExpr,
+    JoinExpr);
+from backend.nodes.generated.parsenodes import (RangeTblEntry, Query);
+from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget, ModifyTablePath, PlannerGlobal);
+from backend.nodes.generated.plannodes import (Plan, ModifyTable, PlannedStmt, PlanRowMark);
+from backend.nodes.generated.node_enums import (CMD_INSERT, CMD_UPDATE, CMD_DELETE, CMD_MERGE, RTE_RELATION,
+    RTE_FUNCTION, COERCE_IMPLICIT_CAST, ROW_MARK_REFERENCE, LCS_NONE);
+from backend.catalog.generated.pg_type_d import (INT4OID, TIDOID, RECORDOID);
+from backend.utils.cache.lsyscache import (getBaseTypeAndTypmod);
+from backend.optimizer.util.optnodes import (ExprMutator, expression_tree_mutator, makeVar, makeConst,
+    makeTargetEntry, flatCopyTargetEntry, planError, notYet, nodeList, bms_membership, bms_add_members,
+    bms_del_member, bms_is_subset);
+from backend.optimizer.util.plancore import (PRoot, rtFetch, rt_fetch, asPath, pathTarget);
+from backend.optimizer.util.tlist import (tles, tlist_member, apply_tlist_labeling);
+from backend.optimizer.util.vars import (pull_var_clause, PVC_RECURSE_AGGREGATES, PVC_RECURSE_WINDOWFUNCS,
+    PVC_INCLUDE_PLACEHOLDERS);
+from backend.optimizer.util.clauses import (eval_const_expressions);
+from backend.rewrite.rewriteHandler import (rwOpenRelation, RwRelation, RwAttr);
+
+## RowMarkType ROW_MARK_COPY; LockWaitPolicy LockWaitBlock.
+const ROW_MARK_COPY: int = 5;
+const LockWaitBlock: int = 0;
+## SelfItemPointerAttributeNumber (ctid).
+const SelfItemPointerAttributeNumber: int = -1;
+## OUTER_VAR (primnodes.h).
+const OUTER_VAR: int = -2;
+## createplan.c CP_EXACT_TLIST.
+const CP_EXACT_TLIST: int = 1;
+## RELKIND_RELATION / RELKIND_MATVIEW / RELKIND_PARTITIONED_TABLE / RELKIND_FOREIGN_TABLE.
+const RELKIND_RELATION: int = 114;
+const RELKIND_MATVIEW: int = 109;
+const RELKIND_PARTITIONED_TABLE: int = 112;
+const RELKIND_FOREIGN_TABLE: int = 102;
+
+func intList(values: list[int]): NodeList? {
+    return makeScalarList(T_IntList, values);
+}
+
+# ---------------------------------------------------------------- preprocess_rowmarks
+
+safe func jointreeRelids(n: Node?, edits out: list[int]): void {
+    match (n) {
+        None => { }
+        Some(node) => {
+            if (node.tag == T_RangeTblRef) {
+                out.push((node as RangeTblRef).rtindex);
+            } else if (node.tag == T_FromExpr) {
+                for (e in listCells((node as FromExpr).fromlist)) { jointreeRelids(e, edits: out); }
+            } else if (node.tag == T_JoinExpr) {
+                let j = node as JoinExpr;
+                jointreeRelids(j.larg, edits: out);
+                jointreeRelids(j.rarg, edits: out);
+            } else {
+                throw planError("unrecognized node type: " + node.tag.to_string(), "prepjointree.c", 4300,
+                    "get_relids_in_jointree");
+            }
+        }
+    }
+}
+
+## preprocess_rowmarks for UPDATE / DELETE without FOR UPDATE: a ROW_MARK_REFERENCE (tables) or ROW_MARK_COPY
+## (anything else) PlanRowMark for each jointree relation other than the result relation.
+pub safe func preprocess_dml_rowmarks(root: PRoot): void {
+    let parse = root.q;
+    if (parse.commandType != CMD_UPDATE and parse.commandType != CMD_DELETE and parse.commandType != CMD_MERGE) {
+        return;
+    }
+    var relids: list[int] = [];
+    jointreeRelids(parse.jointree, edits: relids);
+    var marks: list[Node?] = [];
+    var g = root.g;
+    var i = 0;
+    for (e in listCells(parse.rtable)) {
+        i = i + 1;
+        if (i == parse.resultRelation or not relids.contains(i)) { continue; }
+        let rte: RangeTblEntry = e! as RangeTblEntry;
+        var rc = PlanRowMark();
+        rc.rti = i;
+        rc.prti = i;
+        g.lastRowMarkId = g.lastRowMarkId + 1;
+        rc.rowmarkId = g.lastRowMarkId;
+        if (rte.rtekind != RTE_RELATION) {
+            rc.markType = ROW_MARK_COPY;
+        } else if (rte.relkind == RELKIND_FOREIGN_TABLE) {
+            throw notYet("row marks of foreign tables");
+        } else {
+            rc.markType = ROW_MARK_REFERENCE;
+        }
+        rc.allMarkTypes = 1 << rc.markType;
+        rc.strength = LCS_NONE;
+        rc.waitPolicy = LockWaitBlock;
+        rc.isParent = false;
+        marks.push(Some(rc));
+    }
+    var r = root;
+    r.rowMarks = nodeList(marks);
+}
+
+# ---------------------------------------------------------------- preprocess_targetlist
+
+## coerce_null_to_domain (parse_coerce.c), without a ParseState: a domain's NULL goes through CoerceToDomain.
+safe func nullToDomain(root: PRoot, att: RwAttr): Node? {
+    let btm = getBaseTypeAndTypmod(root.env.cache, att.atttypid, att.atttypmod);
+    let c = makeConst(btm.typid, btm.typmod, att.attcollation, att.attlen, [], true, att.attbyval);
+    if (btm.typid == att.atttypid) { return Some(c); }
+    var d = CoerceToDomain();
+    d.arg = Some(c);
+    d.resulttype = att.atttypid;
+    d.resulttypmod = -1;
+    d.coercionformat = COERCE_IMPLICIT_CAST;
+    d.location = -1;
+    return Some(d);
+}
+
+## expand_insert_targetlist(root, tlist, rel): one entry per attribute, in attribute order, NULLs for the
+## missing ones; the resjunk entries follow.
+safe func expand_insert_targetlist(root: PRoot, tlist: NodeList?, rel: RwRelation): NodeList? {
+    let items = tles(tlist);
+    var k = 0;
+    var out: list[Node?] = [];
+    var attrno = 1;
+    for (att in rel.atts) {
+        var new_tle: TargetEntry? = None;
+        if (k < items.length()) {
+            let old_tle = items[k];
+            if (not old_tle.resjunk and old_tle.resno == attrno) {
+                new_tle = Some(old_tle);
+                k = k + 1;
+            }
+        }
+        if (new_tle == None) {
+            var new_expr: Node? = None;
+            if (att.attisdropped) {
+                new_expr = Some(makeConst(INT4OID, -1, 0, 4, [], true, true));
+            } else if (att.attgenerated != 0) {
+                let btm = getBaseTypeAndTypmod(root.env.cache, att.atttypid, att.atttypmod);
+                new_expr = Some(makeConst(btm.typid, btm.typmod, att.attcollation, att.attlen, [], true,
+                    att.attbyval));
+            } else {
+                new_expr = nullToDomain(root, att);
+                if (btmIsDomain(root, att)) {
+                    new_expr = eval_const_expressions(root.env, Some(root), new_expr);
+                }
+            }
+            new_tle = Some(makeTargetEntry(new_expr, attrno, Some(att.attname), false));
+        }
+        out.push(new_tle);
+        attrno = attrno + 1;
+    }
+    while (k < items.length()) {
+        var old_tle = items[k];
+        if (not old_tle.resjunk) {
+            throw planError("targetlist is not sorted correctly", "preptlist.c", 506, "expand_insert_targetlist");
+        }
+        if (old_tle.resno != attrno) {
+            let c = flatCopyTargetEntry(old_tle);
+            c.resno = attrno;
+            old_tle = c;
+        }
+        out.push(Some(old_tle));
+        attrno = attrno + 1;
+        k = k + 1;
+    }
+    return nodeList(out);
+}
+
+## Whether the attribute's NULL is a CoerceToDomain (not a Const), which upstream passes through
+## eval_const_expressions.
+func btmIsDomain(root: PRoot, att: RwAttr): bool {
+    return getBaseTypeAndTypmod(root.env.cache, att.atttypid, att.atttypmod).typid != att.atttypid;
+}
+
+## extract_update_targetlist_colnos(tlist): the target column numbers, in tlist order; the resnos are
+## renumbered 1..n.
+pub safe func extract_update_targetlist_colnos(tlist: NodeList?): NodeList? {
+    var colnos: list[int] = [];
+    var nextresno = 1;
+    for (t in tles(tlist)) {
+        var tle = t;
+        if (not tle.resjunk) { colnos.push(tle.resno); }
+        tle.resno = nextresno;
+        nextresno = nextresno + 1;
+    }
+    return intList(colnos);
+}
+
+## add_row_identity_var for a non-inherited result relation: a resjunk processed_tlist entry.
+safe func add_row_identity_var(root: PRoot, orig_var: Var, rtindex: int, rowid_name: string): void {
+    if (rtindex != root.q.resultRelation) { throw notYet("row identity of an inheritance child"); }
+    var r = root;
+    let tle = makeTargetEntry(Some(orig_var), list_length(r.processed_tlist) + 1, Some(rowid_name), true);
+    var items: list[Node?] = [];
+    for (e in listCells(r.processed_tlist)) { items.push(e); }
+    items.push(Some(tle));
+    r.processed_tlist = nodeList(items);
+}
+
+## add_row_identity_columns(root, rtindex, target_rte, target_relation).
+safe func add_row_identity_columns(root: PRoot, rtindex: int, rel: RwRelation): void {
+    let relkind = rel.relkind;
+    if (relkind == RELKIND_RELATION or relkind == RELKIND_MATVIEW or relkind == RELKIND_PARTITIONED_TABLE) {
+        let v = makeVar(rtindex, SelfItemPointerAttributeNumber, TIDOID, -1, 0, 0);
+        add_row_identity_var(root, v, rtindex, "ctid");
+    } else if (relkind == RELKIND_FOREIGN_TABLE) {
+        throw notYet("UPDATE / DELETE of a foreign table");
+    }
+}
+
+## makeWholeRowVar (makefuncs.c) for the row-mark copy of a non-relation range table entry.
+func wholeRowVar(rte: RangeTblEntry, varno: int): Var {
+    if (rte.rtekind == RTE_FUNCTION) { throw notYet("row marks of function scans"); }
+    return makeVar(varno, 0, RECORDOID, -1, 0, 0);
+}
+
+## preprocess_targetlist for INSERT / UPDATE / DELETE (preptlist.c): root.processed_tlist, root.update_colnos.
+pub safe func preprocess_dml_targetlist(root: PRoot): void {
+    var r = root;
+    let parse = r.q;
+    let result_relation = parse.resultRelation;
+    let command_type = parse.commandType;
+    if (command_type == CMD_MERGE) { throw notYet("MERGE"); }
+    if (result_relation == 0) { throw notYet("planning a data-modifying statement without a result relation"); }
+    let target_rte = rt_fetch(result_relation, parse.rtable);
+    if (target_rte.rtekind != RTE_RELATION) {
+        throw planError("result relation must be a regular relation", "preptlist.c", 91, "preprocess_targetlist");
+    }
+    let rel = rwOpenRelation(r.env.cache, target_rte.relid);
+    var tlist = parse.targetList;
+    if (command_type == CMD_INSERT) {
+        tlist = expand_insert_targetlist(r, tlist, rel);
+    } else if (command_type == CMD_UPDATE) {
+        r.update_colnos = extract_update_targetlist_colnos(tlist);
+    }
+    if ((command_type == CMD_UPDATE or command_type == CMD_DELETE) and not target_rte.inh) {
+        r.processed_tlist = tlist;
+        add_row_identity_columns(r, result_relation, rel);
+        tlist = r.processed_tlist;
+    }
+    var items: list[Node?] = [];
+    for (e in listCells(tlist)) { items.push(e); }
+    for (m in listCells(r.rowMarks)) {
+        let rc: PlanRowMark = m! as PlanRowMark;
+        if (rc.rti != rc.prti) { continue; }
+        if ((rc.allMarkTypes & bnot(1 << ROW_MARK_COPY)) != 0) {
+            let v = makeVar(rc.rti, SelfItemPointerAttributeNumber, TIDOID, -1, 0, 0);
+            items.push(Some(makeTargetEntry(Some(v), items.length() + 1, Some("ctid" + rc.rowmarkId.to_string()),
+                true)));
+        }
+        if ((rc.allMarkTypes & (1 << ROW_MARK_COPY)) != 0) {
+            let v = wholeRowVar(rt_fetch(rc.rti, parse.rtable), rc.rti);
+            items.push(Some(makeTargetEntry(Some(v), items.length() + 1,
+                Some("wholerow" + rc.rowmarkId.to_string()), true)));
+        }
+        if (rc.isParent) { throw notYet("row marks of inheritance parents"); }
+    }
+    if (parse.returningList != None and list_length(parse.rtable) > 1) {
+        let vars = pull_var_clause(parse.returningList,
+            PVC_RECURSE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS | PVC_INCLUDE_PLACEHOLDERS);
+        for (vn in vars) {
+            let node: Node = vn!;
+            if (node.tag == T_Var and (node as Var).varno == result_relation) { continue; }
+            if (tlist_member(vn, nodeList(items)) != None) { continue; }
+            items.push(Some(makeTargetEntry(vn, items.length() + 1, None, true)));
+        }
+    }
+    r.processed_tlist = nodeList(items);
+}
+
+# ---------------------------------------------------------------- query_planner
+
+## query_planner's result-relation stanza: all_result_relids and (non-inherited) leaf_result_relids.
+pub safe func set_result_relids(root: PRoot): void {
+    let rti = root.q.resultRelation;
+    if (rti == 0) { return; }
+    var r = root;
+    r.all_result_relids = Some(bms_make_singleton(rti));
+    if (not rtFetch(root, rti).inh) {
+        r.leaf_result_relids = Some(bms_make_singleton(rti));
+    } else {
+        throw notYet("inherited result relations");
+    }
+}
+
+# ---------------------------------------------------------------- paths
+
+## assign_special_exec_param(root): a PARAM_EXEC slot with no type (paramassign.c).
+pub safe func assign_special_exec_param(root: PRoot): int {
+    var g = root.g;
+    let paramId = list_length(g.paramExecTypes);
+    g.paramExecTypes = Some(lappend_oid(g.paramExecTypes, 0));
+    return paramId;
+}
+
+## create_modifytable_path(root, rel, subpath, ...) (pathnode.c).
+pub safe func create_modifytable_path(root: PRoot, rel: RelOptInfo, subpath: Path, operation: int, canSetTag: bool,
+    nominalRelation: int, rootRelation: int, resultRelations: NodeList?, updateColnosLists: NodeList?,
+    withCheckOptionLists: NodeList?, returningLists: NodeList?, rowMarks: NodeList?, onconflict: Node?,
+    mergeActionLists: NodeList?, mergeJoinConditions: NodeList?, epqParam: int): ModifyTablePath {
+    var p = ModifyTablePath();
+    p.pathtype = T_ModifyTable;
+    p.parent = Some(rel);
+    p.pathtarget = rel.reltarget;
+    p.param_info = None;
+    p.parallel_aware = false;
+    p.parallel_safe = false;
+    p.parallel_workers = 0;
+    p.pathkeys = None;
+    p.disabled_nodes = subpath.disabled_nodes;
+    p.startup_cost = subpath.startup_cost;
+    p.total_cost = subpath.total_cost;
+    var target: PathTarget = rel.reltarget! as PathTarget;
+    if (returningLists != None) {
+        p.rows = subpath.rows;
+        target.width = pathTarget(subpath).width;
+    } else {
+        p.rows = 0.0;
+        target.width = 0;
+    }
+    p.subpath = Some(subpath);
+    p.operation = operation;
+    p.canSetTag = canSetTag;
+    p.nominalRelation = nominalRelation;
+    p.rootRelation = rootRelation;
+    p.resultRelations = resultRelations;
+    p.updateColnosLists = updateColnosLists;
+    p.withCheckOptionLists = withCheckOptionLists;
+    p.returningLists = returningLists;
+    p.rowMarks = rowMarks;
+    p.onconflict = onconflict;
+    p.epqParam = epqParam;
+    p.mergeActionLists = mergeActionLists;
+    p.mergeJoinConditions = mergeJoinConditions;
+    return p;
+}
+
+## grouping_planner's ModifyTable step for a non-inherited INSERT / UPDATE / DELETE: `path` under a
+## ModifyTablePath of final_rel.
+pub safe func add_modifytable_path(root: PRoot, final_rel: RelOptInfo, path: Path): Path {
+    let parse = root.q;
+    if (bms_membership(root.all_result_relids) == 2) { throw notYet("inherited UPDATE / DELETE"); }
+    if (parse.withCheckOptions != None) { throw notYet("WITH CHECK OPTION"); }
+    if (parse.commandType == CMD_MERGE) { throw notYet("MERGE"); }
+    let resultRelations = intList([parse.resultRelation]);
+    var updateColnosLists: NodeList? = None;
+    if (parse.commandType == CMD_UPDATE) {
+        let uc: Node? = root.update_colnos;
+        updateColnosLists = nodeList([uc]);
+    }
+    var returningLists: NodeList? = None;
+    if (parse.returningList != None) {
+        let rl: Node? = parse.returningList;
+        returningLists = nodeList([rl]);
+    }
+    var rowMarks: NodeList? = None;
+    if (parse.rowMarks == None) { rowMarks = root.rowMarks; }
+    let epq = assign_special_exec_param(root);
+    return create_modifytable_path(root, final_rel, path, parse.commandType, parse.canSetTag,
+        parse.resultRelation, 0, resultRelations, updateColnosLists, None, returningLists, rowMarks,
+        parse.onConflict, None, None, epq);
+}
+
+# ---------------------------------------------------------------- plans
+
+## create_modifytable_plan(root, best_path) (createplan.c); `recurse` is create_plan_recurse.
+pub safe func create_modifytable_plan(root: PRoot, best_path: Path, recurse: fn(PRoot, Path, int): Plan): Plan {
+    let mp = best_path as ModifyTablePath;
+    let subplan = recurse(root, asPath(mp.subpath), CP_EXACT_TLIST);
+    apply_tlist_labeling(subplan.targetlist, root.processed_tlist);
+    var plan = make_modifytable(root, subplan, mp);
+    plan.disabled_nodes = best_path.disabled_nodes;
+    plan.startup_cost = best_path.startup_cost;
+    plan.total_cost = best_path.total_cost;
+    plan.plan_rows = best_path.rows;
+    plan.plan_width = pathTarget(best_path).width;
+    plan.parallel_aware = best_path.parallel_aware;
+    plan.parallel_safe = best_path.parallel_safe;
+    return plan;
+}
+
+## make_modifytable (createplan.c), without ON CONFLICT and foreign result relations.
+safe func make_modifytable(root: PRoot, subplan: Plan, mp: ModifyTablePath): ModifyTable {
+    var node = ModifyTable();
+    node.lefttree = Some(subplan);
+    node.righttree = None;
+    node.qual = None;
+    node.targetlist = None;
+    node.operation = mp.operation;
+    node.canSetTag = mp.canSetTag;
+    node.nominalRelation = mp.nominalRelation;
+    node.rootRelation = mp.rootRelation;
+    node.resultRelations = mp.resultRelations;
+    if (mp.onconflict != None) { throw notYet("ON CONFLICT"); }
+    node.onConflictAction = 0;
+    node.onConflictLockStrength = LCS_NONE;
+    node.onConflictSet = None;
+    node.onConflictCols = None;
+    node.onConflictWhere = None;
+    node.arbiterIndexes = None;
+    node.exclRelRTI = 0;
+    node.exclRelTlist = None;
+    node.updateColnosLists = mp.updateColnosLists;
+    node.withCheckOptionLists = mp.withCheckOptionLists;
+    node.returningOldAlias = root.q.returningOldAlias;
+    node.returningNewAlias = root.q.returningNewAlias;
+    node.returningLists = mp.returningLists;
+    node.rowMarks = mp.rowMarks;
+    node.mergeActionLists = mp.mergeActionLists;
+    node.mergeJoinConditions = mp.mergeJoinConditions;
+    node.epqParam = mp.epqParam;
+    var fdw_private: list[Node?] = [];
+    for (rti in listInts(mp.resultRelations)) {
+        var foreign = false;
+        if (rti < root.rels.length() and root.rels[rti] != None) {
+            let rr: RelOptInfo = root.rels[rti]!;
+            foreign = rr.fdwroutine != None;
+        } else {
+            let rte = rtFetch(root, rti);
+            foreign = rte.rtekind == RTE_RELATION and rte.relkind == RELKIND_FOREIGN_TABLE;
+        }
+        if (foreign) { throw notYet("modifying a foreign table"); }
+        fdw_private.push(None);
+    }
+    node.fdwPrivLists = nodeList(fdw_private);
+    node.fdwDirectModifyPlans = None;
+    return node;
+}
+
+# ---------------------------------------------------------------- set_plan_references
+
+## (varno, varattno) -> resno of the subplan tlist's Vars not of the result relation
+## (build_tlist_index_other_vars).
+class OtherVar {
+    pub var varno: int = 0;
+    pub var varattno: int = 0;
+    pub var resno: int = 0;
+    pub func constructor() { }
+}
+
+## fix_join_expr over a RETURNING list with only an outer tlist of other-relation Vars, the result relation being
+## the acceptable one (set_returning_clause_references).
+class ReturningFixer : ExprMutator {
+    pub let root: PRoot;
+    pub let others: list[OtherVar];
+    pub let resultRelation: int;
+    pub let rtoffset: int;
+    pub let fixExprCommon: fn(PRoot, Node): void;
+
+    pub func constructor(root: PRoot, others: list[OtherVar], resultRelation: int, rtoffset: int,
+        fixExprCommon: fn(PRoot, Node): void) {
+        super();
+        self.root = root;
+        self.others = others;
+        self.resultRelation = resultRelation;
+        self.rtoffset = rtoffset;
+        self.fixExprCommon = fixExprCommon;
+    }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        let node: Node = n!;
+        if (node.tag == T_Var) {
+            let v = node as Var;
+            for (o in self.others) {
+                if (o.varno == v.varno and o.varattno == v.varattno) {
+                    let c = copyObject(Some(node));
+                    let nv: Var = c! as Var;
+                    safe {
+                        nv.varno = OUTER_VAR;
+                        nv.varattno = o.resno;
+                        if (nv.varnosyn > 0) { nv.varnosyn = nv.varnosyn + self.rtoffset; }
+                    }
+                    return Some(nv);
+                }
+            }
+            if (v.varno == self.resultRelation) {
+                let c = copyObject(Some(node));
+                let nv: Var = c! as Var;
+                safe {
+                    nv.varno = nv.varno + self.rtoffset;
+                    if (nv.varnosyn > 0) { nv.varnosyn = nv.varnosyn + self.rtoffset; }
+                }
+                return Some(nv);
+            }
+            throw planError("variable not found in subplan target lists", "setrefs.c", 3332, "fix_join_expr_mutator");
+        }
+        if (node.tag == T_PlaceHolderVar) { throw notYet("PlaceHolderVar in RETURNING"); }
+        if (node.tag == T_Param) {
+            if ((node as Param).paramkind == 3) { throw notYet("MULTIEXPR Param in setrefs"); }
+            return copyObject(n);
+        }
+        if (node.tag == T_AlternativeSubPlan) { throw notYet("AlternativeSubPlan in setrefs"); }
+        let fec = self.fixExprCommon;
+        safe { fec(self.root, node); }
+        var me = self;
+        safe { return expression_tree_mutator(n, edits: me); }
+    }
+}
+
+## set_returning_clause_references(root, rlist, topplan, resultRelation, rtoffset).
+safe func set_returning_clause_references(root: PRoot, rlist: Node?, topplan: Plan, resultRelation: int,
+    rtoffset: int, fixExprCommon: fn(PRoot, Node): void): Node? {
+    var others: list[OtherVar] = [];
+    for (t in tles(topplan.targetlist)) {
+        match (t.expr) {
+            Some(e) => {
+                if (e.tag == T_Var and (e as Var).varno != resultRelation) {
+                    let v = e as Var;
+                    var o = OtherVar();
+                    o.varno = v.varno;
+                    o.varattno = v.varattno;
+                    o.resno = t.resno;
+                    others.push(o);
+                } else if (e.tag == T_PlaceHolderVar) {
+                    throw notYet("PlaceHolderVar in RETURNING");
+                }
+            }
+            None => { }
+        }
+    }
+    var m = ReturningFixer(root, others, resultRelation, rtoffset, fixExprCommon);
+    return m.mutate(rlist);
+}
+
+## set_plan_refs' ModifyTable case (setrefs.c); `fixExprCommon` is setrefs' fix_expr_common.
+pub safe func set_modifytable_references(root: PRoot, plan: Plan, rtoffset: int,
+    fixExprCommon: fn(PRoot, Node): void): void {
+    var splan = plan as ModifyTable;
+    let subplan: Plan = splan.lefttree! as Plan;
+    if (splan.withCheckOptionLists != None) { throw notYet("WITH CHECK OPTION in setrefs"); }
+    let rels = listInts(splan.resultRelations);
+    if (splan.returningLists != None) {
+        var newRL: list[Node?] = [];
+        var i = 0;
+        for (rl in listCells(splan.returningLists)) {
+            newRL.push(set_returning_clause_references(root, rl, subplan, rels[i], rtoffset, fixExprCommon));
+            i = i + 1;
+        }
+        splan.returningLists = nodeList(newRL);
+        let first = copyObject(newRL[0]);
+        let fl: NodeList = first! as NodeList;
+        splan.targetlist = Some(fl);
+    }
+    if (splan.onConflictAction != 0) { throw notYet("ON CONFLICT in setrefs"); }
+    if (splan.mergeActionLists != None) { throw notYet("MERGE in setrefs"); }
+    splan.nominalRelation = splan.nominalRelation + rtoffset;
+    if (splan.rootRelation != 0) { splan.rootRelation = splan.rootRelation + rtoffset; }
+    splan.exclRelRTI = splan.exclRelRTI + rtoffset;
+    var shifted: list[int] = [];
+    for (r in rels) { shifted.push(r + rtoffset); }
+    splan.resultRelations = intList(shifted);
+    for (m in listCells(splan.rowMarks)) {
+        var rc: PlanRowMark = m! as PlanRowMark;
+        rc.rti = rc.rti + rtoffset;
+        rc.prti = rc.prti + rtoffset;
+    }
+    var g = root.g;
+    var all = listInts(g.resultRelations);
+    for (r in shifted) { all.push(r); }
+    if (splan.rootRelation != 0) { all.push(splan.rootRelation); }
+    g.resultRelations = intList(all);
+}
+
+## set_plan_references' PlanRowMark step: copies of root.rowMarks, offset, onto glob.finalrowmarks.
+pub safe func set_final_rowmarks(root: PRoot, rtoffset: int): void {
+    var g = root.g;
+    var out: list[Node?] = [];
+    for (e in listCells(g.finalrowmarks)) { out.push(e); }
+    for (m in listCells(root.rowMarks)) {
+        let rc: PlanRowMark = m! as PlanRowMark;
+        var nrc = PlanRowMark();
+        nrc.rti = rc.rti + rtoffset;
+        nrc.prti = rc.prti + rtoffset;
+        nrc.rowmarkId = rc.rowmarkId;
+        nrc.markType = rc.markType;
+        nrc.allMarkTypes = rc.allMarkTypes;
+        nrc.strength = rc.strength;
+        nrc.waitPolicy = rc.waitPolicy;
+        nrc.isParent = rc.isParent;
+        out.push(Some(nrc));
+    }
+    g.finalrowmarks = nodeList(out);
+}
+
+# ---------------------------------------------------------------- SS_finalize_plan, PlannedStmt
+
+## finalize_plan's ModifyTable case (subselect.c): the epqParam is added to the valid and scan params of the
+## subtree and is not an external dependency of the ModifyTable itself. `paramids` holds what the targetlist
+## and qual referenced; `recurse` is finalize_plan.
+pub safe func finalize_modifytable(root: PRoot, plan: Plan, paramids0: Bitmapset?, gather_param: int,
+    valid_params0: Bitmapset?, scan_params0: Bitmapset?,
+    recurse: fn(PRoot, Plan?, int, Bitmapset?, Bitmapset?): Bitmapset?): Bitmapset? {
+    let mt = plan as ModifyTable;
+    let local = mt.epqParam;
+    let valid_params: Bitmapset? = Some(bms_add_member(bms_copy(valid_params0), local));
+    let scan_params: Bitmapset? = Some(bms_add_member(bms_copy(scan_params0), local));
+    if (mt.onConflictSet != None or mt.onConflictWhere != None) { throw notYet("ON CONFLICT in finalize_plan"); }
+    # returningLists: no PARAM_EXEC Params without sub-selects (SubLinks are not planned yet).
+    var paramids = paramids0;
+    var lt: Plan? = None;
+    match (mt.lefttree) {
+        Some(n) => {
+            let p: Plan = n as Plan;
+            lt = Some(p);
+        }
+        None => { }
+    }
+    paramids = bms_add_members(paramids, recurse(root, lt, gather_param, valid_params, scan_params));
+    paramids = bms_del_member(paramids, local);
+    if (not bms_is_subset(paramids, valid_params)) {
+        throw planError("plan should not reference subplan's variable", "subselect.c", 3245, "finalize_plan");
+    }
+    var p = plan;
+    p.allParam = paramids;
+    p.extParam = paramids;
+    return paramids;
+}
+
+## SS_identify_outer_params at the top query level: no outer params.
+pub safe func SS_identify_outer_params(root: PRoot): void {
+    if (root.g.paramExecTypes == None) { return; }
+    if (root.parentR != None) { throw notYet("SS_identify_outer_params below the top query level"); }
+    var r = root;
+    r.outer_params = None;
+}
+
+## standard_planner's resultRelationRelids and rowMarkRelids.
+pub safe func set_result_relation_fields(result: PlannedStmt, glob: PlannerGlobal): void {
+    var res = result;
+    for (rti in listInts(glob.resultRelations)) {
+        res.resultRelationRelids = Some(bms_add_member(res.resultRelationRelids, rti));
+    }
+    for (m in listCells(glob.finalrowmarks)) {
+        let rc: PlanRowMark = m! as PlanRowMark;
+        res.rowMarkRelids = Some(bms_add_member(res.rowMarkRelids, rc.rti));
+    }
+}
