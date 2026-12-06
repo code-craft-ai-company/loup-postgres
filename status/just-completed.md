@@ -92,3 +92,7 @@
   `utils/misc/guc*.loup` generated from guc_parameters.dat): exec_simple_query semantics, implicit blocks, TBLOCK
   states, SET/SHOW/RESET/DISCARD, catalog bootstrapped once per postmaster (~2.1 s) and shared; wall clock from
   `system.time.realtimeNs()`; responses sent in one write (avoids a 40 ms delayed-ACK stall per query).
+- **E09.6 regex + LIKE + aggregate support**: Spencer engine port (`source/backend/regex/`), regexp.c functions, LIKE/
+  ILIKE/SIMILAR TO, 62 aggregate transition/final/inverse functions (internal states as handles released by Agg);
+  fmgr 1,158/3,149; test_regex 694 + diff_regex 29,632 + diff_aggs 1,955 cases identical natively (`tools/regex/check.sh`).
+  Regex is 15-300× slower than upstream natively (`tools/regex/bench.sh`) — performance follow-up running.
