@@ -1,0 +1,970 @@
+@mode(host.dual)
+
+# Cost and size estimation of paths: the part of upstream's costsize.c the planner uses for queries without
+# user tables (scans of functions, VALUES, subqueries, CTEs, result RTEs and catalog heaps; sorts, aggregation,
+# window functions, appends, materialization, subplans, nested loops), plus get_typavgwidth (lsyscache.c),
+# add_function_cost (plancat.c) and the hash-aggregation sizing of nodeAgg.c / execGrouping.c.
+#
+# Every formula and every order of floating-point operations follows upstream, because EXPLAIN prints the
+# results: the costs of a plan must be bit-for-bit upstream's. Math functions come from port/libm (bit-exact
+# with glibc).
+#
+# Upstream: src/backend/optimizer/path/costsize.c.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, QualCost, isA);
+from backend.nodes.list import (listCells, listInts, list_length);
+from backend.nodes.generated.nodetags import (T_Var, T_FuncExpr, T_OpExpr, T_DistinctExpr, T_NullIfExpr,
+    T_ScalarArrayOpExpr, T_Aggref, T_WindowFunc, T_GroupingFunc, T_CoerceViaIO, T_ArrayCoerceExpr,
+    T_RowCompareExpr, T_MinMaxExpr, T_SQLValueFunction, T_XmlExpr, T_CoerceToDomain, T_NextValueExpr,
+    T_JsonExpr, T_SubLink, T_SubPlan, T_AlternativeSubPlan, T_PlaceHolderVar, T_RestrictInfo,
+    T_FunctionScan, T_HashJoin, T_CteScan, T_WorkTableScan, T_Material, T_Sort, T_Memoize, T_List,
+    T_TargetEntry, T_TableFuncScan, T_NamedTuplestoreScan);
+from backend.nodes.generated.primnodes import (Var, FuncExpr, OpExpr, ScalarArrayOpExpr, CoerceViaIO,
+    ArrayCoerceExpr, RowCompareExpr, SubPlan, AlternativeSubPlan, TargetEntry, WindowFunc);
+from backend.nodes.generated.parsenodes import (RangeTblEntry, RangeTblFunction, Query, WindowClause);
+from backend.nodes.generated.pathnodes import (PlannerInfo, RelOptInfo, Path, PathTarget, RestrictInfo,
+    ParamPathInfo, AppendPath, SubqueryScanPath, PlaceHolderVar, HashPath);
+from backend.nodes.generated.plannodes import (Plan);
+from backend.nodes.generated.node_enums import (AGG_PLAIN, AGG_SORTED, AGG_HASHED, AGG_MIXED, JOIN_INNER,
+    RTE_FUNCTION, RTE_VALUES, RTE_CTE, RTE_RESULT, RTE_SUBQUERY, EXISTS_SUBLINK, ALL_SUBLINK, ANY_SUBLINK,
+    UPPERREL_FINAL);
+from backend.catalog.catstore import (Datum, CatTuple);
+from backend.utils.cache.syscache import (SearchSysCache1);
+from backend.utils.cache.lsyscache import (get_typlen, get_opcode);
+from backend.catalog.generated.syscache_ids import (PROCOID, TYPEOID);
+from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_procost);
+from backend.catalog.generated.pg_type_d import (Anum_pg_type_typinput, Anum_pg_type_typoutput, BPCHAROID,
+    VARCHAROID, NUMERICOID, BITOID, VARBITOID);
+from port.libm import (log, ceil, floor, rint, isnan, sqrt, pow);
+from backend.optimizer.util.optnodes import (ExprVisitor, expression_tree_walker, exprType, exprTypmod, planError,
+    notYet, linitial);
+from backend.nodes.bitmapset import (bms_is_member);
+from backend.optimizer.util.plancore import (PRoot, rtFetch, pathTarget, pathParent, asTarget, asRel, asPath,
+    fmax, fmin, PGS_SEQSCAN, PGS_APPEND, PGS_CONSIDER_NONPARTIAL);
+from backend.optimizer.util.plannerenv import (PlannerEnv, PlannerSettings, attStatKey, AttStatInfo);
+from backend.optimizer.util.clauses import (estimate_array_length, expression_returns_set_rows, set_opfuncid,
+    set_sa_opfuncid);
+from backend.optimizer.util.plancat import (get_typavgwidth, type_maximum_size);
+from backend.optimizer.path.clausesel import (clauselist_selectivity);
+from backend.optimizer.prep.prepqual import (make_ands_implicit);
+
+pub const BLCKSZ: float = 8192.0;
+pub const MAXIMUM_ROWCOUNT: float = 1e100;
+pub const DEFAULT_NUM_DISTINCT: float = 200.0;
+const APPEND_CPU_COST_MULTIPLIER: float = 0.5;
+## MAXALIGN(SizeofHeapTupleHeader): 23 rounded up to 8
+const HEAP_TUPLE_HEADER_ALIGNED: int = 24;
+
+## LOG2(x) as costsize.c defines it.
+pub func LOG2(x: float): float {
+    return log(x) / 0.693147180559945;
+}
+
+pub func MAXALIGN(n: int): int {
+    return (n + 7) / 8 * 8;
+}
+
+## clamp_row_est.
+pub func clamp_row_est(nrows: float): float {
+    if (nrows > MAXIMUM_ROWCOUNT or isnan(nrows)) { return MAXIMUM_ROWCOUNT; }
+    if (nrows <= 1.0) { return 1.0; }
+    return rint(nrows);
+}
+
+## clamp_width_est.
+pub func clamp_width_est(w: int): int {
+    if (w > 1073741823) { return 1073741823; }
+    return w;
+}
+
+# ---------------------------------------------------------------- function costs (plancat.c)
+
+## add_function_cost: the function's procost (no built-in support function answers SupportRequestCost).
+pub func add_function_cost(root: PlannerInfo?, env: PlannerEnv, funcid: int, node: Node?, cost: QualCost): QualCost {
+    match (SearchSysCache1(env.cache, PROCOID, Datum.Int(funcid))) {
+        Some(t) => {
+            let procost = t.getFloat(Anum_pg_proc_procost);
+            return QualCost(startup = cost.startup, per_tuple = cost.per_tuple + procost * env.settings.cpu_operator_cost);
+        }
+        None => {
+            throw planError("cache lookup failed for function " + funcid.to_string(), "plancat.c", 2147, "add_function_cost");
+        }
+    }
+}
+
+# ---------------------------------------------------------------- cost_qual_eval
+
+class QualCostWalker : ExprVisitor {
+    pub let env: PlannerEnv;
+    pub let root: PlannerInfo?;
+    pub var startup: float = 0.0;
+    pub var per_tuple: float = 0.0;
+
+    pub func constructor(env: PlannerEnv, root: PlannerInfo?) {
+        super();
+        self.env = env;
+        self.root = root;
+    }
+
+    pub modifier func addFn(funcid: int, node: Node?): void {
+        let c = add_function_cost(self.root, self.env, funcid, node, QualCost(startup = self.startup, per_tuple = self.per_tuple));
+        self.startup = c.startup;
+        self.per_tuple = c.per_tuple;
+    }
+
+    override pub modifier func visit(n: Node?): bool {
+        if (n == None) { return false; }
+        let node = n!;
+        let t = node.tag;
+        let cpu_operator_cost = self.env.settings.cpu_operator_cost;
+        if (t == T_RestrictInfo) {
+            let rinfo = node as RestrictInfo;
+            if (rinfo.eval_cost.startup < 0.0) {
+                var loc = QualCostWalker(self.env, self.root);
+                safe {
+                    if (rinfo.orclause != None) { loc.visit(rinfo.orclause); } else { loc.visit(rinfo.clause); }
+                }
+                var s = loc.startup;
+                var p = loc.per_tuple;
+                if (rinfo.pseudoconstant) {
+                    s = s + p;
+                    p = 0.0;
+                }
+                safe { rinfo.eval_cost = QualCost(startup = s, per_tuple = p); }
+            }
+            self.startup = self.startup + rinfo.eval_cost.startup;
+            self.per_tuple = self.per_tuple + rinfo.eval_cost.per_tuple;
+            return false;
+        }
+        if (t == T_FuncExpr) {
+            let f = node as FuncExpr;
+            self.addFn(f.funcid, n);
+        } else if (t == T_OpExpr or t == T_DistinctExpr or t == T_NullIfExpr) {
+            let o = node as OpExpr;
+            safe { set_opfuncid(self.env, o); }
+            self.addFn(o.opfuncid, n);
+        } else if (t == T_ScalarArrayOpExpr) {
+            let saop = node as ScalarArrayOpExpr;
+            let arraynode = saop.args!.elems[1];
+            let estarraylen = estimate_array_length(self.env, self.root, arraynode);
+            safe { set_sa_opfuncid(self.env, saop); }
+            let sacosts = add_function_cost(self.root, self.env, saop.opfuncid, None, QualCost());
+            if (saop.hashfuncid != 0) {
+                let hcosts = add_function_cost(self.root, self.env, saop.hashfuncid, None, QualCost());
+                self.startup = self.startup + (sacosts.startup + hcosts.startup);
+                self.startup = self.startup + estarraylen * hcosts.per_tuple;
+                self.per_tuple = self.per_tuple + (hcosts.per_tuple + sacosts.per_tuple);
+            } else {
+                self.startup = self.startup + sacosts.startup;
+                self.per_tuple = self.per_tuple + sacosts.per_tuple * estimate_array_length(self.env, self.root, arraynode) * 0.5;
+            }
+        } else if (t == T_Aggref or t == T_WindowFunc) {
+            return false;
+        } else if (t == T_GroupingFunc) {
+            self.per_tuple = self.per_tuple + cpu_operator_cost;
+            return false;
+        } else if (t == T_CoerceViaIO) {
+            let io = node as CoerceViaIO;
+            self.addFn(typeIoFunc(self.env, io.resulttype, Anum_pg_type_typinput), None);
+            self.addFn(typeIoFunc(self.env, exprType(io.arg), Anum_pg_type_typoutput), None);
+        } else if (t == T_ArrayCoerceExpr) {
+            let ac = node as ArrayCoerceExpr;
+            let pe = cost_qual_eval_node(self.env, self.root, ac.elemexpr);
+            self.startup = self.startup + pe.startup;
+            if (pe.per_tuple > 0.0) {
+                self.per_tuple = self.per_tuple + pe.per_tuple * estimate_array_length(self.env, self.root, ac.arg);
+            }
+        } else if (t == T_RowCompareExpr) {
+            let rc = node as RowCompareExpr;
+            for (opid in listInts(rc.opnos)) {
+                self.addFn(get_opcode(self.env.cache, opid), None);
+            }
+        } else if (t == T_MinMaxExpr or t == T_SQLValueFunction or t == T_XmlExpr or t == T_CoerceToDomain
+            or t == T_NextValueExpr or t == T_JsonExpr) {
+            self.per_tuple = self.per_tuple + cpu_operator_cost;
+        } else if (t == T_SubLink) {
+            throw planError("cannot handle unplanned sub-select", "costsize.c", 5185, "cost_qual_eval_walker");
+        } else if (t == T_SubPlan) {
+            let sp = node as SubPlan;
+            self.startup = self.startup + sp.startup_cost;
+            self.per_tuple = self.per_tuple + sp.per_call_cost;
+            return false;
+        } else if (t == T_AlternativeSubPlan) {
+            let a = node as AlternativeSubPlan;
+            return self.visit(a.subplans!.elems[0]);
+        } else if (t == T_PlaceHolderVar) {
+            return false;
+        }
+        var me = self;
+        safe { return expression_tree_walker(n, edits: me); }
+    }
+}
+
+func typeIoFunc(env: PlannerEnv, typid: int, anum: int): int {
+    match (SearchSysCache1(env.cache, TYPEOID, Datum.Int(typid))) {
+        Some(t) => { return t.getOid(anum); }
+        None => { throw planError("cache lookup failed for type " + typid.to_string(), "lsyscache.c", 2900, "getTypeInputInfo"); }
+    }
+}
+
+## cost_qual_eval(cost, quals, root): the cost of evaluating a list of quals (implicitly ANDed).
+pub safe func cost_qual_eval(env: PlannerEnv, root: PlannerInfo?, quals: NodeList?): QualCost {
+    var w = QualCostWalker(env, root);
+    for (q in listCells(quals)) { w.visit(q); }
+    return QualCost(startup = w.startup, per_tuple = w.per_tuple);
+}
+
+## cost_qual_eval_node(cost, qual, root).
+pub safe func cost_qual_eval_node(env: PlannerEnv, root: PlannerInfo?, qual: Node?): QualCost {
+    var w = QualCostWalker(env, root);
+    w.visit(qual);
+    return QualCost(startup = w.startup, per_tuple = w.per_tuple);
+}
+
+pub func qcAdd(a: QualCost, b: QualCost): QualCost {
+    return QualCost(startup = a.startup + b.startup, per_tuple = a.per_tuple + b.per_tuple);
+}
+
+# ---------------------------------------------------------------- widths
+
+## get_attavgwidth (lsyscache.c): pg_statistic's stawidth, 0 when there is none.
+pub func get_attavgwidth(env: PlannerEnv, relid: int, attnum: int): int {
+    match (env.attStats.get(attStatKey(relid, attnum, false))) {
+        Some(s) => { return s.stawidth; }
+        None => { return 0; }
+    }
+}
+
+## get_expr_width.
+pub func get_expr_width(root: PRoot, expr: Node): int {
+    if (expr.tag == T_Var) {
+        let v = expr as Var;
+        if (v.varno > 0 and v.varno < root.rels.length()) {
+            match (root.rels[v.varno]) {
+                Some(rel) => {
+                    if (v.varattno >= rel.min_attr and v.varattno <= rel.max_attr) {
+                        let ndx = v.varattno - rel.min_attr;
+                        let w = rel.attr_widths![ndx];
+                        if (w > 0) { return w; }
+                    }
+                }
+                None => { }
+            }
+        }
+        return get_typavgwidth(root.env, v.vartype, v.vartypmod);
+    }
+    return get_typavgwidth(root.env, exprType(Some(expr)), exprTypmod(Some(expr)));
+}
+
+## set_pathtarget_cost_width(root, target): fills in the target's cost and width.
+pub safe func set_pathtarget_cost_width(root: PRoot, target: PathTarget): PathTarget {
+    var t = target;
+    var width = 0;
+    var st = 0.0;
+    var pt = 0.0;
+    match (t.exprs) {
+        Some(l) => {
+            for (e in l.elems) {
+                let node = e!;
+                width = width + get_expr_width(root, node);
+                if (node.tag != T_Var) {
+                    let c = cost_qual_eval_node(root.env, Some(root), e);
+                    st = st + c.startup;
+                    pt = pt + c.per_tuple;
+                }
+            }
+        }
+        None => { }
+    }
+    t.cost = QualCost(startup = st, per_tuple = pt);
+    t.width = clamp_width_est(width);
+    return t;
+}
+
+## set_rel_width(root, rel).
+pub safe func set_rel_width(root: PRoot, rel: RelOptInfo): void {
+    var r = rel;
+    let reloid = rtFetch(root, r.relid).relid;
+    var tuple_width = 0;
+    var have_wholerow_var = false;
+    var st = 0.0;
+    var pt = 0.0;
+    var target = asTarget(r.reltarget);
+    var widths = r.attr_widths ?? [];
+    for (e in listCells(target.exprs)) {
+        let node = e!;
+        if (node.tag == T_Var and (node as Var).varno == r.relid) {
+            let v = node as Var;
+            let ndx = v.varattno - r.min_attr;
+            if (v.varattno == 0) {
+                have_wholerow_var = true;
+                continue;
+            }
+            if (widths[ndx] > 0) {
+                tuple_width = tuple_width + widths[ndx];
+                continue;
+            }
+            if (reloid != 0 and v.varattno > 0) {
+                let iw = get_attavgwidth(root.env, reloid, v.varattno);
+                if (iw > 0) {
+                    widths[ndx] = iw;
+                    tuple_width = tuple_width + iw;
+                    continue;
+                }
+            }
+            let iw2 = get_typavgwidth(root.env, v.vartype, v.vartypmod);
+            widths[ndx] = iw2;
+            tuple_width = tuple_width + iw2;
+        } else if (node.tag == T_PlaceHolderVar) {
+            throw notYet("PlaceHolderVar in a relation target");
+        } else {
+            let iw = get_typavgwidth(root.env, exprType(e), exprTypmod(e));
+            tuple_width = tuple_width + iw;
+            let c = cost_qual_eval_node(root.env, Some(root), e);
+            st = st + c.startup;
+            pt = pt + c.per_tuple;
+        }
+    }
+    if (have_wholerow_var) {
+        var wholerow_width = MAXALIGN(23);
+        if (reloid != 0) {
+            throw notYet("whole-row Var of a relation");
+        } else {
+            var i = 1;
+            while (i <= r.max_attr) {
+                wholerow_width = wholerow_width + widths[i - r.min_attr];
+                i = i + 1;
+            }
+        }
+        widths[0 - r.min_attr] = clamp_width_est(wholerow_width);
+        tuple_width = tuple_width + wholerow_width;
+    }
+    r.attr_widths = Some(widths);
+    target.cost = QualCost(startup = st, per_tuple = pt);
+    target.width = clamp_width_est(tuple_width);
+}
+
+# ---------------------------------------------------------------- size estimates
+
+## set_baserel_size_estimates(root, rel).
+pub safe func set_baserel_size_estimates(root: PRoot, rel: RelOptInfo): void {
+    var r = rel;
+    let nrows = r.tuples * clauselist_selectivity(root, r.baserestrictinfo, 0, JOIN_INNER, None);
+    r.rows = clamp_row_est(nrows);
+    r.baserestrictcost = cost_qual_eval(root.env, Some(root), r.baserestrictinfo);
+    set_rel_width(root, r);
+}
+
+## set_function_size_estimates(root, rel).
+pub safe func set_function_size_estimates(root: PRoot, rel: RelOptInfo): void {
+    var r = rel;
+    let rte = rtFetch(root, r.relid);
+    r.tuples = 0.0;
+    for (f in listCells(rte.functions)) {
+        let rtfunc = f! as RangeTblFunction;
+        let ntup = expression_returns_set_rows(root.env, Some(root), rtfunc.funcexpr);
+        if (ntup > r.tuples) { r.tuples = ntup; }
+    }
+    set_baserel_size_estimates(root, r);
+}
+
+## set_values_size_estimates(root, rel).
+pub safe func set_values_size_estimates(root: PRoot, rel: RelOptInfo): void {
+    var r = rel;
+    let rte = rtFetch(root, r.relid);
+    r.tuples = (list_length(rte.values_lists) as float);
+    set_baserel_size_estimates(root, r);
+}
+
+## set_result_size_estimates(root, rel).
+pub safe func set_result_size_estimates(root: PRoot, rel: RelOptInfo): void {
+    var r = rel;
+    r.tuples = 1.0;
+    set_baserel_size_estimates(root, r);
+}
+
+## set_cte_size_estimates(root, rel, cte_rows).
+pub safe func set_cte_size_estimates(root: PRoot, rel: RelOptInfo, cte_rows: float): void {
+    var r = rel;
+    let rte = rtFetch(root, r.relid);
+    if (rte.self_reference) {
+        r.tuples = clamp_row_est(root.env.settings.recursive_worktable_factor * cte_rows);
+    } else {
+        r.tuples = cte_rows;
+    }
+    set_baserel_size_estimates(root, r);
+}
+
+# ---------------------------------------------------------------- scan costs
+
+func disabledFor(rel: RelOptInfo, enable_mask: int): int {
+    if ((rel.pgs_mask & enable_mask) == enable_mask) { return 0; }
+    return 1;
+}
+
+## get_restriction_qual_cost.
+pub func get_restriction_qual_cost(root: PRoot, baserel: RelOptInfo, param_info: Node?): QualCost {
+    match (param_info) {
+        Some(p) => {
+            let ppi = p as ParamPathInfo;
+            let c = cost_qual_eval(root.env, Some(root), ppi.ppi_clauses);
+            return QualCost(startup = c.startup + baserel.baserestrictcost.startup,
+                per_tuple = c.per_tuple + baserel.baserestrictcost.per_tuple);
+        }
+        None => { return baserel.baserestrictcost; }
+    }
+}
+
+func paramRows(baserel: RelOptInfo, param_info: Node?): float {
+    match (param_info) {
+        Some(p) => {
+            let ppi = p as ParamPathInfo;
+            return ppi.ppi_rows;
+        }
+        None => { return baserel.rows; }
+    }
+}
+
+## cost_seqscan.
+pub safe func cost_seqscan(path: Path, root: PRoot, baserel: RelOptInfo, param_info: Node?): void {
+    var p = path;
+    let s = root.env.settings;
+    var startup_cost = 0.0;
+    var enable_mask = PGS_SEQSCAN;
+    p.rows = paramRows(baserel, param_info);
+    let spc_seq_page_cost = s.seq_page_cost;
+    let disk_run_cost = spc_seq_page_cost * (baserel.pages as float);
+    let qpqual_cost = get_restriction_qual_cost(root, baserel, param_info);
+    startup_cost = startup_cost + qpqual_cost.startup;
+    let cpu_per_tuple = s.cpu_tuple_cost + qpqual_cost.per_tuple;
+    var cpu_run_cost = cpu_per_tuple * baserel.tuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    cpu_run_cost = cpu_run_cost + tgt.cost.per_tuple * p.rows;
+    if (p.parallel_workers > 0) {
+        let parallel_divisor = get_parallel_divisor(root.env, p);
+        cpu_run_cost = cpu_run_cost / parallel_divisor;
+        p.rows = clamp_row_est(p.rows / parallel_divisor);
+    } else {
+        enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL;
+    }
+    p.disabled_nodes = disabledFor(baserel, enable_mask);
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + cpu_run_cost + disk_run_cost;
+}
+
+## cost_subqueryscan.
+pub safe func cost_subqueryscan(path: SubqueryScanPath, root: PRoot, baserel: RelOptInfo, param_info: Node?,
+    trivial_pathtarget: bool): void {
+    var p = path;
+    let s = root.env.settings;
+    var qpquals = baserel.baserestrictinfo;
+    if (param_info != None) { throw notYet("parameterized subquery scan"); }
+    let sub = asPath(p.subpath);
+    p.rows = clamp_row_est(sub.rows * clauselist_selectivity(root, qpquals, 0, JOIN_INNER, None));
+    var enable_mask = 0;
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    p.disabled_nodes = sub.disabled_nodes + disabledFor(baserel, enable_mask);
+    p.startup_cost = sub.startup_cost;
+    p.total_cost = sub.total_cost;
+    if (qpquals == None and trivial_pathtarget) { return; }
+    let qpqual_cost = get_restriction_qual_cost(root, baserel, param_info);
+    var startup_cost = qpqual_cost.startup;
+    let cpu_per_tuple = s.cpu_tuple_cost + qpqual_cost.per_tuple;
+    var run_cost = cpu_per_tuple * sub.rows;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    p.startup_cost = p.startup_cost + startup_cost;
+    p.total_cost = p.total_cost + (startup_cost + run_cost);
+}
+
+## cost_functionscan.
+pub safe func cost_functionscan(path: Path, root: PRoot, baserel: RelOptInfo, param_info: Node?): void {
+    var p = path;
+    let s = root.env.settings;
+    var startup_cost = 0.0;
+    var run_cost = 0.0;
+    let rte = rtFetch(root, baserel.relid);
+    p.rows = paramRows(baserel, param_info);
+    var fl: Node? = None;
+    match (rte.functions) {
+        Some(l) => { fl = Some(l); }
+        None => { }
+    }
+    let exprcost = cost_qual_eval_node(root.env, Some(root), fl);
+    startup_cost = startup_cost + (exprcost.startup + exprcost.per_tuple);
+    let qpqual_cost = get_restriction_qual_cost(root, baserel, param_info);
+    startup_cost = startup_cost + qpqual_cost.startup;
+    let cpu_per_tuple = s.cpu_tuple_cost + qpqual_cost.per_tuple;
+    run_cost = run_cost + cpu_per_tuple * baserel.tuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    var enable_mask = 0;
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    p.disabled_nodes = disabledFor(baserel, enable_mask);
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+## cost_valuesscan.
+pub safe func cost_valuesscan(path: Path, root: PRoot, baserel: RelOptInfo, param_info: Node?): void {
+    var p = path;
+    let s = root.env.settings;
+    var startup_cost = 0.0;
+    var run_cost = 0.0;
+    p.rows = paramRows(baserel, param_info);
+    var cpu_per_tuple = s.cpu_operator_cost;
+    let qpqual_cost = get_restriction_qual_cost(root, baserel, param_info);
+    startup_cost = startup_cost + qpqual_cost.startup;
+    cpu_per_tuple = cpu_per_tuple + (s.cpu_tuple_cost + qpqual_cost.per_tuple);
+    run_cost = run_cost + cpu_per_tuple * baserel.tuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    var enable_mask = 0;
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    p.disabled_nodes = disabledFor(baserel, enable_mask);
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+## cost_ctescan (also the WorkTableScan path's cost).
+pub safe func cost_ctescan(path: Path, root: PRoot, baserel: RelOptInfo, param_info: Node?): void {
+    var p = path;
+    let s = root.env.settings;
+    var startup_cost = 0.0;
+    var run_cost = 0.0;
+    p.rows = paramRows(baserel, param_info);
+    var cpu_per_tuple = s.cpu_tuple_cost;
+    let qpqual_cost = get_restriction_qual_cost(root, baserel, param_info);
+    startup_cost = startup_cost + qpqual_cost.startup;
+    cpu_per_tuple = cpu_per_tuple + (s.cpu_tuple_cost + qpqual_cost.per_tuple);
+    run_cost = run_cost + cpu_per_tuple * baserel.tuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    var enable_mask = 0;
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    p.disabled_nodes = disabledFor(baserel, enable_mask);
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+## cost_resultscan.
+pub safe func cost_resultscan(path: Path, root: PRoot, baserel: RelOptInfo, param_info: Node?): void {
+    var p = path;
+    let s = root.env.settings;
+    var startup_cost = 0.0;
+    var run_cost = 0.0;
+    p.rows = paramRows(baserel, param_info);
+    let qpqual_cost = get_restriction_qual_cost(root, baserel, param_info);
+    startup_cost = startup_cost + qpqual_cost.startup;
+    let cpu_per_tuple = s.cpu_tuple_cost + qpqual_cost.per_tuple;
+    run_cost = run_cost + cpu_per_tuple * baserel.tuples;
+    var enable_mask = 0;
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    p.disabled_nodes = disabledFor(baserel, enable_mask);
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+## cost_recursive_union.
+pub safe func cost_recursive_union(env: PlannerEnv, runion: Path, nrterm: Path, rterm: Path): void {
+    var p = runion;
+    let startup_cost = nrterm.startup_cost;
+    var total_cost = nrterm.total_cost;
+    var total_rows = nrterm.rows;
+    total_cost = total_cost + 10.0 * rterm.total_cost;
+    total_rows = total_rows + 10.0 * rterm.rows;
+    total_cost = total_cost + env.settings.cpu_tuple_cost * total_rows;
+    var enable_mask = 0;
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    p.disabled_nodes = disabledFor(pathParent(p), enable_mask);
+    p.startup_cost = startup_cost;
+    p.total_cost = total_cost;
+    p.rows = total_rows;
+    var t = pathTarget(p);
+    let w1 = pathTarget(nrterm).width;
+    let w2 = pathTarget(rterm).width;
+    if (w1 > w2) { t.width = w1; } else { t.width = w2; }
+}
+
+# ---------------------------------------------------------------- sorting and materialization
+
+pub func relation_byte_size(tuples: float, width: int): float {
+    return tuples * ((MAXALIGN(width) + HEAP_TUPLE_HEADER_ALIGNED) as float);
+}
+
+pub func page_size(tuples: float, width: int): float {
+    return ceil(relation_byte_size(tuples, width) / BLCKSZ);
+}
+
+## tuplesort_merge_order (tuplesort.c).
+func tuplesort_merge_order(allowedMem: int): int {
+    # MERGE_BUFFER_SIZE = BLCKSZ * 32, TAPE_BUFFER_OVERHEAD = BLCKSZ, MINORDER 6, MAXORDER 500
+    var mOrder = (allowedMem - 8192) / (8192 * 32 + 8192);
+    if (mOrder < 6) { mOrder = 6; }
+    if (mOrder > 500) { mOrder = 500; }
+    return mOrder;
+}
+
+## cost_tuplesort: [startup_cost, run_cost].
+pub func cost_tuplesort(s: PlannerSettings, tuples0: float, width: int, comparison_cost0: float, sort_mem: int,
+    limit_tuples: float): list[float] {
+    var tuples = tuples0;
+    let input_bytes = relation_byte_size(tuples, width);
+    var output_bytes = 0.0;
+    var output_tuples = 0.0;
+    let sort_mem_bytes = sort_mem * 1024;
+    if (tuples < 2.0) { tuples = 2.0; }
+    let comparison_cost = comparison_cost0 + 2.0 * s.cpu_operator_cost;
+    if (limit_tuples > 0.0 and limit_tuples < tuples) {
+        output_tuples = limit_tuples;
+        output_bytes = relation_byte_size(output_tuples, width);
+    } else {
+        output_tuples = tuples;
+        output_bytes = input_bytes;
+    }
+    var startup_cost = 0.0;
+    if (output_bytes > (sort_mem_bytes as float)) {
+        let npages = ceil(input_bytes / BLCKSZ);
+        let nruns = input_bytes / (sort_mem_bytes as float);
+        let mergeorder = (tuplesort_merge_order(sort_mem_bytes) as float);
+        var log_runs = 1.0;
+        startup_cost = comparison_cost * tuples * LOG2(tuples);
+        if (nruns > mergeorder) { log_runs = ceil(log(nruns) / log(mergeorder)); }
+        let npageaccesses = 2.0 * npages * log_runs;
+        startup_cost = startup_cost + npageaccesses * (s.seq_page_cost * 0.75 + s.random_page_cost * 0.25);
+    } else if (tuples > 2.0 * output_tuples or input_bytes > (sort_mem_bytes as float)) {
+        startup_cost = comparison_cost * tuples * LOG2(2.0 * output_tuples);
+    } else {
+        startup_cost = comparison_cost * tuples * LOG2(tuples);
+    }
+    let run_cost = s.cpu_operator_cost * tuples;
+    return [startup_cost, run_cost];
+}
+
+## cost_sort.
+pub safe func cost_sort(path: Path, root: PRoot, pathkeys: NodeList?, input_disabled_nodes: int, input_cost: float,
+    tuples: float, width: int, comparison_cost: float, sort_mem: int, limit_tuples: float): void {
+    var p = path;
+    let c = cost_tuplesort(root.env.settings, tuples, width, comparison_cost, sort_mem, limit_tuples);
+    let startup_cost = c[0] + input_cost;
+    p.rows = tuples;
+    var dis = 0;
+    if (not root.env.settings.enable_sort) { dis = 1; }
+    p.disabled_nodes = input_disabled_nodes + dis;
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + c[1];
+}
+
+## cost_material.
+pub safe func cost_material(env: PlannerEnv, path: Path, enabled: bool, input_disabled_nodes: int,
+    input_startup_cost: float, input_total_cost: float, tuples: float, width: int): void {
+    var p = path;
+    let s = env.settings;
+    let startup_cost = input_startup_cost;
+    var run_cost = input_total_cost - input_startup_cost;
+    let nbytes = relation_byte_size(tuples, width);
+    let work_mem_bytes = ((s.work_mem * 1024) as float);
+    p.rows = tuples;
+    run_cost = run_cost + 2.0 * s.cpu_operator_cost * tuples;
+    if (nbytes > work_mem_bytes) {
+        let npages = ceil(nbytes / BLCKSZ);
+        run_cost = run_cost + s.seq_page_cost * npages;
+    }
+    var dis = 0;
+    if (not enabled) { dis = 1; }
+    p.disabled_nodes = input_disabled_nodes + dis;
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+# ---------------------------------------------------------------- aggregation
+
+## AggClauseCosts.
+pub class AggClauseCosts {
+    pub var transCost: QualCost = QualCost();
+    pub var finalCost: QualCost = QualCost();
+    pub var transitionSpace: int = 0;
+
+    pub func constructor() { }
+}
+
+## get_hash_memory_limit (nodeHash.c), in bytes.
+pub func get_hash_memory_limit(env: PlannerEnv): float {
+    let mem_limit = (env.settings.work_mem as float) * env.settings.hash_mem_multiplier * 1024.0;
+    return floor(mem_limit);
+}
+
+func pg_nextpower2_size_t(n: int): int {
+    var p = 1;
+    while (p < n) { p = p * 2; }
+    return p;
+}
+
+func pg_ceil_log2_32(n: int): int {
+    if (n < 2) { return 0; }
+    var b = 0;
+    var p = 1;
+    while (p < n) { p = p * 2; b = b + 1; }
+    return b;
+}
+
+## hash_agg_entry_size (nodeAgg.c).
+pub func hash_agg_entry_size(numTrans: int, tupleWidth: int, transitionSpace: int): float {
+    # TupleHashEntrySize() = sizeof(TupleHashEntryData) = 16; MAXALIGN(SizeofMinimalTupleHeader) = 16;
+    # sizeof(AggStatePerGroupData) = 16; CHUNKHDRSZ = 8
+    let tupleSize = 16 + tupleWidth;
+    let pergroupSize = numTrans * 16;
+    let tupleChunkSize = MAXALIGN(tupleSize);
+    let pergroupChunkSize = pergroupSize;
+    var transitionChunkSize = 0;
+    if (transitionSpace > 0) { transitionChunkSize = 8 + pg_nextpower2_size_t(transitionSpace); }
+    return ((16 + tupleChunkSize + pergroupChunkSize + transitionChunkSize) as float);
+}
+
+func hash_choose_num_partitions(env: PlannerEnv, input_groups: float, hashentrysize: float, used_bits: int): int {
+    let hash_mem_limit = get_hash_memory_limit(env);
+    let partition_limit = (hash_mem_limit * 0.25 - 8192.0) / 8192.0;
+    let mem_wanted = 1.50 * input_groups * hashentrysize;
+    var dpartitions = 1.0 + (mem_wanted / hash_mem_limit);
+    if (dpartitions > partition_limit) { dpartitions = partition_limit; }
+    if (dpartitions < 4.0) { dpartitions = 4.0; }
+    if (dpartitions > 1024.0) { dpartitions = 1024.0; }
+    let npartitions = (floor(dpartitions) as int);
+    var partition_bits = pg_ceil_log2_32(npartitions);
+    if (partition_bits + used_bits >= 32) { partition_bits = 32 - used_bits; }
+    return 1 << partition_bits;
+}
+
+## hash_agg_set_limits: [mem_limit, ngroups_limit, num_partitions].
+pub func hash_agg_set_limits(env: PlannerEnv, hashentrysize: float, input_groups: float, used_bits: int): list[float] {
+    let hash_mem_limit = get_hash_memory_limit(env);
+    if (input_groups * hashentrysize <= hash_mem_limit) {
+        return [hash_mem_limit, floor(hash_mem_limit / hashentrysize), 0.0];
+    }
+    let npartitions = hash_choose_num_partitions(env, input_groups, hashentrysize, used_bits);
+    let partition_mem = 8192.0 + 8192.0 * (npartitions as float);
+    var mem_limit = 0.0;
+    if (hash_mem_limit > 4.0 * partition_mem) {
+        mem_limit = hash_mem_limit - partition_mem;
+    } else {
+        mem_limit = floor(hash_mem_limit * 0.75);
+    }
+    var ngroups_limit = 1.0;
+    if (mem_limit > hashentrysize) { ngroups_limit = floor(mem_limit / hashentrysize); }
+    return [mem_limit, ngroups_limit, (npartitions as float)];
+}
+
+## cost_agg.
+pub safe func cost_agg(path: Path, root: PRoot, aggstrategy: int, aggcosts0: AggClauseCosts?, numGroupCols: int,
+    numGroups: float, quals: NodeList?, disabled_nodes0: int, input_startup_cost: float, input_total_cost: float,
+    input_tuples: float, input_width: float): void {
+    var p = path;
+    let s = root.env.settings;
+    var aggcosts = AggClauseCosts();
+    match (aggcosts0) {
+        Some(a) => { aggcosts = a; }
+        None => { }
+    }
+    var disabled_nodes = disabled_nodes0;
+    var output_tuples = 0.0;
+    var startup_cost = 0.0;
+    var total_cost = 0.0;
+    if (aggstrategy == AGG_PLAIN) {
+        startup_cost = input_total_cost;
+        startup_cost = startup_cost + aggcosts.transCost.startup;
+        startup_cost = startup_cost + aggcosts.transCost.per_tuple * input_tuples;
+        startup_cost = startup_cost + aggcosts.finalCost.startup;
+        startup_cost = startup_cost + aggcosts.finalCost.per_tuple;
+        total_cost = startup_cost + s.cpu_tuple_cost;
+        output_tuples = 1.0;
+    } else if (aggstrategy == AGG_SORTED or aggstrategy == AGG_MIXED) {
+        startup_cost = input_startup_cost;
+        total_cost = input_total_cost;
+        if (aggstrategy == AGG_MIXED and not s.enable_hashagg) { disabled_nodes = disabled_nodes + 1; }
+        total_cost = total_cost + aggcosts.transCost.startup;
+        total_cost = total_cost + aggcosts.transCost.per_tuple * input_tuples;
+        total_cost = total_cost + (s.cpu_operator_cost * (numGroupCols as float)) * input_tuples;
+        total_cost = total_cost + aggcosts.finalCost.startup;
+        total_cost = total_cost + aggcosts.finalCost.per_tuple * numGroups;
+        total_cost = total_cost + s.cpu_tuple_cost * numGroups;
+        output_tuples = numGroups;
+    } else {
+        startup_cost = input_total_cost;
+        if (not s.enable_hashagg) { disabled_nodes = disabled_nodes + 1; }
+        startup_cost = startup_cost + aggcosts.transCost.startup;
+        startup_cost = startup_cost + aggcosts.transCost.per_tuple * input_tuples;
+        startup_cost = startup_cost + (s.cpu_operator_cost * (numGroupCols as float)) * input_tuples;
+        startup_cost = startup_cost + aggcosts.finalCost.startup;
+        total_cost = startup_cost;
+        total_cost = total_cost + aggcosts.finalCost.per_tuple * numGroups;
+        total_cost = total_cost + s.cpu_tuple_cost * numGroups;
+        output_tuples = numGroups;
+    }
+    if (aggstrategy == AGG_HASHED or aggstrategy == AGG_MIXED) {
+        let hashentrysize = hash_agg_entry_size(list_length(root.aggtransinfos), (floor(input_width) as int),
+            aggcosts.transitionSpace);
+        let lim = hash_agg_set_limits(root.env, hashentrysize, numGroups, 0);
+        let mem_limit = lim[0];
+        let ngroups_limit = lim[1];
+        var num_partitions = lim[2];
+        var nbatches = fmax((numGroups * hashentrysize) / mem_limit, numGroups / ngroups_limit);
+        nbatches = fmax(ceil(nbatches), 1.0);
+        num_partitions = fmax(num_partitions, 2.0);
+        let depth = ((ceil(log(nbatches) / log(num_partitions)) as int) as float);
+        let pages = relation_byte_size(input_tuples, (floor(input_width) as int)) / BLCKSZ;
+        var pages_written = pages * depth;
+        var pages_read = pages * depth;
+        pages_read = pages_read * 2.0;
+        pages_written = pages_written * 2.0;
+        startup_cost = startup_cost + pages_written * s.random_page_cost;
+        total_cost = total_cost + pages_written * s.random_page_cost;
+        total_cost = total_cost + pages_read * s.seq_page_cost;
+        let spill_cost = depth * input_tuples * 2.0 * s.cpu_tuple_cost;
+        startup_cost = startup_cost + spill_cost;
+        total_cost = total_cost + spill_cost;
+    }
+    if (quals != None) {
+        let qual_cost = cost_qual_eval(root.env, Some(root), quals);
+        startup_cost = startup_cost + qual_cost.startup;
+        total_cost = total_cost + (qual_cost.startup + output_tuples * qual_cost.per_tuple);
+        output_tuples = clamp_row_est(output_tuples * clauselist_selectivity(root, quals, 0, JOIN_INNER, None));
+    }
+    p.rows = output_tuples;
+    p.disabled_nodes = disabled_nodes;
+    p.startup_cost = startup_cost;
+    p.total_cost = total_cost;
+}
+
+## cost_group.
+pub safe func cost_group(path: Path, root: PRoot, numGroupCols: int, numGroups: float, quals: NodeList?,
+    input_disabled_nodes: int, input_startup_cost: float, input_total_cost: float, input_tuples: float): void {
+    var p = path;
+    var output_tuples = numGroups;
+    var startup_cost = input_startup_cost;
+    var total_cost = input_total_cost;
+    total_cost = total_cost + root.env.settings.cpu_operator_cost * input_tuples * (numGroupCols as float);
+    if (quals != None) {
+        let qual_cost = cost_qual_eval(root.env, Some(root), quals);
+        startup_cost = startup_cost + qual_cost.startup;
+        total_cost = total_cost + (qual_cost.startup + output_tuples * qual_cost.per_tuple);
+        output_tuples = clamp_row_est(output_tuples * clauselist_selectivity(root, quals, 0, JOIN_INNER, None));
+    }
+    p.rows = output_tuples;
+    p.disabled_nodes = input_disabled_nodes;
+    p.startup_cost = startup_cost;
+    p.total_cost = total_cost;
+}
+
+# ---------------------------------------------------------------- append, subplans, rescans
+
+## get_parallel_divisor.
+pub func get_parallel_divisor(env: PlannerEnv, path: Path): float {
+    var parallel_divisor = (path.parallel_workers as float);
+    if (env.settings.parallel_leader_participation) {
+        let leader_contribution = 1.0 - (0.3 * (path.parallel_workers as float));
+        if (leader_contribution > 0.0) { parallel_divisor = parallel_divisor + leader_contribution; }
+    }
+    return parallel_divisor;
+}
+
+## cost_append (non-parallel-aware appends).
+pub safe func cost_append(apath: AppendPath, root: PRoot): void {
+    var a = apath;
+    let rel = pathParent(a);
+    var enable_mask = PGS_APPEND;
+    if (a.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    a.disabled_nodes = disabledFor(rel, enable_mask);
+    a.startup_cost = 0.0;
+    a.total_cost = 0.0;
+    a.rows = 0.0;
+    if (a.subpaths == None) { return; }
+    if (a.parallel_aware) { throw notYet("parallel-aware Append"); }
+    if (a.pathkeys == None) {
+        let first = asPath(a.subpaths!.elems[0]);
+        a.startup_cost = first.startup_cost;
+        for (e in a.subpaths!.elems) {
+            let sp = asPath(e);
+            a.rows = a.rows + sp.rows;
+            a.disabled_nodes = a.disabled_nodes + sp.disabled_nodes;
+            a.total_cost = a.total_cost + sp.total_cost;
+        }
+    } else {
+        throw notYet("sorted Append");
+    }
+    a.total_cost = a.total_cost + root.env.settings.cpu_tuple_cost * APPEND_CPU_COST_MULTIPLIER * a.rows;
+}
+
+## ExecMaterializesOutput (execAmi.c).
+pub func ExecMaterializesOutput(plantype: int): bool {
+    return plantype == T_Material or plantype == T_FunctionScan or plantype == T_TableFuncScan
+        or plantype == T_CteScan or plantype == T_NamedTuplestoreScan or plantype == T_WorkTableScan
+        or plantype == T_Sort;
+}
+
+## cost_subplan(root, subplan, plan).
+pub safe func cost_subplan(env: PlannerEnv, subplan: SubPlan, plan: Plan): void {
+    var sp = subplan;
+    let s = env.settings;
+    let tl = make_ands_implicit(sp.testexpr);
+    let base = cost_qual_eval(env, None, tl);
+    var st = base.startup;
+    var pt = base.per_tuple;
+    if (sp.useHashTable) {
+        st = st + (plan.total_cost + s.cpu_operator_cost * plan.plan_rows);
+    } else {
+        let plan_run_cost = plan.total_cost - plan.startup_cost;
+        if (sp.subLinkType == EXISTS_SUBLINK) {
+            pt = pt + plan_run_cost / clamp_row_est(plan.plan_rows);
+        } else if (sp.subLinkType == ALL_SUBLINK or sp.subLinkType == ANY_SUBLINK) {
+            pt = pt + 0.50 * plan_run_cost;
+            pt = pt + 0.50 * plan.plan_rows * s.cpu_operator_cost;
+        } else {
+            pt = pt + plan_run_cost;
+        }
+        if (sp.parParam == None and ExecMaterializesOutput(plan.tag)) {
+            st = st + plan.startup_cost;
+        } else {
+            pt = pt + plan.startup_cost;
+        }
+    }
+    sp.disabled_nodes = plan.disabled_nodes;
+    sp.startup_cost = st;
+    sp.per_call_cost = pt;
+}
+
+## cost_rescan: [rescan_startup_cost, rescan_total_cost].
+pub func cost_rescan(env: PlannerEnv, path: Path): list[float] {
+    let s = env.settings;
+    let t = path.pathtype;
+    if (t == T_FunctionScan) {
+        return [0.0, path.total_cost - path.startup_cost];
+    }
+    if (t == T_HashJoin) {
+        let hp = path as HashPath;
+        if (hp.num_batches == 1) { return [0.0, path.total_cost - path.startup_cost]; }
+        return [path.startup_cost, path.total_cost];
+    }
+    if (t == T_CteScan or t == T_WorkTableScan) {
+        var run_cost = s.cpu_tuple_cost * path.rows;
+        let nbytes = relation_byte_size(path.rows, pathTarget(path).width);
+        if (nbytes > ((s.work_mem * 1024) as float)) {
+            run_cost = run_cost + s.seq_page_cost * ceil(nbytes / BLCKSZ);
+        }
+        return [0.0, run_cost];
+    }
+    if (t == T_Material or t == T_Sort) {
+        var run_cost = s.cpu_operator_cost * path.rows;
+        let nbytes = relation_byte_size(path.rows, pathTarget(path).width);
+        if (nbytes > ((s.work_mem * 1024) as float)) {
+            run_cost = run_cost + s.seq_page_cost * ceil(nbytes / BLCKSZ);
+        }
+        return [0.0, run_cost];
+    }
+    if (t == T_Memoize) { throw notYet("Memoize rescan cost"); }
+    return [path.startup_cost, path.total_cost];
+}
