@@ -84,6 +84,24 @@ tools/datetime/check.sh                     # native: build tools/datetime/check
 tools/datetime/check.sh --show=30 tests/unit/adt/data/datetime_heavy_trunc.txt
 ```
 
+## Arrays
+
+Arrays (E09.10) are checked plan by plan, with `tests/harness/tools/diff_execute.py`'s machinery: the corpus
+`tests/harness/tools/diff_arrays_corpus.sql` keeps every array operation at run time (multi-row VALUES lists,
+text-to-array casts, Vars) so the reference's planner does not fold it. It covers array_in / array_out over many
+element types and every array_in error, the dimension functions, comparison, hashing, `@> <@ &&`, `||`, search,
+array_fill, string_to_array / array_to_string, unnest, generate_subscripts, array_agg, trim / reverse / sort /
+shuffle / sample, width_bucket, and the executor's ARRAY[...], `op ANY/ALL (array)`, subscripts and array
+coercions. Against a `--no-locale -E UTF8` trust cluster:
+
+```
+python3 -I tests/harness/tools/diff_arrays.py all --port 55160 --user postgres --runner <execute_runner> --workdir <dir>
+python3 -I tests/harness/tools/diff_arrays.py gen --cases <dir>/cases.txt   # tests/unit/executor/generated_array_*
+```
+
+`gen` writes the captured cases as unit tests (`runPlanCapture` over the bootstrap catalog against the
+reference's client messages); `tests/unit/adt/array_test.lpscr` has hand-written cases for the helpers.
+
 ## Function manager
 
 Every generated test calls the functions through the function manager (E12.1): `fmgr_info` by the pg_proc OID

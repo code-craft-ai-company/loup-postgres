@@ -1,0 +1,1694 @@
+@mode(host.dual)
+
+# Support functions for arrays (roadmap E09.10): array_in / array_out, the dimension functions, element and
+# slice access for subscripting, comparison and hashing, @> <@ &&, generate_subscripts, unnest, array_fill,
+# array_remove / array_replace, width_bucket(anyelement, anyarray), trim_array, and the array builders.
+# Upstream: src/backend/utils/adt/arrayfuncs.c (function names are upstream's pg_proc.prosrc, so the generated
+# function table maps pg_proc entries to them), with arrayutils.c's checks in arrayutils.loup.
+#
+# Representation: an array is backend.utils.fmgr.datum's ArrayType, immutable, with its elements in a word lane
+# (by-value element types) or a Datum lane (by-reference ones) and a NULL flag list (empty: no NULLs). There is
+# no expanded form (array_expanded.c): ArrayType is already deconstructed, so upstream's expanded-array fast
+# paths are the plain paths here.
+#
+# The SQL-callable functions are in the fmgr convention (`(edits fc: FunctionCallInfo): int`): like upstream's,
+# they find their element type in the array value (or, for a NULL array argument, from the call site's argument
+# types, get_fn_expr_argtype) and look up its I/O, equality, comparison and hash functions at call time
+# (backend.utils.cache.typcache, fmgrapi.fmgrLookup), where upstream caches them in fn_extra.
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_ARRAY_ELEMENT_ERROR, ERRCODE_DATATYPE_MISMATCH,
+    ERRCODE_UNDEFINED_FUNCTION, ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR);
+from backend.utils.fmgr.datum import (Datum, ArrayType, RefLane, arrayRefs, noRef, datumArray, datumText, emptyArrayType, DatumGetFloat8);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, FuncCallContext, InvalidOid,
+    FunctionCallInvoke, setArg, setArgRef, setArgNull, fmgrError, fmgrLookup, SOFT_ERROR_OCCURRED,
+    get_fn_expr_argtype, PG_NARGS, SRF_IS_FIRSTCALL, SRF_FIRSTCALL_INIT, SRF_PERCALL_SETUP, SRF_RETURN_NEXT,
+    SRF_RETURN_NEXT_REF, SRF_RETURN_NEXT_NULL, SRF_RETURN_DONE);
+from backend.utils.fmgr.fmgrtypes import (FmgrTypeRow);
+from backend.utils.cache.typcache import (typeRow, format_type_be, noFunctionError);
+from backend.utils.adt.arrayutils import (MAXDIM, MaxArraySize, MaxAllocSize, ArrayGetNItems,
+    ArrayGetNItemsSafe, ArrayCheckBounds, ArrayGetOffset);
+
+const INT32_MAX: int = 2147483647;
+const INT32_MIN: int = -2147483648;
+const FLOAT8OID: int = 701;
+const INT4OID: int = 23;
+
+# ---------------------------------------------------------------- errors
+
+func arrError(sqlstate: string, msg: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, msg, "arrayfuncs.c", line, routine));
+}
+
+func arrErrorDetail(sqlstate: string, msg: string, detail: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = msg, detail = detail,
+        file = "arrayfuncs.c", line = line, routine = routine));
+}
+
+func malformed(str: string, detail: string, line: int, routine: string): ErrorData {
+    return ErrorData(severity = "ERROR", sqlstate = ERRCODE_INVALID_TEXT_REPRESENTATION,
+        message = "malformed array literal: \"" + str + "\"", detail = detail, file = "arrayfuncs.c", line = line,
+        routine = routine);
+}
+
+func maxArraySizeMessage(): string {
+    return "array size exceeds the maximum allowed (" + MaxArraySize.to_string() + ")";
+}
+
+func maxAllocSizeMessage(): string {
+    return "array size exceeds the maximum allowed (" + MaxAllocSize.to_string() + ")";
+}
+
+## "cannot compare arrays of different element types" (42804) at `line` of `routine`.
+func differentElementTypes(line: int, routine: string): PgError {
+    return arrError(ERRCODE_DATATYPE_MISMATCH, "cannot compare arrays of different element types", line, routine);
+}
+
+# ---------------------------------------------------------------- building arrays
+
+## The ArrayType of array argument i (PG_GETARG_ARRAYTYPE_P / PG_GETARG_ANY_ARRAY_P).
+pub func argArray(fc: FunctionCallInfo, i: int): ArrayType { return datumArray(fc.argref[i]); }
+
+## Return array `a` from an fmgr-convention function (PG_RETURN_ARRAYTYPE_P).
+pub func returnArray(edits fc: FunctionCallInfo, a: ArrayType): int {
+    safe { fc.setResult(Datum.Array(a)); }
+    return 0;
+}
+
+## Whether any element of the NULL flag list is set.
+func anyTrue(nulls: list[bool]): bool {
+    for (b in nulls) {
+        if (b) { return true; }
+    }
+    return false;
+}
+
+## construct_md_array: an array of `ndim` dimensions from element lanes (`words` for a by-value element type,
+## `refs` otherwise; the other lane is ignored) and NULL flags (empty: none). Zero elements give the empty
+## array, as upstream. The lanes are taken as they are (the caller does not change them afterwards).
+pub func construct_md_array(words: list[int], refs: list[Datum], nulls: list[bool], ndim: int, dims: list[int],
+        lbs: list[int], elemtype: int, elembyval: bool): ArrayType {
+    if (ndim < 0) {
+        throw arrError(ERRCODE_INVALID_PARAMETER_VALUE, "invalid number of dimensions: " + ndim.to_string(), 3544,
+            "construct_md_array");
+    }
+    if (ndim > MAXDIM) {
+        throw arrError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "number of array dimensions (" + ndim.to_string()
+            + ") exceeds the maximum allowed (" + MAXDIM.to_string() + ")", 3548, "construct_md_array");
+    }
+    let nelems = ArrayGetNItems(ndim, dims);
+    ArrayCheckBounds(ndim, dims, lbs);
+    if (nelems == 0) { return emptyArrayType(elemtype, elembyval); }
+    var d: list[int] = [];
+    var l: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) {
+        d.push(dims[i]);
+        l.push(lbs[i]);
+    }
+    var n: list[bool] = [];
+    if (anyTrue(nulls)) { n = nulls; }
+    if (elembyval) {
+        return ArrayType(ndim = ndim, dims = d, lbound = l, elemtype = elemtype, elembyval = true, words = words,
+            refLane = RefLane.Lane([]), nulls = n);
+    }
+    return ArrayType(ndim = ndim, dims = d, lbound = l, elemtype = elemtype, elembyval = false, words = [],
+        refLane = RefLane.Lane(refs), nulls = n);
+}
+
+## construct_empty_array.
+pub func construct_empty_array(elemtype: int): ArrayType {
+    return emptyArrayType(elemtype, typeRow(elemtype).typbyval);
+}
+
+## The number of elements of `a`.
+pub func arrayNItems(a: ArrayType): int {
+    if (a.elembyval) { return a.words.length(); }
+    return arrayRefs(a).length();
+}
+
+## array_contains_nulls.
+pub func array_contains_nulls(a: ArrayType): bool { return a.nulls.length() > 0; }
+
+## Element k of `a` is NULL.
+pub func arrayElemIsNull(a: ArrayType, k: int): bool {
+    if (a.nulls.length() == 0) { return false; }
+    return a.nulls[k];
+}
+
+## Set argument i of `fc` to element k of an array given by its lanes (no NULL check).
+pub func setElemArg(edits fc: FunctionCallInfo, i: int, byval: bool, words: list[int], refs: list[Datum],
+        k: int): void {
+    if (byval) {
+        setArg(edits: fc, i, words[k]);
+    } else {
+        setArgRef(edits: fc, i, refs[k]);
+    }
+}
+
+## ArrayBuildState (initArrayResult / accumArrayResult / makeArrayResult / makeMdArrayResult): an array grown
+## one element at a time.
+pub class ArrayBuildState {
+    pub let elemtype: int;
+    pub let elembyval: bool;
+    pub var words: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var nulls: list[bool] = [];
+    pub var nelems: int = 0;
+    pub var hasnull: bool = false;
+
+    pub func constructor(elemtype: int) {
+        self.elemtype = elemtype;
+        self.elembyval = typeRow(elemtype).typbyval;
+    }
+
+    ## accumArrayResult: append one element (its word, or its by-reference value).
+    pub modifier func accum(word: int, ref: Datum, isnull: bool): void {
+        if (self.nelems >= MaxArraySize) {
+            throw arrError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, maxAllocSizeMessage(), 5418, "accumArrayResult");
+        }
+        if (self.elembyval) {
+            if (isnull) { self.words.push(0); } else { self.words.push(word); }
+        } else {
+            if (isnull) { self.refs.push(noRef()); } else { self.refs.push(ref); }
+        }
+        self.nulls.push(isnull);
+        if (isnull) { self.hasnull = true; }
+        self.nelems = self.nelems + 1;
+    }
+
+    ## makeArrayResult: a one-dimensional array of the elements (lower bound 1; empty without elements).
+    pub func result(): ArrayType {
+        var n: list[bool] = [];
+        if (self.hasnull) { n = self.nulls; }
+        if (self.nelems == 0) { return emptyArrayType(self.elemtype, self.elembyval); }
+        return construct_md_array(self.words, self.refs, n, 1, [self.nelems], [1], self.elemtype, self.elembyval);
+    }
+
+    ## makeMdArrayResult with the given shape.
+    pub func mdResult(ndim: int, dims: list[int], lbs: list[int]): ArrayType {
+        var n: list[bool] = [];
+        if (self.hasnull) { n = self.nulls; }
+        return construct_md_array(self.words, self.refs, n, ndim, dims, lbs, self.elemtype, self.elembyval);
+    }
+}
+
+# ---------------------------------------------------------------- array_in
+
+func isScannerSpace(c: int): bool {
+    return c == 32 or c == 9 or c == 10 or c == 13 or c == 12 or c == 11;
+}
+
+func bytesOf(s: string): list[int] {
+    var out: list[int] = [];
+    let n = s.byteLength();
+    for (var i = 0; i < n; i = i + 1) { out.push(s.byteAt(i)); }
+    return out;
+}
+
+# bytesFromInts aliases its argument's storage on the libOS lane: copy into a fresh list first (CLAUDE.md).
+func stringOf(b: list[int]): string {
+    var copy: list[int] = [];
+    for (var i = 0; i < b.length(); i = i + 1) { copy.push(b[i]); }
+    return bytesFromInts(copy).toString();
+}
+
+func charString(c: int): string { return bytesFromInts([c]).toString(); }
+
+func isDigit(c: int): bool { return c >= 48 and c <= 57; }
+
+## pg_strcasecmp(s, "NULL") == 0.
+func isNullWord(b: list[int]): bool {
+    if (b.length() != 4) { return false; }
+    let want = [78, 85, 76, 76];
+    for (var i = 0; i < 4; i = i + 1) {
+        var c = b[i];
+        if (c >= 97 and c <= 122) { c = c - 32; }
+        if (c != want[i]) { return false; }
+    }
+    return true;
+}
+
+# ReadDimensionInt: the result of parsing an integer at b[p]: `next` is the position after it (== p when there
+# are no digits), or the error.
+struct DimInt {
+    let value: int;
+    let next: int;
+    let bad: bool;
+}
+
+func readDimensionInt(b: list[int], p: int): DimInt {
+    let n = b.length();
+    if (p >= n or (not isDigit(b[p]) and b[p] != 45 and b[p] != 43)) {
+        return DimInt(value = 0, next = p, bad = false);
+    }
+    # strtol: optional sign, then digits; no digits leaves the pointer where it was
+    var q = p;
+    var neg = false;
+    if (b[q] == 45 or b[q] == 43) {
+        neg = b[q] == 45;
+        q = q + 1;
+    }
+    if (q >= n or not isDigit(b[q])) { return DimInt(value = 0, next = p, bad = false); }
+    var v = 0;
+    var overflow = false;
+    while (q < n and isDigit(b[q])) {
+        if (not overflow) {
+            v = v * 10 + (b[q] - 48);
+            if (v > 2147483648) { overflow = true; }
+        }
+        q = q + 1;
+    }
+    if (neg) { v = -v; }
+    if (overflow or v > INT32_MAX or v < INT32_MIN) { return DimInt(value = 0, next = q, bad = true); }
+    return DimInt(value = v, next = q, bad = false);
+}
+
+## array_in(cstring, element type, typmod).
+pub func array_in(edits fc: FunctionCallInfo): int {
+    let str = datumText(fc.argref[0]);
+    let element_type = fc.args[1];
+    let typmod = fc.args[2];
+    let et = typeRow(element_type);
+    let typdelim = et.typdelim.byteAt(0);
+    var typioparam = et.oid;
+    if (et.typelem != InvalidOid) { typioparam = et.typelem; }
+    let b = bytesOf(str);
+    let n = b.length();
+    var dim: list[int] = [];
+    var lBound: list[int] = [];
+    for (var i = 0; i < MAXDIM; i = i + 1) {
+        dim.push(-1);
+        lBound.push(1);
+    }
+    # ReadArrayDimensions
+    var p = 0;
+    var ndim = 0;
+    while (true) {
+        while (p < n and isScannerSpace(b[p])) { p = p + 1; }
+        if (p >= n or b[p] != 91) { break; }
+        p = p + 1;
+        if (ndim >= MAXDIM) {
+            return fmgrError(edits: fc, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                "number of array dimensions exceeds the maximum allowed (" + MAXDIM.to_string() + ")",
+                "arrayfuncs.c", 433, "ReadArrayDimensions"));
+        }
+        let r1 = readDimensionInt(b, p);
+        if (r1.bad) {
+            return fmgrError(edits: fc, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                "array bound is out of integer range", "arrayfuncs.c", 540, "ReadDimensionInt"));
+        }
+        if (r1.next == p) {
+            return fmgrError(edits: fc, malformed(str,
+                "\"[\" must introduce explicitly-specified array dimensions.", 442, "ReadArrayDimensions"));
+        }
+        p = r1.next;
+        var ub = 0;
+        if (p < n and b[p] == 58) {
+            lBound[ndim] = r1.value;
+            p = p + 1;
+            let r2 = readDimensionInt(b, p);
+            if (r2.bad) {
+                return fmgrError(edits: fc, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                    "array bound is out of integer range", "arrayfuncs.c", 540, "ReadDimensionInt"));
+            }
+            if (r2.next == p) {
+                return fmgrError(edits: fc, malformed(str, "Missing array dimension value.", 456,
+                    "ReadArrayDimensions"));
+            }
+            p = r2.next;
+            ub = r2.value;
+        } else {
+            lBound[ndim] = 1;
+            ub = r1.value;
+        }
+        if (p >= n or b[p] != 93) {
+            return fmgrError(edits: fc, malformed(str, "Missing \"]\" after array dimensions.", 468,
+                "ReadArrayDimensions"));
+        }
+        p = p + 1;
+        if (ub < lBound[ndim]) {
+            return fmgrError(edits: fc, makeError(ERRCODE_ARRAY_SUBSCRIPT_ERROR,
+                "upper bound cannot be less than lower bound", "arrayfuncs.c", 483, "ReadArrayDimensions"));
+        }
+        if (ub == INT32_MAX) {
+            return fmgrError(edits: fc, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                "array upper bound is too large: " + ub.to_string(), "arrayfuncs.c", 489, "ReadArrayDimensions"));
+        }
+        let len = ub - lBound[ndim] + 1;
+        if (len > INT32_MAX) {
+            return fmgrError(edits: fc, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, maxArraySizeMessage(),
+                "arrayfuncs.c", 496, "ReadArrayDimensions"));
+        }
+        dim[ndim] = len;
+        ndim = ndim + 1;
+    }
+    if (ndim == 0) {
+        if (p >= n or b[p] != 123) {
+            return fmgrError(edits: fc, malformed(str, "Array value must start with \"{\" or dimension information.",
+                266, "array_in"));
+        }
+    } else {
+        if (p >= n or b[p] != 61) {
+            return fmgrError(edits: fc, malformed(str, "Missing \"=\" after array dimensions.", 275, "array_in"));
+        }
+        p = p + 1;
+        while (p < n and isScannerSpace(b[p])) { p = p + 1; }
+        if (p >= n or b[p] != 123) {
+            return fmgrError(edits: fc, malformed(str, "Array contents must start with \"{\".", 286, "array_in"));
+        }
+    }
+    # ReadArrayStr: tokens until the matching right brace
+    let inF = fmgrLookup(et.typinput);
+    var ifc = FunctionCallInfo(inF, 3, InvalidOid, fc.escontext, None);
+    setArg(edits: ifc, 1, typioparam);
+    setArg(edits: ifc, 2, typmod);
+    let dimensionsSpecified = ndim != 0;
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    var nelems: list[int] = [0, 0, 0, 0, 0, 0];
+    var nest_level = 0;
+    var nitems = 0;
+    var ndim_frozen = dimensionsSpecified;
+    var expect_delim = false;
+    var dimensionError = false;
+    let byval = et.typbyval;
+    while (true) {
+        # ReadArrayToken
+        # tok: 1 LEVEL_START, 2 LEVEL_END, 3 DELIM, 4 ELEM, 5 ELEM_NULL
+        var tok = 0;
+        var elem: list[int] = [];
+        while (tok == 0) {
+            if (p >= n) {
+                return fmgrError(edits: fc, malformed(str, "Unexpected end of input.", 943, "ReadArrayToken"));
+            }
+            let c = b[p];
+            if (c == 123) {
+                p = p + 1;
+                tok = 1;
+            } else if (c == 125) {
+                p = p + 1;
+                tok = 2;
+            } else if (c == 34) {
+                # quoted element
+                p = p + 1;
+                while (tok == 0) {
+                    if (p >= n) {
+                        return fmgrError(edits: fc, malformed(str, "Unexpected end of input.", 943, "ReadArrayToken"));
+                    }
+                    let d = b[p];
+                    if (d == 92) {
+                        p = p + 1;
+                        if (p >= n) {
+                            return fmgrError(edits: fc, malformed(str, "Unexpected end of input.", 943,
+                                "ReadArrayToken"));
+                        }
+                        elem.push(b[p]);
+                        p = p + 1;
+                    } else if (d == 34) {
+                        p = p + 1;
+                        while (tok == 0) {
+                            if (p >= n) {
+                                return fmgrError(edits: fc, malformed(str, "Unexpected end of input.", 943,
+                                    "ReadArrayToken"));
+                            }
+                            let e = b[p];
+                            if (e == typdelim or e == 125 or e == 123) {
+                                tok = 4;
+                            } else if (not isScannerSpace(e)) {
+                                return fmgrError(edits: fc, malformed(str, "Incorrectly quoted array element.", 872,
+                                    "ReadArrayToken"));
+                            } else {
+                                p = p + 1;
+                            }
+                        }
+                    } else {
+                        elem.push(d);
+                        p = p + 1;
+                    }
+                }
+            } else if (c == typdelim) {
+                p = p + 1;
+                tok = 3;
+            } else if (isScannerSpace(c)) {
+                p = p + 1;
+            } else {
+                # unquoted element: trailing whitespace is not part of it
+                var dstlen = 0;
+                var has_escapes = false;
+                while (tok == 0) {
+                    if (p >= n) {
+                        return fmgrError(edits: fc, malformed(str, "Unexpected end of input.", 943, "ReadArrayToken"));
+                    }
+                    let d = b[p];
+                    if (d == 123) {
+                        return fmgrError(edits: fc, malformed(str, "Unexpected \"{\" character.", 899,
+                            "ReadArrayToken"));
+                    } else if (d == 34) {
+                        return fmgrError(edits: fc, malformed(str, "Incorrectly quoted array element.", 906,
+                            "ReadArrayToken"));
+                    } else if (d == 92) {
+                        p = p + 1;
+                        if (p >= n) {
+                            return fmgrError(edits: fc, malformed(str, "Unexpected end of input.", 943,
+                                "ReadArrayToken"));
+                        }
+                        elem.push(b[p]);
+                        p = p + 1;
+                        dstlen = elem.length();
+                        has_escapes = true;
+                    } else if (d == typdelim or d == 125) {
+                        var cut: list[int] = [];
+                        for (var k = 0; k < dstlen; k = k + 1) { cut.push(elem[k]); }
+                        elem = cut;
+                        if (not has_escapes and isNullWord(elem)) { tok = 5; } else { tok = 4; }
+                    } else {
+                        elem.push(d);
+                        if (not isScannerSpace(d)) { dstlen = elem.length(); }
+                        p = p + 1;
+                    }
+                }
+            }
+        }
+        if (tok == 1) {
+            if (expect_delim) {
+                return fmgrError(edits: fc, malformed(str, "Unexpected \"{\" character.", 638, "ReadArrayStr"));
+            }
+            if (nest_level >= MAXDIM) {
+                return fmgrError(edits: fc, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                    "number of array dimensions exceeds the maximum allowed (" + MAXDIM.to_string() + ")",
+                    "arrayfuncs.c", 645, "ReadArrayStr"));
+            }
+            nelems[nest_level] = 0;
+            nest_level = nest_level + 1;
+            if (nest_level > ndim) {
+                if (ndim_frozen) {
+                    dimensionError = true;
+                    break;
+                }
+                ndim = nest_level;
+            }
+        } else if (tok == 2) {
+            if (nelems[nest_level - 1] > 0 and not expect_delim) {
+                return fmgrError(edits: fc, malformed(str, "Unexpected \"}\" character.", 670, "ReadArrayStr"));
+            }
+            nest_level = nest_level - 1;
+            if (nest_level > 0) { nelems[nest_level - 1] = nelems[nest_level - 1] + 1; }
+            if (dim[nest_level] < 0) {
+                dim[nest_level] = nelems[nest_level];
+            } else if (nelems[nest_level] != dim[nest_level]) {
+                dimensionError = true;
+                break;
+            }
+            expect_delim = true;
+        } else if (tok == 3) {
+            if (not expect_delim) {
+                return fmgrError(edits: fc, malformed(str, "Unexpected \"" + charString(typdelim) + "\" character.",
+                    705, "ReadArrayStr"));
+            }
+            expect_delim = false;
+        } else {
+            if (expect_delim) {
+                return fmgrError(edits: fc, malformed(str, "Unexpected array element.", 720, "ReadArrayStr"));
+            }
+            if (nitems >= MaxArraySize) {
+                return fmgrError(edits: fc, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, maxArraySizeMessage(),
+                    "arrayfuncs.c", 729, "ReadArrayStr"));
+            }
+            # InputFunctionCallSafe of the element (NULL: a strict input function is not called)
+            var isNull = tok == 5;
+            var w = 0;
+            var r = noRef();
+            if (not isNull or not inF.fn_strict) {
+                if (isNull) {
+                    setArgNull(edits: ifc, 0);
+                } else {
+                    setArgRef(edits: ifc, 0, Datum.Text(stringOf(elem)));
+                }
+                w = FunctionCallInvoke(edits: ifc);
+                if (SOFT_ERROR_OCCURRED(fc.escontext)) { return 0; }
+                if (ifc.isnull) {
+                    isNull = true;
+                } else if (not byval) {
+                    r = ifc.result;
+                }
+            }
+            if (byval) { words.push(w); } else { refs.push(r); }
+            nulls.push(isNull);
+            nitems = nitems + 1;
+            ndim_frozen = true;
+            if (nest_level != ndim) {
+                dimensionError = true;
+                break;
+            }
+            nelems[nest_level - 1] = nelems[nest_level - 1] + 1;
+            expect_delim = true;
+        }
+        if (nest_level == 0) { break; }
+    }
+    if (dimensionError) {
+        if (dimensionsSpecified) {
+            return fmgrError(edits: fc, malformed(str, "Specified array dimensions do not match array contents.", 779,
+                "ReadArrayStr"));
+        }
+        return fmgrError(edits: fc, malformed(str,
+            "Multidimensional arrays must have sub-arrays with matching dimensions.", 784, "ReadArrayStr"));
+    }
+    while (p < n) {
+        if (not isScannerSpace(b[p])) {
+            return fmgrError(edits: fc, malformed(str, "Junk after closing right brace.", 309, "array_in"));
+        }
+        p = p + 1;
+    }
+    if (nitems == 0) { return returnArray(edits: fc, emptyArrayType(element_type, byval)); }
+    var d: list[int] = [];
+    var l: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) {
+        d.push(dim[i]);
+        l.push(lBound[i]);
+    }
+    var nn: list[bool] = [];
+    if (anyTrue(nulls)) { nn = nulls; }
+    if (byval) {
+        return returnArray(edits: fc, ArrayType(ndim = ndim, dims = d, lbound = l, elemtype = element_type,
+            elembyval = true, words = words, refLane = RefLane.Lane([]), nulls = nn));
+    }
+    return returnArray(edits: fc, ArrayType(ndim = ndim, dims = d, lbound = l, elemtype = element_type,
+        elembyval = false, words = [], refLane = RefLane.Lane(refs), nulls = nn));
+}
+
+# ---------------------------------------------------------------- array_out
+
+## The output text of every element of `a` by the element type's output function ("" for a NULL element: the
+## caller reads a.nulls).
+pub func arrayElementTexts(a: ArrayType): list[string] {
+    let et = typeRow(a.elemtype);
+    let outF = fmgrLookup(et.typoutput);
+    var ofc = FunctionCallInfo(outF, 1, InvalidOid, None, None);
+    let words = a.words;
+    let refs = arrayRefs(a);
+    let nulls = a.nulls;
+    let hasnulls = nulls.length() > 0;
+    let byval = a.elembyval;
+    var nitems = refs.length();
+    if (byval) { nitems = words.length(); }
+    var out: list[string] = [];
+    for (var k = 0; k < nitems; k = k + 1) {
+        if (hasnulls and nulls[k]) {
+            out.push("");
+            continue;
+        }
+        setElemArg(edits: ofc, 0, byval, words, refs, k);
+        FunctionCallInvoke(edits: ofc);
+        match ofc.result {
+            Datum.Text(s) => { out.push(s); }
+            _ => { throw arrError(ERRCODE_INTERNAL_ERROR, "output function returned no cstring", 0, "array_out"); }
+        }
+    }
+    return out;
+}
+
+## The text form of array `a` (array_out's result).
+pub func arrayOutString(a: ArrayType): string {
+    let ndim = a.ndim;
+    let dims = a.dims;
+    let lb = a.lbound;
+    let nitems = ArrayGetNItems(ndim, dims);
+    if (nitems == 0) { return "{}"; }
+    let typdelim = typeRow(a.elemtype).typdelim;
+    let delim = typdelim.byteAt(0);
+    var needdims = false;
+    for (var i = 0; i < ndim; i = i + 1) {
+        if (lb[i] != 1) {
+            needdims = true;
+            break;
+        }
+    }
+    let texts = arrayElementTexts(a);
+    let anulls = a.nulls;
+    let hasnulls = anulls.length() > 0;
+    var values: list[string] = [];
+    for (var k = 0; k < texts.length(); k = k + 1) {
+        if (hasnulls and anulls[k]) {
+            values.push("NULL");
+        } else {
+            let s: string = texts[k];
+            var needquote = false;
+            let len = s.byteLength();
+            if (len == 0) {
+                needquote = true;
+            } else if (len == 4 and isNullWord(bytesOf(s))) {
+                needquote = true;
+            }
+            var escapes = false;
+            for (var j = 0; j < len; j = j + 1) {
+                let ch = s.byteAt(j);
+                if (ch == 34 or ch == 92) {
+                    needquote = true;
+                    escapes = true;
+                } else if (ch == 123 or ch == 125 or ch == delim or isScannerSpace(ch)) {
+                    needquote = true;
+                }
+            }
+            if (needquote) {
+                if (escapes) {
+                    var q: list[int] = [];
+                    for (var j = 0; j < len; j = j + 1) {
+                        let ch = s.byteAt(j);
+                        if (ch == 34 or ch == 92) { q.push(92); }
+                        q.push(ch);
+                    }
+                    values.push("\"" + stringOf(q) + "\"");
+                } else {
+                    values.push("\"" + s + "\"");
+                }
+            } else {
+                values.push(s);
+            }
+        }
+    }
+    var out: list[string] = [];
+    if (needdims) {
+        for (var i = 0; i < ndim; i = i + 1) {
+            out.push("[" + lb[i].to_string() + ":" + (lb[i] + dims[i] - 1).to_string() + "]");
+        }
+        out.push("=");
+    }
+    out.push("{");
+    var indx: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) { indx.push(0); }
+    var j = 0;
+    var k = 0;
+    while (true) {
+        for (var i = j; i < ndim - 1; i = i + 1) { out.push("{"); }
+        out.push(values[k]);
+        k = k + 1;
+        var i = ndim - 1;
+        while (i >= 0) {
+            indx[i] = indx[i] + 1;
+            if (indx[i] < dims[i]) {
+                out.push(typdelim);
+                break;
+            }
+            indx[i] = 0;
+            out.push("}");
+            i = i - 1;
+        }
+        j = i;
+        if (j == -1) { break; }
+    }
+    return out.join("");
+}
+
+## array_out(anyarray).
+pub func array_out(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    safe { fc.setResult(Datum.Text(arrayOutString(a))); }
+    return 0;
+}
+
+# ---------------------------------------------------------------- dimensions
+
+## array_ndims.
+pub func array_ndims(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    if (a.ndim <= 0 or a.ndim > MAXDIM) {
+        safe { fc.setNull(); }
+        return 0;
+    }
+    return a.ndim;
+}
+
+## array_dims.
+pub func array_dims(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    if (a.ndim <= 0 or a.ndim > MAXDIM) {
+        safe { fc.setNull(); }
+        return 0;
+    }
+    var s = "";
+    for (var i = 0; i < a.ndim; i = i + 1) {
+        s = s + "[" + a.lbound[i].to_string() + ":" + (a.dims[i] + a.lbound[i] - 1).to_string() + "]";
+    }
+    safe { fc.setResult(Datum.Text(s)); }
+    return 0;
+}
+
+# The array's dimension reqdim (1-based) is valid; else the call's result is NULL.
+func validDim(edits fc: FunctionCallInfo, a: ArrayType, reqdim: int): bool {
+    if (a.ndim <= 0 or a.ndim > MAXDIM or reqdim <= 0 or reqdim > a.ndim) {
+        safe { fc.setNull(); }
+        return false;
+    }
+    return true;
+}
+
+## array_lower.
+pub func array_lower(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    let reqdim = fc.args[1];
+    if (not validDim(edits: fc, a, reqdim)) { return 0; }
+    return a.lbound[reqdim - 1];
+}
+
+## array_upper.
+pub func array_upper(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    let reqdim = fc.args[1];
+    if (not validDim(edits: fc, a, reqdim)) { return 0; }
+    return a.dims[reqdim - 1] + a.lbound[reqdim - 1] - 1;
+}
+
+## array_length.
+pub func array_length(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    let reqdim = fc.args[1];
+    if (not validDim(edits: fc, a, reqdim)) { return 0; }
+    return a.dims[reqdim - 1];
+}
+
+## array_cardinality.
+pub func array_cardinality(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    return ArrayGetNItems(a.ndim, a.dims);
+}
+
+# ---------------------------------------------------------------- elements and slices (subscripting)
+
+## The result of array_get_element: the element's word / by-reference value, or NULL.
+pub struct ArrayElement {
+    pub let isnull: bool;
+    pub let word: int;
+    pub let ref: Datum;
+}
+
+func nullElement(): ArrayElement { return ArrayElement(isnull = true, word = 0, ref = noRef()); }
+
+## array_get_element: element `indx` of `a` (NULL for a subscript out of range or of the wrong count).
+## `arraytyplen` is the array type's typlen (-1; fixed-length arrays such as point are not ArrayTypes here).
+pub func array_get_element(a: ArrayType, indx: list[int]): ArrayElement {
+    let ndim = a.ndim;
+    let nSubscripts = indx.length();
+    if (ndim != nSubscripts or ndim <= 0 or ndim > MAXDIM) { return nullElement(); }
+    let dims = a.dims;
+    let lb = a.lbound;
+    for (var i = 0; i < ndim; i = i + 1) {
+        if (indx[i] < lb[i] or indx[i] >= dims[i] + lb[i]) { return nullElement(); }
+    }
+    let offset = ArrayGetOffset(nSubscripts, dims, lb, indx);
+    if (a.nulls.length() > 0 and a.nulls[offset]) { return nullElement(); }
+    if (a.elembyval) { return ArrayElement(isnull = false, word = a.words[offset], ref = noRef()); }
+    return ArrayElement(isnull = false, word = 0, ref = arrayRefs(a)[offset]);
+}
+
+## The elements of `a` at row-major positions `positions`, as a new array of shape (ndim, dims, lbs).
+func pickElements(a: ArrayType, positions: list[int], ndim: int, dims: list[int], lbs: list[int]): ArrayType {
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    let aw = a.words;
+    let ar = arrayRefs(a);
+    let an = a.nulls;
+    let hasnulls = an.length() > 0;
+    for (k in positions) {
+        if (a.elembyval) { words.push(aw[k]); } else { refs.push(ar[k]); }
+        if (hasnulls) { nulls.push(an[k]); } else { nulls.push(false); }
+    }
+    return construct_md_array(words, refs, nulls, ndim, dims, lbs, a.elemtype, a.elembyval);
+}
+
+## The row-major positions of the elements of a box [lower, upper] of an array with dimensions dims / lb.
+func slicePositions(ndim: int, dims: list[int], lb: list[int], lower: list[int], upper: list[int]): list[int] {
+    var out: list[int] = [];
+    var idx: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) { idx.push(lower[i]); }
+    while (true) {
+        out.push(ArrayGetOffset(ndim, dims, lb, idx));
+        var i = ndim - 1;
+        while (i >= 0) {
+            idx[i] = idx[i] + 1;
+            if (idx[i] <= upper[i]) { break; }
+            idx[i] = lower[i];
+            i = i - 1;
+        }
+        if (i < 0) { break; }
+    }
+    return out;
+}
+
+## array_get_slice: the sub-array between subscripts lowerIndx and upperIndx (a missing bound means the
+## array's own), with lower bounds 1; an empty array when the range is empty.
+pub func array_get_slice(a: ArrayType, upperIndx0: list[int], lowerIndx0: list[int], upperProvided: list[bool],
+        lowerProvided: list[bool]): ArrayType {
+    let ndim = a.ndim;
+    let nSubscripts = upperIndx0.length();
+    if (ndim < nSubscripts or ndim <= 0 or ndim > MAXDIM) { return emptyArrayType(a.elemtype, a.elembyval); }
+    let dims = a.dims;
+    let lb = a.lbound;
+    var lowerIndx: list[int] = [];
+    var upperIndx: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) {
+        lowerIndx.push(0);
+        upperIndx.push(0);
+    }
+    for (var i = 0; i < nSubscripts; i = i + 1) {
+        lowerIndx[i] = lowerIndx0[i];
+        upperIndx[i] = upperIndx0[i];
+        if (not lowerProvided[i] or lowerIndx[i] < lb[i]) { lowerIndx[i] = lb[i]; }
+        if (not upperProvided[i] or upperIndx[i] >= dims[i] + lb[i]) { upperIndx[i] = dims[i] + lb[i] - 1; }
+        if (lowerIndx[i] > upperIndx[i]) { return emptyArrayType(a.elemtype, a.elembyval); }
+    }
+    for (var i = nSubscripts; i < ndim; i = i + 1) {
+        lowerIndx[i] = lb[i];
+        upperIndx[i] = dims[i] + lb[i] - 1;
+        if (lowerIndx[i] > upperIndx[i]) { return emptyArrayType(a.elemtype, a.elembyval); }
+    }
+    var span: list[int] = [];
+    var newlb: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) {
+        span.push(upperIndx[i] - lowerIndx[i] + 1);
+        newlb.push(1);
+    }
+    let positions = slicePositions(ndim, dims, lb, lowerIndx, upperIndx);
+    return pickElements(a, positions, ndim, span, newlb);
+}
+
+func sizeError(line: int, routine: string): PgError {
+    return arrError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, maxArraySizeMessage(), line, routine);
+}
+
+## array_set_element: `a` with element `indx` set to the value (word / ref / isnull). A one-dimensional array
+## grows (NULL-filled) to take a subscript outside its range; an empty array becomes one of nSubscripts
+## dimensions holding the element. `expanded`: report errors at the lines of upstream's expanded-array path
+## (array_set_element_expanded, which array_append / array_prepend take), else of the flat path (assignments).
+pub func array_set_element(a: ArrayType, indx: list[int], word: int, ref: Datum, isnull: bool,
+        expanded: bool): ArrayType {
+    var lineWrong = 2344;
+    var lineBefore = 2369;
+    var lineAfter = 2384;
+    var lineRange = 2402;
+    var routine = "array_set_element";
+    if (expanded) {
+        lineWrong = 2598;
+        lineBefore = 2646;
+        lineAfter = 2662;
+        lineRange = 2681;
+        routine = "array_set_element_expanded";
+    }
+    let nSubscripts = indx.length();
+    if (nSubscripts <= 0 or nSubscripts > MAXDIM) {
+        throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts", 2295, "array_set_element");
+    }
+    let ndim = a.ndim;
+    if (ndim == 0) {
+        var d: list[int] = [];
+        var l: list[int] = [];
+        for (var i = 0; i < nSubscripts; i = i + 1) {
+            d.push(1);
+            l.push(indx[i]);
+        }
+        var w: list[int] = [];
+        var r: list[Datum] = [];
+        if (a.elembyval) { w.push(word); } else { r.push(ref); }
+        return construct_md_array(w, r, [isnull], nSubscripts, d, l, a.elemtype, a.elembyval);
+    }
+    if (ndim != nSubscripts) {
+        throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts", lineWrong, routine);
+    }
+    var dim: list[int] = [];
+    var lb: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) {
+        dim.push(a.dims[i]);
+        lb.push(a.lbound[i]);
+    }
+    var addedbefore = 0;
+    var addedafter = 0;
+    if (ndim == 1) {
+        if (indx[0] < lb[0]) {
+            addedbefore = lb[0] - indx[0];
+            if (addedbefore > INT32_MAX or dim[0] + addedbefore > INT32_MAX) {
+                throw sizeError(lineBefore, routine);
+            }
+            dim[0] = dim[0] + addedbefore;
+            lb[0] = indx[0];
+        }
+        if (indx[0] >= dim[0] + lb[0]) {
+            addedafter = indx[0] - (dim[0] + lb[0]) + 1;
+            if (addedafter > INT32_MAX or dim[0] + addedafter > INT32_MAX) {
+                throw sizeError(lineAfter, routine);
+            }
+            dim[0] = dim[0] + addedafter;
+        }
+    } else {
+        for (var i = 0; i < ndim; i = i + 1) {
+            if (indx[i] < lb[i] or indx[i] >= dim[i] + lb[i]) {
+                throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "array subscript out of range", lineRange, routine);
+            }
+        }
+    }
+    let newnitems = ArrayGetNItems(ndim, dim);
+    ArrayCheckBounds(ndim, dim, lb);
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    let aw = a.words;
+    let ar = arrayRefs(a);
+    let an = a.nulls;
+    let hasnulls = an.length() > 0;
+    let oldn = arrayNItems(a);
+    for (var k = 0; k < addedbefore; k = k + 1) {
+        if (a.elembyval) { words.push(0); } else { refs.push(noRef()); }
+        nulls.push(true);
+    }
+    for (var k = 0; k < oldn; k = k + 1) {
+        if (a.elembyval) { words.push(aw[k]); } else { refs.push(ar[k]); }
+        if (hasnulls) { nulls.push(an[k]); } else { nulls.push(false); }
+    }
+    for (var k = 0; k < addedafter; k = k + 1) {
+        if (a.elembyval) { words.push(0); } else { refs.push(noRef()); }
+        nulls.push(true);
+    }
+    let offset = ArrayGetOffset(nSubscripts, dim, lb, indx);
+    if (a.elembyval) { words[offset] = word; } else { refs[offset] = ref; }
+    nulls[offset] = isnull;
+    if (newnitems != nulls.length()) {
+        throw arrError(ERRCODE_INTERNAL_ERROR, "array_set_element: element count mismatch", 0, "array_set_element");
+    }
+    return construct_md_array(words, refs, nulls, ndim, dim, lb, a.elemtype, a.elembyval);
+}
+
+## array_set_slice: `a` with the slice [lowerIndx, upperIndx] replaced by the elements of `src` in order.
+pub func array_set_slice(a: ArrayType, upperIndx0: list[int], lowerIndx0: list[int], upperProvided: list[bool],
+        lowerProvided: list[bool], src: ArrayType): ArrayType {
+    let nSubscripts = upperIndx0.length();
+    var lowerIndx: list[int] = [];
+    var upperIndx: list[int] = [];
+    for (var i = 0; i < nSubscripts; i = i + 1) {
+        lowerIndx.push(lowerIndx0[i]);
+        upperIndx.push(upperIndx0[i]);
+    }
+    let nsrcitems = arrayNItems(src);
+    if (nSubscripts <= 0 or nSubscripts > MAXDIM) {
+        throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts", 2946, "array_set_slice");
+    }
+    let ndim = a.ndim;
+    var dim: list[int] = [];
+    var lb: list[int] = [];
+    if (ndim == 0) {
+        # an empty array: the slice must be fully specified and becomes the whole array
+        for (var i = 0; i < nSubscripts; i = i + 1) {
+            if (not upperProvided[i] or not lowerProvided[i]) {
+                throw arrErrorDetail(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "array slice subscript must provide both boundaries",
+                    "When assigning to a slice of an empty array value, slice boundaries must be fully specified.",
+                    2917, "array_set_slice");
+            }
+            let len = upperIndx[i] - lowerIndx[i] + 1;
+            if (len > INT32_MAX or len < INT32_MIN) { throw sizeError(2926, "array_set_slice"); }
+            dim.push(len);
+            lb.push(lowerIndx[i]);
+        }
+        let nitems = ArrayGetNItems(nSubscripts, dim);
+        ArrayCheckBounds(nSubscripts, dim, lb);
+        if (nitems > nsrcitems) {
+            throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "source array too small", 2936, "array_set_slice");
+        }
+        var positions: list[int] = [];
+        for (var k = 0; k < nitems; k = k + 1) { positions.push(k); }
+        return pickElements(src, positions, nSubscripts, dim, lb);
+    }
+    if (ndim < nSubscripts or ndim <= 0 or ndim > MAXDIM) {
+        throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts", 2946, "array_set_slice");
+    }
+    for (var i = 0; i < ndim; i = i + 1) {
+        dim.push(a.dims[i]);
+        lb.push(a.lbound[i]);
+    }
+    var addedbefore = 0;
+    var addedafter = 0;
+    if (ndim == 1) {
+        if (not lowerProvided[0]) { lowerIndx[0] = lb[0]; }
+        if (not upperProvided[0]) { upperIndx[0] = dim[0] + lb[0] - 1; }
+        if (lowerIndx[0] > upperIndx[0]) {
+            throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "upper bound cannot be less than lower bound", 2971,
+                "array_set_slice");
+        }
+        if (lowerIndx[0] < lb[0]) {
+            addedbefore = lb[0] - lowerIndx[0];
+            if (addedbefore > INT32_MAX or dim[0] + addedbefore > INT32_MAX) {
+                throw sizeError(2980, "array_set_slice");
+            }
+            dim[0] = dim[0] + addedbefore;
+            lb[0] = lowerIndx[0];
+        }
+        if (upperIndx[0] >= dim[0] + lb[0]) {
+            addedafter = upperIndx[0] - (dim[0] + lb[0]) + 1;
+            if (addedafter > INT32_MAX or dim[0] + addedafter > INT32_MAX) {
+                throw sizeError(2995, "array_set_slice");
+            }
+            dim[0] = dim[0] + addedafter;
+        }
+    } else {
+        for (var i = 0; i < nSubscripts; i = i + 1) {
+            if (not lowerProvided[i]) { lowerIndx[i] = lb[i]; }
+            if (not upperProvided[i]) { upperIndx[i] = dim[i] + lb[i] - 1; }
+            if (lowerIndx[i] > upperIndx[i]) {
+                throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "upper bound cannot be less than lower bound", 3016,
+                    "array_set_slice");
+            }
+            if (lowerIndx[i] < lb[i] or upperIndx[i] >= dim[i] + lb[i]) {
+                throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "array subscript out of range", 3021,
+                    "array_set_slice");
+            }
+        }
+        for (var i = nSubscripts; i < ndim; i = i + 1) {
+            lowerIndx.push(lb[i]);
+            upperIndx.push(dim[i] + lb[i] - 1);
+            if (lowerIndx[i] > upperIndx[i]) {
+                throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "upper bound cannot be less than lower bound", 3031,
+                    "array_set_slice");
+            }
+        }
+    }
+    ArrayGetNItems(ndim, dim);
+    ArrayCheckBounds(ndim, dim, lb);
+    var span: list[int] = [];
+    for (var i = 0; i < ndim; i = i + 1) { span.push(upperIndx[i] - lowerIndx[i] + 1); }
+    let nsrc = ArrayGetNItems(ndim, span);
+    if (nsrc > nsrcitems) {
+        throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "source array too small", 3048, "array_set_slice");
+    }
+    # the old elements, NULL-padded at either end of a grown one-dimensional array
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    let aw = a.words;
+    let ar = arrayRefs(a);
+    let an = a.nulls;
+    let hasnulls = an.length() > 0;
+    let oldn = arrayNItems(a);
+    for (var k = 0; k < addedbefore; k = k + 1) {
+        if (a.elembyval) { words.push(0); } else { refs.push(noRef()); }
+        nulls.push(true);
+    }
+    for (var k = 0; k < oldn; k = k + 1) {
+        if (a.elembyval) { words.push(aw[k]); } else { refs.push(ar[k]); }
+        if (hasnulls) { nulls.push(an[k]); } else { nulls.push(false); }
+    }
+    for (var k = 0; k < addedafter; k = k + 1) {
+        if (a.elembyval) { words.push(0); } else { refs.push(noRef()); }
+        nulls.push(true);
+    }
+    let positions = slicePositions(ndim, dim, lb, lowerIndx, upperIndx);
+    let sw = src.words;
+    let sr = arrayRefs(src);
+    let sn = src.nulls;
+    let shasnulls = sn.length() > 0;
+    for (var k = 0; k < positions.length(); k = k + 1) {
+        let pos = positions[k];
+        if (a.elembyval) { words[pos] = sw[k]; } else { refs[pos] = sr[k]; }
+        if (shasnulls) { nulls[pos] = sn[k]; } else { nulls[pos] = false; }
+    }
+    return construct_md_array(words, refs, nulls, ndim, dim, lb, a.elemtype, a.elembyval);
+}
+
+# ---------------------------------------------------------------- comparison
+
+## array_eq's comparison of two arrays: true when they have the same dimensions and pairwise equal elements
+## (NULLs equal each other).
+pub func arrayEquals(a1: ArrayType, a2: ArrayType, collation: int, line: int, routine: string): bool {
+    let element_type = a1.elemtype;
+    if (element_type != a2.elemtype) { throw differentElementTypes(line, routine); }
+    if (a1.ndim != a2.ndim or a1.dims != a2.dims or a1.lbound != a2.lbound) { return false; }
+    let eqproc = typeRow(element_type).eqproc;
+    if (eqproc == InvalidOid) {
+        throw noFunctionError("an equality operator", element_type, "arrayfuncs.c", 3904, "array_eq");
+    }
+    var efc = FunctionCallInfo(fmgrLookup(eqproc), 2, collation, None, None);
+    let nitems = ArrayGetNItems(a1.ndim, a1.dims);
+    let byval = a1.elembyval;
+    let w1 = a1.words;
+    let r1 = arrayRefs(a1);
+    let n1 = a1.nulls;
+    let w2 = a2.words;
+    let r2 = arrayRefs(a2);
+    let n2 = a2.nulls;
+    let h1 = n1.length() > 0;
+    let h2 = n2.length() > 0;
+    for (var i = 0; i < nitems; i = i + 1) {
+        let isnull1 = h1 and n1[i];
+        let isnull2 = h2 and n2[i];
+        if (isnull1 and isnull2) { continue; }
+        if (isnull1 or isnull2) { return false; }
+        setElemArg(edits: efc, 0, byval, w1, r1, i);
+        setElemArg(edits: efc, 1, byval, w2, r2, i);
+        let r = FunctionCallInvoke(edits: efc);
+        if (efc.isnull or r == 0) { return false; }
+    }
+    return true;
+}
+
+## array_eq.
+pub func array_eq(edits fc: FunctionCallInfo): int {
+    if (arrayEquals(argArray(fc, 0), argArray(fc, 1), fc.fncollation, 3880, "array_eq")) { return 1; }
+    return 0;
+}
+
+## array_ne.
+pub func array_ne(edits fc: FunctionCallInfo): int {
+    if (arrayEquals(argArray(fc, 0), argArray(fc, 1), fc.fncollation, 3880, "array_eq")) { return 0; }
+    return 1;
+}
+
+## array_cmp: btree ordering of two arrays: element by element (a NULL sorts after any value), then by number
+## of elements, number of dimensions, dimensions and lower bounds.
+pub func arrayCompare(a1: ArrayType, a2: ArrayType, collation: int): int {
+    let element_type = a1.elemtype;
+    let nitems1 = ArrayGetNItems(a1.ndim, a1.dims);
+    let nitems2 = ArrayGetNItems(a2.ndim, a2.dims);
+    if (element_type != a2.elemtype) { throw differentElementTypes(4049, "array_cmp"); }
+    let cmpproc = typeRow(element_type).cmpproc;
+    if (cmpproc == InvalidOid) {
+        throw noFunctionError("a comparison function", element_type, "arrayfuncs.c", 4066, "array_cmp");
+    }
+    var cfc = FunctionCallInfo(fmgrLookup(cmpproc), 2, collation, None, None);
+    var min_nitems = nitems1;
+    if (nitems2 < min_nitems) { min_nitems = nitems2; }
+    let byval = a1.elembyval;
+    let w1 = a1.words;
+    let r1 = arrayRefs(a1);
+    let n1 = a1.nulls;
+    let w2 = a2.words;
+    let r2 = arrayRefs(a2);
+    let n2 = a2.nulls;
+    let h1 = n1.length() > 0;
+    let h2 = n2.length() > 0;
+    for (var i = 0; i < min_nitems; i = i + 1) {
+        let isnull1 = h1 and n1[i];
+        let isnull2 = h2 and n2[i];
+        if (isnull1 and isnull2) { continue; }
+        if (isnull1) { return 1; }
+        if (isnull2) { return -1; }
+        setElemArg(edits: cfc, 0, byval, w1, r1, i);
+        setElemArg(edits: cfc, 1, byval, w2, r2, i);
+        let c = int32Of(FunctionCallInvoke(edits: cfc));
+        if (c < 0) { return -1; }
+        if (c > 0) { return 1; }
+    }
+    if (nitems1 != nitems2) {
+        if (nitems1 < nitems2) { return -1; }
+        return 1;
+    }
+    if (a1.ndim != a2.ndim) {
+        if (a1.ndim < a2.ndim) { return -1; }
+        return 1;
+    }
+    for (var i = 0; i < a1.ndim; i = i + 1) {
+        if (a1.dims[i] != a2.dims[i]) {
+            if (a1.dims[i] < a2.dims[i]) { return -1; }
+            return 1;
+        }
+    }
+    for (var i = 0; i < a1.ndim; i = i + 1) {
+        if (a1.lbound[i] != a2.lbound[i]) {
+            if (a1.lbound[i] < a2.lbound[i]) { return -1; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+# DatumGetInt32 of a comparator's result word.
+func int32Of(w: int): int {
+    let v = w & 4294967295;
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+}
+
+func cmpArgs(fc: FunctionCallInfo): int { return arrayCompare(argArray(fc, 0), argArray(fc, 1), fc.fncollation); }
+
+pub func array_lt(edits fc: FunctionCallInfo): int { if (cmpArgs(fc) < 0) { return 1; } return 0; }
+pub func array_gt(edits fc: FunctionCallInfo): int { if (cmpArgs(fc) > 0) { return 1; } return 0; }
+pub func array_le(edits fc: FunctionCallInfo): int { if (cmpArgs(fc) <= 0) { return 1; } return 0; }
+pub func array_ge(edits fc: FunctionCallInfo): int { if (cmpArgs(fc) >= 0) { return 1; } return 0; }
+
+## btarraycmp.
+pub func btarraycmp(edits fc: FunctionCallInfo): int { return cmpArgs(fc); }
+
+## array_larger.
+pub func array_larger(edits fc: FunctionCallInfo): int {
+    if (cmpArgs(fc) > 0) { safe { fc.setResult(fc.argref[0]); } } else { safe { fc.setResult(fc.argref[1]); } }
+    return 0;
+}
+
+## array_smaller.
+pub func array_smaller(edits fc: FunctionCallInfo): int {
+    if (cmpArgs(fc) < 0) { safe { fc.setResult(fc.argref[0]); } } else { safe { fc.setResult(fc.argref[1]); } }
+    return 0;
+}
+
+# ---------------------------------------------------------------- hashing
+
+const M32: int = 4294967295;
+
+## hash_array: result = result * 31 + hash(element) in uint32 arithmetic (a NULL element hashes to 0).
+pub func hash_array(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    let element_type = a.elemtype;
+    let hp = typeRow(element_type).hashproc;
+    if (hp == InvalidOid) {
+        throw noFunctionError("a hash function", element_type, "arrayfuncs.c", 4227, "hash_array");
+    }
+    var hfc = FunctionCallInfo(fmgrLookup(hp), 1, fc.fncollation, None, None);
+    let nitems = ArrayGetNItems(a.ndim, a.dims);
+    let byval = a.elembyval;
+    let w = a.words;
+    let r = arrayRefs(a);
+    let nn = a.nulls;
+    let hn = nn.length() > 0;
+    var result = 1;
+    for (var i = 0; i < nitems; i = i + 1) {
+        var elthash = 0;
+        if (not (hn and nn[i])) {
+            setElemArg(edits: hfc, 0, byval, w, r, i);
+            elthash = FunctionCallInvoke(edits: hfc) & M32;
+        }
+        result = (((result << 5) & M32) - result + elthash) & M32;
+    }
+    return int32Of(result);
+}
+
+## hash_array_extended: as hash_array in uint64 arithmetic, each element hashed with the seed.
+pub func hash_array_extended(edits fc: FunctionCallInfo): int {
+    let a = argArray(fc, 0);
+    let seed = fc.args[1];
+    let element_type = a.elemtype;
+    let hp = typeRow(element_type).hashextproc;
+    if (hp == InvalidOid) {
+        throw noFunctionError("an extended hash function", element_type, "arrayfuncs.c", 4355,
+            "hash_array_extended");
+    }
+    var hfc = FunctionCallInfo(fmgrLookup(hp), 2, fc.fncollation, None, None);
+    let nitems = ArrayGetNItems(a.ndim, a.dims);
+    let byval = a.elembyval;
+    let w = a.words;
+    let r = arrayRefs(a);
+    let nn = a.nulls;
+    let hn = nn.length() > 0;
+    # result * 31 + h mod 2^64, on two 32-bit halves (Loup int arithmetic is checked)
+    var hi = 0;
+    var lo = 1;
+    for (var i = 0; i < nitems; i = i + 1) {
+        var eh = 0;
+        if (not (hn and nn[i])) {
+            setElemArg(edits: hfc, 0, byval, w, r, i);
+            setArg(edits: hfc, 1, seed);
+            eh = FunctionCallInvoke(edits: hfc);
+        }
+        let ehi = (eh >> 32) & M32;
+        let elo = eh & M32;
+        # (hi:lo) * 31
+        let lo31 = lo * 31;
+        var nlo = lo31 & M32;
+        var nhi = (hi * 31 + (lo31 >> 32)) & M32;
+        # + (ehi:elo)
+        let s = nlo + elo;
+        nlo = s & M32;
+        nhi = (nhi + ehi + (s >> 32)) & M32;
+        hi = nhi;
+        lo = nlo;
+    }
+    if (hi >= 2147483648) { return (hi - 4294967296) * 4294967296 + lo; }
+    return hi * 4294967296 + lo;
+}
+
+# ---------------------------------------------------------------- @>, <@, &&
+
+## array_contain_compare: matchall: every non-NULL element of a1 equals some element of a2 (and a1 has no
+## NULL); else: some element of a1 equals one of a2.
+pub func array_contain_compare(a1: ArrayType, a2: ArrayType, collation: int, matchall: bool): bool {
+    let element_type = a1.elemtype;
+    if (element_type != a2.elemtype) { throw differentElementTypes(4440, "array_contain_compare"); }
+    let eqproc = typeRow(element_type).eqproc;
+    if (eqproc == InvalidOid) {
+        throw noFunctionError("an equality operator", element_type, "arrayfuncs.c", 4457, "array_contain_compare");
+    }
+    var efc = FunctionCallInfo(fmgrLookup(eqproc), 2, collation, None, None);
+    let byval = a1.elembyval;
+    let nelems1 = arrayNItems(a1);
+    let nelems2 = arrayNItems(a2);
+    let w1 = a1.words;
+    let r1 = arrayRefs(a1);
+    let n1 = a1.nulls;
+    let w2 = a2.words;
+    let r2 = arrayRefs(a2);
+    let n2 = a2.nulls;
+    let h1 = n1.length() > 0;
+    let h2 = n2.length() > 0;
+    for (var i = 0; i < nelems1; i = i + 1) {
+        if (h1 and n1[i]) {
+            if (matchall) { return false; }
+            continue;
+        }
+        var found = false;
+        for (var j = 0; j < nelems2; j = j + 1) {
+            if (h2 and n2[j]) { continue; }
+            setElemArg(edits: efc, 0, byval, w1, r1, i);
+            setElemArg(edits: efc, 1, byval, w2, r2, j);
+            let r = FunctionCallInvoke(edits: efc);
+            if (not efc.isnull and r != 0) {
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            if (not matchall) { return true; }
+        } else {
+            if (matchall) { return false; }
+        }
+    }
+    return matchall;
+}
+
+pub func arrayoverlap(edits fc: FunctionCallInfo): int {
+    if (array_contain_compare(argArray(fc, 0), argArray(fc, 1), fc.fncollation, false)) { return 1; }
+    return 0;
+}
+
+pub func arraycontains(edits fc: FunctionCallInfo): int {
+    if (array_contain_compare(argArray(fc, 1), argArray(fc, 0), fc.fncollation, true)) { return 1; }
+    return 0;
+}
+
+pub func arraycontained(edits fc: FunctionCallInfo): int {
+    if (array_contain_compare(argArray(fc, 0), argArray(fc, 1), fc.fncollation, true)) { return 1; }
+    return 0;
+}
+
+# ---------------------------------------------------------------- set-returning functions
+
+## generate_subscripts(anyarray, int4 [, bool]): the subscripts of dimension `dim`, reversed when asked.
+pub func generate_subscripts(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        let a = argArray(fc, 0);
+        let reqdim = fc.args[1];
+        var funcctx = SRF_FIRSTCALL_INIT(edits: fc);
+        if (a.ndim <= 0 or a.ndim > MAXDIM or reqdim <= 0 or reqdim > a.ndim) {
+            return SRF_RETURN_DONE(edits: fc, funcctx);
+        }
+        var reverse = 0;
+        if (PG_NARGS(fc) >= 3 and fc.args[2] != 0) { reverse = 1; }
+        let lower = a.lbound[reqdim - 1];
+        let upper = a.dims[reqdim - 1] + a.lbound[reqdim - 1] - 1;
+        safe { funcctx.setState([lower, upper, reverse]); }
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    let st = funcctx.state;
+    if (st[0] <= st[1]) {
+        if (st[2] == 0) {
+            safe { funcctx.setState([st[0] + 1, st[1], st[2]]); }
+            return SRF_RETURN_NEXT(edits: fc, edits: funcctx, st[0]);
+        }
+        safe { funcctx.setState([st[0], st[1] - 1, st[2]]); }
+        return SRF_RETURN_NEXT(edits: fc, edits: funcctx, st[1]);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+## generate_subscripts(anyarray, int4).
+pub func generate_subscripts_nodir(edits fc: FunctionCallInfo): int { return generate_subscripts(edits: fc); }
+
+## unnest(anyarray): the elements in storage order.
+pub func array_unnest(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        var funcctx = SRF_FIRSTCALL_INIT(edits: fc);
+        let d = fc.argref[0];
+        let a = datumArray(d);
+        safe { funcctx.setState([0, arrayNItems(a)]); }
+        safe { funcctx.setStateRef([d]); }
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    let next = funcctx.state[0];
+    if (next < funcctx.state[1]) {
+        safe { funcctx.setState([next + 1, funcctx.state[1]]); }
+        let a = datumArray(funcctx.stateRef[0]);
+        if (a.nulls.length() > 0 and a.nulls[next]) { return SRF_RETURN_NEXT_NULL(edits: fc, edits: funcctx); }
+        if (a.elembyval) { return SRF_RETURN_NEXT(edits: fc, edits: funcctx, a.words[next]); }
+        return SRF_RETURN_NEXT_REF(edits: fc, edits: funcctx, arrayRefs(a)[next]);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+# ---------------------------------------------------------------- array_fill
+
+func fillDimsError(line: int): PgError {
+    return arrErrorDetail(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts",
+        "Dimension array must be one dimensional.", line, "array_fill_internal");
+}
+
+func array_fill_internal(edits fc: FunctionCallInfo, dims: ArrayType, hasLbs: bool, lbs: ArrayType): int {
+    if (dims.ndim > 1) { throw fillDimsError(6155); }
+    if (array_contains_nulls(dims)) {
+        throw arrError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "dimension values cannot be null", 6161, "array_fill_internal");
+    }
+    var ndims = 0;
+    if (dims.ndim > 0) { ndims = dims.dims[0]; }
+    if (ndims > MAXDIM) {
+        throw arrError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "number of array dimensions (" + ndims.to_string()
+            + ") exceeds the maximum allowed (" + MAXDIM.to_string() + ")", 6173, "array_fill_internal");
+    }
+    let dimv = dims.words;
+    var lbsv: list[int] = [];
+    if (hasLbs) {
+        if (lbs.ndim > 1) { throw fillDimsError(6181); }
+        if (array_contains_nulls(lbs)) {
+            throw arrError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "dimension values cannot be null", 6187,
+                "array_fill_internal");
+        }
+        var nl = 0;
+        if (lbs.ndim > 0) { nl = lbs.dims[0]; }
+        if (ndims != nl) {
+            throw arrErrorDetail(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts",
+                "Low bound array has different size than dimensions array.", 6192, "array_fill_internal");
+        }
+        lbsv = lbs.words;
+    } else {
+        for (var i = 0; i < MAXDIM; i = i + 1) { lbsv.push(1); }
+    }
+    var dv: list[int] = [];
+    for (var i = 0; i < ndims; i = i + 1) { dv.push(int32Of(dimv[i])); }
+    let nitems = ArrayGetNItems(ndims, dv);
+    ArrayCheckBounds(ndims, dv, lbsv);
+    let elmtype = get_fn_expr_argtype(fc.flinfo, 0);
+    if (elmtype == InvalidOid) {
+        throw arrError(ERRCODE_INTERNAL_ERROR, "could not determine data type of input", 6072,
+            "array_fill_with_lower_bounds");
+    }
+    let et = typeRow(elmtype);
+    if (nitems <= 0) { return returnArray(edits: fc, emptyArrayType(elmtype, et.typbyval)); }
+    let isnull = fc.argnull[0];
+    if (not isnull) {
+        # the data size limit (MaxAllocSize)
+        var nbytes = et.typlen;
+        if (nbytes < 0) { nbytes = 8; }
+        if (nbytes * nitems > MaxAllocSize) {
+            throw arrError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, maxAllocSizeMessage(), 6266, "array_fill_internal");
+        }
+    }
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    for (var k = 0; k < nitems; k = k + 1) {
+        if (et.typbyval) {
+            if (isnull) { words.push(0); } else { words.push(fc.args[0]); }
+        } else {
+            if (isnull) { refs.push(noRef()); } else { refs.push(fc.argref[0]); }
+        }
+        if (isnull) { nulls.push(true); }
+    }
+    var l: list[int] = [];
+    for (var i = 0; i < ndims; i = i + 1) { l.push(lbsv[i]); }
+    return returnArray(edits: fc, construct_md_array(words, refs, nulls, ndims, dv, l, elmtype, et.typbyval));
+}
+
+## array_fill(anyelement, int4[], int4[]).
+pub func array_fill_with_lower_bounds(edits fc: FunctionCallInfo): int {
+    if (fc.argnull[1] or fc.argnull[2]) {
+        throw arrError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "dimension array or low bound array cannot be null", 6052,
+            "array_fill_with_lower_bounds");
+    }
+    return array_fill_internal(edits: fc, argArray(fc, 1), true, argArray(fc, 2));
+}
+
+## array_fill(anyelement, int4[]).
+pub func array_fill(edits fc: FunctionCallInfo): int {
+    if (fc.argnull[1]) {
+        throw arrError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "dimension array or low bound array cannot be null", 6092,
+            "array_fill");
+    }
+    let d = argArray(fc, 1);
+    return array_fill_internal(edits: fc, d, false, d);
+}
+
+# ---------------------------------------------------------------- array_remove / array_replace
+
+func array_replace_internal(edits fc: FunctionCallInfo, a: ArrayType, remove: bool): int {
+    let element_type = a.elemtype;
+    let ndim = a.ndim;
+    let nitems = ArrayGetNItems(ndim, a.dims);
+    if (nitems <= 0) { return returnArray(edits: fc, a); }
+    if (remove and ndim > 1) {
+        throw arrError(ERRCODE_FEATURE_NOT_SUPPORTED, "removing elements from multidimensional arrays is not supported",
+            6476, "array_replace_internal");
+    }
+    let eqproc = typeRow(element_type).eqproc;
+    if (eqproc == InvalidOid) {
+        throw noFunctionError("an equality operator", element_type, "arrayfuncs.c", 6491, "array_replace_internal");
+    }
+    let search_isnull = fc.argnull[1];
+    var replace_isnull = true;
+    if (not remove) { replace_isnull = fc.argnull[2]; }
+    var efc = FunctionCallInfo(fmgrLookup(eqproc), 2, fc.fncollation, None, None);
+    let byval = a.elembyval;
+    let aw = a.words;
+    let ar = arrayRefs(a);
+    let an = a.nulls;
+    let hn = an.length() > 0;
+    if (not search_isnull) {
+        if (byval) { setArg(edits: efc, 1, fc.args[1]); } else { setArgRef(edits: efc, 1, fc.argref[1]); }
+    }
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    var changed = false;
+    for (var i = 0; i < nitems; i = i + 1) {
+        var skip = false;
+        var isNull = false;
+        var w = 0;
+        var r = noRef();
+        if (hn and an[i]) {
+            isNull = true;
+            if (search_isnull) {
+                if (remove) {
+                    skip = true;
+                    changed = true;
+                } else if (not replace_isnull) {
+                    w = fc.args[2];
+                    r = fc.argref[2];
+                    isNull = false;
+                    changed = true;
+                }
+            }
+        } else {
+            if (byval) { w = aw[i]; } else { r = ar[i]; }
+            if (not search_isnull) {
+                setElemArg(edits: efc, 0, byval, aw, ar, i);
+                let res = FunctionCallInvoke(edits: efc);
+                if (not efc.isnull and res != 0) {
+                    changed = true;
+                    if (remove) {
+                        skip = true;
+                    } else {
+                        w = fc.args[2];
+                        r = fc.argref[2];
+                        isNull = replace_isnull;
+                    }
+                }
+            }
+        }
+        if (not skip) {
+            if (byval) { words.push(w); } else { refs.push(r); }
+            nulls.push(isNull);
+        }
+    }
+    if (not changed) { return returnArray(edits: fc, a); }
+    if (nulls.length() == 0) { return returnArray(edits: fc, emptyArrayType(element_type, byval)); }
+    var dims: list[int] = [];
+    for (d in a.dims) { dims.push(d); }
+    if (remove) { dims[0] = nulls.length(); }
+    return returnArray(edits: fc, construct_md_array(words, refs, nulls, ndim, dims, a.lbound, element_type, byval));
+}
+
+## array_remove(anycompatiblearray, anycompatible): not strict.
+pub func array_remove(edits fc: FunctionCallInfo): int {
+    if (fc.argnull[0]) {
+        safe { fc.setNull(); }
+        return 0;
+    }
+    return array_replace_internal(edits: fc, argArray(fc, 0), true);
+}
+
+## array_replace(anycompatiblearray, anycompatible, anycompatible): not strict.
+pub func array_replace(edits fc: FunctionCallInfo): int {
+    if (fc.argnull[0]) {
+        safe { fc.setNull(); }
+        return 0;
+    }
+    return array_replace_internal(edits: fc, argArray(fc, 0), false);
+}
+
+# ---------------------------------------------------------------- width_bucket, trim_array
+
+## width_bucket(anycompatible, anycompatiblearray): the number of thresholds <= the operand (binary search).
+pub func width_bucket_array(edits fc: FunctionCallInfo): int {
+    let t = argArray(fc, 1);
+    let element_type = t.elemtype;
+    if (t.ndim > 1) {
+        throw arrError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "thresholds must be one-dimensional array", 6754,
+            "width_bucket_array");
+    }
+    if (array_contains_nulls(t)) {
+        throw arrError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "thresholds array must not contain NULLs", 6759,
+            "width_bucket_array");
+    }
+    var left = 0;
+    var right = ArrayGetNItems(t.ndim, t.dims);
+    if (element_type == FLOAT8OID) {
+        let op = DatumGetFloat8(fc.args[0]);
+        if (op != op) { return right; }
+        let tw = t.words;
+        while (left < right) {
+            let mid = (left + right) / 2;
+            let th = DatumGetFloat8(tw[mid]);
+            if (th != th or op < th) { right = mid; } else { left = mid + 1; }
+        }
+        return left;
+    }
+    let cmpproc = typeRow(element_type).cmpproc;
+    if (cmpproc == InvalidOid) {
+        throw noFunctionError("a comparison function", element_type, "arrayfuncs.c", 6778, "width_bucket_array");
+    }
+    var cfc = FunctionCallInfo(fmgrLookup(cmpproc), 2, fc.fncollation, None, None);
+    let byval = t.elembyval;
+    let tw = t.words;
+    let tr = arrayRefs(t);
+    if (byval) { setArg(edits: cfc, 0, fc.args[0]); } else { setArgRef(edits: cfc, 0, fc.argref[0]); }
+    while (left < right) {
+        let mid = (left + right) / 2;
+        if (byval) { setArg(edits: cfc, 0, fc.args[0]); } else { setArgRef(edits: cfc, 0, fc.argref[0]); }
+        setElemArg(edits: cfc, 1, byval, tw, tr, mid);
+        let c = int32Of(FunctionCallInvoke(edits: cfc));
+        if (c < 0) { right = mid; } else { left = mid + 1; }
+    }
+    return left;
+}
+
+## trim_array(anyarray, int4): the array without its last n elements (of the first dimension).
+pub func trim_array(edits fc: FunctionCallInfo): int {
+    let v = argArray(fc, 0);
+    let n = fc.args[1];
+    var array_length = 0;
+    if (v.ndim > 0) { array_length = v.dims[0]; }
+    if (n < 0 or n > array_length) {
+        throw arrError(ERRCODE_ARRAY_ELEMENT_ERROR, "number of elements to trim must be between 0 and "
+            + array_length.to_string(), 6993, "trim_array");
+    }
+    var upper: list[int] = [0];
+    var upperProvided: list[bool] = [false];
+    if (v.ndim > 0) {
+        upper[0] = v.lbound[0] + array_length - n - 1;
+        upperProvided[0] = true;
+    }
+    return returnArray(edits: fc, array_get_slice(v, upper, [0], upperProvided, [false]));
+}
