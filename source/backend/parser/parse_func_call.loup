@@ -1,0 +1,790 @@
+@mode(host.dual)
+
+# Function calls and column projections: the upper half of upstream src/backend/parser/parse_func.c
+# (ParseFuncOrColumn, unify_hypothetical_args, ParseComplexProjection). The lookup machinery (func_get_detail,
+# make_fn_arguments, check_srf_call_placement, ...) is parse_func.loup.
+#
+# Differences of form (not of behaviour):
+# - This module sits above parse_agg and below parse_expr: transformExpr is reached through
+#   pstate.env.hooks.transformExpr. The aggregate FILTER clause goes through upstream's transformWhereClause,
+#   inlined here (transformExpr with EXPR_KIND_FILTER, then coerce_to_boolean "FILTER").
+# - setup_parser_errposition_callback around func_get_detail is a catch that adds the cursor position
+#   (withErrPosition).
+# - Upstream's foreach_delete_current on the VOID-Param arguments builds a new argument list here.
+
+from backend.nodes.nodes import (Node, NodeList, isA, listLength);
+from backend.nodes.list import (lappend, listCells, makeList);
+from backend.nodes.generated.nodetags import (T_Param, T_NamedArgExpr, T_Var, T_String);
+from backend.nodes.generated.primnodes import (Var, FieldSelect, FuncExpr, Aggref, WindowFunc, ArrayExpr,
+    NamedArgExpr);
+from backend.nodes.generated.parsenodes import (FuncCall, WindowDef);
+from backend.nodes.generated.value import (String);
+from backend.nodes.generated.node_enums import (COERCION_IMPLICIT, COERCION_EXPLICIT, COERCE_IMPLICIT_CAST,
+    COERCE_EXPLICIT_CALL, AGGSPLIT_SIMPLE);
+from backend.nodes.nodeFuncs import (exprType, exprLocation);
+from backend.parser.parse_node import (ParseState, parseError, internalError, withErrPosition, InvalidOid,
+    EXPR_KIND_FILTER);
+from backend.parser.parse_coerce import (coerce_type, coerce_to_boolean, enforce_generic_type_consistency,
+    select_common_type, select_common_typmod);
+from backend.parser.parse_type import (typeOrDomainTypeRelid);
+from backend.parser.parse_relation import (GetNSItemByVar, scanNSItemForColumn);
+from backend.parser.parse_func import (FuncDetail, func_get_detail, make_fn_arguments, func_signature_string,
+    func_lookup_failure_details, check_srf_call_placement, DetailHint, FUNC_MAX_ARGS, FUNCDETAIL_NOTFOUND,
+    FUNCDETAIL_MULTIPLE, FUNCDETAIL_NORMAL, FUNCDETAIL_PROCEDURE, FUNCDETAIL_AGGREGATE, FUNCDETAIL_WINDOWFUNC,
+    FUNCDETAIL_COERCION);
+from backend.parser.parse_target import (expandRecordVariable);
+from backend.parser.parse_agg import (transformAggregateCall, transformWindowFuncCall);
+from backend.catalog.namespaces import (NameListToString);
+from backend.catalog.catstore import (Datum as CDatum, CatTuple);
+from backend.utils.cache.syscache import (SearchSysCache1);
+from backend.catalog.generated.syscache_ids import (AGGFNOID);
+from backend.catalog.generated.pg_aggregate_d import (Anum_pg_aggregate_aggkind, Anum_pg_aggregate_aggnumdirectargs);
+from backend.catalog.generated.pg_type_d import (VOIDOID, RECORDOID, INTERNALOID, ANYOID);
+from backend.utils.cache.lsyscache import (get_array_type, get_base_element_type);
+from backend.utils.fmgr.funcapi import (TupleDesc, get_expr_result_type, TYPEFUNC_COMPOSITE,
+    TYPEFUNC_COMPOSITE_DOMAIN);
+from backend.utils.adt.format_type import (format_type_be);
+from backend.utils.error.elog import (PgError);
+from backend.utils.errcodes import (ERRCODE_TOO_MANY_ARGUMENTS, ERRCODE_SYNTAX_ERROR, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_FUNCTION, ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_INVALID_FUNCTION_DEFINITION);
+
+## NO_NULLTREATMENT (primnodes.h): no RESPECT / IGNORE NULLS clause.
+const NO_NULLTREATMENT: int = 0;
+
+## pg_aggregate.aggkind codes ('n', 'o', 'h').
+const AGGKIND_NORMAL: int = 110;
+const AGGKIND_ORDERED_SET: int = 111;
+const AGGKIND_HYPOTHETICAL: int = 104;
+
+## InvalidAttrNumber (attnum.h).
+const InvalidAttrNumber: int = 0;
+
+const FILE: string = "parse_func.c";
+const ROUTINE: string = "ParseFuncOrColumn";
+
+func pfErr(pstate: ParseState, sqlstate: string, message: string, location: int, line: int, detail: string = "",
+        hint: string = ""): PgError {
+    return parseError(Some(pstate), sqlstate, message, location, FILE, line, ROUTINE, detail = detail, hint = hint);
+}
+
+## errmsg_plural's choice for English: the singular form for n == 1.
+func plural(n: int, singular: string, pluralForm: string): string {
+    if (n == 1) { return singular; }
+    return pluralForm;
+}
+
+func tooManyArgs(pstate: ParseState, location: int, line: int): PgError {
+    return pfErr(pstate, ERRCODE_TOO_MANY_ARGUMENTS, plural(FUNC_MAX_ARGS,
+        "cannot pass more than " + FUNC_MAX_ARGS.to_string() + " argument to a function",
+        "cannot pass more than " + FUNC_MAX_ARGS.to_string() + " arguments to a function"), location, line);
+}
+
+func aggTooManyArgs(pstate: ParseState, location: int, line: int): PgError {
+    let n = FUNC_MAX_ARGS - 1;
+    return pfErr(pstate, ERRCODE_TOO_MANY_ARGUMENTS, plural(n,
+        "aggregates cannot have more than " + n.to_string() + " argument",
+        "aggregates cannot have more than " + n.to_string() + " arguments"), location, line);
+}
+
+## ISCOMPLEX(typeid): a composite type or a domain over one.
+func ISCOMPLEX(pstate: ParseState, typid: int): bool {
+    return typeOrDomainTypeRelid(pstate, typid) != InvalidOid;
+}
+
+## ParseFuncOrColumn: the node for a function call `funcname(fargs)` (already-transformed arguments), or, with
+## `fncall` None, for the column projection `fargs[0].funcname` (None when the projection fails, so that the caller
+## can report it). `last_srf` is pstate.p_last_srf from before the arguments were transformed; `proc_call` is
+## a CALL statement's call.
+pub safe func ParseFuncOrColumn(pstate: ParseState, funcname: NodeList?, fargs0: NodeList?, last_srf: Node?,
+        fncall: FuncCall?, proc_call: bool, location: int): Node? {
+    let is_column = fncall == None;
+    var agg_order: NodeList? = None;
+    var agg_filter_raw: Node? = None;
+    var over: Node? = None;
+    var agg_within_group = false;
+    var agg_star = false;
+    var agg_distinct = false;
+    var func_variadic = false;
+    var ignore_nulls = NO_NULLTREATMENT;
+    var funcformat = COERCE_EXPLICIT_CALL;
+    match (fncall) {
+        Some(f) => {
+            agg_order = f.agg_order;
+            agg_filter_raw = f.agg_filter;
+            over = f.over;
+            agg_within_group = f.agg_within_group;
+            agg_star = f.agg_star;
+            agg_distinct = f.agg_distinct;
+            func_variadic = f.func_variadic;
+            ignore_nulls = f.ignore_nulls;
+            funcformat = f.funcformat;
+        }
+        None => {}
+    }
+
+    # If there's an aggregate filter, transform it using transformWhereClause()
+    var agg_filter: Node? = None;
+    if (agg_filter_raw != None) {
+        let qual = pstate.env.hooks.transformExpr(pstate, agg_filter_raw, EXPR_KIND_FILTER);
+        agg_filter = coerce_to_boolean(pstate, qual, "FILTER");
+    }
+
+    # Most of the rest of the parser just assumes that functions do not have more than FUNC_MAX_ARGS
+    # parameters.  We have to test here to protect against array overruns, etc.
+    if (listLength(fargs0) > FUNC_MAX_ARGS) {
+        throw tooManyArgs(pstate, location, 140);
+    }
+
+    # Extract arg type info in preparation for function lookup.  If any arguments are Param markers of type
+    # VOID, we discard them from the parameter list.  This is a hack to allow the JDBC driver to not have to
+    # distinguish "input" and "output" parameter symbols while parsing function-call constructs.
+    var kept: list[Node?] = [];
+    var actual_arg_types: list[int] = [];
+    for (arg in listCells(fargs0)) {
+        let argtype = exprType(arg);
+        if (argtype == VOIDOID and isA(arg, T_Param) and not is_column and not agg_within_group) {
+            continue;
+        }
+        kept.push(arg);
+        actual_arg_types.push(argtype);
+    }
+    var fargs: NodeList? = fargs0;
+    if (kept.length() != listLength(fargs0)) {
+        fargs = makeList(kept);
+    }
+    let nargs = actual_arg_types.length();
+
+    # Check for named arguments; if there are any, build a list of names.
+    var argnames: list[string] = [];
+    for (arg in listCells(fargs)) {
+        if (isA(arg, T_NamedArgExpr)) {
+            let na: NamedArgExpr = arg! as NamedArgExpr;
+            let naname = na.name!;
+            for (prev in argnames) {
+                if (prev == naname) {
+                    throw pfErr(pstate, ERRCODE_SYNTAX_ERROR, "argument name \"" + naname + "\" used more than once",
+                        na.location, 196);
+                }
+            }
+            argnames.push(naname);
+        } else {
+            if (argnames.length() > 0) {
+                throw pfErr(pstate, ERRCODE_SYNTAX_ERROR, "positional argument cannot follow named argument",
+                    exprLocation(arg), 207);
+            }
+        }
+    }
+
+    var first_arg: Node? = None;
+    if (fargs != None) {
+        first_arg = listCells(fargs)[0];
+    }
+
+    # Decide whether it's legitimate to consider the construct to be a column projection.
+    let could_be_projection = nargs == 1 and not proc_call and agg_order == None and agg_filter == None and
+        not agg_star and not agg_distinct and over == None and not func_variadic and argnames.length() == 0 and
+        listLength(funcname) == 1 and (actual_arg_types[0] == RECORDOID or ISCOMPLEX(pstate, actual_arg_types[0]));
+
+    # If it's column syntax, check for column projection case first.
+    if (could_be_projection and is_column) {
+        let retval = ParseComplexProjection(pstate, nameOf(listCells(funcname)[0]), first_arg, location);
+        if (retval != None) { return retval; }
+        # If ParseComplexProjection doesn't recognize it as a projection, just press on.
+    }
+
+    # func_get_detail looks up the function in the catalogs, does disambiguation for polymorphic functions,
+    # handles inheritance, and returns the funcid and type and set or singleton status of the function's
+    # return value.
+    var fd = FuncDetail(code = FUNCDETAIL_NOTFOUND, fgc_flags = 0);
+    try {
+        fd = func_get_detail(pstate, funcname, fargs, argnames, nargs, actual_arg_types, not func_variadic, true,
+            proc_call);
+    } catch (PgError as e) {
+        throw withErrPosition(Some(pstate), location, e);
+    }
+    let fdresult = fd.code;
+    let fgc_flags = fd.fgc_flags;
+    let funcid = fd.funcid;
+    var rettype = fd.rettype;
+    let retset = fd.retset;
+    let nvargs = fd.nvargs;
+    let vatype = fd.vatype;
+    var declared_arg_types: list[int] = [];
+    for (t in fd.true_typeids) { declared_arg_types.push(t); }
+    let argdefaults = fd.argdefaults;
+    var aggkind = 0;
+
+    # Check for various wrong-kind-of-routine cases.
+
+    # If this is a CALL, reject things that aren't procedures
+    if (proc_call and (fdresult == FUNCDETAIL_NORMAL or fdresult == FUNCDETAIL_AGGREGATE or
+            fdresult == FUNCDETAIL_WINDOWFUNC or fdresult == FUNCDETAIL_COERCION)) {
+        throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE,
+            func_signature_string(pstate, funcname, nargs, argnames, actual_arg_types) + " is not a procedure",
+            location, 290, hint = "To call a function, use SELECT.");
+    }
+    # Conversely, if not a CALL, reject procedures
+    if (fdresult == FUNCDETAIL_PROCEDURE and not proc_call) {
+        throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE,
+            func_signature_string(pstate, funcname, nargs, argnames, actual_arg_types) + " is a procedure",
+            location, 300, hint = "To call a procedure, use CALL.");
+    }
+
+    if (fdresult == FUNCDETAIL_NORMAL or fdresult == FUNCDETAIL_PROCEDURE or fdresult == FUNCDETAIL_COERCION) {
+        # In these cases, complain if there was anything indicating it must be an aggregate or window function.
+        let fname = NameListToString(funcname);
+        if (agg_star) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, fname + "(*) specified, but " + fname +
+                " is not an aggregate function", location, 318);
+        }
+        if (agg_distinct) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "DISTINCT specified, but " + fname +
+                " is not an aggregate function", location, 325);
+        }
+        if (agg_within_group) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "WITHIN GROUP specified, but " + fname +
+                " is not an aggregate function", location, 331);
+        }
+        if (agg_order != None) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "ORDER BY specified, but " + fname +
+                " is not an aggregate function", location, 337);
+        }
+        if (agg_filter != None) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "FILTER specified, but " + fname +
+                " is not an aggregate function", location, 343);
+        }
+        if (over != None) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "OVER specified, but " + fname +
+                " is not a window function nor an aggregate function", location, 349);
+        }
+        if (ignore_nulls != NO_NULLTREATMENT) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "RESPECT/IGNORE NULLS specified, but " + fname +
+                " is not a window function", location, 355);
+        }
+    }
+
+    # So far so good, so do some fdresult-type-specific processing.
+    if (fdresult == FUNCDETAIL_NORMAL or fdresult == FUNCDETAIL_PROCEDURE) {
+        # Nothing special to do for these cases.
+    } else if (fdresult == FUNCDETAIL_AGGREGATE) {
+        # It's an aggregate; fetch needed info from the pg_aggregate entry.
+        var catDirectArgs = 0;
+        match (SearchSysCache1(pstate.cache(), AGGFNOID, CDatum.Int(funcid))) {
+            Some(tup) => {
+                let k = tup.getText(Anum_pg_aggregate_aggkind);
+                if (k.byteLength() > 0) { aggkind = k.byteAt(0); }
+                catDirectArgs = tup.getInt(Anum_pg_aggregate_aggnumdirectargs);
+            }
+            None => {
+                throw internalError("cache lookup failed for aggregate " + funcid.to_string(), FILE, 381, ROUTINE);
+            }
+        }
+        let fname = NameListToString(funcname);
+
+        # Now check various disallowed cases.
+        if (aggkind == AGGKIND_ORDERED_SET or aggkind == AGGKIND_HYPOTHETICAL) {
+            if (not agg_within_group) {
+                throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "WITHIN GROUP is required for ordered-set aggregate " +
+                    fname, location, 394);
+            }
+            if (over != None) {
+                throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "OVER is not supported for ordered-set aggregate " +
+                    fname, location, 400);
+            }
+            # gram.y rejects DISTINCT + WITHIN GROUP, and VARIADIC + WITHIN GROUP
+
+            # Verify that the right number of direct and aggregated args were supplied.
+            let numAggregatedArgs = listLength(agg_order);
+            let numDirectArgs = nargs - numAggregatedArgs;
+            if (vatype == InvalidOid) {
+                if (numDirectArgs != catDirectArgs) {
+                    throw orderedSetArgsError(pstate, funcname, nargs, argnames, actual_arg_types, catDirectArgs,
+                        numDirectArgs, location, 427);
+                }
+            } else {
+                # If it's variadic, the variadic arguments could be direct or aggregated.
+                var pronargs = nargs;
+                if (nvargs > 1) { pronargs = pronargs - (nvargs - 1); }
+                if (catDirectArgs < pronargs) {
+                    # VARIADIC isn't part of direct args, so still easy
+                    if (numDirectArgs != catDirectArgs) {
+                        throw orderedSetArgsError(pstate, funcname, nargs, argnames, actual_arg_types, catDirectArgs,
+                            numDirectArgs, location, 458);
+                    }
+                } else {
+                    # Both direct and aggregated args were declared variadic.
+                    if (aggkind == AGGKIND_HYPOTHETICAL) {
+                        if (nvargs != 2 * numAggregatedArgs) {
+                            throw pfErr(pstate, ERRCODE_UNDEFINED_FUNCTION, "function " +
+                                func_signature_string(pstate, funcname, nargs, argnames, actual_arg_types) +
+                                " does not exist", location, 485, hint = "To use the hypothetical-set aggregate " +
+                                fname + ", the number of hypothetical direct arguments (here " +
+                                (nvargs - numAggregatedArgs).to_string() +
+                                ") must match the number of ordering columns (here " +
+                                numAggregatedArgs.to_string() + ").");
+                        }
+                    } else {
+                        if (nvargs <= numAggregatedArgs) {
+                            throw pfErr(pstate, ERRCODE_UNDEFINED_FUNCTION, "function " +
+                                func_signature_string(pstate, funcname, nargs, argnames, actual_arg_types) +
+                                " does not exist", location, 499, hint = plural(catDirectArgs,
+                                "There is an ordered-set aggregate " + fname + ", but it requires at least " +
+                                catDirectArgs.to_string() + " direct argument.",
+                                "There is an ordered-set aggregate " + fname + ", but it requires at least " +
+                                catDirectArgs.to_string() + " direct arguments."));
+                        }
+                    }
+                }
+            }
+
+            # Check type matching of hypothetical arguments
+            if (aggkind == AGGKIND_HYPOTHETICAL) {
+                unify_hypothetical_args(pstate, fargs, numAggregatedArgs, edits: actual_arg_types,
+                    declared_arg_types);
+            }
+        } else {
+            # Normal aggregate, so it can't have WITHIN GROUP
+            if (agg_within_group) {
+                throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, fname +
+                    " is not an ordered-set aggregate, so it cannot have WITHIN GROUP", location, 524);
+            }
+        }
+
+        # It also can't treat nulls as a window function
+        if (ignore_nulls != NO_NULLTREATMENT) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "aggregate functions do not accept RESPECT/IGNORE NULLS",
+                location, 532);
+        }
+    } else if (fdresult == FUNCDETAIL_WINDOWFUNC) {
+        # True window functions must be called with a window definition.
+        if (over == None) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "window function " + NameListToString(funcname) +
+                " requires an OVER clause", location, 543);
+        }
+        # And, per spec, WITHIN GROUP isn't allowed
+        if (agg_within_group) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, "window function " + NameListToString(funcname) +
+                " cannot have WITHIN GROUP", location, 550);
+        }
+    } else if (fdresult == FUNCDETAIL_COERCION) {
+        # We interpreted it as a type coercion. coerce_type can handle these cases, so why duplicate code...
+        return coerce_type(pstate, listCells(fargs)[0], actual_arg_types[0], rettype, -1, COERCION_EXPLICIT,
+            COERCE_EXPLICIT_CALL, location);
+    } else if (fdresult == FUNCDETAIL_MULTIPLE) {
+        # We found multiple possible functional matches.  If we are dealing with attribute notation, return
+        # failure, letting the caller report "no such column" (we already determined there wasn't one).  If
+        # dealing with function notation, report "ambiguous function", regardless of whether there's also a
+        # column by this name.
+        if (is_column) { return None; }
+        let sig = func_signature_string(pstate, funcname, nargs, argnames, actual_arg_types);
+        if (proc_call) {
+            throw pfErr(pstate, ERRCODE_AMBIGUOUS_FUNCTION, "procedure " + sig + " is not unique", location, 579,
+                detail = "Could not choose a best candidate procedure.",
+                hint = "You might need to add explicit type casts.");
+        }
+        throw pfErr(pstate, ERRCODE_AMBIGUOUS_FUNCTION, "function " + sig + " is not unique", location, 588,
+            detail = "Could not choose a best candidate function.", hint = "You might need to add explicit type casts.");
+    } else {
+        # Not found as a function.  If we are dealing with attribute notation, return failure, letting the
+        # caller report "no such column" (we already determined there wasn't one).
+        if (is_column) { return None; }
+
+        # Check for column projection interpretation, since we didn't before.
+        if (could_be_projection) {
+            let retval = ParseComplexProjection(pstate, nameOf(listCells(funcname)[0]), first_arg, location);
+            if (retval != None) { return retval; }
+        }
+
+        # No function, and no column either.  Since we're dealing with function notation, report "function
+        # does not exist".
+        let sig = func_signature_string(pstate, funcname, nargs, argnames, actual_arg_types);
+        if (listLength(agg_order) > 1 and not agg_within_group) {
+            # It's agg(x, ORDER BY y,z) ... perhaps misplaced ORDER BY
+            throw pfErr(pstate, ERRCODE_UNDEFINED_FUNCTION, "function " + sig + " does not exist", location, 629,
+                detail = "No aggregate function matches the given name and argument types.",
+                hint = "Perhaps you misplaced ORDER BY; ORDER BY must appear after all regular arguments of the " +
+                    "aggregate.");
+        }
+        let dh = func_lookup_failure_details(fgc_flags, argnames, proc_call);
+        if (proc_call) {
+            throw pfErr(pstate, ERRCODE_UNDEFINED_FUNCTION, "procedure " + sig + " does not exist", location, 640,
+                detail = dh.detail, hint = dh.hint);
+        }
+        throw pfErr(pstate, ERRCODE_UNDEFINED_FUNCTION, "function " + sig + " does not exist", location, 649,
+            detail = dh.detail, hint = dh.hint);
+    }
+
+    # If there are default arguments, we have to include their types in actual_arg_types for the purpose of
+    # checking generic type consistency.  However, we do NOT put them into the generated parse node, because
+    # their actual values might change before the query gets run.  The planner has to insert the up-to-date
+    # values at plan time.
+    var nargsplusdefs = nargs;
+    for (expr in listCells(argdefaults)) {
+        # probably shouldn't happen ...
+        if (nargsplusdefs >= FUNC_MAX_ARGS) {
+            throw tooManyArgs(pstate, location, 673);
+        }
+        if (nargsplusdefs < actual_arg_types.length()) {
+            actual_arg_types[nargsplusdefs] = exprType(expr);
+        } else {
+            actual_arg_types.push(exprType(expr));
+        }
+        nargsplusdefs = nargsplusdefs + 1;
+    }
+
+    # enforce consistency with polymorphic argument and return types
+    rettype = enforce_generic_type_consistency(pstate, actual_arg_types, edits: declared_arg_types, nargsplusdefs,
+        rettype, false);
+
+    # Reject any attempt to call a function that takes or returns type internal from SQL.
+    var i = 0;
+    while (i < nargsplusdefs) {
+        if (declared_arg_types[i] == INTERNALOID) {
+            throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED,
+                "functions accepting type \"internal\" cannot be called explicitly", location, 708);
+        }
+        i = i + 1;
+    }
+    if (rettype == INTERNALOID) {
+        throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED,
+            "functions returning type \"internal\" cannot be called explicitly", location, 715);
+    }
+
+    # perform the necessary typecasting of arguments
+    make_fn_arguments(pstate, fargs, actual_arg_types, declared_arg_types);
+
+    # If the function isn't actually variadic, forget any VARIADIC decoration on the call.
+    if (vatype == InvalidOid) {
+        func_variadic = false;
+    }
+
+    # If it's a variadic function call, transform the last nvargs arguments into an array --- unless it's an
+    # "any" variadic.
+    if (nvargs > 0 and vatype != ANYOID) {
+        let non_var_args = nargs - nvargs;
+        let cells = listCells(fargs);
+        var head: list[Node?] = [];
+        var vargsL: list[Node?] = [];
+        var k = 0;
+        while (k < cells.length()) {
+            if (k < non_var_args) { head.push(cells[k]); } else { vargsL.push(cells[k]); }
+            k = k + 1;
+        }
+        let vargs = makeList(vargsL);
+        let newa = ArrayExpr();
+        newa.elements = vargs;
+        # assume all the variadic arguments were coerced to the same type
+        newa.element_typeid = exprType(vargsL[0]);
+        newa.array_typeid = get_array_type(pstate.cache(), newa.element_typeid);
+        if (newa.array_typeid == InvalidOid) {
+            throw pfErr(pstate, ERRCODE_UNDEFINED_OBJECT, "could not find array type for data type " +
+                format_type_be(pstate.cache(), pstate.env.searchPath, newa.element_typeid), listLocation(vargsL), 754);
+        }
+        # array_collid will be set by parse_collate.c
+        newa.multidims = false;
+        newa.location = listLocation(vargsL);
+        head.push(Some(newa));
+        fargs = makeList(head);
+        # We could not have had VARIADIC marking before ...
+        func_variadic = true;
+    }
+
+    # If an "any" variadic is called with explicit VARIADIC marking, insist that the variadic parameter be of
+    # some array type.
+    if (nargs > 0 and vatype == ANYOID and func_variadic) {
+        let va_arr_typid = actual_arg_types[nargs - 1];
+        if (get_base_element_type(pstate.cache(), va_arr_typid) == InvalidOid) {
+            let cells = listCells(fargs);
+            throw pfErr(pstate, ERRCODE_DATATYPE_MISMATCH, "VARIADIC argument must be an array",
+                exprLocation(cells[cells.length() - 1]), 780);
+        }
+    }
+
+    # if it returns a set, check that's OK
+    if (retset) {
+        check_srf_call_placement(pstate, last_srf, location);
+    }
+
+    # build the appropriate output structure
+    var retval: Node? = None;
+    if (fdresult == FUNCDETAIL_NORMAL or fdresult == FUNCDETAIL_PROCEDURE) {
+        let funcexpr = FuncExpr();
+        funcexpr.funcid = funcid;
+        funcexpr.funcresulttype = rettype;
+        funcexpr.funcretset = retset;
+        funcexpr.funcvariadic = func_variadic;
+        funcexpr.funcformat = funcformat;
+        # funccollid and inputcollid will be set by parse_collate.c
+        funcexpr.args = fargs;
+        funcexpr.location = location;
+        let up_retval: Node = funcexpr;
+        retval = Some(up_retval);
+    } else if (fdresult == FUNCDETAIL_AGGREGATE and over == None) {
+        # aggregate function
+        let aggref = Aggref();
+        aggref.aggfnoid = funcid;
+        aggref.aggtype = rettype;
+        # aggcollid and inputcollid will be set by parse_collate.c
+        aggref.aggtranstype = InvalidOid;   # will be set by planner
+        # aggargtypes will be set by transformAggregateCall
+        # aggdirectargs and args will be set by transformAggregateCall
+        # aggorder and aggdistinct will be set by transformAggregateCall
+        aggref.aggfilter = agg_filter;
+        aggref.aggstar = agg_star;
+        aggref.aggvariadic = func_variadic;
+        aggref.aggkind = aggkind;
+        aggref.aggpresorted = false;
+        # agglevelsup will be set by transformAggregateCall
+        aggref.aggsplit = AGGSPLIT_SIMPLE;   # planner might change this
+        aggref.aggno = -1;   # planner will set aggno and aggtransno
+        aggref.aggtransno = -1;
+        aggref.location = location;
+
+        # Reject attempt to call a parameterless aggregate without (*) syntax.  This is mere pedantry but some
+        # folks insisted ...
+        if (listLength(fargs) > FUNC_MAX_ARGS - 1) {
+            throw aggTooManyArgs(pstate, location, 838);
+        }
+        if (fargs == None and not agg_star and not agg_within_group) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, NameListToString(funcname) +
+                "(*) must be used to call a parameterless aggregate function", location, 851);
+        }
+        if (retset) {
+            throw pfErr(pstate, ERRCODE_INVALID_FUNCTION_DEFINITION, "aggregates cannot return sets", location, 858);
+        }
+
+        # We might want to support named arguments later, but disallow it for now.  We'd need to figure out
+        # the parsed representation (should the NamedArgExprs go above or below the TargetEntry nodes?) and
+        # then teach the planner to reorder the list properly.  Or maybe we could make transformAggregateCall
+        # do that?  However, if you'd also like to allow default arguments for aggregates, we'd need to do it
+        # in planning to avoid semantic problems.
+        if (argnames.length() > 0) {
+            throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "aggregates cannot use named arguments", location, 873);
+        }
+
+        # parse_agg.c does additional aggregate-specific processing
+        transformAggregateCall(pstate, aggref, fargs, agg_order, agg_distinct);
+
+        let up_retval: Node = aggref;
+        retval = Some(up_retval);
+    } else {
+        # window function
+        let wfunc = WindowFunc();
+        wfunc.winfnoid = funcid;
+        wfunc.wintype = rettype;
+        # wincollid and inputcollid will be set by parse_collate.c
+        wfunc.args = fargs;
+        # winref will be set by transformWindowFuncCall
+        wfunc.winstar = agg_star;
+        wfunc.winagg = fdresult == FUNCDETAIL_AGGREGATE;
+        wfunc.aggfilter = agg_filter;
+        wfunc.ignore_nulls = ignore_nulls;
+        wfunc.runCondition = None;
+        wfunc.location = location;
+
+        # agg_star is allowed for aggregate functions but distinct isn't
+        if (agg_distinct) {
+            throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "DISTINCT is not implemented for window functions",
+                location, 907);
+        }
+
+        # Reject attempt to call a parameterless aggregate without (*) syntax.  This is mere pedantry but some
+        # folks insisted ...
+        if (wfunc.winagg and listLength(fargs) > FUNC_MAX_ARGS - 1) {
+            throw aggTooManyArgs(pstate, location, 917);
+        }
+        if (wfunc.winagg and fargs == None and not agg_star) {
+            throw pfErr(pstate, ERRCODE_WRONG_OBJECT_TYPE, NameListToString(funcname) +
+                "(*) must be used to call a parameterless aggregate function", location, 930);
+        }
+
+        # ordered aggs not allowed in windows yet
+        if (agg_order != None) {
+            throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED,
+                "aggregate ORDER BY is not implemented for window functions", location, 940);
+        }
+
+        # FILTER is not yet supported with true window functions
+        if (not wfunc.winagg and agg_filter != None) {
+            throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED,
+                "FILTER is not implemented for non-aggregate window functions", location, 949);
+        }
+
+        # Window functions can't either take or return sets
+        if (pstate.p_last_srf != last_srf) {
+            throw pfErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED,
+                "window function calls cannot contain set-returning function calls", exprLocation(pstate.p_last_srf),
+                958, hint = "You might be able to move the set-returning function into a LATERAL FROM item.");
+        }
+        if (retset) {
+            throw pfErr(pstate, ERRCODE_INVALID_FUNCTION_DEFINITION, "window functions cannot return sets", location,
+                966);
+        }
+
+        # parse_agg.c does additional window-func-specific processing
+        let windef: WindowDef = over! as WindowDef;
+        transformWindowFuncCall(pstate, wfunc, windef);
+
+        let up_retval: Node = wfunc;
+        retval = Some(up_retval);
+    }
+
+    # if it returns a set, remember it for error checks at higher levels
+    if (retset) {
+        var ps = pstate;
+        ps.p_last_srf = retval;
+    }
+
+    return retval;
+}
+
+## The "function %s does not exist" error of an ordered-set aggregate given the wrong number of direct
+## arguments.
+func orderedSetArgsError(pstate: ParseState, funcname: NodeList?, nargs: int, argnames: list[string],
+        actual_arg_types: list[int], catDirectArgs: int, numDirectArgs: int, location: int, line: int): PgError {
+    let fname = NameListToString(funcname);
+    let tail = ", but it requires " + catDirectArgs.to_string();
+    return pfErr(pstate, ERRCODE_UNDEFINED_FUNCTION, "function " +
+        func_signature_string(pstate, funcname, nargs, argnames, actual_arg_types) + " does not exist", location, line,
+        hint = plural(catDirectArgs,
+            "There is an ordered-set aggregate " + fname + tail + " direct argument, not " +
+                numDirectArgs.to_string() + ".",
+            "There is an ordered-set aggregate " + fname + tail + " direct arguments, not " +
+                numDirectArgs.to_string() + "."));
+}
+
+## The value of a String node.
+func nameOf(n: Node?): string {
+    let s: String = n! as String;
+    return s.sval!;
+}
+
+## exprLocation of a List: the leftmost location of its members, -1 if none has one.
+func listLocation(items: list[Node?]): int {
+    var loc = -1;
+    for (e in items) {
+        let l = exprLocation(e);
+        if (loc < 0) {
+            loc = l;
+        } else if (l >= 0 and l < loc) {
+            loc = l;
+        }
+    }
+    return loc;
+}
+
+## unify_hypothetical_args: ensure that each hypothetical direct argument of a hypothetical-set aggregate has
+## the same type as the corresponding aggregated argument. Modify the expressions in the fargs list, if
+## necessary, and update actual_arg_types[].
+##
+## If the agg declared its args non-ANY (even ANYELEMENT), we need only a sanity check that the declared
+## types match; make_fn_arguments will coerce the actual arguments to match the declared ones.  But if the
+## declaration is ANY, nothing will happen in make_fn_arguments, so we need to fix any mismatch here.  We use
+## the same type resolution logic as UNION etc.
+safe func unify_hypothetical_args(pstate: ParseState, fargs: NodeList?, numAggregatedArgs: int,
+        edits actual_arg_types: list[int], declared_arg_types: list[int]): void {
+    let numDirectArgs = listLength(fargs) - numAggregatedArgs;
+    let numNonHypotheticalArgs = numDirectArgs - numAggregatedArgs;
+    # safety check (should only trigger with a misdeclared agg)
+    if (numNonHypotheticalArgs < 0) {
+        throw internalError("incorrect number of arguments to hypothetical-set aggregate", FILE, 1942,
+            "unify_hypothetical_args");
+    }
+    var fl = fargs!;
+    # Check each hypothetical arg and corresponding aggregated arg
+    var hargpos = numNonHypotheticalArgs;
+    while (hargpos < numDirectArgs) {
+        let aargpos = numDirectArgs + (hargpos - numNonHypotheticalArgs);
+        # A mismatch means AggregateCreate didn't check properly ...
+        if (declared_arg_types[hargpos] != declared_arg_types[aargpos]) {
+            throw internalError("hypothetical-set aggregate has inconsistent declared argument types", FILE, 1955,
+                "unify_hypothetical_args");
+        }
+        # No need to unify if make_fn_arguments will coerce
+        if (declared_arg_types[hargpos] != ANYOID) {
+            hargpos = hargpos + 1;
+            continue;
+        }
+
+        # Select common type, giving preference to the aggregated argument's type (we'd rather coerce the
+        # direct argument once than coerce all the aggregated values).
+        let harg = fl.elems[hargpos];
+        let aarg = fl.elems[aargpos];
+        let pair = makeList([aarg, harg]);
+        let commontype = select_common_type(pstate, pair, Some("WITHIN GROUP"));
+        let commontypmod = select_common_typmod(pstate, pair, commontype);
+
+        # Perform the coercions.  We don't need to worry about NamedArgExprs here because they aren't
+        # supported with aggregates.
+        fl.elems[hargpos] = coerce_type(pstate, harg, actual_arg_types[hargpos], commontype, commontypmod,
+            COERCION_IMPLICIT, COERCE_IMPLICIT_CAST, -1);
+        actual_arg_types[hargpos] = commontype;
+        fl.elems[aargpos] = coerce_type(pstate, aarg, actual_arg_types[aargpos], commontype, commontypmod,
+            COERCION_IMPLICIT, COERCE_IMPLICIT_CAST, -1);
+        actual_arg_types[aargpos] = commontype;
+        hargpos = hargpos + 1;
+    }
+}
+
+## ParseComplexProjection: handles function calls with a single argument that is of complex type. If the
+## function call is actually a column projection, return a suitably transformed expression tree.  If not,
+## return None.
+pub safe func ParseComplexProjection(pstate: ParseState, funcname: string, first_arg: Node?, location: int): Node? {
+    # Special case for whole-row Vars so that we can resolve (foo.*).bar even when foo is a reference to a
+    # subselect, join, or RECORD function.  A bonus is that we avoid generating an unnecessary FieldSelect;
+    # our result can omit the whole-row Var and just be a Var for the selected field.
+    #
+    # This case could be handled by expandRecordVariable, but it's more efficient to do it this way when
+    # possible.
+    if (isA(first_arg, T_Var)) {
+        let v: Var = first_arg! as Var;
+        if (v.varattno == InvalidAttrNumber) {
+            let nsitem = GetNSItemByVar(pstate, v);
+            # Return a Var if funcname matches a column, else None
+            return scanNSItemForColumn(pstate, nsitem, v.varlevelsup, funcname, location);
+        }
+    }
+
+    # Else do it the hard way with get_expr_result_tupdesc().
+    #
+    # If it's a Var of type RECORD, we have to work even harder: we have to find what the Var refers to,
+    # and pass that to get_expr_result_tupdesc. That task is handled by expandRecordVariable().
+    var tupdesc: TupleDesc? = None;
+    if (isA(first_arg, T_Var)) {
+        let v: Var = first_arg! as Var;
+        if (v.vartype == RECORDOID) {
+            tupdesc = Some(expandRecordVariable(pstate, v, 0));
+        }
+    }
+    if (tupdesc == None) {
+        # get_expr_result_tupdesc(first_arg, true)
+        let r = get_expr_result_type(pstate.cache(), first_arg);
+        if (r.cls == TYPEFUNC_COMPOSITE or r.cls == TYPEFUNC_COMPOSITE_DOMAIN) {
+            tupdesc = r.tupdesc;
+        }
+    }
+    if (tupdesc == None) {
+        return None;   # unresolvable RECORD type
+    }
+    let td = tupdesc!;
+
+    var i = 0;
+    while (i < td.attrs.length()) {
+        let att = td.attrs[i];
+        if (funcname == att.attname and not att.attisdropped) {
+            # Success, so generate a FieldSelect expression
+            let fselect = FieldSelect();
+            fselect.arg = first_arg;
+            fselect.fieldnum = i + 1;
+            fselect.resulttype = att.atttypid;
+            fselect.resulttypmod = att.atttypmod;
+            # save attribute's collation for parse_collate.c
+            fselect.resultcollid = att.attcollation;
+            return Some(fselect);
+        }
+        i = i + 1;
+    }
+
+    return None;   # funcname does not match any column
+}

@@ -1,0 +1,1868 @@
+@mode(host.dual)
+
+# Range table and namespace support for parse analysis. Upstream: src/backend/parser/parse_relation.c.
+#
+# Relations are read through the SysCache (pg_class / pg_attribute), so a relation created by an earlier
+# statement (CREATE TABLE's catalog overlay) is found the same way as a bootstrap catalog. No locks are taken
+# (one session); `rellockmode` is still recorded as upstream does. ENR (ephemeral named relations) are not
+# supported: there are no trigger transition tables yet.
+#
+# ParseState fields are mutated through a local alias (`var ps = pstate;`): classes are references, so this
+# changes the caller's object (the pattern backend/nodes/list.loup uses).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, isA, nodeTag, listLength);
+from backend.nodes.list import (lappend, lappend_int, lappend_oid, listCells, listInts, makeList, makeScalarList);
+from backend.nodes.generated.nodetags import (T_Query, T_RangeTblRef, T_JoinExpr, T_Var, T_String, T_OidList, T_FuncExpr,
+    T_IntList);
+from backend.nodes.generated.node_enums import (RTE_RELATION, RTE_SUBQUERY, RTE_JOIN, RTE_FUNCTION, RTE_TABLEFUNC,
+    RTE_VALUES, RTE_CTE, RTE_NAMEDTUPLESTORE, RTE_RESULT, RTE_GROUP, VAR_RETURNING_DEFAULT, CMD_SELECT,
+    TFT_XMLTABLE);
+from backend.nodes.generated.primnodes import (Alias, RangeVar, Var, Const, TargetEntry, JoinExpr, RangeTblRef,
+    TableFunc, FuncExpr);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, RTEPermissionInfo, RangeTblFunction,
+    CommonTableExpr, RangeFunction, ColumnDef, TypeName, LockingClause, CTESearchClause, CTECycleClause);
+from backend.nodes.generated.value import (String);
+from backend.nodes.value import (makeString);
+from backend.nodes.makefuncs import (makeAlias, makeVar, makeTargetEntry, makeNullConstLB);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.bitmapset import (bms_add_member, bms_union);
+from backend.nodes.nodeFuncs import (exprType, exprTypmod, exprCollation, exprLocation);
+from backend.catalog.catstore import (Datum, CatTuple);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1, SearchSysCacheExists2);
+from backend.catalog.generated.syscache_ids import (RELOID, ATTNUM);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relkind);
+from backend.catalog.generated.pg_type_d import (INT4OID, INT8OID, OIDOID, TIDOID, XIDOID, CIDOID, RECORDOID);
+from backend.catalog.namespaces import (LookupNamespaceNoError);
+from backend.catalog.relnames import (get_relname_relid, RangeVarGetRelid);
+from backend.utils.cache.lsyscache import (get_typtype, get_attname);
+from backend.utils.fmgr.funcapi import (TupleDesc, TupleAttr, RelationTupleDesc, get_expr_result_type,
+    get_func_result_name, tupleDescAppend, TYPEFUNC_SCALAR, TYPEFUNC_COMPOSITE, TYPEFUNC_COMPOSITE_DOMAIN,
+    TYPEFUNC_RECORD);
+from backend.utils.adt.levenshtein import (varstr_levenshtein_less_equal);
+from backend.utils.adt.format_type import (format_type_be);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.errcodes import (ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_DUPLICATE_ALIAS, ERRCODE_INVALID_COLUMN_REFERENCE,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_UNDEFINED_TABLE, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_TOO_MANY_COLUMNS, ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_DATATYPE_MISMATCH,
+    ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_DUPLICATE_COLUMN);
+from backend.parser.parse_node import (ParseState, ParseNamespaceItem, ParseNamespaceColumn, parseError, plainError,
+    internalError, withErrPosition, MaxTupleAttributeNumber, EXPR_KIND_CHECK_CONSTRAINT,
+    EXPR_KIND_GENERATED_COLUMN, EXPR_KIND_MERGE_WHEN);
+from backend.parser.parse_type import (typenameTypeIdAndMod, GetColumnDefCollation);
+
+pub const ACL_SELECT: int = 2;
+pub const FirstLowInvalidHeapAttributeNumber: int = -7;
+pub const TableOidAttributeNumber: int = -6;
+pub const AccessShareLock: int = 1;
+pub const RowShareLock: int = 2;
+pub const RowExclusiveLock: int = 3;
+pub const MaxAttrNumber: int = 32767;
+pub const MaxHeapAttributeNumber: int = 1600;
+pub const RECORDARRAYOID: int = 2287;
+## RELKIND_COMPOSITE_TYPE ('c').
+const RELKIND_COMPOSITE_TYPE: int = 99;
+const MAX_FUZZY_DISTANCE: int = 3;
+
+func relErr(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return plainError(sqlstate, message, "parse_relation.c", line, routine, detail, hint);
+}
+
+func relPosErr(pstate: ParseState, sqlstate: string, message: string, location: int, line: int, routine: string,
+        detail: string = "", hint: string = ""): PgError {
+    return parseError(Some(pstate), sqlstate, message, location, "parse_relation.c", line, routine, detail, hint);
+}
+
+func strVal(n: Node?): string {
+    let s: String = n! as String;
+    return s.sval!;
+}
+
+func aliasName(a: Alias): string { return a.aliasname!; }
+
+func erefOf(rte: RangeTblEntry): Alias {
+    let a: Alias = rte.eref! as Alias;
+    return a;
+}
+
+func aliasOf(rte: RangeTblEntry): Alias? {
+    match (rte.alias) {
+        Some(n) => {
+            let a: Alias = n as Alias;
+            return Some(a);
+        }
+        None => { return None; }
+    }
+}
+
+## rt_fetch(rangetable_index, rangetable).
+pub func rt_fetch(index: int, rtable: NodeList?): RangeTblEntry {
+    let rte: RangeTblEntry = rtable!.elems[index - 1]! as RangeTblEntry;
+    return rte;
+}
+
+## A namespace item found some query levels up (refnameNamespaceItem's result and *sublevels_up).
+pub class NSItemRef {
+    pub var nsitem: ParseNamespaceItem;
+    pub var levelsup: int;
+
+    pub func constructor(nsitem: ParseNamespaceItem, levelsup: int) {
+        self.nsitem = nsitem;
+        self.levelsup = levelsup;
+    }
+}
+
+## A CTE found some query levels up (scanNameSpaceForCTE's result and *ctelevelsup).
+pub class CTERef {
+    pub var cte: CommonTableExpr;
+    pub var levelsup: int;
+
+    pub func constructor(cte: CommonTableExpr, levelsup: int) {
+        self.cte = cte;
+        self.levelsup = levelsup;
+    }
+}
+
+# ---------------------------------------------------------------- namespace searches
+
+## refnameNamespaceItem: the namespace item a (possibly qualified) table name refers to, searching up the
+## query levels when `searchParents` (upstream: sublevels_up != NULL).
+pub func refnameNamespaceItem(pstate: ParseState, schemaname: string?, refname: string, location: int,
+        searchParents: bool): NSItemRef? {
+    var relId = 0;
+    match (schemaname) {
+        Some(sch) => {
+            let nsp = LookupNamespaceNoError(pstate.cache(), sch);
+            if (nsp == 0) { return None; }
+            relId = get_relname_relid(pstate.cache(), refname, nsp);
+            if (relId == 0) { return None; }
+        }
+        None => {}
+    }
+    var ps: ParseState? = Some(pstate);
+    var levelsup = 0;
+    while (ps != None) {
+        let p = ps!;
+        var result: ParseNamespaceItem? = None;
+        if (relId != 0) {
+            result = scanNameSpaceForRelid(p, relId, location);
+        } else {
+            result = scanNameSpaceForRefname(p, refname, location);
+        }
+        match (result) {
+            Some(r) => { return Some(NSItemRef(r, levelsup)); }
+            None => {}
+        }
+        if (not searchParents) { break; }
+        levelsup = levelsup + 1;
+        ps = p.parentParseState;
+    }
+    return None;
+}
+
+func scanNameSpaceForRefname(pstate: ParseState, refname: string, location: int): ParseNamespaceItem? {
+    var result: ParseNamespaceItem? = None;
+    for (nsitem in pstate.p_namespace) {
+        if (not nsitem.p_rel_visible) { continue; }
+        if (nsitem.p_lateral_only and not pstate.p_lateral_active) { continue; }
+        if (aliasName(nsitem.p_names) == refname) {
+            if (result != None) {
+                throw relPosErr(pstate, ERRCODE_AMBIGUOUS_ALIAS, "table reference \"" + refname + "\" is ambiguous",
+                    location, 220, "scanNameSpaceForRefname");
+            }
+            check_lateral_ref_ok(pstate, nsitem, location);
+            result = Some(nsitem);
+        }
+    }
+    return result;
+}
+
+func scanNameSpaceForRelid(pstate: ParseState, relid: int, location: int): ParseNamespaceItem? {
+    var result: ParseNamespaceItem? = None;
+    for (nsitem in pstate.p_namespace) {
+        let rte = nsitem.p_rte;
+        if (not nsitem.p_rel_visible) { continue; }
+        if (nsitem.p_lateral_only and not pstate.p_lateral_active) { continue; }
+        if (nsitem.p_returning_type != VAR_RETURNING_DEFAULT) { continue; }
+        if (rte.rtekind == RTE_RELATION and rte.relid == relid and rte.alias == None) {
+            if (result != None) {
+                throw relPosErr(pstate, ERRCODE_AMBIGUOUS_ALIAS, "table reference " + relid.to_string() +
+                    " is ambiguous", location, 267, "scanNameSpaceForRelid");
+            }
+            check_lateral_ref_ok(pstate, nsitem, location);
+            result = Some(nsitem);
+        }
+    }
+    return result;
+}
+
+## scanNameSpaceForCTE: the CTE named `refname` visible from `pstate`, and how many levels up it is.
+pub func scanNameSpaceForCTE(pstate: ParseState, refname: string): CTERef? {
+    var ps: ParseState? = Some(pstate);
+    var levelsup = 0;
+    while (ps != None) {
+        let p = ps!;
+        for (n in listCells(p.p_ctenamespace)) {
+            let cte: CommonTableExpr = n! as CommonTableExpr;
+            if (cte.ctename! == refname) { return Some(CTERef(cte, levelsup)); }
+        }
+        ps = p.parentParseState;
+        levelsup = levelsup + 1;
+    }
+    return None;
+}
+
+## isFutureCTE: is `refname` a WITH item not yet in scope?
+pub func isFutureCTE(pstate: ParseState, refname: string): bool {
+    var ps: ParseState? = Some(pstate);
+    while (ps != None) {
+        let p = ps!;
+        for (n in listCells(p.p_future_ctes)) {
+            let cte: CommonTableExpr = n! as CommonTableExpr;
+            if (cte.ctename! == refname) { return true; }
+        }
+        ps = p.parentParseState;
+    }
+    return false;
+}
+
+## scanNameSpaceForENR: no ephemeral named relations exist.
+pub func scanNameSpaceForENR(pstate: ParseState, refname: string): bool { return false; }
+
+func searchRangeTableForRel(pstate: ParseState, relation: RangeVar): RangeTblEntry? {
+    let refname = relation.relname!;
+    var relId = 0;
+    var cteLevelsup = 0;
+    var haveCte = false;
+    if (relation.schemaname == None) {
+        match (scanNameSpaceForCTE(pstate, refname)) {
+            Some(c) => {
+                haveCte = true;
+                cteLevelsup = c.levelsup;
+            }
+            None => {}
+        }
+    }
+    if (not haveCte) {
+        relId = RangeVarGetRelid(pstate.cache(), pstate.env.searchPath, pstate.env.dbname, relation.catalogname,
+            relation.schemaname, refname, true);
+    }
+    var ps: ParseState? = Some(pstate);
+    var levelsup = 0;
+    while (ps != None) {
+        let p = ps!;
+        for (n in listCells(p.p_rtable)) {
+            let rte: RangeTblEntry = n! as RangeTblEntry;
+            if (rte.rtekind == RTE_RELATION and relId != 0 and rte.relid == relId) { return Some(rte); }
+            if (rte.rtekind == RTE_CTE and haveCte and rte.ctelevelsup + levelsup == cteLevelsup and
+                    rte.ctename! == refname) {
+                return Some(rte);
+            }
+            if (aliasName(erefOf(rte)) == refname) { return Some(rte); }
+        }
+        ps = p.parentParseState;
+        levelsup = levelsup + 1;
+    }
+    return None;
+}
+
+## checkNameSpaceConflicts: ERROR if the two namespace lists have a relation name in common.
+pub func checkNameSpaceConflicts(pstate: ParseState, namespace1: list[ParseNamespaceItem],
+        namespace2: list[ParseNamespaceItem]): void {
+    for (nsitem1 in namespace1) {
+        if (not nsitem1.p_rel_visible) { continue; }
+        let rte1 = nsitem1.p_rte;
+        let aliasname1 = aliasName(nsitem1.p_names);
+        for (nsitem2 in namespace2) {
+            if (not nsitem2.p_rel_visible) { continue; }
+            let rte2 = nsitem2.p_rte;
+            if (aliasName(nsitem2.p_names) != aliasname1) { continue; }
+            if (rte1.rtekind == RTE_RELATION and rte1.alias == None and rte2.rtekind == RTE_RELATION and
+                    rte2.alias == None and rte1.relid != rte2.relid) {
+                continue;
+            }
+            throw relErr(ERRCODE_DUPLICATE_ALIAS, "table name \"" + aliasname1 + "\" specified more than once", 467,
+                "checkNameSpaceConflicts");
+        }
+    }
+}
+
+func check_lateral_ref_ok(pstate: ParseState, nsitem: ParseNamespaceItem, location: int): void {
+    if (nsitem.p_lateral_only and not nsitem.p_lateral_ok) {
+        let refname = aliasName(nsitem.p_names);
+        var isTarget = false;
+        match (pstate.p_target_nsitem) {
+            Some(t) => { isTarget = t.p_rte == nsitem.p_rte; }
+            None => {}
+        }
+        let message = "invalid reference to FROM-clause entry for table \"" + refname + "\"";
+        if (isTarget) {
+            throw relPosErr(pstate, ERRCODE_INVALID_COLUMN_REFERENCE, message, location, 496, "check_lateral_ref_ok",
+                "", "There is an entry for table \"" + refname +
+                "\", but it cannot be referenced from this part of the query.");
+        }
+        throw relPosErr(pstate, ERRCODE_INVALID_COLUMN_REFERENCE, message, location, 496, "check_lateral_ref_ok",
+            "The combining JOIN type must be INNER or LEFT for a LATERAL reference.");
+    }
+}
+
+func parentAt(pstate: ParseState, levelsup: int): ParseState {
+    var p = pstate;
+    var n = levelsup;
+    while (n > 0) {
+        p = p.parentParseState!;
+        n = n - 1;
+    }
+    return p;
+}
+
+## GetNSItemByRangeTablePosn.
+pub func GetNSItemByRangeTablePosn(pstate: ParseState, varno: int, sublevels_up: int): ParseNamespaceItem {
+    let p = parentAt(pstate, sublevels_up);
+    for (nsitem in p.p_namespace) {
+        if (nsitem.p_rtindex == varno) { return nsitem; }
+    }
+    throw internalError("nsitem not found (internal error)", "parse_relation.c", 535, "GetNSItemByRangeTablePosn");
+}
+
+## GetNSItemByVar.
+pub func GetNSItemByVar(pstate: ParseState, v: Var): ParseNamespaceItem {
+    let p = parentAt(pstate, v.varlevelsup);
+    for (nsitem in p.p_namespace) {
+        if (nsitem.p_rtindex == v.varno and nsitem.p_returning_type == v.varreturningtype) { return nsitem; }
+    }
+    throw internalError("nsitem not found (internal error)", "parse_relation.c", 564, "GetNSItemByVar");
+}
+
+## GetRTEByRangeTablePosn.
+pub func GetRTEByRangeTablePosn(pstate: ParseState, varno: int, sublevels_up: int): RangeTblEntry {
+    let p = parentAt(pstate, sublevels_up);
+    return rt_fetch(varno, p.p_rtable);
+}
+
+## GetCTEForRTE: the CommonTableExpr a CTE RTE (found `rtelevelsup` levels up) refers to.
+pub func GetCTEForRTE(pstate: ParseState, rte: RangeTblEntry, rtelevelsup: int): CommonTableExpr {
+    var levelsup = rte.ctelevelsup + rtelevelsup;
+    var p = pstate;
+    while (levelsup > 0) {
+        match (p.parentParseState) {
+            Some(pp) => { p = pp; }
+            None => {
+                throw internalError("bad levelsup for CTE \"" + rte.ctename! + "\"", "parse_relation.c", 604,
+                    "GetCTEForRTE");
+            }
+        }
+        levelsup = levelsup - 1;
+    }
+    for (n in listCells(p.p_ctenamespace)) {
+        let cte: CommonTableExpr = n! as CommonTableExpr;
+        if (cte.ctename! == rte.ctename!) { return cte; }
+    }
+    throw internalError("could not find CTE \"" + rte.ctename! + "\"", "parse_relation.c", 614, "GetCTEForRTE");
+}
+
+# ---------------------------------------------------------------- columns
+
+## The fuzzy column match state of errorMissingColumn (FuzzyAttrMatchState).
+class FuzzyAttrMatchState {
+    pub var distance: int = 4;
+    pub var rfirst: RangeTblEntry? = None;
+    pub var first: int = 0;
+    pub var rsecond: RangeTblEntry? = None;
+    pub var second: int = 0;
+    pub var rexact1: RangeTblEntry? = None;
+    pub var exact1: int = 0;
+    pub var rexact2: RangeTblEntry? = None;
+    pub var exact2: int = 0;
+
+    pub func constructor() {}
+}
+
+safe func updateFuzzyAttrMatchState(fuzzy_rte_penalty: int, state: FuzzyAttrMatchState, rte: RangeTblEntry,
+        actual: string, match_: string, attnum: int): void {
+    var fs = state;
+    if (fuzzy_rte_penalty > fs.distance) { return; }
+    if (actual == "") { return; }
+    let matchlen = match_.byteLength();
+    var columndistance = varstr_levenshtein_less_equal(actual, match_, 1, 1, 1, fs.distance + 1 - fuzzy_rte_penalty);
+    if (columndistance > matchlen / 2) { return; }
+    columndistance = columndistance + fuzzy_rte_penalty;
+    if (columndistance < fs.distance) {
+        fs.distance = columndistance;
+        fs.rfirst = Some(rte);
+        fs.first = attnum;
+        fs.rsecond = None;
+    } else if (columndistance == fs.distance) {
+        if (fs.rsecond != None) {
+            fs.rfirst = None;
+            fs.rsecond = None;
+        } else if (fs.rfirst != None) {
+            fs.rsecond = Some(rte);
+            fs.second = attnum;
+        }
+    }
+}
+
+## The system column definitions (heap.c's SysAtt): name, attnum and type.
+func systemAttributeType(attnum: int): int {
+    if (attnum == -1) { return TIDOID; }
+    if (attnum == -2 or attnum == -4) { return XIDOID; }
+    if (attnum == -3 or attnum == -5) { return CIDOID; }
+    if (attnum == -6) { return OIDOID; }
+    return 0;
+}
+
+func systemAttributeName(attnum: int): string {
+    if (attnum == -1) { return "ctid"; }
+    if (attnum == -2) { return "xmin"; }
+    if (attnum == -3) { return "cmin"; }
+    if (attnum == -4) { return "xmax"; }
+    if (attnum == -5) { return "cmax"; }
+    if (attnum == -6) { return "tableoid"; }
+    return "";
+}
+
+## specialAttNum: the attnum of system column `attname`, or 0.
+pub func specialAttNum(attname: string): int {
+    if (attname == "ctid") { return -1; }
+    if (attname == "xmin") { return -2; }
+    if (attname == "cmin") { return -3; }
+    if (attname == "xmax") { return -4; }
+    if (attname == "cmax") { return -5; }
+    if (attname == "tableoid") { return -6; }
+    return 0;
+}
+
+## scanNSItemForColumn: a Var for column `colname` of the namespace item, or None when it has no such column.
+pub safe func scanNSItemForColumn(pstate: ParseState, nsitem: ParseNamespaceItem, sublevels_up: int,
+        colname: string, location: int): Node? {
+    let rte = nsitem.p_rte;
+    let attnum = scanRTEForColumn(pstate, rte, nsitem.p_names, colname, location, 0, None);
+    if (attnum == 0) { return None; }
+    let kind = pstate.p_expr_kind;
+    if (attnum < 0 and attnum != TableOidAttributeNumber) {
+        if (kind == EXPR_KIND_CHECK_CONSTRAINT) {
+            throw relPosErr(pstate, ERRCODE_INVALID_COLUMN_REFERENCE, "system column \"" + colname +
+                "\" reference in check constraint is invalid", location, 737, "scanNSItemForColumn");
+        }
+        if (kind == EXPR_KIND_GENERATED_COLUMN) {
+            throw relPosErr(pstate, ERRCODE_INVALID_COLUMN_REFERENCE, "cannot use system column \"" + colname +
+                "\" in column generation expression", location, 750, "scanNSItemForColumn");
+        }
+        if (kind == EXPR_KIND_MERGE_WHEN) {
+            throw relPosErr(pstate, ERRCODE_INVALID_COLUMN_REFERENCE, "cannot use system column \"" + colname +
+                "\" in MERGE WHEN condition", location, 761, "scanNSItemForColumn");
+        }
+    }
+    var v = makeVar(0, 0, 0, -1, 0, 0);
+    if (attnum > 0) {
+        let nscol = nsitem.p_nscolumns[attnum - 1];
+        if (nscol.p_varno == 0) {
+            throw relErr(ERRCODE_UNDEFINED_COLUMN, "column \"" + colname + "\" of relation \"" +
+                aliasName(nsitem.p_names) + "\" does not exist", 775, "scanNSItemForColumn");
+        }
+        v = makeVar(nscol.p_varno, nscol.p_varattno, nscol.p_vartype, nscol.p_vartypmod, nscol.p_varcollid,
+            sublevels_up);
+        v.varnosyn = nscol.p_varnosyn;
+        v.varattnosyn = nscol.p_varattnosyn;
+    } else {
+        v = makeVar(nsitem.p_rtindex, attnum, systemAttributeType(attnum), -1, 0, sublevels_up);
+    }
+    v.location = location;
+    v.varreturningtype = nsitem.p_returning_type;
+    markNullableIfNeeded(pstate, v);
+    markVarForSelectPriv(pstate, v);
+    return Some(v);
+}
+
+func scanRTEForColumn(pstate: ParseState, rte: RangeTblEntry, eref: Alias, colname: string, location: int,
+        fuzzy_rte_penalty: int, fuzzystate: FuzzyAttrMatchState?): int {
+    var result = 0;
+    var attnum = 0;
+    for (c in listCells(eref.colnames)) {
+        let attcolname = strVal(c);
+        attnum = attnum + 1;
+        if (attcolname == colname) {
+            if (result != 0) {
+                throw relPosErr(pstate, ERRCODE_AMBIGUOUS_COLUMN, "column reference \"" + colname + "\" is ambiguous",
+                    location, 874, "scanRTEForColumn");
+            }
+            result = attnum;
+        }
+        match (fuzzystate) {
+            Some(fs) => { updateFuzzyAttrMatchState(fuzzy_rte_penalty, fs, rte, attcolname, colname, attnum); }
+            None => {}
+        }
+    }
+    if (result != 0) { return result; }
+    if (rte.rtekind == RTE_RELATION and rte.relkind != RELKIND_COMPOSITE_TYPE) {
+        let sys = specialAttNum(colname);
+        if (sys != 0) {
+            if (SearchSysCacheExists2(pstate.cache(), ATTNUM, Datum.Int(rte.relid), Datum.Int(sys))) {
+                result = sys;
+            }
+        }
+    }
+    return result;
+}
+
+## colNameToVar: the Var (or expression) for an unqualified column name, None if not found.
+pub func colNameToVar(pstate: ParseState, colname: string, localonly: bool, location: int): Node? {
+    var result: Node? = None;
+    var sublevels_up = 0;
+    var ps: ParseState? = Some(pstate);
+    while (ps != None) {
+        let p = ps!;
+        for (nsitem in p.p_namespace) {
+            if (not nsitem.p_cols_visible) { continue; }
+            if (nsitem.p_lateral_only and not p.p_lateral_active) { continue; }
+            let newresult = scanNSItemForColumn(pstate, nsitem, sublevels_up, colname, location);
+            if (newresult != None) {
+                if (result != None) {
+                    throw relPosErr(p, ERRCODE_AMBIGUOUS_COLUMN, "column reference \"" + colname + "\" is ambiguous",
+                        location, 956, "colNameToVar");
+                }
+                check_lateral_ref_ok(p, nsitem, location);
+                result = newresult;
+            }
+        }
+        if (result != None or localonly) { break; }
+        ps = p.parentParseState;
+        sublevels_up = sublevels_up + 1;
+    }
+    return result;
+}
+
+safe func searchRangeTableForCol(pstate: ParseState, alias: string?, colname: string,
+        location: int): FuzzyAttrMatchState {
+    let fs = FuzzyAttrMatchState();
+    fs.distance = MAX_FUZZY_DISTANCE + 1;
+    var ps: ParseState? = Some(pstate);
+    while (ps != None) {
+        let p = ps!;
+        for (n in listCells(p.p_rtable)) {
+            let rte: RangeTblEntry = n! as RangeTblEntry;
+            if (rte.rtekind == RTE_JOIN) { continue; }
+            var penalty = 0;
+            match (alias) {
+                Some(a) => {
+                    penalty = varstr_levenshtein_less_equal(a, aliasName(erefOf(rte)), 1, 1, 1, MAX_FUZZY_DISTANCE + 1);
+                }
+                None => {}
+            }
+            let attnum = scanRTEForColumn(pstate, rte, erefOf(rte), colname, location, penalty, Some(fs));
+            if (attnum != 0 and penalty == 0) {
+                if (fs.rexact1 == None) {
+                    fs.rexact1 = Some(rte);
+                    fs.exact1 = attnum;
+                } else {
+                    fs.rexact2 = Some(rte);
+                    fs.exact2 = attnum;
+                }
+            }
+        }
+        ps = p.parentParseState;
+    }
+    return fs;
+}
+
+## markNullableIfNeeded: add the outer joins that null the Var's relation at this point to varnullingrels.
+pub safe func markNullableIfNeeded(pstate: ParseState, v: Var): void {
+    let p = parentAt(pstate, v.varlevelsup);
+    let rtindex = v.varno;
+    if (rtindex > 0 and rtindex <= p.p_nullingrels.length()) {
+        let relids = p.p_nullingrels[rtindex - 1];
+        if (relids != None) {
+            var vv = v;
+            vv.varnullingrels = bms_union(v.varnullingrels, relids);
+        }
+    }
+}
+
+safe func markRTEForSelectPriv(pstate: ParseState, rtindex: int, col: int): void {
+    let rte = rt_fetch(rtindex, pstate.p_rtable);
+    if (rte.rtekind == RTE_RELATION) {
+        var perminfo = getRTEPermissionInfo(pstate.p_rteperminfos, rte);
+        perminfo.requiredPerms = perminfo.requiredPerms | ACL_SELECT;
+        perminfo.selectedCols = Some(bms_add_member(perminfo.selectedCols, col - FirstLowInvalidHeapAttributeNumber));
+    } else if (rte.rtekind == RTE_JOIN) {
+        if (col == 0) {
+            var j: JoinExpr? = None;
+            if (rtindex > 0 and rtindex <= pstate.p_joinexprs.length()) {
+                match (pstate.p_joinexprs[rtindex - 1]) {
+                    Some(n) => {
+                        let je: JoinExpr = n as JoinExpr;
+                        j = Some(je);
+                    }
+                    None => {}
+                }
+            }
+            match (j) {
+                None => {
+                    throw internalError("could not find JoinExpr for whole-row reference", "parse_relation.c", 1140,
+                        "markRTEForSelectPriv");
+                }
+                Some(je) => {
+                    markRTEForSelectPriv(pstate, joinInputIndex(je.larg, 1156), 0);
+                    markRTEForSelectPriv(pstate, joinInputIndex(je.rarg, 1171), 0);
+                }
+            }
+        }
+    }
+}
+
+func joinInputIndex(n: Node?, line: int): int {
+    if (isA(n, T_RangeTblRef)) {
+        let r: RangeTblRef = n! as RangeTblRef;
+        return r.rtindex;
+    }
+    if (isA(n, T_JoinExpr)) {
+        let j: JoinExpr = n! as JoinExpr;
+        return j.rtindex;
+    }
+    throw internalError("unrecognized node type: " + nodeTag(n).to_string(), "parse_relation.c", line,
+        "markRTEForSelectPriv");
+}
+
+## markVarForSelectPriv: require SELECT privilege on the Var's column (or whole row).
+pub func markVarForSelectPriv(pstate: ParseState, v: Var): void {
+    let p = parentAt(pstate, v.varlevelsup);
+    markRTEForSelectPriv(p, v.varno, v.varattno);
+}
+
+# ---------------------------------------------------------------- building namespace items
+
+## buildRelationAliases: fill eref.colnames from the descriptor and the user's column aliases (alias.colnames is
+## rebuilt with "" for dropped columns).
+safe func buildRelationAliases(tupdesc: TupleDesc, alias: Alias?, eref: Alias): void {
+    let maxattrs = tupdesc.natts();
+    var aliaslist: list[Node?] = [];
+    var numaliases = 0;
+    var newAliasCols: list[Node?] = [];
+    match (alias) {
+        Some(a) => {
+            aliaslist = listCells(a.colnames);
+            numaliases = aliaslist.length();
+        }
+        None => {}
+    }
+    var aliasPos = 0;
+    var numdropped = 0;
+    var erefCols: list[Node?] = [];
+    var varattno = 0;
+    while (varattno < maxattrs) {
+        let attr = tupdesc.attrs[varattno];
+        var attrname: Node? = None;
+        if (attr.attisdropped) {
+            let up_attrname: Node = makeString("");
+            attrname = Some(up_attrname);
+            if (aliasPos < numaliases) { newAliasCols.push(attrname); }
+            numdropped = numdropped + 1;
+        } else if (aliasPos < numaliases) {
+            attrname = aliaslist[aliasPos];
+            aliasPos = aliasPos + 1;
+            newAliasCols.push(attrname);
+        } else {
+            let up_attrname: Node = makeString(attr.attname);
+            attrname = Some(up_attrname);
+        }
+        erefCols.push(attrname);
+        varattno = varattno + 1;
+    }
+    var e = eref;
+    e.colnames = makeList(erefCols);
+    match (alias) {
+        Some(a) => {
+            var aa = a;
+            aa.colnames = makeList(newAliasCols);
+        }
+        None => {}
+    }
+    if (aliasPos < numaliases) {
+        throw relErr(ERRCODE_INVALID_COLUMN_REFERENCE, "table \"" + aliasName(eref) + "\" has " +
+            (maxattrs - numdropped).to_string() + " columns available but " + numaliases.to_string() +
+            " columns specified", 1277, "buildRelationAliases");
+    }
+}
+
+func chooseScalarFunctionAlias(cache: SysCache, funcexpr: Node?, funcname: string, alias: Alias?,
+        nfuncs: int): string {
+    if (isA(funcexpr, T_FuncExpr)) {
+        let f: FuncExpr = funcexpr! as FuncExpr;
+        match (get_func_result_name(cache, f.funcid)) {
+            Some(p) => { return p; }
+            None => {}
+        }
+    }
+    if (nfuncs == 1) {
+        match (alias) {
+            Some(a) => { return aliasName(a); }
+            None => {}
+        }
+    }
+    return funcname;
+}
+
+func newNSItem(rte: RangeTblEntry, rtindex: int, perminfo: RTEPermissionInfo?,
+        nscolumns: list[ParseNamespaceColumn]): ParseNamespaceItem {
+    let nsitem = ParseNamespaceItem(erefOf(rte), rte, rtindex, perminfo, nscolumns);
+    safe {
+        nsitem.p_rel_visible = true;
+        nsitem.p_cols_visible = true;
+        nsitem.p_lateral_only = false;
+        nsitem.p_lateral_ok = true;
+        nsitem.p_returning_type = VAR_RETURNING_DEFAULT;
+    }
+    return nsitem;
+}
+
+safe func buildNSItemFromTupleDesc(rte: RangeTblEntry, rtindex: int, perminfo: RTEPermissionInfo?,
+        tupdesc: TupleDesc): ParseNamespaceItem {
+    var cols: list[ParseNamespaceColumn] = [];
+    var varattno = 0;
+    while (varattno < tupdesc.natts()) {
+        let attr = tupdesc.attrs[varattno];
+        let c = ParseNamespaceColumn();
+        if (not attr.attisdropped) {
+            c.p_varno = rtindex;
+            c.p_varattno = varattno + 1;
+            c.p_vartype = attr.atttypid;
+            c.p_vartypmod = attr.atttypmod;
+            c.p_varcollid = attr.attcollation;
+            c.p_varnosyn = rtindex;
+            c.p_varattnosyn = varattno + 1;
+        }
+        cols.push(c);
+        varattno = varattno + 1;
+    }
+    return newNSItem(rte, rtindex, perminfo, cols);
+}
+
+safe func buildNSItemFromLists(rte: RangeTblEntry, rtindex: int, coltypes: NodeList?, coltypmods: NodeList?,
+        colcollations: NodeList?): ParseNamespaceItem {
+    let types = listInts(coltypes);
+    let typmods = listInts(coltypmods);
+    let colls = listInts(colcollations);
+    var cols: list[ParseNamespaceColumn] = [];
+    var i = 0;
+    while (i < types.length()) {
+        let c = ParseNamespaceColumn();
+        c.p_varno = rtindex;
+        c.p_varattno = i + 1;
+        c.p_vartype = types[i];
+        c.p_vartypmod = typmods[i];
+        c.p_varcollid = colls[i];
+        c.p_varnosyn = rtindex;
+        c.p_varattnosyn = i + 1;
+        cols.push(c);
+        i = i + 1;
+    }
+    return newNSItem(rte, rtindex, None, cols);
+}
+
+## What parserOpenTable yields: the relation's OID, name, relkind and descriptor.
+pub class RelationInfo {
+    pub var relid: int = 0;
+    pub var relname: string = "";
+    pub var relkind: int = 0;
+    pub var tupdesc: TupleDesc;
+
+    pub func constructor(relid: int, relname: string, relkind: int, tupdesc: TupleDesc) {
+        self.relid = relid;
+        self.relname = relname;
+        self.relkind = relkind;
+        self.tupdesc = tupdesc;
+    }
+}
+
+## The relation `relid` as parse analysis sees it (relation_open).
+pub func openRelation(cache: SysCache, relid: int): RelationInfo {
+    match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+        None => {
+            throw internalError("could not open relation with OID " + relid.to_string(), "relation.c", 61,
+                "relation_open");
+        }
+        Some(t) => {
+            let rk = t.getText(Anum_pg_class_relkind);
+            var kind = 0;
+            if (rk.byteLength() > 0) { kind = rk.byteAt(0); }
+            return RelationInfo(relid, t.getText(Anum_pg_class_relname), kind, RelationTupleDesc(cache, relid));
+        }
+    }
+}
+
+## parserOpenTable: the relation a RangeVar names; ERROR relation "%s" does not exist (with the RangeVar's
+## position) when there is none.
+pub func parserOpenTable(pstate: ParseState, relation: RangeVar, lockmode: int): RelationInfo {
+    let relname = relation.relname!;
+    var relid = 0;
+    try {
+        relid = RangeVarGetRelid(pstate.cache(), pstate.env.searchPath, pstate.env.dbname, relation.catalogname,
+            relation.schemaname, relname, true);
+    } catch (PgError as e) {
+        throw withErrPosition(Some(pstate), relation.location, e);
+    }
+    if (relid == 0) {
+        var err = relErr(ERRCODE_UNDEFINED_TABLE, "relation \"" + relname + "\" does not exist", 1490,
+            "parserOpenTable");
+        match (relation.schemaname) {
+            Some(sch) => {
+                err = relErr(ERRCODE_UNDEFINED_TABLE, "relation \"" + sch + "." + relname + "\" does not exist", 1469,
+                    "parserOpenTable");
+            }
+            None => {
+                if (isFutureCTE(pstate, relname)) {
+                    err = relErr(ERRCODE_UNDEFINED_TABLE, "relation \"" + relname + "\" does not exist", 1482,
+                        "parserOpenTable", "There is a WITH item named \"" + relname +
+                        "\", but it cannot be referenced from this part of the query.",
+                        "Use WITH RECURSIVE, or re-order the WITH items to remove forward references.");
+                }
+            }
+        }
+        throw withErrPosition(Some(pstate), relation.location, err);
+    }
+    return openRelation(pstate.cache(), relid);
+}
+
+func rangeVarAlias(relation: RangeVar): Alias? {
+    match (relation.alias) {
+        Some(n) => {
+            let a: Alias = n as Alias;
+            return Some(a);
+        }
+        None => { return None; }
+    }
+}
+
+## addRangeTableEntry: a relation RTE for a RangeVar, appended to the range table; returns its namespace item
+## (not added to the namespace).
+pub func addRangeTableEntry(pstate: ParseState, relation: RangeVar, alias: Alias?, inh: bool,
+        inFromCl: bool): ParseNamespaceItem {
+    var refname = relation.relname!;
+    match (alias) {
+        Some(a) => { refname = aliasName(a); }
+        None => {}
+    }
+    var lockmode = AccessShareLock;
+    if (isLockedRefname(pstate, Some(refname))) { lockmode = RowShareLock; }
+    let rel = parserOpenTable(pstate, relation, lockmode);
+    return addRelationRTE(pstate, rel, lockmode, alias, refname, inh, inFromCl);
+}
+
+## addRangeTableEntryForRelation: as addRangeTableEntry for an already identified relation.
+pub func addRangeTableEntryForRelation(pstate: ParseState, rel: RelationInfo, lockmode: int, alias: Alias?, inh: bool,
+        inFromCl: bool): ParseNamespaceItem {
+    var refname = rel.relname;
+    match (alias) {
+        Some(a) => { refname = aliasName(a); }
+        None => {}
+    }
+    return addRelationRTE(pstate, rel, lockmode, alias, refname, inh, inFromCl);
+}
+
+safe func addRelationRTE(pstate: ParseState, rel: RelationInfo, lockmode: int, alias: Alias?, refname: string,
+        inh: bool, inFromCl: bool): ParseNamespaceItem {
+    let rte = RangeTblEntry();
+    rte.rtekind = RTE_RELATION;
+    match (alias) {
+        Some(a) => { rte.alias = Some(a); }
+        None => {}
+    }
+    rte.relid = rel.relid;
+    rte.inh = inh;
+    rte.relkind = rel.relkind;
+    rte.rellockmode = lockmode;
+    let eref = makeAlias(Some(refname), None);
+    rte.eref = Some(eref);
+    buildRelationAliases(rel.tupdesc, alias, eref);
+    rte.lateral = false;
+    rte.inFromCl = inFromCl;
+    let perminfo = addRTEPermissionInfo(pstate, rte);
+    perminfo.requiredPerms = ACL_SELECT;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    return buildNSItemFromTupleDesc(rte, listLength(ps.p_rtable), Some(perminfo), rel.tupdesc);
+}
+
+func copyAlias(a: Alias): Alias {
+    let c: Alias = copyObject(Some(a))! as Alias;
+    return c;
+}
+
+## addRangeTableEntryForSubquery.
+pub safe func addRangeTableEntryForSubquery(pstate: ParseState, subquery: Query, alias: Alias?, lateral: bool,
+        inFromCl: bool): ParseNamespaceItem {
+    let rte = RangeTblEntry();
+    rte.rtekind = RTE_SUBQUERY;
+    rte.subquery = Some(subquery);
+    var eref = makeAlias(Some("unnamed_subquery"), None);
+    match (alias) {
+        Some(a) => {
+            rte.alias = Some(a);
+            eref = copyAlias(a);
+        }
+        None => {}
+    }
+    let numaliases = listLength(eref.colnames);
+    var coltypes: list[int] = [];
+    var coltypmods: list[int] = [];
+    var colcolls: list[int] = [];
+    var varattno = 0;
+    for (n in listCells(subquery.targetList)) {
+        let te: TargetEntry = n! as TargetEntry;
+        if (te.resjunk) { continue; }
+        varattno = varattno + 1;
+        if (varattno > numaliases) {
+            eref.colnames = Some(lappend(eref.colnames, Some(makeString(te.resname!))));
+        }
+        coltypes.push(exprType(te.expr));
+        coltypmods.push(exprTypmod(te.expr));
+        colcolls.push(exprCollation(te.expr));
+    }
+    if (varattno < numaliases) {
+        throw relErr(ERRCODE_INVALID_COLUMN_REFERENCE, "table \"" + aliasName(eref) + "\" has " + varattno.to_string() +
+            " columns available but " + numaliases.to_string() + " columns specified", 1726,
+            "addRangeTableEntryForSubquery");
+    }
+    rte.eref = Some(eref);
+    rte.lateral = lateral;
+    rte.inFromCl = inFromCl;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    let nsitem = buildNSItemFromLists(rte, listLength(ps.p_rtable), makeScalarList(T_OidList, coltypes),
+        makeScalarList(T_IntList, coltypmods), makeScalarList(T_OidList, colcolls));
+    nsitem.p_rel_visible = alias != None;
+    return nsitem;
+}
+
+## addRangeTableEntryForFunction: a function RTE for the (transformed) function calls of a RangeFunction;
+## `funcnames`, `funcexprs` and `coldeflists` are parallel.
+pub safe func addRangeTableEntryForFunction(pstate: ParseState, funcnames: list[string], funcexprs: list[Node?],
+        coldeflists: list[NodeList?], rangefunc: RangeFunction, lateral: bool, inFromCl: bool): ParseNamespaceItem {
+    let cache = pstate.cache();
+    let rte = RangeTblEntry();
+    var alias: Alias? = None;
+    match (rangefunc.alias) {
+        Some(n) => {
+            let a: Alias = n as Alias;
+            alias = Some(a);
+        }
+        None => {}
+    }
+    let nfuncs = funcexprs.length();
+    rte.rtekind = RTE_FUNCTION;
+    rte.relid = 0;
+    rte.subquery = None;
+    rte.functions = None;
+    rte.funcordinality = rangefunc.ordinality;
+    rte.alias = rangefunc.alias;
+    var aliasname = funcnames[0];
+    match (alias) {
+        Some(a) => { aliasname = aliasName(a); }
+        None => {}
+    }
+    let eref = makeAlias(Some(aliasname), None);
+    rte.eref = Some(eref);
+    var functupdescs: list[TupleDesc] = [];
+    var totalatts = 0;
+    var funcno = 0;
+    while (funcno < nfuncs) {
+        let funcexpr = funcexprs[funcno];
+        let funcname = funcnames[funcno];
+        let coldeflist = coldeflists[funcno];
+        let rtfunc = RangeTblFunction();
+        rtfunc.funcexpr = funcexpr;
+        let r = get_expr_result_type(cache, funcexpr);
+        let functypclass = r.cls;
+        let funcrettype = r.typid;
+        if (coldeflist != None) {
+            if (functypclass == TYPEFUNC_COMPOSITE or functypclass == TYPEFUNC_COMPOSITE_DOMAIN) {
+                if (exprType(funcexpr) == RECORDOID) {
+                    throw relPosErr(pstate, ERRCODE_SYNTAX_ERROR,
+                        "a column definition list is redundant for a function with OUT parameters",
+                        exprLocation(coldeflist), 1868, "addRangeTableEntryForFunction");
+                }
+                throw relPosErr(pstate, ERRCODE_SYNTAX_ERROR,
+                    "a column definition list is redundant for a function returning a named composite type",
+                    exprLocation(coldeflist), 1874, "addRangeTableEntryForFunction");
+            } else if (functypclass != TYPEFUNC_RECORD) {
+                throw relPosErr(pstate, ERRCODE_SYNTAX_ERROR,
+                    "a column definition list is only allowed for functions returning \"record\"",
+                    exprLocation(coldeflist), 1881, "addRangeTableEntryForFunction");
+            }
+        } else if (functypclass == TYPEFUNC_RECORD) {
+            throw relPosErr(pstate, ERRCODE_SYNTAX_ERROR,
+                "a column definition list is required for functions returning \"record\"", exprLocation(funcexpr), 1892,
+                "addRangeTableEntryForFunction");
+        }
+        var tupdesc = TupleDesc();
+        if (functypclass == TYPEFUNC_COMPOSITE or functypclass == TYPEFUNC_COMPOSITE_DOMAIN) {
+            tupdesc = r.tupdesc!;
+        } else if (functypclass == TYPEFUNC_SCALAR) {
+            tupdesc.attrs.push(TupleAttr(chooseScalarFunctionAlias(cache, funcexpr, funcname, alias, nfuncs),
+                funcrettype, exprTypmod(funcexpr), exprCollation(funcexpr)));
+        } else if (functypclass == TYPEFUNC_RECORD) {
+            if (listLength(coldeflist) > MaxHeapAttributeNumber) {
+                throw relPosErr(pstate, ERRCODE_TOO_MANY_COLUMNS, "column definition lists can have at most " +
+                    MaxHeapAttributeNumber.to_string() + " entries", exprLocation(coldeflist), 1930,
+                    "addRangeTableEntryForFunction");
+            }
+            for (col in listCells(coldeflist)) {
+                let n: ColumnDef = col! as ColumnDef;
+                let attrname = n.colname!;
+                let tn: TypeName = n.typeName! as TypeName;
+                if (tn.setof) {
+                    throw relPosErr(pstate, ERRCODE_INVALID_TABLE_DEFINITION, "column \"" + attrname +
+                        "\" cannot be declared SETOF", n.location, 1948, "addRangeTableEntryForFunction");
+                }
+                let tm = typenameTypeIdAndMod(pstate, tn);
+                let attrcollation = GetColumnDefCollation(pstate, n, tm.typid);
+                tupdesc.attrs.push(TupleAttr(attrname, tm.typid, tm.typmod, attrcollation));
+                rtfunc.funccolnames = Some(lappend(rtfunc.funccolnames, Some(makeString(attrname))));
+                rtfunc.funccoltypes = Some(lappend_oid(rtfunc.funccoltypes, tm.typid));
+                rtfunc.funccoltypmods = Some(lappend_int(rtfunc.funccoltypmods, tm.typmod));
+                rtfunc.funccolcollations = Some(lappend_oid(rtfunc.funccolcollations, attrcollation));
+            }
+            checkAttributeNamesTypes(pstate, tupdesc);
+        } else {
+            throw relPosErr(pstate, ERRCODE_DATATYPE_MISMATCH, "function \"" + funcname +
+                "\" in FROM has unsupported return type " + format_type_be(cache, pstate.env.searchPath, funcrettype),
+                exprLocation(funcexpr), 1991, "addRangeTableEntryForFunction");
+        }
+        rtfunc.funccolcount = tupdesc.natts();
+        rte.functions = Some(lappend(rte.functions, Some(rtfunc)));
+        functupdescs.push(tupdesc);
+        totalatts = totalatts + tupdesc.natts();
+        funcno = funcno + 1;
+    }
+    var tupdesc = functupdescs[0];
+    if (nfuncs > 1 or rangefunc.ordinality) {
+        if (rangefunc.ordinality) { totalatts = totalatts + 1; }
+        if (totalatts > MaxTupleAttributeNumber) {
+            throw relPosErr(pstate, ERRCODE_TOO_MANY_COLUMNS, "functions in FROM can return at most " +
+                MaxTupleAttributeNumber.to_string() + " columns", exprLocation(makeList(funcexprs)), 2018,
+                "addRangeTableEntryForFunction");
+        }
+        let combined = TupleDesc();
+        for (d in functupdescs) {
+            for (a in d.attrs) {
+                let c = TupleAttr(a.attname, a.atttypid, a.atttypmod, a.attcollation);
+                c.attisdropped = a.attisdropped;
+                combined.attrs.push(c);
+            }
+        }
+        if (rangefunc.ordinality) {
+            combined.attrs.push(TupleAttr("ordinality", INT8OID, -1, 0));
+        }
+        tupdesc = combined;
+    }
+    buildRelationAliases(tupdesc, alias, eref);
+    rte.lateral = lateral;
+    rte.inFromCl = inFromCl;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    return buildNSItemFromTupleDesc(rte, listLength(ps.p_rtable), None, tupdesc);
+}
+
+## CheckAttributeNamesTypes(tupdesc, RELKIND_COMPOSITE_TYPE, CHKATYPE_ANYRECORD) for a column definition list:
+## duplicate names and pseudo-types (record excepted).
+func checkAttributeNamesTypes(pstate: ParseState, tupdesc: TupleDesc): void {
+    let natts = tupdesc.natts();
+    var i = 1;
+    while (i < natts) {
+        var j = 0;
+        while (j < i) {
+            if (tupdesc.attrs[j].attname == tupdesc.attrs[i].attname) {
+                throw plainError(ERRCODE_DUPLICATE_COLUMN, "column name \"" + tupdesc.attrs[j].attname +
+                    "\" specified more than once", "heap.c", 499, "CheckAttributeNamesTypes");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    for (a in tupdesc.attrs) {
+        if (a.attisdropped) { continue; }
+        let t = a.atttypid;
+        if (get_typtype(pstate.cache(), t) == "p" and t != RECORDOID and t != RECORDARRAYOID) {
+            throw plainError(ERRCODE_INVALID_TABLE_DEFINITION, "column \"" + a.attname + "\" has pseudo-type " +
+                format_type_be(pstate.cache(), pstate.env.searchPath, t), "heap.c", 593, "CheckAttributeType");
+        }
+    }
+}
+
+## addRangeTableEntryForTableFunc (XMLTABLE / JSON_TABLE).
+pub safe func addRangeTableEntryForTableFunc(pstate: ParseState, tf: TableFunc, alias: Alias?, lateral: bool,
+        inFromCl: bool): ParseNamespaceItem {
+    if (listLength(tf.colnames) > MaxTupleAttributeNumber) {
+        throw relPosErr(pstate, ERRCODE_TOO_MANY_COLUMNS, "functions in FROM can return at most " +
+            MaxTupleAttributeNumber.to_string() + " columns", exprLocation(Some(tf)), 2103,
+            "addRangeTableEntryForTableFunc");
+    }
+    let rte = RangeTblEntry();
+    rte.rtekind = RTE_TABLEFUNC;
+    rte.tablefunc = Some(tf);
+    rte.coltypes = tf.coltypes;
+    rte.coltypmods = tf.coltypmods;
+    rte.colcollations = tf.colcollations;
+    var refname = "json_table";
+    if (tf.functype == TFT_XMLTABLE) { refname = "xmltable"; }
+    var eref = makeAlias(Some(refname), None);
+    match (alias) {
+        Some(a) => {
+            rte.alias = Some(a);
+            eref = copyAlias(a);
+        }
+        None => {}
+    }
+    let numaliases = listLength(eref.colnames);
+    let tfcols = listCells(tf.colnames);
+    if (numaliases < tfcols.length()) {
+        var k = numaliases;
+        while (k < tfcols.length()) {
+            eref.colnames = Some(lappend(eref.colnames, tfcols[k]));
+            k = k + 1;
+        }
+    }
+    if (numaliases > tfcols.length()) {
+        var kind = "JSON_TABLE";
+        if (tf.functype == TFT_XMLTABLE) { kind = "XMLTABLE"; }
+        throw relErr(ERRCODE_INVALID_COLUMN_REFERENCE, kind + " function has " + tfcols.length().to_string() +
+            " columns available but " + numaliases.to_string() + " columns specified", 2133,
+            "addRangeTableEntryForTableFunc");
+    }
+    rte.eref = Some(eref);
+    rte.lateral = lateral;
+    rte.inFromCl = inFromCl;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    return buildNSItemFromLists(rte, listLength(ps.p_rtable), rte.coltypes, rte.coltypmods, rte.colcollations);
+}
+
+## addRangeTableEntryForValues: a VALUES RTE (`exprs` is the list of row lists).
+pub safe func addRangeTableEntryForValues(pstate: ParseState, exprs: NodeList?, coltypes: NodeList?,
+        coltypmods: NodeList?, colcollations: NodeList?, alias: Alias?, lateral: bool,
+        inFromCl: bool): ParseNamespaceItem {
+    let rte = RangeTblEntry();
+    var refname = "*VALUES*";
+    rte.rtekind = RTE_VALUES;
+    rte.values_lists = exprs;
+    rte.coltypes = coltypes;
+    rte.coltypmods = coltypmods;
+    rte.colcollations = colcollations;
+    var eref = makeAlias(Some(refname), None);
+    match (alias) {
+        Some(a) => {
+            refname = aliasName(a);
+            rte.alias = Some(a);
+            eref = copyAlias(a);
+        }
+        None => {}
+    }
+    let first: NodeList = exprs!.elems[0]! as NodeList;
+    let numcolumns = first.length();
+    var numaliases = listLength(eref.colnames);
+    while (numaliases < numcolumns) {
+        numaliases = numaliases + 1;
+        eref.colnames = Some(lappend(eref.colnames, Some(makeString("column" + numaliases.to_string()))));
+    }
+    if (numcolumns < numaliases) {
+        throw relErr(ERRCODE_INVALID_COLUMN_REFERENCE, "VALUES lists \"" + refname + "\" have " +
+            numcolumns.to_string() + " columns available but " + numaliases.to_string() + " columns specified", 2214,
+            "addRangeTableEntryForValues");
+    }
+    rte.eref = Some(eref);
+    rte.lateral = lateral;
+    rte.inFromCl = inFromCl;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    return buildNSItemFromLists(rte, listLength(ps.p_rtable), rte.coltypes, rte.coltypmods, rte.colcollations);
+}
+
+## addRangeTableEntryForJoin.
+pub safe func addRangeTableEntryForJoin(pstate: ParseState, colnames: NodeList?, nscolumns: list[ParseNamespaceColumn],
+        jointype: int, nummergedcols: int, aliasvars: NodeList?, leftcols: NodeList?, rightcols: NodeList?,
+        join_using_alias: Alias?, alias: Alias?, inFromCl: bool): ParseNamespaceItem {
+    if (listLength(aliasvars) > MaxAttrNumber) {
+        throw relErr(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "joins can have at most " + MaxAttrNumber.to_string() + " columns",
+            2279, "addRangeTableEntryForJoin");
+    }
+    let rte = RangeTblEntry();
+    rte.rtekind = RTE_JOIN;
+    rte.jointype = jointype;
+    rte.joinmergedcols = nummergedcols;
+    rte.joinaliasvars = aliasvars;
+    rte.joinleftcols = leftcols;
+    rte.joinrightcols = rightcols;
+    match (join_using_alias) {
+        Some(a) => { rte.join_using_alias = Some(a); }
+        None => {}
+    }
+    var eref = makeAlias(Some("unnamed_join"), None);
+    match (alias) {
+        Some(a) => {
+            rte.alias = Some(a);
+            eref = copyAlias(a);
+        }
+        None => {}
+    }
+    let numaliases = listLength(eref.colnames);
+    let cn = listCells(colnames);
+    if (numaliases < cn.length()) {
+        var k = numaliases;
+        while (k < cn.length()) {
+            eref.colnames = Some(lappend(eref.colnames, cn[k]));
+            k = k + 1;
+        }
+    }
+    if (numaliases > cn.length()) {
+        throw relErr(ERRCODE_INVALID_COLUMN_REFERENCE, "join expression \"" + aliasName(eref) + "\" has " +
+            cn.length().to_string() + " columns available but " + numaliases.to_string() + " columns specified", 2304,
+            "addRangeTableEntryForJoin");
+    }
+    rte.eref = Some(eref);
+    rte.lateral = false;
+    rte.inFromCl = inFromCl;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    return newNSItem(rte, listLength(ps.p_rtable), None, nscolumns);
+}
+
+func copyList(l: NodeList?): NodeList? {
+    match (l) {
+        Some(x) => {
+            if (x.tag == T_OidList or x.tag == T_IntList) {
+                var vals: list[int] = [];
+                for (v in x.ints) { vals.push(v); }
+                return makeScalarList(x.tag, vals);
+            }
+            var elems: list[Node?] = [];
+            for (e in x.elems) { elems.push(e); }
+            return makeList(elems);
+        }
+        None => { return None; }
+    }
+}
+
+## addRangeTableEntryForCTE: a reference to CTE `cte` (found `levelsup` levels up) through RangeVar `rv`.
+pub safe func addRangeTableEntryForCTE(pstate: ParseState, cte: CommonTableExpr, levelsup: int, rv: RangeVar,
+        inFromCl: bool): ParseNamespaceItem {
+    let rte = RangeTblEntry();
+    let alias = rangeVarAlias(rv);
+    var refname = cte.ctename!;
+    match (alias) {
+        Some(a) => { refname = aliasName(a); }
+        None => {}
+    }
+    rte.rtekind = RTE_CTE;
+    rte.ctename = cte.ctename;
+    rte.ctelevelsup = levelsup;
+    rte.self_reference = not isA(cte.ctequery, T_Query);
+    if (not rte.self_reference) {
+        var c = cte;
+        c.cterefcount = c.cterefcount + 1;
+    }
+    if (isA(cte.ctequery, T_Query)) {
+        let q: Query = cte.ctequery! as Query;
+        if (q.commandType != CMD_SELECT and q.returningList == None) {
+            throw relPosErr(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "WITH query \"" + cte.ctename! +
+                "\" does not have a RETURNING clause", rv.location, 2395, "addRangeTableEntryForCTE");
+        }
+    }
+    rte.coltypes = copyList(cte.ctecoltypes);
+    rte.coltypmods = copyList(cte.ctecoltypmods);
+    rte.colcollations = copyList(cte.ctecolcollations);
+    var eref = makeAlias(Some(refname), None);
+    match (alias) {
+        Some(a) => {
+            rte.alias = Some(a);
+            eref = copyAlias(a);
+        }
+        None => {}
+    }
+    let numaliases = listLength(eref.colnames);
+    var varattno = 0;
+    for (n in listCells(cte.ctecolnames)) {
+        varattno = varattno + 1;
+        if (varattno > numaliases) { eref.colnames = Some(lappend(eref.colnames, n)); }
+    }
+    if (varattno < numaliases) {
+        throw relErr(ERRCODE_INVALID_COLUMN_REFERENCE, "table \"" + refname + "\" has " + varattno.to_string() +
+            " columns available but " + numaliases.to_string() + " columns specified", 2422,
+            "addRangeTableEntryForCTE");
+    }
+    rte.eref = Some(eref);
+    var n_dontexpand = 0;
+    match (cte.search_clause) {
+        Some(sn) => {
+            let sc: CTESearchClause = sn as CTESearchClause;
+            eref.colnames = Some(lappend(eref.colnames, Some(makeString(sc.search_seq_column!))));
+            if (sc.search_breadth_first) {
+                rte.coltypes = Some(lappend_oid(rte.coltypes, RECORDOID));
+            } else {
+                rte.coltypes = Some(lappend_oid(rte.coltypes, RECORDARRAYOID));
+            }
+            rte.coltypmods = Some(lappend_int(rte.coltypmods, -1));
+            rte.colcollations = Some(lappend_oid(rte.colcollations, 0));
+            n_dontexpand = n_dontexpand + 1;
+        }
+        None => {}
+    }
+    match (cte.cycle_clause) {
+        Some(cn) => {
+            let cc: CTECycleClause = cn as CTECycleClause;
+            eref.colnames = Some(lappend(eref.colnames, Some(makeString(cc.cycle_mark_column!))));
+            rte.coltypes = Some(lappend_oid(rte.coltypes, cc.cycle_mark_type));
+            rte.coltypmods = Some(lappend_int(rte.coltypmods, cc.cycle_mark_typmod));
+            rte.colcollations = Some(lappend_oid(rte.colcollations, cc.cycle_mark_collation));
+            eref.colnames = Some(lappend(eref.colnames, Some(makeString(cc.cycle_path_column!))));
+            rte.coltypes = Some(lappend_oid(rte.coltypes, RECORDARRAYOID));
+            rte.coltypmods = Some(lappend_int(rte.coltypmods, -1));
+            rte.colcollations = Some(lappend_oid(rte.colcollations, 0));
+            n_dontexpand = n_dontexpand + 2;
+        }
+        None => {}
+    }
+    rte.lateral = false;
+    rte.inFromCl = inFromCl;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    let psi = buildNSItemFromLists(rte, listLength(ps.p_rtable), rte.coltypes, rte.coltypmods, rte.colcollations);
+    if (rte.ctelevelsup > 0) {
+        let ncols = listLength(psi.p_names.colnames);
+        var i = 0;
+        while (i < n_dontexpand) {
+            let c = psi.p_nscolumns[ncols - 1 - i];
+            c.p_dontexpand = true;
+            i = i + 1;
+        }
+    }
+    return psi;
+}
+
+## addRangeTableEntryForGroup: the RTE_GROUP entry for the grouping expressions (TargetEntry list).
+pub safe func addRangeTableEntryForGroup(pstate: ParseState, groupClauses: NodeList?): ParseNamespaceItem {
+    let rte = RangeTblEntry();
+    rte.rtekind = RTE_GROUP;
+    let eref = makeAlias(Some("*GROUP*"), None);
+    var groupexprs: NodeList? = None;
+    var coltypes: list[int] = [];
+    var coltypmods: list[int] = [];
+    var colcolls: list[int] = [];
+    for (n in listCells(groupClauses)) {
+        let te: TargetEntry = n! as TargetEntry;
+        var colname = "?column?";
+        match (te.resname) {
+            Some(r) => { colname = r; }
+            None => {}
+        }
+        eref.colnames = Some(lappend(eref.colnames, Some(makeString(colname))));
+        groupexprs = Some(lappend(groupexprs, copyObject(te.expr)));
+        coltypes.push(exprType(te.expr));
+        coltypmods.push(exprTypmod(te.expr));
+        colcolls.push(exprCollation(te.expr));
+    }
+    rte.eref = Some(eref);
+    rte.groupexprs = groupexprs;
+    rte.lateral = false;
+    rte.inFromCl = false;
+    var ps = pstate;
+    ps.p_rtable = Some(lappend(ps.p_rtable, Some(rte)));
+    return buildNSItemFromLists(rte, listLength(ps.p_rtable), makeScalarList(T_OidList, coltypes),
+        makeScalarList(T_IntList, coltypmods), makeScalarList(T_OidList, colcolls));
+}
+
+## isLockedRefname: is `refname` subject to a FOR UPDATE/SHARE clause?
+pub func isLockedRefname(pstate: ParseState, refname: string?): bool {
+    if (pstate.p_locked_from_parent) { return true; }
+    for (n in listCells(pstate.p_locking_clause)) {
+        let lc: LockingClause = n! as LockingClause;
+        if (lc.lockedRels == None) { return true; }
+        match (refname) {
+            Some(r) => {
+                for (rn in listCells(lc.lockedRels)) {
+                    let thisrel: RangeVar = rn! as RangeVar;
+                    if (thisrel.relname! == r) { return true; }
+                }
+            }
+            None => {}
+        }
+    }
+    return false;
+}
+
+## addNSItemToQuery: add the item to the join list and/or the relation / column namespaces.
+pub safe func addNSItemToQuery(pstate: ParseState, nsitem: ParseNamespaceItem, addToJoinList: bool,
+        addToRelNameSpace: bool, addToVarNameSpace: bool): void {
+    var ps = pstate;
+    if (addToJoinList) {
+        let rtr = RangeTblRef();
+        rtr.rtindex = nsitem.p_rtindex;
+        ps.p_joinlist = Some(lappend(ps.p_joinlist, Some(rtr)));
+    }
+    if (addToRelNameSpace or addToVarNameSpace) {
+        var ns = nsitem;
+        ns.p_rel_visible = addToRelNameSpace;
+        ns.p_cols_visible = addToVarNameSpace;
+        ns.p_lateral_only = false;
+        ns.p_lateral_ok = true;
+        ps.p_namespace.push(nsitem);
+    }
+}
+
+# ---------------------------------------------------------------- expansion
+
+## expandRTE's results: the column names (String nodes) and Vars (or NULL Consts for dropped columns).
+pub class ExpandedRTE {
+    pub var colnames: list[Node?] = [];
+    pub var colvars: list[Node?] = [];
+
+    pub func constructor() {}
+}
+
+func nullInt4(): Node? {
+    return Some(makeNullConstLB(INT4OID, -1, 0, 4, true));
+}
+
+## expandRTE: the columns of a range table entry.
+pub safe func expandRTE(cache: SysCache, rte: RangeTblEntry, rtindex: int, sublevels_up: int, returning_type: int,
+        location: int, include_dropped: bool): ExpandedRTE {
+    let out = ExpandedRTE();
+    let eref = erefOf(rte);
+    let k = rte.rtekind;
+    if (k == RTE_RELATION) {
+        let rel = openRelation(cache, rte.relid);
+        expandTupleDesc(rel.tupdesc, eref, rel.tupdesc.natts(), 0, rtindex, sublevels_up, returning_type, location,
+            include_dropped, out);
+    } else if (k == RTE_SUBQUERY) {
+        let names = listCells(eref.colnames);
+        let sub: Query = rte.subquery! as Query;
+        var varattno = 0;
+        for (n in listCells(sub.targetList)) {
+            let te: TargetEntry = n! as TargetEntry;
+            if (te.resjunk) { continue; }
+            varattno = varattno + 1;
+            if (varattno > names.length()) {
+                throw internalError("too few column names for subquery " + aliasName(eref), "parse_relation.c", 2818,
+                    "expandRTE");
+            }
+            out.colnames.push(Some(makeString(strVal(names[varattno - 1]))));
+            let v = makeVar(rtindex, varattno, exprType(te.expr), exprTypmod(te.expr), exprCollation(te.expr),
+                sublevels_up);
+            v.varreturningtype = returning_type;
+            v.location = location;
+            out.colvars.push(Some(v));
+        }
+    } else if (k == RTE_FUNCTION) {
+        var atts_done = 0;
+        let names = listCells(eref.colnames);
+        for (fn_ in listCells(rte.functions)) {
+            let rtfunc: RangeTblFunction = fn_! as RangeTblFunction;
+            var cls = TYPEFUNC_RECORD;
+            var funcrettype = 0;
+            var tupdesc: TupleDesc? = None;
+            if (rtfunc.funccolnames == None) {
+                let r = get_expr_result_type(cache, rtfunc.funcexpr);
+                cls = r.cls;
+                funcrettype = r.typid;
+                tupdesc = r.tupdesc;
+            }
+            if (cls == TYPEFUNC_COMPOSITE or cls == TYPEFUNC_COMPOSITE_DOMAIN) {
+                expandTupleDesc(tupdesc!, eref, rtfunc.funccolcount, atts_done, rtindex, sublevels_up, returning_type,
+                    location, include_dropped, out);
+            } else if (cls == TYPEFUNC_SCALAR) {
+                out.colnames.push(Some(makeString(strVal(names[atts_done]))));
+                let v = makeVar(rtindex, atts_done + 1, funcrettype, exprTypmod(rtfunc.funcexpr),
+                    exprCollation(rtfunc.funcexpr), sublevels_up);
+                v.varreturningtype = returning_type;
+                v.location = location;
+                out.colvars.push(Some(v));
+            } else if (cls == TYPEFUNC_RECORD) {
+                var i = 0;
+                while (i < rtfunc.funccolcount) {
+                    out.colnames.push(names[atts_done + i]);
+                    i = i + 1;
+                }
+                let types = listInts(rtfunc.funccoltypes);
+                let typmods = listInts(rtfunc.funccoltypmods);
+                let colls = listInts(rtfunc.funccolcollations);
+                var attnum = atts_done;
+                var j = 0;
+                while (j < types.length()) {
+                    attnum = attnum + 1;
+                    let v = makeVar(rtindex, attnum, types[j], typmods[j], colls[j], sublevels_up);
+                    v.varreturningtype = returning_type;
+                    v.location = location;
+                    out.colvars.push(Some(v));
+                    j = j + 1;
+                }
+            } else {
+                throw internalError("function in FROM has unsupported return type", "parse_relation.c", 2948,
+                    "expandRTE");
+            }
+            atts_done = atts_done + rtfunc.funccolcount;
+        }
+        if (rte.funcordinality) {
+            out.colnames.push(names[names.length() - 1]);
+            let v = makeVar(rtindex, atts_done + 1, INT8OID, -1, 0, sublevels_up);
+            v.varreturningtype = returning_type;
+            out.colvars.push(Some(v));
+        }
+    } else if (k == RTE_JOIN) {
+        let names = listCells(eref.colnames);
+        let avars = listCells(rte.joinaliasvars);
+        var varattno = 0;
+        while (varattno < avars.length()) {
+            let avar = avars[varattno];
+            varattno = varattno + 1;
+            if (avar == None) {
+                if (include_dropped) {
+                    out.colnames.push(Some(makeString("")));
+                    out.colvars.push(nullInt4());
+                }
+                continue;
+            }
+            out.colnames.push(Some(makeString(strVal(names[varattno - 1]))));
+            if (isA(avar, T_Var)) {
+                let v: Var = copyObject(avar)! as Var;
+                v.varlevelsup = sublevels_up;
+                v.varreturningtype = returning_type;
+                v.location = location;
+                out.colvars.push(Some(v));
+            } else {
+                let v = makeVar(rtindex, varattno, exprType(avar), exprTypmod(avar), exprCollation(avar), sublevels_up);
+                v.varreturningtype = returning_type;
+                v.location = location;
+                out.colvars.push(Some(v));
+            }
+        }
+    } else if (k == RTE_TABLEFUNC or k == RTE_VALUES or k == RTE_CTE or k == RTE_NAMEDTUPLESTORE) {
+        let names = listCells(eref.colnames);
+        let types = listInts(rte.coltypes);
+        let typmods = listInts(rte.coltypmods);
+        let colls = listInts(rte.colcollations);
+        var varattno = 0;
+        while (varattno < types.length()) {
+            let coltype = types[varattno];
+            varattno = varattno + 1;
+            if (coltype != 0) {
+                out.colnames.push(Some(makeString(strVal(names[varattno - 1]))));
+                let v = makeVar(rtindex, varattno, coltype, typmods[varattno - 1], colls[varattno - 1], sublevels_up);
+                v.varreturningtype = returning_type;
+                v.location = location;
+                out.colvars.push(Some(v));
+            } else if (include_dropped) {
+                out.colnames.push(Some(makeString("")));
+                out.colvars.push(nullInt4());
+            }
+        }
+    } else if (k == RTE_RESULT or k == RTE_GROUP) {
+    } else {
+        throw internalError("unrecognized RTE kind: " + k.to_string(), "parse_relation.c", 3132, "expandRTE");
+    }
+    return out;
+}
+
+safe func expandTupleDesc(tupdesc: TupleDesc, eref: Alias, count: int, offset: int, rtindex: int, sublevels_up: int,
+        returning_type: int, location: int, include_dropped: bool, out: ExpandedRTE): void {
+    var o = out;
+    let names = listCells(eref.colnames);
+    var aliasIdx = offset;
+    var varattno = 0;
+    while (varattno < count) {
+        let attr = tupdesc.attrs[varattno];
+        if (attr.attisdropped) {
+            if (include_dropped) {
+                o.colnames.push(Some(makeString("")));
+                o.colvars.push(nullInt4());
+            }
+            aliasIdx = aliasIdx + 1;
+            varattno = varattno + 1;
+            continue;
+        }
+        var label = attr.attname;
+        if (aliasIdx < names.length()) {
+            label = strVal(names[aliasIdx]);
+            aliasIdx = aliasIdx + 1;
+        }
+        o.colnames.push(Some(makeString(label)));
+        let v = makeVar(rtindex, varattno + offset + 1, attr.atttypid, attr.atttypmod, attr.attcollation, sublevels_up);
+        v.varreturningtype = returning_type;
+        v.location = location;
+        o.colvars.push(Some(v));
+        varattno = varattno + 1;
+    }
+}
+
+## expandNSItemVars: Vars for the namespace item's visible columns, and their names (String nodes, shared).
+pub safe func expandNSItemVars(pstate: ParseState, nsitem: ParseNamespaceItem, sublevels_up: int,
+        location: int): ExpandedRTE {
+    let out = ExpandedRTE();
+    var colindex = 0;
+    for (n in listCells(nsitem.p_names.colnames)) {
+        let colname = strVal(n);
+        let nscol = nsitem.p_nscolumns[colindex];
+        if (nscol.p_dontexpand) {
+        } else if (colname != "") {
+            let v = makeVar(nscol.p_varno, nscol.p_varattno, nscol.p_vartype, nscol.p_vartypmod, nscol.p_varcollid,
+                sublevels_up);
+            v.varreturningtype = nscol.p_varreturningtype;
+            v.varnosyn = nscol.p_varnosyn;
+            v.varattnosyn = nscol.p_varattnosyn;
+            v.location = location;
+            markNullableIfNeeded(pstate, v);
+            out.colvars.push(Some(v));
+            out.colnames.push(n);
+        }
+        colindex = colindex + 1;
+    }
+    return out;
+}
+
+## expandNSItemAttrs: a TargetEntry per visible column of the namespace item (for `*`).
+pub safe func expandNSItemAttrs(pstate: ParseState, nsitem: ParseNamespaceItem, sublevels_up: int,
+        require_col_privs: bool, location: int): list[Node?] {
+    let rte = nsitem.p_rte;
+    let ex = expandNSItemVars(pstate, nsitem, sublevels_up, location);
+    if (rte.rtekind == RTE_RELATION) {
+        var perminfo = nsitem.p_perminfo!;
+        perminfo.requiredPerms = perminfo.requiredPerms | ACL_SELECT;
+    }
+    var ps = pstate;
+    var te_list: list[Node?] = [];
+    var i = 0;
+    while (i < ex.colvars.length()) {
+        let label = strVal(ex.colnames[i]);
+        let v: Var = ex.colvars[i]! as Var;
+        let te = makeTargetEntry(Some(v), ps.p_next_resno, Some(label), false);
+        ps.p_next_resno = ps.p_next_resno + 1;
+        te_list.push(Some(te));
+        if (require_col_privs) { markVarForSelectPriv(pstate, v); }
+        i = i + 1;
+    }
+    return te_list;
+}
+
+## get_rte_attribute_name: the column name of attribute `attnum` of the RTE ("*" for 0).
+pub func get_rte_attribute_name(cache: SysCache, rte: RangeTblEntry, attnum: int): string {
+    if (attnum == 0) { return "*"; }
+    match (aliasOf(rte)) {
+        Some(a) => {
+            if (attnum > 0 and attnum <= listLength(a.colnames)) { return strVal(a.colnames!.elems[attnum - 1]); }
+        }
+        None => {}
+    }
+    if (rte.rtekind == RTE_RELATION) {
+        if (attnum < 0) { return systemAttributeName(attnum); }
+        match (get_attname(cache, rte.relid, attnum, false)) {
+            Ok(n) => { return n!; }
+            Err(e) => { throw PgError(e); }
+        }
+    }
+    let eref = erefOf(rte);
+    if (attnum > 0 and attnum <= listLength(eref.colnames)) { return strVal(eref.colnames!.elems[attnum - 1]); }
+    throw internalError("invalid attnum " + attnum.to_string() + " for rangetable entry " + aliasName(eref),
+        "parse_relation.c", 3408, "get_rte_attribute_name");
+}
+
+## get_tle_by_resno: the target entry with result number `resno`, or None.
+pub func get_tle_by_resno(tlist: NodeList?, resno: int): TargetEntry? {
+    for (n in listCells(tlist)) {
+        let tle: TargetEntry = n! as TargetEntry;
+        if (tle.resno == resno) { return Some(tle); }
+    }
+    return None;
+}
+
+## attnameAttNum: the attnum of (non-dropped) column `attname` of the relation; system columns when `sysColOK`.
+pub func attnameAttNum(rel: RelationInfo, attname: string, sysColOK: bool): int {
+    var i = 0;
+    while (i < rel.tupdesc.natts()) {
+        let a = rel.tupdesc.attrs[i];
+        if (a.attname == attname and not a.attisdropped) { return i + 1; }
+        i = i + 1;
+    }
+    if (sysColOK) { return specialAttNum(attname); }
+    return 0;
+}
+
+## attnumAttName / attnumTypeId / attnumCollationId.
+pub func attnumAttName(rel: RelationInfo, attid: int): string {
+    if (attid <= 0) { return systemAttributeName(attid); }
+    if (attid > rel.tupdesc.natts()) {
+        throw internalError("invalid attribute number " + attid.to_string(), "parse_relation.c", 3672, "attnumAttName");
+    }
+    return rel.tupdesc.attrs[attid - 1].attname;
+}
+
+pub func attnumTypeId(rel: RelationInfo, attid: int): int {
+    if (attid <= 0) { return systemAttributeType(attid); }
+    if (attid > rel.tupdesc.natts()) {
+        throw internalError("invalid attribute number " + attid.to_string(), "parse_relation.c", 3694, "attnumTypeId");
+    }
+    return rel.tupdesc.attrs[attid - 1].atttypid;
+}
+
+pub func attnumCollationId(rel: RelationInfo, attid: int): int {
+    if (attid <= 0) { return 0; }
+    if (attid > rel.tupdesc.natts()) {
+        throw internalError("invalid attribute number " + attid.to_string(), "parse_relation.c", 3712,
+            "attnumCollationId");
+    }
+    return rel.tupdesc.attrs[attid - 1].attcollation;
+}
+
+# ---------------------------------------------------------------- missing names
+
+## errorMissingRTE: the error for a reference to a table not in the FROM clause.
+pub func errorMissingRTE(pstate: ParseState, relation: RangeVar): PgError {
+    let relname = relation.relname!;
+    let found = searchRangeTableForRel(pstate, relation);
+    var badAlias: string? = None;
+    match (found) {
+        Some(rte) => {
+            let ename = aliasName(erefOf(rte));
+            if (rte.alias != None and ename != relname) {
+                match (refnameNamespaceItem(pstate, None, ename, relation.location, true)) {
+                    Some(r) => {
+                        if (r.nsitem.p_rte == rte) { badAlias = Some(ename); }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    let message = "invalid reference to FROM-clause entry for table \"" + relname + "\"";
+    match (badAlias) {
+        Some(b) => {
+            return relPosErr(pstate, ERRCODE_UNDEFINED_TABLE, message, relation.location, 3760, "errorMissingRTE", "",
+                "Perhaps you meant to reference the table alias \"" + b + "\".");
+        }
+        None => {}
+    }
+    match (found) {
+        Some(rte) => {
+            var hint = "";
+            if (rte_visible_if_lateral(pstate, rte)) {
+                hint = "To reference that table, you must mark this subquery with LATERAL.";
+            }
+            return relPosErr(pstate, ERRCODE_UNDEFINED_TABLE, message, relation.location, 3769, "errorMissingRTE",
+                "There is an entry for table \"" + aliasName(erefOf(rte)) +
+                "\", but it cannot be referenced from this part of the query.", hint);
+        }
+        None => {
+            return relPosErr(pstate, ERRCODE_UNDEFINED_TABLE, "missing FROM-clause entry for table \"" + relname + "\"",
+                relation.location, 3780, "errorMissingRTE");
+        }
+    }
+}
+
+## errorMissingColumn: the error for an unknown column (`relname` is the qualifier, if any).
+pub func errorMissingColumn(pstate: ParseState, relname: string?, colname: string, location: int): PgError {
+    let state = searchRangeTableForCol(pstate, relname, colname, location);
+    var message = "column \"" + colname + "\" does not exist";
+    match (relname) {
+        Some(r) => { message = "column " + r + "." + colname + " does not exist"; }
+        None => {}
+    }
+    match (state.rexact1) {
+        Some(rexact1) => {
+            if (state.rexact2 != None) {
+                var hint = "";
+                if (relname == None) { hint = "Try using a table-qualified name."; }
+                return relPosErr(pstate, ERRCODE_UNDEFINED_COLUMN, message, location, 3817, "errorMissingColumn",
+                    "There are columns named \"" + colname +
+                    "\", but they are in tables that cannot be referenced from this part of the query.", hint);
+            }
+            var hint = "";
+            if (rte_visible_if_lateral(pstate, rexact1)) {
+                hint = "To reference that column, you must mark this subquery with LATERAL.";
+            } else if (relname == None and rte_visible_if_qualified(pstate, rexact1)) {
+                hint = "To reference that column, you must use a table-qualified name.";
+            }
+            return relPosErr(pstate, ERRCODE_UNDEFINED_COLUMN, message, location, 3827, "errorMissingColumn",
+                "There is a column named \"" + colname + "\" in table \"" + aliasName(erefOf(rexact1)) +
+                "\", but it cannot be referenced from this part of the query.", hint);
+        }
+        None => {}
+    }
+    match (state.rsecond) {
+        None => {
+            match (state.rfirst) {
+                None => {
+                    return relPosErr(pstate, ERRCODE_UNDEFINED_COLUMN, message, location, 3845, "errorMissingColumn");
+                }
+                Some(rfirst) => {
+                    let e = erefOf(rfirst);
+                    return relPosErr(pstate, ERRCODE_UNDEFINED_COLUMN, message, location, 3852, "errorMissingColumn",
+                        "", "Perhaps you meant to reference the column \"" + aliasName(e) + "." +
+                        strVal(e.colnames!.elems[state.first - 1]) + "\".");
+                }
+            }
+        }
+        Some(rsecond) => {
+            let e1 = erefOf(state.rfirst!);
+            let e2 = erefOf(rsecond);
+            return relPosErr(pstate, ERRCODE_UNDEFINED_COLUMN, message, location, 3866, "errorMissingColumn", "",
+                "Perhaps you meant to reference the column \"" + aliasName(e1) + "." +
+                strVal(e1.colnames!.elems[state.first - 1]) + "\" or the column \"" + aliasName(e2) + "." +
+                strVal(e2.colnames!.elems[state.second - 1]) + "\".");
+        }
+    }
+}
+
+func findNSItemForRTE(pstate: ParseState, rte: RangeTblEntry): ParseNamespaceItem? {
+    var ps: ParseState? = Some(pstate);
+    while (ps != None) {
+        let p = ps!;
+        for (nsitem in p.p_namespace) {
+            if (nsitem.p_rte == rte) { return Some(nsitem); }
+        }
+        ps = p.parentParseState;
+    }
+    return None;
+}
+
+func rte_visible_if_lateral(pstate: ParseState, rte: RangeTblEntry): bool {
+    if (pstate.p_lateral_active) { return false; }
+    match (findNSItemForRTE(pstate, rte)) {
+        Some(ns) => { return ns.p_lateral_only and ns.p_lateral_ok; }
+        None => { return false; }
+    }
+}
+
+func rte_visible_if_qualified(pstate: ParseState, rte: RangeTblEntry): bool {
+    match (findNSItemForRTE(pstate, rte)) {
+        Some(ns) => { return ns.p_rel_visible and not ns.p_cols_visible; }
+        None => { return false; }
+    }
+}
+
+# ---------------------------------------------------------------- permission info
+
+## addRTEPermissionInfo: a new RTEPermissionInfo for a relation RTE, appended to pstate.p_rteperminfos.
+pub safe func addRTEPermissionInfo(pstate: ParseState, rte: RangeTblEntry): RTEPermissionInfo {
+    let perminfo = RTEPermissionInfo();
+    perminfo.relid = rte.relid;
+    perminfo.inh = rte.inh;
+    var ps = pstate;
+    ps.p_rteperminfos = Some(lappend(ps.p_rteperminfos, Some(perminfo)));
+    var r = rte;
+    r.perminfoindex = listLength(ps.p_rteperminfos);
+    return perminfo;
+}
+
+## getRTEPermissionInfo.
+pub func getRTEPermissionInfo(rteperminfos: NodeList?, rte: RangeTblEntry): RTEPermissionInfo {
+    if (rte.perminfoindex == 0 or rte.perminfoindex > listLength(rteperminfos)) {
+        throw internalError("invalid perminfoindex " + rte.perminfoindex.to_string() + " in RTE with relid " +
+            rte.relid.to_string(), "parse_relation.c", 3991, "getRTEPermissionInfo");
+    }
+    let perminfo: RTEPermissionInfo = rteperminfos!.elems[rte.perminfoindex - 1]! as RTEPermissionInfo;
+    if (perminfo.relid != rte.relid) {
+        throw internalError("permission info at index " + rte.perminfoindex.to_string() + " (with relid=" +
+            perminfo.relid.to_string() + ") does not match provided RTE (with relid=" + rte.relid.to_string() + ")",
+            "parse_relation.c", 3996, "getRTEPermissionInfo");
+    }
+    return perminfo;
+}

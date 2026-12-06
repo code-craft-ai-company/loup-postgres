@@ -1,0 +1,929 @@
+@mode(host.dual)
+
+# Parse analysis: raw parse trees to Query trees. Upstream: src/backend/parser/analyze.c.
+#
+# Present: parse_analyze_fixedparams, parse_sub_analyze, transformTopLevelStmt / transformOptionalSelectInto /
+# transformStmt, SELECT (transformSelectStmt, transformValuesClause, transformSetOperationStmt and its tree /
+# target-list construction, determineRecursiveColTypes), DECLARE CURSOR, EXPLAIN, CREATE TABLE AS, the
+# locking clauses (CheckSelectLocking, transformLockingClause, applyLockingClause, LCS_asString). Every other
+# statement is a utility statement (CMD_UTILITY wrapping the raw tree), as transformStmt's default.
+# Not yet: INSERT / UPDATE / DELETE / MERGE / RETURN / CALL / PL assignment (they are wrapped as utility
+# statements for now), EXPLAIN (GENERIC_PLAN)'s variable parameters, the materialized-view checks of CREATE
+# TABLE AS that need dependency tracking.
+#
+# The mutually recursive entry points (transformExpr, parse_sub_analyze) reach the lower modules through
+# AnalyzeHooks (parse_node.loup); `analysisEnv` builds a ParseEnv whose hooks are implemented here.
+
+from backend.nodes.nodes import (Node, NodeList, isA, nodeTag, listLength);
+from backend.nodes.list import (lappend, lappend_int, lappend_oid, listCells, listInts, makeList, makeScalarList);
+from backend.nodes.generated.nodetags import (T_SelectStmt, T_DeclareCursorStmt, T_ExplainStmt, T_CreateTableAsStmt,
+    T_RangeTblRef, T_SetOperationStmt, T_Const, T_Param, T_RawStmt, T_OidList, T_IntList, T_DefElem, T_Query);
+from backend.nodes.generated.node_enums import (CMD_SELECT, CMD_UTILITY, QSRC_ORIGINAL, SETOP_NONE, SETOP_UNION,
+    SETOP_INTERSECT, OBJECT_TABLE, OBJECT_MATVIEW, LCS_FORKEYSHARE, LCS_FORSHARE, LCS_FORNOKEYUPDATE, LCS_FORUPDATE,
+    RTE_RELATION, RTE_SUBQUERY, RTE_JOIN, RTE_FUNCTION, RTE_TABLEFUNC, RTE_VALUES, RTE_CTE, RTE_NAMEDTUPLESTORE,
+    JOIN_INNER, PARAM_EXTERN);
+from backend.nodes.generated.primnodes import (Var, TargetEntry, RangeTblRef, SetToDefault, RangeVar, Alias,
+    IntoClause, Param);
+from backend.nodes.generated.parsenodes import (Query, RawStmt, SelectStmt, WithClause, SetOperationStmt,
+    RowMarkClause, LockingClause, DeclareCursorStmt, ExplainStmt, CreateTableAsStmt, RangeTblEntry,
+    RTEPermissionInfo, SortGroupClause, CommonTableExpr);
+from backend.nodes.value import (makeString);
+from backend.nodes.makefuncs import (makeVar, makeTargetEntry, makeFromExpr);
+from backend.nodes.nodeFuncs import (exprType, exprLocation, setNodeFuncsCatalog, TreeWalker, query_tree_walker,
+    expression_tree_walker);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.catalog.generated.pg_type_d import (UNKNOWNOID, RECORDOID);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_CURSOR_DEFINITION, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_UNDEFINED_PARAMETER, ERRCODE_AMBIGUOUS_PARAMETER);
+from backend.optimizer.util.vars_parser import (contain_vars_of_level, locate_var_of_level);
+from backend.parser.parse_node import (ParseState, ParseEnv, AnalyzeHooks, ParseNamespaceColumn, TargetListRef,
+    make_parsestate, free_parsestate, parseError, plainError, internalError, withErrPosition,
+    EXPR_KIND_SELECT_TARGET, EXPR_KIND_WHERE, EXPR_KIND_HAVING, EXPR_KIND_ORDER_BY, EXPR_KIND_GROUP_BY,
+    EXPR_KIND_OFFSET, EXPR_KIND_LIMIT, EXPR_KIND_VALUES);
+from backend.parser.parse_relation import (rt_fetch, addRangeTableEntryForValues, addRangeTableEntryForSubquery,
+    addRangeTableEntryForJoin, addNSItemToQuery, expandNSItemAttrs, getRTEPermissionInfo);
+from backend.parser.parse_coerce import (select_common_type, select_common_type_expr, coerce_to_common_type,
+    select_common_typmod);
+from backend.parser.parse_oper import (get_sort_group_operators);
+from backend.parser.parse_collate import (assign_query_collations, select_common_collation);
+from backend.parser.parse_target import (transformTargetList, transformExpressionList, resolveTargetListUnknowns,
+    markTargetListOrigins);
+from backend.parser.parse_clause import (transformFromClause, transformWhereClause, transformSortClause,
+    transformGroupClause, transformDistinctClause, transformDistinctOnClause, transformLimitClause,
+    transformWindowDefinitions, GroupingSetsRef);
+from backend.parser.parse_agg import (parseCheckAggregates);
+from backend.parser.parse_expr import (transformExpr);
+from backend.parser.parse_cte import (transformWithClause, analyzeCTETargetList);
+
+## ACL_SELECT_FOR_UPDATE (= ACL_UPDATE).
+const ACL_SELECT_FOR_UPDATE: int = 4;
+const CURSOR_OPT_SCROLL: int = 2;
+const CURSOR_OPT_NO_SCROLL: int = 4;
+const CURSOR_OPT_INSENSITIVE: int = 8;
+const CURSOR_OPT_ASENSITIVE: int = 16;
+const CURSOR_OPT_HOLD: int = 32;
+
+# ---------------------------------------------------------------- hooks and entry points
+
+## The AnalyzeHooks implementation: the real transformExpr and parse_sub_analyze.
+pub class AnalyzeHooksImpl : AnalyzeHooks {
+    pub func constructor() { super(); }
+
+    override pub func transformExpr(pstate: ParseState, expr: Node?, exprKind: int): Node? {
+        return transformExpr(pstate, expr, exprKind);
+    }
+
+    override pub func parseSubAnalyze(parseTree: Node?, parentParseState: ParseState, parentCTE: Node?,
+            lockedFromParent: bool, resolveUnknowns: bool): Query {
+        return parse_sub_analyze(parseTree, parentParseState, parentCTE, lockedFromParent, resolveUnknowns);
+    }
+}
+
+## A ParseEnv for analysis over `cache` with the given search path (namespace OIDs in order), its hooks set.
+pub func analysisEnv(cache: SysCache, searchPath: list[int]): ParseEnv {
+    setNodeFuncsCatalog(cache);
+    return ParseEnv(cache, searchPath, AnalyzeHooksImpl());
+}
+
+## parse_analyze_fixedparams: analyze one raw statement; `env.paramTypes` are the $n types (none: no
+## parameters allowed).
+pub safe func parse_analyze_fixedparams(parseTree: RawStmt, sourceText: string, env: ParseEnv): Query {
+    let pstate = make_parsestate(None, env);
+    pstate.p_sourcetext = Some(sourceText);
+    if (env.paramTypes.length() > 0) { pstate.p_param_mode = 1; }
+    let query = transformTopLevelStmt(pstate, parseTree);
+    free_parsestate(pstate);
+    return query;
+}
+
+## parse_analyze_varparams: analyze one raw statement deducing the $n types from context (the extended
+## protocol's Parse message). `env.paramTypes` holds the types given (0: unspecified) and is extended and
+## updated in place.
+pub safe func parse_analyze_varparams(parseTree: RawStmt, sourceText: string, env: ParseEnv): Query {
+    let pstate = make_parsestate(None, env);
+    pstate.p_sourcetext = Some(sourceText);
+    pstate.p_param_mode = 2;
+    let query = transformTopLevelStmt(pstate, parseTree);
+    check_variable_parameters(pstate, query);
+    free_parsestate(pstate);
+    return query;
+}
+
+## check_variable_parameters (parse_param.c): every $n's Params ended with the type deduced for it.
+pub func check_variable_parameters(pstate: ParseState, query: Query): void {
+    if (pstate.env.paramTypes.length() == 0) { return; }
+    var w = ParamResolutionWalker(pstate);
+    safe { query_tree_walker(query, edits: w, 0); }
+}
+
+class ParamResolutionWalker : TreeWalker {
+    pub let pstate: ParseState;
+
+    pub func constructor(pstate: ParseState) {
+        super();
+        self.pstate = pstate;
+    }
+
+    override pub modifier func visit(node: Node?): bool {
+        if (node == None) { return false; }
+        let tag = nodeTag(node);
+        if (tag == T_Param) {
+            let p: Param = node! as Param;
+            if (p.paramkind == PARAM_EXTERN) {
+                let types = self.pstate.env.paramTypes;
+                if (p.paramid <= 0 or p.paramid > types.length()) {
+                    throw parseError(Some(self.pstate), ERRCODE_UNDEFINED_PARAMETER, "there is no parameter $" +
+                        p.paramid.to_string(), p.location, "parse_param.c", 302, "check_parameter_resolution_walker");
+                }
+                if (p.paramtype != types[p.paramid - 1]) {
+                    throw parseError(Some(self.pstate), ERRCODE_AMBIGUOUS_PARAMETER,
+                        "could not determine data type of parameter $" + p.paramid.to_string(), p.location,
+                        "parse_param.c", 308, "check_parameter_resolution_walker");
+                }
+            }
+            return false;
+        }
+        if (tag == T_Query) {
+            let q: Query = node! as Query;
+            return query_tree_walker(q, edits: self, 0);
+        }
+        return expression_tree_walker(node, edits: self);
+    }
+}
+
+## parse_sub_analyze: analyze a sub-statement (subquery, CTE, set-operation leaf) under `parentParseState`.
+pub safe func parse_sub_analyze(parseTree: Node?, parentParseState: ParseState, parentCTE: Node?,
+        locked_from_parent: bool, resolve_unknowns: bool): Query {
+    let pstate = make_parsestate(Some(parentParseState), parentParseState.env);
+    pstate.p_parent_cte = parentCTE;
+    pstate.p_locked_from_parent = locked_from_parent;
+    pstate.p_resolve_unknowns = resolve_unknowns;
+    let query = transformStmt(pstate, parseTree);
+    free_parsestate(pstate);
+    return query;
+}
+
+## transformTopLevelStmt.
+pub safe func transformTopLevelStmt(pstate: ParseState, parseTree: RawStmt): Query {
+    let result = transformOptionalSelectInto(pstate, parseTree.stmt);
+    result.stmt_location = parseTree.stmt_location;
+    result.stmt_len = parseTree.stmt_len;
+    return result;
+}
+
+safe func transformOptionalSelectInto(pstate: ParseState, parseTree0: Node?): Query {
+    var parseTree = parseTree0;
+    if (isA(parseTree, T_SelectStmt)) {
+        var stmt: SelectStmt = parseTree! as SelectStmt;
+        while (stmt.op != SETOP_NONE) {
+            let l: SelectStmt = stmt.larg! as SelectStmt;
+            stmt = l;
+        }
+        if (stmt.intoClause != None) {
+            let ctas = CreateTableAsStmt();
+            ctas.query = parseTree;
+            ctas.into = stmt.intoClause;
+            ctas.objtype = OBJECT_TABLE;
+            ctas.is_select_into = true;
+            stmt.intoClause = None;
+            parseTree = Some(ctas);
+        }
+    }
+    return transformStmt(pstate, parseTree);
+}
+
+## transformStmt: dispatch on the statement type; anything not analyzed is a utility statement.
+pub safe func transformStmt(pstate: ParseState, parseTree: Node?): Query {
+    let tag = nodeTag(parseTree);
+    var result = Query();
+    if (tag == T_SelectStmt) {
+        let n: SelectStmt = parseTree! as SelectStmt;
+        if (n.valuesLists != None) {
+            result = transformValuesClause(pstate, n);
+        } else if (n.op == SETOP_NONE) {
+            result = transformSelectStmt(pstate, n);
+        } else {
+            result = transformSetOperationStmt(pstate, n);
+        }
+    } else if (tag == T_DeclareCursorStmt) {
+        let d: DeclareCursorStmt = parseTree! as DeclareCursorStmt;
+        result = transformDeclareCursorStmt(pstate, d);
+    } else if (tag == T_ExplainStmt) {
+        let e: ExplainStmt = parseTree! as ExplainStmt;
+        result = transformExplainStmt(pstate, e);
+    } else if (tag == T_CreateTableAsStmt) {
+        let c: CreateTableAsStmt = parseTree! as CreateTableAsStmt;
+        result = transformCreateTableAsStmt(pstate, c);
+    } else {
+        result.commandType = CMD_UTILITY;
+        result.utilityStmt = parseTree;
+    }
+    result.querySource = QSRC_ORIGINAL;
+    result.canSetTag = true;
+    return result;
+}
+
+# ---------------------------------------------------------------- SELECT
+
+func analyzeError(pstate: ParseState, sqlstate: string, message: string, location: int, line: int,
+        routine: string, detail: string = "", hint: string = ""): PgError {
+    return parseError(Some(pstate), sqlstate, message, location, "analyze.c", line, routine, detail, hint);
+}
+
+safe func transformWithInto(pstate: ParseState, qry0: Query, withClause: Node?): void {
+    var qry = qry0;
+    match (withClause) {
+        Some(w) => {
+            let wc: WithClause = w as WithClause;
+            qry.hasRecursive = wc.recursive;
+            qry.cteList = transformWithClause(pstate, wc);
+            qry.hasModifyingCTE = pstate.p_hasModifyingCTE;
+        }
+        None => {}
+    }
+}
+
+## transformSelectStmt.
+safe func transformSelectStmt(pstate: ParseState, stmt: SelectStmt): Query {
+    let qry = Query();
+    qry.commandType = CMD_SELECT;
+    transformWithInto(pstate, qry, stmt.withClause);
+    if (stmt.intoClause != None) {
+        throw analyzeError(pstate, ERRCODE_SYNTAX_ERROR, "SELECT ... INTO is not allowed here",
+            exprLocation(stmt.intoClause), 1446, "transformSelectStmt");
+    }
+    var ps = pstate;
+    ps.p_locking_clause = stmt.lockingClause;
+    ps.p_windowdefs = stmt.windowClause;
+    transformFromClause(pstate, stmt.fromClause);
+    let tl = TargetListRef(transformTargetList(pstate, stmt.targetList, EXPR_KIND_SELECT_TARGET));
+    markTargetListOrigins(pstate, tl.tl);
+    let qual = transformWhereClause(pstate, stmt.whereClause, EXPR_KIND_WHERE, "WHERE");
+    qry.havingQual = transformWhereClause(pstate, stmt.havingClause, EXPR_KIND_HAVING, "HAVING");
+    qry.sortClause = transformSortClause(pstate, stmt.sortClause, tl, EXPR_KIND_ORDER_BY, false);
+    let gs = GroupingSetsRef();
+    qry.groupClause = transformGroupClause(pstate, stmt.groupClause, gs, tl, qry.sortClause, EXPR_KIND_GROUP_BY,
+        false);
+    qry.groupingSets = gs.sets;
+    qry.groupDistinct = stmt.groupDistinct;
+    if (stmt.distinctClause == None) {
+        qry.distinctClause = None;
+        qry.hasDistinctOn = false;
+    } else if (stmt.distinctClause!.elems[0] == None) {
+        qry.distinctClause = transformDistinctClause(pstate, tl, qry.sortClause, false);
+        qry.hasDistinctOn = false;
+    } else {
+        qry.distinctClause = transformDistinctOnClause(pstate, stmt.distinctClause, tl, qry.sortClause);
+        qry.hasDistinctOn = true;
+    }
+    qry.limitOffset = transformLimitClause(pstate, stmt.limitOffset, EXPR_KIND_OFFSET, "OFFSET", stmt.limitOption);
+    qry.limitCount = transformLimitClause(pstate, stmt.limitCount, EXPR_KIND_LIMIT, "LIMIT", stmt.limitOption);
+    qry.limitOption = stmt.limitOption;
+    qry.windowClause = transformWindowDefinitions(pstate, ps.p_windowdefs, tl);
+    qry.targetList = tl.tl;
+    if (ps.p_resolve_unknowns) { resolveTargetListUnknowns(pstate, qry.targetList); }
+    qry.rtable = ps.p_rtable;
+    qry.rteperminfos = ps.p_rteperminfos;
+    qry.jointree = Some(makeFromExpr(ps.p_joinlist, qual));
+    qry.hasSubLinks = ps.p_hasSubLinks;
+    qry.hasWindowFuncs = ps.p_hasWindowFuncs;
+    qry.hasTargetSRFs = ps.p_hasTargetSRFs;
+    qry.hasAggs = ps.p_hasAggs;
+    for (n in listCells(stmt.lockingClause)) {
+        let lc: LockingClause = n! as LockingClause;
+        transformLockingClause(pstate, qry, lc, false);
+    }
+    assign_query_collations(pstate, qry);
+    if (ps.p_hasAggs or qry.groupClause != None or qry.groupingSets != None or qry.havingQual != None) {
+        parseCheckAggregates(pstate, qry);
+    }
+    return qry;
+}
+
+## transformValuesClause: a VALUES list as a SELECT over a VALUES RTE.
+safe func transformValuesClause(pstate: ParseState, stmt: SelectStmt): Query {
+    let qry = Query();
+    qry.commandType = CMD_SELECT;
+    transformWithInto(pstate, qry, stmt.withClause);
+    var colexprs: list[list[Node?]] = [];
+    var sublist_length = -1;
+    var nrows = 0;
+    for (n in listCells(stmt.valuesLists)) {
+        let raw: NodeList = n! as NodeList;
+        let sublist = transformExpressionList(pstate, Some(raw), EXPR_KIND_VALUES, false);
+        let cells = listCells(sublist);
+        if (sublist_length < 0) {
+            sublist_length = cells.length();
+            var k = 0;
+            while (k < sublist_length) {
+                colexprs.push([]);
+                k = k + 1;
+            }
+        } else if (sublist_length != cells.length()) {
+            throw analyzeError(pstate, ERRCODE_SYNTAX_ERROR, "VALUES lists must all be the same length",
+                exprLocation(sublist), 1647, "transformValuesClause");
+        }
+        var i = 0;
+        for (col in cells) {
+            colexprs[i].push(col);
+            i = i + 1;
+        }
+        nrows = nrows + 1;
+    }
+    var coltypes: list[int] = [];
+    var coltypmods: list[int] = [];
+    var colcolls: list[int] = [];
+    var i = 0;
+    while (i < sublist_length) {
+        let coltype = select_common_type(pstate, makeList(colexprs[i]), Some("VALUES"));
+        var coerced: list[Node?] = [];
+        for (col in colexprs[i]) {
+            coerced.push(coerce_to_common_type(pstate, col, coltype, "VALUES"));
+        }
+        colexprs[i] = coerced;
+        coltypmods.push(select_common_typmod(pstate, makeList(coerced), coltype));
+        colcolls.push(select_common_collation(pstate, makeList(coerced), true));
+        coltypes.push(coltype);
+        i = i + 1;
+    }
+    var rows: list[Node?] = [];
+    var r = 0;
+    while (r < nrows) {
+        var row: list[Node?] = [];
+        var c = 0;
+        while (c < sublist_length) {
+            row.push(colexprs[c][r]);
+            c = c + 1;
+        }
+        rows.push(makeList(row));
+        r = r + 1;
+    }
+    let exprsLists = makeList(rows);
+    var lateral = false;
+    if (pstate.p_rtable != None and contain_vars_of_level(exprsLists, 0)) { lateral = true; }
+    let nsitem = addRangeTableEntryForValues(pstate, exprsLists, makeScalarList(T_OidList, coltypes),
+        makeScalarList(T_IntList, coltypmods), makeScalarList(T_OidList, colcolls), None, lateral, true);
+    addNSItemToQuery(pstate, nsitem, true, true, true);
+    let tl = TargetListRef(makeList(expandNSItemAttrs(pstate, nsitem, 0, true, -1)));
+    qry.sortClause = transformSortClause(pstate, stmt.sortClause, tl, EXPR_KIND_ORDER_BY, false);
+    qry.targetList = tl.tl;
+    qry.limitOffset = transformLimitClause(pstate, stmt.limitOffset, EXPR_KIND_OFFSET, "OFFSET", stmt.limitOption);
+    qry.limitCount = transformLimitClause(pstate, stmt.limitCount, EXPR_KIND_LIMIT, "LIMIT", stmt.limitOption);
+    qry.limitOption = stmt.limitOption;
+    if (stmt.lockingClause != None) {
+        let lc: LockingClause = stmt.lockingClause!.elems[0]! as LockingClause;
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, LCS_asString(lc.strength) + " cannot be applied to VALUES",
+            "analyze.c", 1768, "transformValuesClause");
+    }
+    var ps = pstate;
+    qry.rtable = ps.p_rtable;
+    qry.rteperminfos = ps.p_rteperminfos;
+    qry.jointree = Some(makeFromExpr(ps.p_joinlist, None));
+    qry.hasSubLinks = ps.p_hasSubLinks;
+    assign_query_collations(pstate, qry);
+    return qry;
+}
+
+func leftmostSelectOf(stmt: SelectStmt): SelectStmt {
+    var s = stmt;
+    while (s.op != SETOP_NONE) {
+        let l: SelectStmt = s.larg! as SelectStmt;
+        s = l;
+    }
+    return s;
+}
+
+func leftmostRTIOf(node0: Node?): int {
+    var node = node0;
+    while (isA(node, T_SetOperationStmt)) {
+        let so: SetOperationStmt = node! as SetOperationStmt;
+        node = so.larg;
+    }
+    let rtr: RangeTblRef = node! as RangeTblRef;
+    return rtr.rtindex;
+}
+
+## transformSetOperationStmt: UNION / INTERSECT / EXCEPT.
+safe func transformSetOperationStmt(pstate: ParseState, stmt: SelectStmt): Query {
+    let qry = Query();
+    qry.commandType = CMD_SELECT;
+    let leftmostSelect = leftmostSelectOf(stmt);
+    if (leftmostSelect.intoClause != None) {
+        throw analyzeError(pstate, ERRCODE_SYNTAX_ERROR, "SELECT ... INTO is not allowed here",
+            exprLocation(leftmostSelect.intoClause), 1841, "transformSetOperationStmt");
+    }
+    let sortClause = stmt.sortClause;
+    let limitOffset = stmt.limitOffset;
+    let limitCount = stmt.limitCount;
+    let lockingClause = stmt.lockingClause;
+    let withClause = stmt.withClause;
+    var st = stmt;
+    st.sortClause = None;
+    st.limitOffset = None;
+    st.limitCount = None;
+    st.lockingClause = None;
+    st.withClause = None;
+    if (lockingClause != None) {
+        let lc: LockingClause = lockingClause!.elems[0]! as LockingClause;
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, LCS_asString(lc.strength) +
+            " is not allowed with UNION/INTERSECT/EXCEPT", "analyze.c", 1866, "transformSetOperationStmt");
+    }
+    transformWithInto(pstate, qry, withClause);
+    let sostmt: SetOperationStmt = transformSetOperationTree(pstate, stmt, true, None)! as SetOperationStmt;
+    qry.setOperations = Some(sostmt);
+    let leftmostRTI = leftmostRTIOf(sostmt.larg);
+    let leftmostQuery: Query = rt_fetch(leftmostRTI, pstate.p_rtable).subquery! as Query;
+    var ps = pstate;
+    var targetList: list[Node?] = [];
+    var targetvars: list[Node?] = [];
+    var targetnames: list[Node?] = [];
+    var sortnscolumns: list[ParseNamespaceColumn] = [];
+    let types = listInts(sostmt.colTypes);
+    let typmods = listInts(sostmt.colTypmods);
+    let colls = listInts(sostmt.colCollations);
+    let lefttl = listCells(leftmostQuery.targetList);
+    var k = 0;
+    while (k < types.length() and k < lefttl.length()) {
+        let lefttle: TargetEntry = lefttl[k]! as TargetEntry;
+        let colName = lefttle.resname!;
+        let v = makeVar(leftmostRTI, lefttle.resno, types[k], typmods[k], colls[k], 0);
+        v.location = exprLocation(lefttle.expr);
+        let tle = makeTargetEntry(Some(v), ps.p_next_resno, Some(colName), false);
+        ps.p_next_resno = ps.p_next_resno + 1;
+        targetList.push(Some(tle));
+        targetvars.push(Some(v));
+        targetnames.push(Some(makeString(colName)));
+        let nc = ParseNamespaceColumn();
+        nc.p_varno = leftmostRTI;
+        nc.p_varattno = lefttle.resno;
+        nc.p_vartype = types[k];
+        nc.p_vartypmod = typmods[k];
+        nc.p_varcollid = colls[k];
+        nc.p_varnosyn = leftmostRTI;
+        nc.p_varattnosyn = lefttle.resno;
+        sortnscolumns.push(nc);
+        k = k + 1;
+    }
+    let sv_rtable = listCells(ps.p_rtable);
+    let jnsitem = addRangeTableEntryForJoin(pstate, makeList(targetnames), sortnscolumns, JOIN_INNER, 0,
+        makeList(targetvars), None, None, None, None, false);
+    let sv_namespace = ps.p_namespace;
+    ps.p_namespace = [];
+    addNSItemToQuery(pstate, jnsitem, false, false, true);
+    let tllen = targetList.length();
+    let tl = TargetListRef(makeList(targetList));
+    qry.sortClause = transformSortClause(pstate, sortClause, tl, EXPR_KIND_ORDER_BY, false);
+    qry.targetList = tl.tl;
+    ps.p_namespace = sv_namespace;
+    ps.p_rtable = makeList(sv_rtable);
+    if (tllen != listLength(qry.targetList)) {
+        throw analyzeError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+            exprLocation(qry.targetList!.elems[tllen]), 2008, "transformSetOperationStmt",
+            "Only result column names can be used, not expressions or functions.",
+            "Add the expression/function to every SELECT, or move the UNION into a FROM clause.");
+    }
+    qry.limitOffset = transformLimitClause(pstate, limitOffset, EXPR_KIND_OFFSET, "OFFSET", stmt.limitOption);
+    qry.limitCount = transformLimitClause(pstate, limitCount, EXPR_KIND_LIMIT, "LIMIT", stmt.limitOption);
+    qry.limitOption = stmt.limitOption;
+    qry.rtable = ps.p_rtable;
+    qry.rteperminfos = ps.p_rteperminfos;
+    qry.jointree = Some(makeFromExpr(ps.p_joinlist, None));
+    qry.hasSubLinks = ps.p_hasSubLinks;
+    qry.hasWindowFuncs = ps.p_hasWindowFuncs;
+    qry.hasTargetSRFs = ps.p_hasTargetSRFs;
+    qry.hasAggs = ps.p_hasAggs;
+    for (n in listCells(lockingClause)) {
+        let lc: LockingClause = n! as LockingClause;
+        transformLockingClause(pstate, qry, lc, false);
+    }
+    assign_query_collations(pstate, qry);
+    if (ps.p_hasAggs or qry.groupClause != None or qry.groupingSets != None or qry.havingQual != None) {
+        parseCheckAggregates(pstate, qry);
+    }
+    return qry;
+}
+
+## makeSortGroupClauseForSetOp.
+pub func makeSortGroupClauseForSetOp(pstate: ParseState, rescoltype: int, require_hash: bool): SortGroupClause {
+    let ops = get_sort_group_operators(pstate, rescoltype, false, true, false);
+    var hashable = ops.isHashable;
+    if (require_hash and (rescoltype == RECORDOID or rescoltype == 2287)) { hashable = true; }
+    let grpcl = SortGroupClause();
+    safe {
+        grpcl.tleSortGroupRef = 0;
+        grpcl.eqop = ops.eqOpr;
+        grpcl.sortop = ops.ltOpr;
+        grpcl.reverse_sort = false;
+        grpcl.nulls_first = false;
+        grpcl.hashable = hashable;
+    }
+    return grpcl;
+}
+
+## A set-operation subtree's output columns (transformSetOperationTree's *targetlist).
+class SetOpTargets {
+    pub var tl: list[Node?] = [];
+    pub func constructor() {}
+}
+
+safe func transformSetOperationTree(pstate: ParseState, stmt: SelectStmt, isTopLevel: bool,
+        targetlist: SetOpTargets?): Node? {
+    if (stmt.intoClause != None) {
+        throw analyzeError(pstate, ERRCODE_SYNTAX_ERROR, "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT",
+            exprLocation(stmt.intoClause), 2117, "transformSetOperationTree");
+    }
+    if (stmt.lockingClause != None) {
+        let lc: LockingClause = stmt.lockingClause!.elems[0]! as LockingClause;
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, LCS_asString(lc.strength) +
+            " is not allowed with UNION/INTERSECT/EXCEPT", "analyze.c", 2125, "transformSetOperationTree");
+    }
+    var isLeaf = true;
+    if (stmt.op != SETOP_NONE) {
+        isLeaf = stmt.sortClause != None or stmt.limitOffset != None or stmt.limitCount != None or
+            stmt.lockingClause != None or stmt.withClause != None;
+    }
+    if (isLeaf) {
+        let selectQuery = parse_sub_analyze(Some(stmt), pstate, None, false, false);
+        if (pstate.p_namespace.length() > 0) {
+            if (contain_vars_of_level(Some(selectQuery), 1)) {
+                throw analyzeError(pstate, ERRCODE_INVALID_COLUMN_REFERENCE,
+                    "UNION/INTERSECT/EXCEPT member statement cannot refer to other relations of same query level",
+                    locate_var_of_level(Some(selectQuery), 1), 2187, "transformSetOperationTree");
+            }
+        }
+        match (targetlist) {
+            Some(t) => {
+                var tt = t;
+                tt.tl = [];
+                for (n in listCells(selectQuery.targetList)) {
+                    let tle: TargetEntry = n! as TargetEntry;
+                    if (not tle.resjunk) { tt.tl.push(n); }
+                }
+            }
+            None => {}
+        }
+        let nsitem = addRangeTableEntryForSubquery(pstate, selectQuery, None, false, false);
+        let rtr = RangeTblRef();
+        rtr.rtindex = nsitem.p_rtindex;
+        return Some(rtr);
+    }
+    let op = SetOperationStmt();
+    var recursive = false;
+    match (pstate.p_parent_cte) {
+        Some(pc) => {
+            let cte: CommonTableExpr = pc as CommonTableExpr;
+            recursive = cte.cterecursive;
+        }
+        None => {}
+    }
+    var context = "EXCEPT";
+    if (stmt.op == SETOP_UNION) { context = "UNION"; } else if (stmt.op == SETOP_INTERSECT) { context = "INTERSECT"; }
+    op.op = stmt.op;
+    op.all = stmt.all;
+    let ltl = SetOpTargets();
+    let larg: SelectStmt = stmt.larg! as SelectStmt;
+    op.larg = transformSetOperationTree(pstate, larg, false, Some(ltl));
+    if (isTopLevel and recursive) { determineRecursiveColTypes(pstate, op.larg, ltl.tl); }
+    let rtl = SetOpTargets();
+    let rarg: SelectStmt = stmt.rarg! as SelectStmt;
+    op.rarg = transformSetOperationTree(pstate, rarg, false, Some(rtl));
+    constructSetOpTargetlist(pstate, op, ltl.tl, rtl.tl, targetlist, context, recursive);
+    return Some(op);
+}
+
+safe func constructSetOpTargetlist(pstate: ParseState, op0: SetOperationStmt, ltargetlist: list[Node?],
+        rtargetlist: list[Node?], targetlist: SetOpTargets?, context: string, recursive: bool): void {
+    var op = op0;
+    if (ltargetlist.length() != rtargetlist.length()) {
+        throw analyzeError(pstate, ERRCODE_SYNTAX_ERROR, "each " + context + " query must have the same number of columns",
+            exprLocation(makeList(rtargetlist)), 2299, "constructSetOpTargetlist");
+    }
+    match (targetlist) {
+        Some(t) => {
+            var tt = t;
+            tt.tl = [];
+        }
+        None => {}
+    }
+    op.colTypes = None;
+    op.colTypmods = None;
+    op.colCollations = None;
+    op.groupClauses = None;
+    var i = 0;
+    while (i < ltargetlist.length()) {
+        let ltle: TargetEntry = ltargetlist[i]! as TargetEntry;
+        let rtle: TargetEntry = rtargetlist[i]! as TargetEntry;
+        var lcolnode = ltle.expr;
+        var rcolnode = rtle.expr;
+        let lcoltype = exprType(lcolnode);
+        let rcoltype = exprType(rcolnode);
+        let ct = select_common_type_expr(pstate, makeList([lcolnode, rcolnode]), Some(context));
+        let rescoltype = ct.typid;
+        let bestlocation = exprLocation(ct.which_expr);
+        if (lcoltype != UNKNOWNOID) {
+            lcolnode = coerce_to_common_type(pstate, lcolnode, rescoltype, context);
+        } else if (isA(lcolnode, T_Const) or isA(lcolnode, T_Param)) {
+            lcolnode = coerce_to_common_type(pstate, lcolnode, rescoltype, context);
+            ltle.expr = lcolnode;
+        }
+        if (rcoltype != UNKNOWNOID) {
+            rcolnode = coerce_to_common_type(pstate, rcolnode, rescoltype, context);
+        } else if (isA(rcolnode, T_Const) or isA(rcolnode, T_Param)) {
+            rcolnode = coerce_to_common_type(pstate, rcolnode, rescoltype, context);
+            rtle.expr = rcolnode;
+        }
+        let rescoltypmod = select_common_typmod(pstate, makeList([lcolnode, rcolnode]), rescoltype);
+        let rescolcoll = select_common_collation(pstate, makeList([lcolnode, rcolnode]),
+            op.op == SETOP_UNION and op.all);
+        op.colTypes = Some(lappend_oid(op.colTypes, rescoltype));
+        op.colTypmods = Some(lappend_int(op.colTypmods, rescoltypmod));
+        op.colCollations = Some(lappend_oid(op.colCollations, rescolcoll));
+        if (op.op != SETOP_UNION or not op.all) {
+            var grp: SortGroupClause? = None;
+            try {
+                grp = Some(makeSortGroupClauseForSetOp(pstate, rescoltype, recursive));
+            } catch (PgError as e) {
+                throw withErrPosition(Some(pstate), bestlocation, e);
+            }
+            op.groupClauses = Some(lappend(op.groupClauses, Some(grp!)));
+        }
+        match (targetlist) {
+            Some(t) => {
+                let rescolnode = SetToDefault();
+                rescolnode.typeId = rescoltype;
+                rescolnode.typeMod = rescoltypmod;
+                rescolnode.collation = rescolcoll;
+                rescolnode.location = bestlocation;
+                let restle = makeTargetEntry(Some(rescolnode), 0, None, false);
+                var tt = t;
+                tt.tl.push(Some(restle));
+            }
+            None => {}
+        }
+        i = i + 1;
+    }
+}
+
+safe func determineRecursiveColTypes(pstate: ParseState, larg: Node?, nrtargetlist: list[Node?]): void {
+    let leftmostRTI = leftmostRTIOf(larg);
+    let leftmostQuery: Query = rt_fetch(leftmostRTI, pstate.p_rtable).subquery! as Query;
+    var targetList: list[Node?] = [];
+    var next_resno = 1;
+    let lefttl = listCells(leftmostQuery.targetList);
+    var i = 0;
+    while (i < nrtargetlist.length() and i < lefttl.length()) {
+        let nrtle: TargetEntry = nrtargetlist[i]! as TargetEntry;
+        let lefttle: TargetEntry = lefttl[i]! as TargetEntry;
+        targetList.push(Some(makeTargetEntry(nrtle.expr, next_resno, lefttle.resname, false)));
+        next_resno = next_resno + 1;
+        i = i + 1;
+    }
+    let cte: CommonTableExpr = pstate.p_parent_cte! as CommonTableExpr;
+    analyzeCTETargetList(pstate, cte, makeList(targetList));
+}
+
+# ---------------------------------------------------------------- utility statements with analyzed queries
+
+safe func transformDeclareCursorStmt(pstate: ParseState, stmt0: DeclareCursorStmt): Query {
+    var stmt = stmt0;
+    if ((stmt.options & CURSOR_OPT_SCROLL) != 0 and (stmt.options & CURSOR_OPT_NO_SCROLL) != 0) {
+        throw plainError(ERRCODE_INVALID_CURSOR_DEFINITION, "cannot specify both SCROLL and NO SCROLL", "analyze.c",
+            3035, "transformDeclareCursorStmt");
+    }
+    if ((stmt.options & CURSOR_OPT_ASENSITIVE) != 0 and (stmt.options & CURSOR_OPT_INSENSITIVE) != 0) {
+        throw plainError(ERRCODE_INVALID_CURSOR_DEFINITION, "cannot specify both ASENSITIVE and INSENSITIVE",
+            "analyze.c", 3043, "transformDeclareCursorStmt");
+    }
+    let query = transformStmt(pstate, stmt.query);
+    stmt.query = Some(query);
+    if (query.commandType != CMD_SELECT) {
+        throw internalError("unexpected non-SELECT command in DECLARE CURSOR", "analyze.c", 3056,
+            "transformDeclareCursorStmt");
+    }
+    if (query.hasModifyingCTE) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "DECLARE CURSOR must not contain data-modifying statements in WITH", "analyze.c", 3064,
+            "transformDeclareCursorStmt");
+    }
+    if (query.rowMarks != None) {
+        let rm: RowMarkClause = query.rowMarks!.elems[0]! as RowMarkClause;
+        let lcs = LCS_asString(rm.strength);
+        if ((stmt.options & CURSOR_OPT_HOLD) != 0) {
+            throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, "DECLARE CURSOR WITH HOLD ... " + lcs + " is not supported",
+                "analyze.c", 3070, "transformDeclareCursorStmt", "Holdable cursors must be READ ONLY.");
+        }
+        if ((stmt.options & CURSOR_OPT_SCROLL) != 0) {
+            throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, "DECLARE SCROLL CURSOR ... " + lcs + " is not supported",
+                "analyze.c", 3081, "transformDeclareCursorStmt", "Scrollable cursors must be READ ONLY.");
+        }
+        if ((stmt.options & CURSOR_OPT_INSENSITIVE) != 0) {
+            throw plainError(ERRCODE_INVALID_CURSOR_DEFINITION, "DECLARE INSENSITIVE CURSOR ... " + lcs +
+                " is not valid", "analyze.c", 3092, "transformDeclareCursorStmt", "Insensitive cursors must be READ ONLY.");
+        }
+    }
+    let result = Query();
+    result.commandType = CMD_UTILITY;
+    result.utilityStmt = Some(stmt);
+    return result;
+}
+
+safe func transformExplainStmt(pstate: ParseState, stmt0: ExplainStmt): Query {
+    var stmt = stmt0;
+    stmt.query = Some(transformOptionalSelectInto(pstate, stmt.query));
+    let result = Query();
+    result.commandType = CMD_UTILITY;
+    result.utilityStmt = Some(stmt);
+    return result;
+}
+
+safe func transformCreateTableAsStmt(pstate: ParseState, stmt0: CreateTableAsStmt): Query {
+    var stmt = stmt0;
+    let query = transformStmt(pstate, stmt.query);
+    stmt.query = Some(query);
+    if (stmt.objtype == OBJECT_MATVIEW) {
+        if (query.hasModifyingCTE) {
+            throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                "materialized views must not use data-modifying statements in WITH", "analyze.c", 3193,
+                "transformCreateTableAsStmt");
+        }
+        let into: IntoClause = stmt.into! as IntoClause;
+        let rel: RangeVar = into.rel! as RangeVar;
+        if (rel.relpersistence == 117) {
+            throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, "materialized views cannot be unlogged", "analyze.c", 3227,
+                "transformCreateTableAsStmt");
+        }
+        into.viewQuery = copyQuery(query);
+    }
+    let result = Query();
+    result.commandType = CMD_UTILITY;
+    result.utilityStmt = Some(stmt);
+    return result;
+}
+
+func copyQuery(q: Query): Node? {
+    return copyObject(Some(q));
+}
+
+# ---------------------------------------------------------------- FOR UPDATE / SHARE
+
+## LCS_asString: a locking strength as SQL.
+pub func LCS_asString(strength: int): string {
+    if (strength == LCS_FORKEYSHARE) { return "FOR KEY SHARE"; }
+    if (strength == LCS_FORSHARE) { return "FOR SHARE"; }
+    if (strength == LCS_FORNOKEYUPDATE) { return "FOR NO KEY UPDATE"; }
+    if (strength == LCS_FORUPDATE) { return "FOR UPDATE"; }
+    return "FOR some";
+}
+
+## CheckSelectLocking: is FOR UPDATE/SHARE allowed in this query?
+pub func CheckSelectLocking(qry: Query, strength: int): void {
+    let lcs = LCS_asString(strength);
+    if (qry.setOperations != None) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " is not allowed with UNION/INTERSECT/EXCEPT", "analyze.c",
+            3407, "CheckSelectLocking");
+    }
+    if (qry.distinctClause != None) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " is not allowed with DISTINCT clause", "analyze.c", 3414,
+            "CheckSelectLocking");
+    }
+    if (qry.groupClause != None or qry.groupingSets != None) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " is not allowed with GROUP BY clause", "analyze.c", 3421,
+            "CheckSelectLocking");
+    }
+    if (qry.havingQual != None) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " is not allowed with HAVING clause", "analyze.c", 3428,
+            "CheckSelectLocking");
+    }
+    if (qry.hasAggs) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " is not allowed with aggregate functions", "analyze.c",
+            3435, "CheckSelectLocking");
+    }
+    if (qry.hasWindowFuncs) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " is not allowed with window functions", "analyze.c",
+            3442, "CheckSelectLocking");
+    }
+    if (qry.hasTargetSRFs) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, lcs +
+            " is not allowed with set-returning functions in the target list", "analyze.c", 3449, "CheckSelectLocking");
+    }
+}
+
+safe func transformLockingClause(pstate: ParseState, qry: Query, lc: LockingClause, pushedDown: bool): void {
+    CheckSelectLocking(qry, lc.strength);
+    let allrels = LockingClause();
+    allrels.lockedRels = None;
+    allrels.strength = lc.strength;
+    allrels.waitPolicy = lc.waitPolicy;
+    let lcs = LCS_asString(lc.strength);
+    if (lc.lockedRels == None) {
+        var i = 0;
+        for (n in listCells(qry.rtable)) {
+            let rte: RangeTblEntry = n! as RangeTblEntry;
+            i = i + 1;
+            if (not rte.inFromCl) { continue; }
+            if (rte.rtekind == RTE_RELATION) {
+                applyLockingClause(qry, i, lc.strength, lc.waitPolicy, pushedDown);
+                var perminfo = getRTEPermissionInfo(qry.rteperminfos, rte);
+                perminfo.requiredPerms = perminfo.requiredPerms | ACL_SELECT_FOR_UPDATE;
+            } else if (rte.rtekind == RTE_SUBQUERY) {
+                applyLockingClause(qry, i, lc.strength, lc.waitPolicy, pushedDown);
+                let sub: Query = rte.subquery! as Query;
+                transformLockingClause(pstate, sub, allrels, true);
+            }
+        }
+        return;
+    }
+    for (rn in listCells(lc.lockedRels)) {
+        let thisrel: RangeVar = rn! as RangeVar;
+        if (thisrel.catalogname != None or thisrel.schemaname != None) {
+            throw analyzeError(pstate, ERRCODE_SYNTAX_ERROR, lcs + " must specify unqualified relation names",
+                thisrel.location, 3548, "transformLockingClause");
+        }
+        let relname = thisrel.relname!;
+        var found = false;
+        var i = 0;
+        for (n in listCells(qry.rtable)) {
+            let rte: RangeTblEntry = n! as RangeTblEntry;
+            i = i + 1;
+            if (not rte.inFromCl) { continue; }
+            let eref: Alias = rte.eref! as Alias;
+            var rtename = eref.aliasname!;
+            if (rte.alias == None) {
+                if (rte.rtekind == RTE_JOIN) {
+                    match (rte.join_using_alias) {
+                        None => { continue; }
+                        Some(ja) => {
+                            let a: Alias = ja as Alias;
+                            rtename = a.aliasname!;
+                        }
+                    }
+                } else if (rte.rtekind == RTE_SUBQUERY or rte.rtekind == RTE_VALUES) {
+                    continue;
+                }
+            }
+            if (rtename == relname) {
+                let k = rte.rtekind;
+                if (k == RTE_RELATION) {
+                    applyLockingClause(qry, i, lc.strength, lc.waitPolicy, pushedDown);
+                    var perminfo = getRTEPermissionInfo(qry.rteperminfos, rte);
+                    perminfo.requiredPerms = perminfo.requiredPerms | ACL_SELECT_FOR_UPDATE;
+                } else if (k == RTE_SUBQUERY) {
+                    applyLockingClause(qry, i, lc.strength, lc.waitPolicy, pushedDown);
+                    let sub: Query = rte.subquery! as Query;
+                    transformLockingClause(pstate, sub, allrels, true);
+                } else if (k == RTE_JOIN) {
+                    throw analyzeError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " cannot be applied to a join",
+                        thisrel.location, 3612, "transformLockingClause");
+                } else if (k == RTE_FUNCTION) {
+                    throw analyzeError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " cannot be applied to a function",
+                        thisrel.location, 3621, "transformLockingClause");
+                } else if (k == RTE_TABLEFUNC) {
+                    throw analyzeError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, lcs +
+                        " cannot be applied to a table function", thisrel.location, 3630, "transformLockingClause");
+                } else if (k == RTE_VALUES) {
+                    throw analyzeError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " cannot be applied to VALUES",
+                        thisrel.location, 3639, "transformLockingClause");
+                } else if (k == RTE_CTE) {
+                    throw analyzeError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, lcs + " cannot be applied to a WITH query",
+                        thisrel.location, 3648, "transformLockingClause");
+                } else if (k == RTE_NAMEDTUPLESTORE) {
+                    throw analyzeError(pstate, ERRCODE_FEATURE_NOT_SUPPORTED, lcs +
+                        " cannot be applied to a named tuplestore", thisrel.location, 3657, "transformLockingClause");
+                } else {
+                    throw internalError("unrecognized RTE type: " + k.to_string(), "analyze.c", 3669,
+                        "transformLockingClause");
+                }
+                found = true;
+                break;
+            }
+        }
+        if (not found) {
+            throw analyzeError(pstate, ERRCODE_UNDEFINED_TABLE, "relation \"" + relname + "\" in " + lcs +
+                " clause not found in FROM clause", thisrel.location, 3677, "transformLockingClause");
+        }
+    }
+}
+
+## applyLockingClause: record a row mark for range table entry `rtindex`.
+pub safe func applyLockingClause(qry0: Query, rtindex: int, strength: int, waitPolicy: int, pushedDown: bool): void {
+    var qry = qry0;
+    if (not pushedDown) { qry.hasForUpdate = true; }
+    for (n in listCells(qry.rowMarks)) {
+        let rc: RowMarkClause = n! as RowMarkClause;
+        if (rc.rti == rtindex) {
+            if (strength > rc.strength) { rc.strength = strength; }
+            if (waitPolicy > rc.waitPolicy) { rc.waitPolicy = waitPolicy; }
+            rc.pushedDown = rc.pushedDown and pushedDown;
+            return;
+        }
+    }
+    let rc = RowMarkClause();
+    rc.rti = rtindex;
+    rc.strength = strength;
+    rc.waitPolicy = waitPolicy;
+    rc.pushedDown = pushedDown;
+    qry.rowMarks = Some(lappend(qry.rowMarks, Some(rc)));
+}
