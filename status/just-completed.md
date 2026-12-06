@@ -43,3 +43,9 @@
   with direct decimal→binary32 rounding, %g output for extra_float_digits <= 0, all float.c errors with upstream
   locations; 26,927 reference-derived cases (outputs at extra_float_digits 1, 0, -15, 3, -1, -5). Native lane: all
   pass except math functions (Loup's native libm; follow-up agent porting exact implementations).
+- **E02.3/E02.5 (engine)** `source/backend/parser/gram.loup` runs bison 3.8.2's tables for gram.y (verified equal to an
+  independent LALR(1) build, bison's XML report and the reference gram.c: 6,574 states, 3,477 rules); syntax errors,
+  positions and statement splitting identical to the reference on 46,469 regress queries and 200,000 mutations
+  (`tests/harness/tools/diff_syntax.py`). Native parse ~0.16 ms for a 26-token query.
+- Server parses every simple query: lexical/syntax errors and scanner NOTICEs over the wire identical to the reference
+  (`tests/harness/diff_psql.sh`, 21 cases).
