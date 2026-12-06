@@ -1,0 +1,750 @@
+@mode(host.dual)
+
+# Join costing: join size estimates, nestloop / mergejoin / hashjoin cost models, semi/anti-join factors,
+# and the executor helpers they rely on (ExecChooseHashTableSize, ExecSupportsMarkRestore).
+# Upstream: src/backend/optimizer/path/costsize.c, src/backend/executor/nodeHash.c, execAmi.c.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, QualCost);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.bitmapset import (bms_equal, bms_members);
+from backend.nodes.generated.nodetags import (T_OpExpr, T_IndexScan, T_IndexOnlyScan, T_Material, T_Sort, T_Result,
+    T_ProjectionPath, T_Append, T_MergeAppend, T_BitmapHeapScan);
+from backend.nodes.generated.primnodes import (OpExpr);
+from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget, RestrictInfo, SpecialJoinInfo, NestPath,
+    MergePath, HashPath, JoinPath, ProjectionPath, AppendPath, MergeAppendPath, IndexPath, PathKey,
+    EquivalenceClass, ParamPathInfo, BitmapHeapPath);
+from backend.nodes.generated.node_enums import (JOIN_INNER, JOIN_LEFT, JOIN_FULL, JOIN_RIGHT, JOIN_SEMI, JOIN_ANTI,
+    JOIN_RIGHT_ANTI, JOIN_RIGHT_SEMI);
+from port.libm import (ceil, rint);
+from backend.optimizer.util.optnodes import (notYet, planError, nodeList, bms_is_subset);
+from backend.optimizer.util.plancore import (PRoot, pathTarget, pathParent, asPath, PGS_NESTLOOP_PLAIN,
+    PGS_MERGEJOIN_PLAIN, PGS_MERGEJOIN_MATERIALIZE, PGS_HASHJOIN, PGS_CONSIDER_NONPARTIAL);
+from backend.optimizer.util.restrictinfo import (rinfos, RINFO_IS_PUSHED_DOWN, join_clause_is_movable_into);
+from backend.optimizer.path.clausesel import (clauselist_selectivity, clause_selectivity);
+from backend.optimizer.path.costsize import (cost_qual_eval, cost_sort, cost_rescan, clamp_row_est, relation_byte_size,
+    page_size, get_hash_memory_limit, get_parallel_divisor);
+from backend.optimizer.path.equivclass import (asEC, is_redundant_with_indexclauses);
+from backend.optimizer.path.pathkeys import (asPK, pks, pathkeys_count_contained_in);
+from backend.optimizer.util.pathnode import (pathkeys_contained_in);
+from backend.optimizer.path.joinsel import (mergejoinscansel, estimate_hash_bucket_stats,
+    estimate_multivariate_bucketsize, MergeScanSel);
+from backend.nodes.generated.pathnodes import (SortPath);
+
+pub const disable_cost: float = 1.0e10;
+
+## SemiAntiJoinFactors.
+pub class SemiAntiJoinFactors {
+    pub var outer_match_frac: float = 0.0;
+    pub var match_count: float = 0.0;
+
+    pub func constructor() { }
+}
+
+## JoinPathExtraData.
+pub class JoinPathExtraData {
+    pub var restrictlist: list[RestrictInfo] = [];
+    pub var mergeclause_list: list[RestrictInfo] = [];
+    pub var inner_unique: bool = false;
+    pub var sjinfo: SpecialJoinInfo;
+    pub var semifactors: SemiAntiJoinFactors = SemiAntiJoinFactors();
+    pub var param_source_rels: Bitmapset? = None;
+    pub var pgs_mask: int = 0;
+    pub var ojrelids: Bitmapset? = None;
+
+    pub func constructor(sjinfo: SpecialJoinInfo) { self.sjinfo = sjinfo; }
+}
+
+## JoinCostWorkspace.
+pub class JoinCostWorkspace {
+    pub var disabled_nodes: int = 0;
+    pub var startup_cost: float = 0.0;
+    pub var total_cost: float = 0.0;
+    pub var run_cost: float = 0.0;
+    pub var inner_run_cost: float = 0.0;
+    pub var inner_rescan_run_cost: float = 0.0;
+    pub var outer_rows: float = 0.0;
+    pub var inner_rows: float = 0.0;
+    pub var outer_skip_rows: float = 0.0;
+    pub var inner_skip_rows: float = 0.0;
+    pub var numbuckets: int = 0;
+    pub var numbatches: int = 0;
+    pub var inner_rows_total: float = 0.0;
+
+    pub func constructor() { }
+}
+
+## A list of RestrictInfos as a List.
+pub func riList(l: list[RestrictInfo]): NodeList? {
+    var out: list[Node?] = [];
+    for (x in l) { out.push(Some(x)); }
+    return nodeList(out);
+}
+
+## init_dummy_sjinfo(sjinfo, left_relids, right_relids).
+pub safe func make_dummy_sjinfo(left_relids: Bitmapset?, right_relids: Bitmapset?): SpecialJoinInfo {
+    var sj = SpecialJoinInfo();
+    sj.min_lefthand = left_relids;
+    sj.min_righthand = right_relids;
+    sj.syn_lefthand = left_relids;
+    sj.syn_righthand = right_relids;
+    sj.jointype = JOIN_INNER;
+    return sj;
+}
+
+## IS_OUTER_JOIN(jointype).
+pub func IS_OUTER_JOIN(jt: int): bool {
+    return jt == JOIN_LEFT or jt == JOIN_FULL or jt == JOIN_ANTI or jt == JOIN_RIGHT or jt == JOIN_RIGHT_ANTI;
+}
+
+## RELATION_WAS_MADE_UNIQUE(rel, sjinfo, nominal_jointype).
+pub func RELATION_WAS_MADE_UNIQUE(rel: RelOptInfo, sjinfo: SpecialJoinInfo, nominal_jointype: int): bool {
+    return nominal_jointype == JOIN_INNER and sjinfo.jointype == JOIN_SEMI and bms_equal(sjinfo.syn_righthand, rel.relids);
+}
+
+# ---------------------------------------------------------------- join size
+
+## set_joinrel_size_estimates(root, rel, outer_rel, inner_rel, sjinfo, restrictlist).
+pub safe func set_joinrel_size_estimates(root: PRoot, rel: RelOptInfo, outer_rel: RelOptInfo, inner_rel: RelOptInfo,
+    sjinfo: SpecialJoinInfo, restrictlist: list[RestrictInfo]): void {
+    var r = rel;
+    r.rows = calc_joinrel_size_estimate(root, rel, outer_rel, inner_rel, outer_rel.rows, inner_rel.rows, sjinfo,
+        restrictlist);
+}
+
+## calc_joinrel_size_estimate (no foreign keys among the relations planned here: fkselec = 1).
+pub safe func calc_joinrel_size_estimate(root: PRoot, joinrel: RelOptInfo, outer_rel: RelOptInfo,
+    inner_rel: RelOptInfo, outer_rows: float, inner_rows: float, sjinfo: SpecialJoinInfo,
+    restrictlist: list[RestrictInfo]): float {
+    let jointype = sjinfo.jointype;
+    if (root.fkey_list != None) { throw notYet("foreign key join selectivity"); }
+    let fkselec = 1.0;
+    var jselec = 0.0;
+    var pselec = 0.0;
+    if (IS_OUTER_JOIN(jointype)) {
+        var joinquals: list[RestrictInfo] = [];
+        var pushedquals: list[RestrictInfo] = [];
+        for (ri in restrictlist) {
+            if (RINFO_IS_PUSHED_DOWN(ri, joinrel.relids)) { pushedquals.push(ri); } else { joinquals.push(ri); }
+        }
+        jselec = clauselist_selectivity(root, riList(joinquals), 0, jointype, Some(sjinfo));
+        pselec = clauselist_selectivity(root, riList(pushedquals), 0, jointype, Some(sjinfo));
+    } else {
+        jselec = clauselist_selectivity(root, riList(restrictlist), 0, jointype, Some(sjinfo));
+        pselec = 0.0;
+    }
+    var nrows = 0.0;
+    if (jointype == JOIN_INNER) {
+        nrows = outer_rows * inner_rows * fkselec * jselec;
+    } else if (jointype == JOIN_LEFT) {
+        nrows = outer_rows * inner_rows * fkselec * jselec;
+        if (nrows < outer_rows) { nrows = outer_rows; }
+        nrows = nrows * pselec;
+    } else if (jointype == JOIN_FULL) {
+        nrows = outer_rows * inner_rows * fkselec * jselec;
+        if (nrows < outer_rows) { nrows = outer_rows; }
+        if (nrows < inner_rows) { nrows = inner_rows; }
+        nrows = nrows * pselec;
+    } else if (jointype == JOIN_SEMI) {
+        nrows = outer_rows * fkselec * jselec;
+    } else if (jointype == JOIN_ANTI) {
+        nrows = outer_rows * (1.0 - fkselec * jselec);
+        nrows = nrows * pselec;
+    } else {
+        throw planError("unrecognized join type: " + jointype.to_string(), "costsize.c", 5600,
+            "calc_joinrel_size_estimate");
+    }
+    return clamp_row_est(nrows);
+}
+
+## compute_semi_anti_join_factors(root, joinrel, outerrel, innerrel, jointype, sjinfo, restrictlist).
+pub safe func compute_semi_anti_join_factors(root: PRoot, joinrel: RelOptInfo, outerrel: RelOptInfo,
+    innerrel: RelOptInfo, jointype: int, sjinfo: SpecialJoinInfo, restrictlist: list[RestrictInfo]): SemiAntiJoinFactors {
+    var joinquals: list[RestrictInfo] = [];
+    if (IS_OUTER_JOIN(jointype)) {
+        for (ri in restrictlist) {
+            if (not RINFO_IS_PUSHED_DOWN(ri, joinrel.relids)) { joinquals.push(ri); }
+        }
+    } else {
+        joinquals = restrictlist;
+    }
+    var jt = JOIN_SEMI;
+    if (jointype == JOIN_ANTI) { jt = JOIN_ANTI; }
+    let jselec = clauselist_selectivity(root, riList(joinquals), 0, jt, Some(sjinfo));
+    let norm_sjinfo = make_dummy_sjinfo(outerrel.relids, innerrel.relids);
+    let nselec = clauselist_selectivity(root, riList(joinquals), 0, JOIN_INNER, Some(norm_sjinfo));
+    var avgmatch = 1.0;
+    if (jselec > 0.0) {
+        avgmatch = nselec * innerrel.rows / jselec;
+        if (avgmatch < 1.0) { avgmatch = 1.0; }
+    }
+    var f = SemiAntiJoinFactors();
+    f.outer_match_frac = jselec;
+    f.match_count = avgmatch;
+    return f;
+}
+
+# ---------------------------------------------------------------- nestloop
+
+## initial_cost_nestloop(root, workspace, jointype, enable_mask, outer_path, inner_path, extra).
+pub safe func initial_cost_nestloop(root: PRoot, jointype: int, enable_mask: int, outer_path: Path, inner_path: Path,
+    extra: JoinPathExtraData): JoinCostWorkspace {
+    var ws = JoinCostWorkspace();
+    var disabled_nodes = 1;
+    if ((extra.pgs_mask & enable_mask) == enable_mask) { disabled_nodes = 0; }
+    disabled_nodes = disabled_nodes + inner_path.disabled_nodes + outer_path.disabled_nodes;
+    let outer_path_rows = outer_path.rows;
+    let rescan = cost_rescan(root.env, inner_path);
+    let inner_rescan_start_cost = rescan[0];
+    let inner_rescan_total_cost = rescan[1];
+    let startup_cost = outer_path.startup_cost + inner_path.startup_cost;
+    var run_cost = outer_path.total_cost - outer_path.startup_cost;
+    if (outer_path_rows > 1.0) { run_cost = run_cost + (outer_path_rows - 1.0) * inner_rescan_start_cost; }
+    let inner_run_cost = inner_path.total_cost - inner_path.startup_cost;
+    let inner_rescan_run_cost = inner_rescan_total_cost - inner_rescan_start_cost;
+    if (jointype == JOIN_SEMI or jointype == JOIN_ANTI or extra.inner_unique) {
+        ws.inner_run_cost = inner_run_cost;
+        ws.inner_rescan_run_cost = inner_rescan_run_cost;
+    } else {
+        run_cost = run_cost + inner_run_cost;
+        if (outer_path_rows > 1.0) { run_cost = run_cost + (outer_path_rows - 1.0) * inner_rescan_run_cost; }
+    }
+    ws.disabled_nodes = disabled_nodes;
+    ws.startup_cost = startup_cost;
+    ws.total_cost = startup_cost + run_cost;
+    ws.run_cost = run_cost;
+    return ws;
+}
+
+func jpRows(p: Path): float {
+    match (p.param_info) {
+        Some(pi) => {
+            let ppi: ParamPathInfo = pi as ParamPathInfo;
+            return ppi.ppi_rows;
+        }
+        None => { return pathParent(p).rows; }
+    }
+}
+
+## final_cost_nestloop(root, path, workspace, extra).
+pub safe func final_cost_nestloop(root: PRoot, path: NestPath, ws: JoinCostWorkspace, extra: JoinPathExtraData): void {
+    var p = path;
+    let s = root.env.settings;
+    let outer_path = asPath(p.outerjoinpath);
+    let inner_path = asPath(p.innerjoinpath);
+    var outer_path_rows = outer_path.rows;
+    var inner_path_rows = inner_path.rows;
+    var startup_cost = ws.startup_cost;
+    var run_cost = ws.run_cost;
+    p.disabled_nodes = ws.disabled_nodes;
+    if (outer_path_rows <= 0.0) { outer_path_rows = 1.0; }
+    if (inner_path_rows <= 0.0) { inner_path_rows = 1.0; }
+    p.rows = jpRows(p);
+    if (p.parallel_workers > 0) { p.rows = clamp_row_est(p.rows / get_parallel_divisor(root.env, p)); }
+    var ntuples = 0.0;
+    if (p.jointype == JOIN_SEMI or p.jointype == JOIN_ANTI or extra.inner_unique) {
+        let inner_run_cost = ws.inner_run_cost;
+        let inner_rescan_run_cost = ws.inner_rescan_run_cost;
+        var outer_matched_rows = rint(outer_path_rows * extra.semifactors.outer_match_frac);
+        var outer_unmatched_rows = outer_path_rows - outer_matched_rows;
+        let inner_scan_frac = 2.0 / (extra.semifactors.match_count + 1.0);
+        ntuples = outer_matched_rows * inner_path_rows * inner_scan_frac;
+        if (has_indexed_join_quals(p)) {
+            run_cost = run_cost + inner_run_cost * inner_scan_frac;
+            if (outer_matched_rows > 1.0) {
+                run_cost = run_cost + (outer_matched_rows - 1.0) * inner_rescan_run_cost * inner_scan_frac;
+            }
+            run_cost = run_cost + outer_unmatched_rows * inner_rescan_run_cost / inner_path_rows;
+        } else {
+            ntuples = ntuples + outer_unmatched_rows * inner_path_rows;
+            run_cost = run_cost + inner_run_cost;
+            if (outer_unmatched_rows >= 1.0) { outer_unmatched_rows = outer_unmatched_rows - 1.0; }
+            else { outer_matched_rows = outer_matched_rows - 1.0; }
+            if (outer_matched_rows > 0.0) {
+                run_cost = run_cost + outer_matched_rows * inner_rescan_run_cost * inner_scan_frac;
+            }
+            if (outer_unmatched_rows > 0.0) { run_cost = run_cost + outer_unmatched_rows * inner_rescan_run_cost; }
+        }
+    } else {
+        ntuples = outer_path_rows * inner_path_rows;
+    }
+    let rq = cost_qual_eval(root.env, Some(root), p.joinrestrictinfo);
+    startup_cost = startup_cost + rq.startup;
+    let cpu_per_tuple = s.cpu_tuple_cost + rq.per_tuple;
+    run_cost = run_cost + cpu_per_tuple * ntuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+func has_indexed_join_quals(path: NestPath): bool {
+    let joinrelids = pathParent(path).relids;
+    let innerpath = asPath(path.innerjoinpath);
+    if (path.joinrestrictinfo != None) { return false; }
+    if (innerpath.param_info == None) { return false; }
+    var indexclauses: NodeList? = None;
+    let t = innerpath.pathtype;
+    if (t == T_IndexScan or t == T_IndexOnlyScan) {
+        let ip = innerpath as IndexPath;
+        indexclauses = ip.indexclauses;
+    } else if (t == T_BitmapHeapScan) {
+        let bh = innerpath as BitmapHeapPath;
+        let bq: Node = bh.bitmapqual!;
+        if (bq.tag != 0 and bq is IndexPath) {
+            let ip = bq as IndexPath;
+            indexclauses = ip.indexclauses;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    var found_one = false;
+    let ppi: ParamPathInfo = innerpath.param_info! as ParamPathInfo;
+    for (ri in rinfos(ppi.ppi_clauses)) {
+        if (join_clause_is_movable_into(ri, pathParent(innerpath).relids, joinrelids)) {
+            if (not is_redundant_with_indexclauses(ri, indexclauses)) { return false; }
+            found_one = true;
+        }
+    }
+    return found_one;
+}
+
+## approx_tuple_count(root, path, quals).
+safe func approx_tuple_count(root: PRoot, path: JoinPath, quals: NodeList?): float {
+    let outer_path = asPath(path.outerjoinpath);
+    let inner_path = asPath(path.innerjoinpath);
+    let sjinfo = make_dummy_sjinfo(pathParent(outer_path).relids, pathParent(inner_path).relids);
+    var selec = 1.0;
+    for (q in listCells(quals)) {
+        selec = selec * clause_selectivity(root, q, 0, JOIN_INNER, Some(sjinfo));
+    }
+    return clamp_row_est(selec * outer_path.rows * inner_path.rows);
+}
+
+# ---------------------------------------------------------------- mergejoin
+
+func cached_scansel(root: PRoot, rinfo: RestrictInfo, pathkey: PathKey): MergeScanSel {
+    # (upstream caches per RestrictInfo; recomputing gives the same values)
+    return mergejoinscansel(root, rinfo.clause, pathkey.pk_opfamily, pathkey.pk_cmptype, pathkey.pk_nulls_first);
+}
+
+## initial_cost_mergejoin(root, workspace, jointype, mergeclauses, outer_path, inner_path, outersortkeys,
+## innersortkeys, outer_presorted_keys, extra).
+pub safe func initial_cost_mergejoin(root: PRoot, jointype: int, mergeclauses: list[RestrictInfo], outer_path: Path,
+    inner_path: Path, outersortkeys: NodeList?, innersortkeys: NodeList?, outer_presorted_keys: int,
+    extra: JoinPathExtraData): JoinCostWorkspace {
+    var ws = JoinCostWorkspace();
+    let s = root.env.settings;
+    var startup_cost = 0.0;
+    var run_cost = 0.0;
+    var outer_path_rows = outer_path.rows;
+    var inner_path_rows = inner_path.rows;
+    if (outer_path_rows <= 0.0) { outer_path_rows = 1.0; }
+    if (inner_path_rows <= 0.0) { inner_path_rows = 1.0; }
+    var outerstartsel = 0.0;
+    var outerendsel = 1.0;
+    var innerstartsel = 0.0;
+    var innerendsel = 1.0;
+    if (mergeclauses.length() > 0 and jointype != JOIN_FULL) {
+        let firstclause = mergeclauses[0];
+        var opathkeys = outersortkeys;
+        if (opathkeys == None) { opathkeys = outer_path.pathkeys; }
+        var ipathkeys = innersortkeys;
+        if (ipathkeys == None) { ipathkeys = inner_path.pathkeys; }
+        let opathkey = asPK(opathkeys!.elems[0]);
+        let ipathkey = asPK(ipathkeys!.elems[0]);
+        if (opathkey.pk_opfamily != ipathkey.pk_opfamily
+            or asEC(opathkey.pk_eclass).ec_collation != asEC(ipathkey.pk_eclass).ec_collation
+            or opathkey.pk_cmptype != ipathkey.pk_cmptype or opathkey.pk_nulls_first != ipathkey.pk_nulls_first) {
+            throw planError("left and right pathkeys do not match in mergejoin", "costsize.c", 3700,
+                "initial_cost_mergejoin");
+        }
+        let cache = cached_scansel(root, firstclause, opathkey);
+        if (bms_is_subset(firstclause.left_relids, pathParent(outer_path).relids)) {
+            outerstartsel = cache.leftstart;
+            outerendsel = cache.leftend;
+            innerstartsel = cache.rightstart;
+            innerendsel = cache.rightend;
+        } else {
+            outerstartsel = cache.rightstart;
+            outerendsel = cache.rightend;
+            innerstartsel = cache.leftstart;
+            innerendsel = cache.leftend;
+        }
+        if (jointype == JOIN_LEFT or jointype == JOIN_ANTI) {
+            outerstartsel = 0.0;
+            outerendsel = 1.0;
+        } else if (jointype == JOIN_RIGHT or jointype == JOIN_RIGHT_ANTI) {
+            innerstartsel = 0.0;
+            innerendsel = 1.0;
+        }
+    }
+    let outer_skip_rows = rint(outer_path_rows * outerstartsel);
+    let inner_skip_rows = rint(inner_path_rows * innerstartsel);
+    let outer_rows = clamp_row_est(outer_path_rows * outerendsel);
+    let inner_rows = clamp_row_est(inner_path_rows * innerendsel);
+    outerstartsel = outer_skip_rows / outer_path_rows;
+    innerstartsel = inner_skip_rows / inner_path_rows;
+    outerendsel = outer_rows / outer_path_rows;
+    innerendsel = inner_rows / inner_path_rows;
+    var disabled_nodes = 0;
+    var inner_run_cost = 0.0;
+    if (outersortkeys != None) {
+        if (s.enable_incremental_sort and outer_presorted_keys > 0) {
+            throw notYet("incremental sort of a mergejoin input");
+        }
+        var sp = SortPath();
+        cost_sort(sp, root, outersortkeys, outer_path.disabled_nodes, outer_path.total_cost, outer_path_rows,
+            pathTarget(outer_path).width, 0.0, s.work_mem, -1.0);
+        disabled_nodes = disabled_nodes + sp.disabled_nodes;
+        startup_cost = startup_cost + sp.startup_cost;
+        startup_cost = startup_cost + (sp.total_cost - sp.startup_cost) * outerstartsel;
+        run_cost = run_cost + (sp.total_cost - sp.startup_cost) * (outerendsel - outerstartsel);
+    } else {
+        disabled_nodes = disabled_nodes + outer_path.disabled_nodes;
+        startup_cost = startup_cost + outer_path.startup_cost;
+        startup_cost = startup_cost + (outer_path.total_cost - outer_path.startup_cost) * outerstartsel;
+        run_cost = run_cost + (outer_path.total_cost - outer_path.startup_cost) * (outerendsel - outerstartsel);
+    }
+    if (innersortkeys != None) {
+        var sp = SortPath();
+        cost_sort(sp, root, innersortkeys, inner_path.disabled_nodes, inner_path.total_cost, inner_path_rows,
+            pathTarget(inner_path).width, 0.0, s.work_mem, -1.0);
+        disabled_nodes = disabled_nodes + sp.disabled_nodes;
+        startup_cost = startup_cost + sp.startup_cost;
+        startup_cost = startup_cost + (sp.total_cost - sp.startup_cost) * innerstartsel;
+        inner_run_cost = (sp.total_cost - sp.startup_cost) * (innerendsel - innerstartsel);
+    } else {
+        disabled_nodes = disabled_nodes + inner_path.disabled_nodes;
+        startup_cost = startup_cost + inner_path.startup_cost;
+        startup_cost = startup_cost + (inner_path.total_cost - inner_path.startup_cost) * innerstartsel;
+        inner_run_cost = (inner_path.total_cost - inner_path.startup_cost) * (innerendsel - innerstartsel);
+    }
+    ws.disabled_nodes = disabled_nodes;
+    ws.startup_cost = startup_cost;
+    ws.total_cost = startup_cost + run_cost + inner_run_cost;
+    ws.run_cost = run_cost;
+    ws.inner_run_cost = inner_run_cost;
+    ws.outer_rows = outer_rows;
+    ws.inner_rows = inner_rows;
+    ws.outer_skip_rows = outer_skip_rows;
+    ws.inner_skip_rows = inner_skip_rows;
+    return ws;
+}
+
+## ExecSupportsMarkRestore(pathnode) (execAmi.c).
+pub func ExecSupportsMarkRestore(path: Path): bool {
+    let t = path.pathtype;
+    if (t == T_IndexScan or t == T_IndexOnlyScan) {
+        let ip = path as IndexPath;
+        let ii: Node = ip.indexinfo!;
+        # every catalog index is a btree, which can mark its position
+        return true;
+    }
+    if (t == T_Material or t == T_Sort) { return true; }
+    if (t == T_Result) {
+        if (path.tag == T_ProjectionPath) {
+            let pp = path as ProjectionPath;
+            return ExecSupportsMarkRestore(asPath(pp.subpath));
+        }
+        return false;
+    }
+    if (t == T_Append) {
+        let ap = path as AppendPath;
+        if (list_length(ap.subpaths) == 1) { return ExecSupportsMarkRestore(asPath(ap.subpaths!.elems[0])); }
+        return false;
+    }
+    if (t == T_MergeAppend) {
+        let mp = path as MergeAppendPath;
+        if (list_length(mp.subpaths) == 1) { return ExecSupportsMarkRestore(asPath(mp.subpaths!.elems[0])); }
+        return false;
+    }
+    return false;
+}
+
+## final_cost_mergejoin(root, path, workspace, extra).
+pub safe func final_cost_mergejoin(root: PRoot, path: MergePath, ws: JoinCostWorkspace, extra: JoinPathExtraData): void {
+    var p = path;
+    let s = root.env.settings;
+    let outer_path = asPath(p.outerjoinpath);
+    let inner_path = asPath(p.innerjoinpath);
+    var inner_path_rows = inner_path.rows;
+    let mergeclauses = p.path_mergeclauses;
+    let innersortkeys = p.innersortkeys;
+    var startup_cost = ws.startup_cost;
+    var run_cost = ws.run_cost;
+    let inner_run_cost = ws.inner_run_cost;
+    let outer_rows = ws.outer_rows;
+    let inner_rows = ws.inner_rows;
+    let outer_skip_rows = ws.outer_skip_rows;
+    let inner_skip_rows = ws.inner_skip_rows;
+    var enable_mask = 0;
+    if (inner_path_rows <= 0.0) { inner_path_rows = 1.0; }
+    p.rows = jpRows(p);
+    if (p.parallel_workers > 0) { p.rows = clamp_row_est(p.rows / get_parallel_divisor(root.env, p)); }
+    let merge_qual_cost = cost_qual_eval(root.env, Some(root), mergeclauses);
+    let qp0 = cost_qual_eval(root.env, Some(root), p.joinrestrictinfo);
+    let qp_startup = qp0.startup - merge_qual_cost.startup;
+    let qp_per_tuple = qp0.per_tuple - merge_qual_cost.per_tuple;
+    if ((p.jointype == JOIN_SEMI or p.jointype == JOIN_ANTI or extra.inner_unique)
+        and list_length(p.joinrestrictinfo) == list_length(p.path_mergeclauses)) {
+        p.skip_mark_restore = true;
+    } else {
+        p.skip_mark_restore = false;
+    }
+    let mergejointuples = approx_tuple_count(root, p, mergeclauses);
+    var rescannedtuples = 0.0;
+    if (p.skip_mark_restore or RELATION_WAS_MADE_UNIQUE(pathParent(outer_path), extra.sjinfo, p.jointype)) {
+        rescannedtuples = 0.0;
+    } else {
+        rescannedtuples = mergejointuples - inner_path_rows;
+        if (rescannedtuples < 0.0) { rescannedtuples = 0.0; }
+    }
+    let rescanratio = 1.0 + (rescannedtuples / inner_rows);
+    let bare_inner_cost = inner_run_cost * rescanratio;
+    let mat_inner_cost = inner_run_cost + s.cpu_operator_cost * inner_rows * rescanratio;
+    if (p.skip_mark_restore) {
+        p.materialize_inner = false;
+    } else if ((extra.pgs_mask & PGS_MERGEJOIN_MATERIALIZE) != 0
+        and (mat_inner_cost < bare_inner_cost or (extra.pgs_mask & PGS_MERGEJOIN_PLAIN) == 0)) {
+        p.materialize_inner = true;
+    } else if (innersortkeys == None and not ExecSupportsMarkRestore(inner_path)) {
+        p.materialize_inner = true;
+    } else if ((extra.pgs_mask & PGS_MERGEJOIN_MATERIALIZE) != 0 and innersortkeys != None
+        and relation_byte_size(inner_path_rows, pathTarget(inner_path).width) > ((s.work_mem * 1024) as float)) {
+        p.materialize_inner = true;
+    } else {
+        p.materialize_inner = false;
+    }
+    p.disabled_nodes = ws.disabled_nodes;
+    if (p.materialize_inner) {
+        run_cost = run_cost + mat_inner_cost;
+        enable_mask = enable_mask | PGS_MERGEJOIN_MATERIALIZE;
+    } else {
+        run_cost = run_cost + bare_inner_cost;
+        enable_mask = enable_mask | PGS_MERGEJOIN_PLAIN;
+    }
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    if ((extra.pgs_mask & enable_mask) != enable_mask) { p.disabled_nodes = p.disabled_nodes + 1; }
+    startup_cost = startup_cost + merge_qual_cost.startup;
+    startup_cost = startup_cost + merge_qual_cost.per_tuple * (outer_skip_rows + inner_skip_rows * rescanratio);
+    run_cost = run_cost + merge_qual_cost.per_tuple * ((outer_rows - outer_skip_rows) + (inner_rows - inner_skip_rows) * rescanratio);
+    startup_cost = startup_cost + qp_startup;
+    let cpu_per_tuple = s.cpu_tuple_cost + qp_per_tuple;
+    run_cost = run_cost + cpu_per_tuple * mergejointuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+# ---------------------------------------------------------------- hashjoin
+
+func pg_nextpower2(n: int): int {
+    var p = 1;
+    while (p < n) { p = p * 2; }
+    return p;
+}
+
+func pg_prevpower2(n: int): int {
+    var p = 1;
+    while (p * 2 <= n) { p = p * 2; }
+    return p;
+}
+
+func fminf(a: float, b: float): float { if (a < b) { return a; } return b; }
+
+## ExecChooseHashTableSize(ntuples, tupwidth, useskew, try_combined_hash_mem, parallel_workers, ...):
+## [space_allowed, numbuckets, numbatches, num_skew_mcvs].
+pub func ExecChooseHashTableSize(root: PRoot, ntuples0: float, tupwidth: int, useskew: bool,
+    try_combined_hash_mem: bool, parallel_workers: int): list[int] {
+    var ntuples = ntuples0;
+    if (ntuples <= 0.0) { ntuples = 1000.0; }
+    let tupsize = 16 + 16 + ((tupwidth + 7) / 8) * 8;
+    let inner_rel_bytes = ntuples * (tupsize as float);
+    var hash_table_bytes = get_hash_memory_limit(root.env) as int;
+    if (try_combined_hash_mem) {
+        hash_table_bytes = hash_table_bytes * (parallel_workers + 1);
+    }
+    var space_allowed = hash_table_bytes;
+    var num_skew_mcvs = 0;
+    if (useskew) {
+        let bytes_per_mcv = tupsize + 8 * 8 + 4 + 16;
+        var skew_mcvs = hash_table_bytes / bytes_per_mcv;
+        skew_mcvs = (skew_mcvs * 2) / 100;
+        if (skew_mcvs > 2147483647) { skew_mcvs = 2147483647; }
+        num_skew_mcvs = skew_mcvs;
+        if (skew_mcvs > 0) { hash_table_bytes = hash_table_bytes - skew_mcvs * bytes_per_mcv; }
+    }
+    var max_pointers = hash_table_bytes / 8;
+    if (max_pointers > 1073741823 / 8) { max_pointers = 1073741823 / 8; }
+    max_pointers = pg_prevpower2(max_pointers);
+    if (max_pointers > 2147483647 / 2 + 1) { max_pointers = 2147483647 / 2 + 1; }
+    var dbuckets = ceil(ntuples / 1.0);
+    dbuckets = fminf(dbuckets, max_pointers as float);
+    var nbuckets = dbuckets as int;
+    if (nbuckets < 1024) { nbuckets = 1024; }
+    nbuckets = pg_nextpower2(nbuckets);
+    var bucket_bytes = 8 * nbuckets;
+    var nbatch = 1;
+    if (inner_rel_bytes + (bucket_bytes as float) > (hash_table_bytes as float)) {
+        if (try_combined_hash_mem) {
+            return ExecChooseHashTableSize(root, ntuples, tupwidth, useskew, false, parallel_workers);
+        }
+        let bucket_size = tupsize * 1 + 8;
+        var sbuckets = 1;
+        if (hash_table_bytes > bucket_size) { sbuckets = pg_nextpower2(hash_table_bytes / bucket_size); }
+        if (sbuckets > max_pointers) { sbuckets = max_pointers; }
+        nbuckets = pg_nextpower2(sbuckets);
+        bucket_bytes = nbuckets * 8;
+        var dbatch = ceil(inner_rel_bytes / ((hash_table_bytes - bucket_bytes) as float));
+        dbatch = fminf(dbatch, max_pointers as float);
+        var minbatch = dbatch as int;
+        if (minbatch < 2) { minbatch = 2; }
+        nbatch = pg_nextpower2(minbatch);
+    }
+    while (nbatch > 1) {
+        if (nbuckets > (1073741823 / 8 / 2)) { break; }
+        if (nbatch < space_allowed / 8192) { break; }
+        nbuckets = nbuckets * 2;
+        num_skew_mcvs = num_skew_mcvs * 2;
+        space_allowed = space_allowed * 2;
+        nbatch = nbatch / 2;
+    }
+    return [space_allowed, nbuckets, nbatch, num_skew_mcvs];
+}
+
+## initial_cost_hashjoin(root, workspace, jointype, hashclauses, outer_path, inner_path, extra, parallel_hash).
+pub safe func initial_cost_hashjoin(root: PRoot, jointype: int, hashclauses: list[RestrictInfo], outer_path: Path,
+    inner_path: Path, extra: JoinPathExtraData, parallel_hash: bool): JoinCostWorkspace {
+    var ws = JoinCostWorkspace();
+    let s = root.env.settings;
+    let outer_path_rows = outer_path.rows;
+    let inner_path_rows = inner_path.rows;
+    var inner_path_rows_total = inner_path_rows;
+    let num_hashclauses = hashclauses.length() as float;
+    var enable_mask = PGS_HASHJOIN;
+    if (outer_path.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    var disabled_nodes = 1;
+    if ((extra.pgs_mask & enable_mask) == enable_mask) { disabled_nodes = 0; }
+    disabled_nodes = disabled_nodes + inner_path.disabled_nodes + outer_path.disabled_nodes;
+    var startup_cost = outer_path.startup_cost;
+    var run_cost = outer_path.total_cost - outer_path.startup_cost;
+    startup_cost = startup_cost + inner_path.total_cost;
+    startup_cost = startup_cost + (s.cpu_operator_cost * num_hashclauses + s.cpu_tuple_cost) * inner_path_rows;
+    run_cost = run_cost + s.cpu_operator_cost * num_hashclauses * outer_path_rows;
+    if (parallel_hash) { inner_path_rows_total = inner_path_rows_total * get_parallel_divisor(root.env, inner_path); }
+    let sz = ExecChooseHashTableSize(root, inner_path_rows_total, pathTarget(inner_path).width, true, parallel_hash,
+        outer_path.parallel_workers);
+    let numbuckets = sz[1];
+    let numbatches = sz[2];
+    if (numbatches > 1) {
+        let outerpages = page_size(outer_path_rows, pathTarget(outer_path).width);
+        let innerpages = page_size(inner_path_rows, pathTarget(inner_path).width);
+        startup_cost = startup_cost + s.seq_page_cost * innerpages;
+        run_cost = run_cost + s.seq_page_cost * (innerpages + 2.0 * outerpages);
+    }
+    ws.disabled_nodes = disabled_nodes;
+    ws.startup_cost = startup_cost;
+    ws.total_cost = startup_cost + run_cost;
+    ws.run_cost = run_cost;
+    ws.numbuckets = numbuckets;
+    ws.numbatches = numbatches;
+    ws.inner_rows_total = inner_path_rows_total;
+    return ws;
+}
+
+## final_cost_hashjoin(root, path, workspace, extra).
+pub safe func final_cost_hashjoin(root: PRoot, path: HashPath, ws: JoinCostWorkspace, extra: JoinPathExtraData): void {
+    var p = path;
+    let s = root.env.settings;
+    let outer_path = asPath(p.outerjoinpath);
+    let inner_path = asPath(p.innerjoinpath);
+    let outer_path_rows = outer_path.rows;
+    let inner_path_rows = inner_path.rows;
+    let inner_path_rows_total = ws.inner_rows_total;
+    let hashclauses = p.path_hashclauses;
+    var startup_cost = ws.startup_cost;
+    var run_cost = ws.run_cost;
+    let numbuckets = ws.numbuckets;
+    let numbatches = ws.numbatches;
+    p.disabled_nodes = ws.disabled_nodes;
+    p.rows = jpRows(p);
+    if (p.parallel_workers > 0) { p.rows = clamp_row_est(p.rows / get_parallel_divisor(root.env, p)); }
+    p.num_batches = numbatches;
+    p.inner_rows_total = inner_path_rows_total;
+    let virtualbuckets = (numbuckets as float) * (numbatches as float);
+    var innerbucketsize = 1.0;
+    var innermcvfreq = 1.0;
+    let inner_rel = pathParent(inner_path);
+    if (RELATION_WAS_MADE_UNIQUE(inner_rel, extra.sjinfo, p.jointype)) {
+        innerbucketsize = 1.0 / virtualbuckets;
+        innermcvfreq = 1.0 / inner_path_rows_total;
+    } else {
+        let mv = estimate_multivariate_bucketsize(root, inner_rel, hashclauses);
+        if (mv.innerbucketsize >= 0.0) { innerbucketsize = mv.innerbucketsize; }
+        for (ri in rinfos(mv.otherclauses)) {
+            var rr = ri;
+            var thisbucketsize = 0.0;
+            var thismcvfreq = 0.0;
+            let op: OpExpr = ri.clause! as OpExpr;
+            if (bms_is_subset(ri.right_relids, inner_rel.relids)) {
+                thisbucketsize = ri.right_bucketsize;
+                if (thisbucketsize < 0.0) {
+                    let st = estimate_hash_bucket_stats(root, op.args!.elems[1], virtualbuckets);
+                    rr.right_mcvfreq = st[0];
+                    rr.right_bucketsize = st[1];
+                    thisbucketsize = st[1];
+                }
+                thismcvfreq = rr.right_mcvfreq;
+            } else {
+                thisbucketsize = ri.left_bucketsize;
+                if (thisbucketsize < 0.0) {
+                    let st = estimate_hash_bucket_stats(root, op.args!.elems[0], virtualbuckets);
+                    rr.left_mcvfreq = st[0];
+                    rr.left_bucketsize = st[1];
+                    thisbucketsize = st[1];
+                }
+                thismcvfreq = rr.left_mcvfreq;
+            }
+            if (innerbucketsize > thisbucketsize) { innerbucketsize = thisbucketsize; }
+            if (thismcvfreq > 0.0 and innermcvfreq > thismcvfreq) { innermcvfreq = thismcvfreq; }
+        }
+    }
+    if (relation_byte_size(clamp_row_est(inner_path_rows * innermcvfreq), pathTarget(inner_path).width)
+        > get_hash_memory_limit(root.env)) {
+        startup_cost = startup_cost + disable_cost;
+    }
+    let hash_qual_cost = cost_qual_eval(root.env, Some(root), hashclauses);
+    let qp0 = cost_qual_eval(root.env, Some(root), p.joinrestrictinfo);
+    let qp_startup = qp0.startup - hash_qual_cost.startup;
+    let qp_per_tuple = qp0.per_tuple - hash_qual_cost.per_tuple;
+    var hashjointuples = 0.0;
+    if (p.jointype == JOIN_SEMI or p.jointype == JOIN_ANTI or extra.inner_unique) {
+        let outer_matched_rows = rint(outer_path_rows * extra.semifactors.outer_match_frac);
+        let inner_scan_frac = 2.0 / (extra.semifactors.match_count + 1.0);
+        startup_cost = startup_cost + hash_qual_cost.startup;
+        run_cost = run_cost + hash_qual_cost.per_tuple * outer_matched_rows
+            * clamp_row_est(inner_path_rows * innerbucketsize * inner_scan_frac) * 0.5;
+        run_cost = run_cost + hash_qual_cost.per_tuple * (outer_path_rows - outer_matched_rows)
+            * clamp_row_est(inner_path_rows / virtualbuckets) * 0.05;
+        if (p.jointype == JOIN_ANTI) { hashjointuples = outer_path_rows - outer_matched_rows; }
+        else { hashjointuples = outer_matched_rows; }
+    } else {
+        startup_cost = startup_cost + hash_qual_cost.startup;
+        run_cost = run_cost + hash_qual_cost.per_tuple * outer_path_rows
+            * clamp_row_est(inner_path_rows * innerbucketsize) * 0.5;
+        hashjointuples = approx_tuple_count(root, p, hashclauses);
+    }
+    startup_cost = startup_cost + qp_startup;
+    let cpu_per_tuple = s.cpu_tuple_cost + qp_per_tuple;
+    run_cost = run_cost + cpu_per_tuple * hashjointuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
