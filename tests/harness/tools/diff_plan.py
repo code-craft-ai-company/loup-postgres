@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Planner comparison against the PostgreSQL 19.0 reference (E08.1 / E08.3 / E08.9).
+
+The reference logs, for every statement, the rewritten Query (debug_print_rewritten) and the PlannedStmt the
+planner made of it (debug_print_plan), as nodeToStringWithLocations text (debug_pretty_print = off, so
+print.c's format_node_dump wraps it at 78 bytes; tools/nodes/capture_corpus.py undoes the wrapping). This tool
+pairs them into a corpus, and runs the Loup planner over the Query side to compare its PlannedStmt text byte
+for byte (costs included). The parse analysis is not needed: the Loup side starts from stringToNode(Query).
+
+    capture   run SQL files on a reference server with the debug_print_* settings, read its jsonlog, write a
+              corpus of (label, class, statement, rewritten Query, reference plan or planning error)
+    compare   run the native runner (tests/harness/tools/plan_runner/) over a corpus and report identical /
+              different counts and the gap categories
+
+Classes: `tablefree` (no relation in any range table, at any level), `catalog` (only relations with OIDs
+below FirstNormalObjectId), `user` (anything else: skipped). Statements whose trees mention any object
+created after initdb (OID >= 16384) are classed `user` too.
+
+Reference cluster (private, stopped when done):
+    initdb -D tests/harness/tmp_check/planref --no-locale -E UTF8 -A trust
+    postgresql.conf: listen_addresses='127.0.0.1', port=55150, unix_socket_directories='', autovacuum=off,
+                     logging_collector=on, log_destination='jsonlog', debug_pretty_print=off
+    pg_ctl -D tests/harness/tmp_check/planref -w start ... pg_ctl -D tests/harness/tmp_check/planref -w stop
+
+Catalog scans: upstream estimates a relation's size from pg_class (relpages, reltuples, relallvisible, set by
+initdb's VACUUM / ANALYZE) and its current number of blocks; column widths come from pg_statistic. The catalog
+store has neither yet, so `capture --stats` also writes those figures for the database the corpus ran in, and
+the runner hands them to the planner (PlannerEnv's relation-statistics hook).
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+sys.path.insert(0, os.path.join(REPO, 'tools', 'nodes'))
+from capture_corpus import unformat_node_dump  # noqa: E402
+
+RS = '\x1e'
+US = '\x1f'
+FIRST_NORMAL_OBJECT_ID = 16384
+
+# OID-valued fields of the parse / plan nodes (a value >= 16384 there means a user object)
+OID_KEYS = re.compile(
+    r':(relid|funcid|opno|opfuncid|consttype|constcollid|vartype|varcollid|aggfnoid|aggtype|aggcollid|'
+    r'inputcollid|resulttype|resultcollid|funcresulttype|funccollid|opresulttype|opcollid|typeId|collOid|'
+    r'paramtype|paramcollid|winfnoid|wintype|wincollid|eqop|sortop|row_typeid|array_typeid|element_typeid|'
+    r'minmaxtype|minmaxcollid|coalescetype|coalescecollid|casetype|casecollid|resultcollid|hashfuncid|'
+    r'negfuncid|ctecolcollations|ctecoltypes) (\d+)')
+
+
+# third_party/ is not committed: a worktree under .claude/worktrees/ uses the main checkout's
+MAIN_REPO = REPO.split('/.claude/worktrees/')[0]
+
+
+def default_bindir():
+    return os.path.join(MAIN_REPO, 'third_party', 'pg-ref', 'bin')
+
+
+def classify(query_text):
+    """'tablefree', 'catalog' or 'user' for a rewritten Query list text."""
+    rels = [int(m.group(1)) for m in re.finditer(r':rtekind 0 :relid (\d+)', query_text)]
+    for m in OID_KEYS.finditer(query_text):
+        if int(m.group(2)) >= FIRST_NORMAL_OBJECT_ID:
+            return 'user'
+    for m in re.finditer(r':(ctecoltypes|ctecolcollations|coltypes|colcollations|funccoltypes) \(o([ \d]*)\)',
+                         query_text):
+        if any(int(x) >= FIRST_NORMAL_OBJECT_ID for x in m.group(2).split()):
+            return 'user'
+    if not rels:
+        return 'tablefree'
+    if all(r < FIRST_NORMAL_OBJECT_ID for r in rels):
+        return 'catalog'
+    return 'user'
+
+
+def split_queries(list_text):
+    """The top-level `{QUERY ...}` elements of a `({QUERY ...} ...)` list text."""
+    out = []
+    depth = 0
+    start = None
+    i = 0
+    n = len(list_text)
+    while i < n:
+        c = list_text[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == '"':
+            # strings are not quoted in node text except inside tokens; nothing to do
+            pass
+        if c == '{':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0 and start is not None:
+                out.append(list_text[start:i + 1])
+                start = None
+        i += 1
+    return out
+
+
+def log_positions(logdir):
+    """{jsonlog file: number of lines} now, so a capture reads only what its own statements log."""
+    out = {}
+    for f in glob.glob(os.path.join(logdir, '*.json')):
+        with open(f, encoding='utf-8') as fh:
+            out[f] = sum(1 for _ in fh)
+    return out
+
+
+def pair_entries(entries, label_prefix):
+    """(label, statement, query_text, expected) records: expected is 'PLAN\t<text>' or 'ERROR\t<state>\t<msg>'."""
+    out = []
+    pending = {}   # pid -> list of [statement, [query texts], index of the next query to plan]
+    counters = {}
+    skipped = 0
+    for e in entries:
+        pid = e.get('pid')
+        msg = e.get('message', '')
+        if msg == 'rewritten parse tree:' and 'detail' in e:
+            t = unformat_node_dump(e['detail'])
+            if t is None:
+                skipped += 1
+                pending.pop(pid, None)
+                continue
+            qs = []
+            for q in split_queries(t[1:-1] if t.startswith('(') else t):
+                if ':commandType 7 ' in q[:40] or q.startswith('{QUERY :commandType 7'):
+                    # CMD_UTILITY: only EXPLAIN plans its inner Query
+                    m = q.find(':utilityStmt {EXPLAINSTMT :query ')
+                    if m >= 0:
+                        inner = extract_node(q, m + len(':utilityStmt {EXPLAINSTMT :query '))
+                        if inner and inner.startswith('{QUERY'):
+                            qs.append(inner)
+                    continue
+                qs.append(q)
+            pending[pid] = [e.get('statement', ''), qs, 0]
+        elif msg == 'plan:' and 'detail' in e:
+            p = pending.get(pid)
+            t = unformat_node_dump(e['detail'])
+            if p is None or p[2] >= len(p[1]):
+                continue
+            q = p[1][p[2]]
+            p[2] += 1
+            if t is None:
+                skipped += 1
+                continue
+            counters[pid] = counters.get(pid, 0) + 1
+            out.append((p[0], q, 'PLAN\t' + t))
+        elif e.get('error_severity') == 'ERROR':
+            p = pending.get(pid)
+            if p is not None and p[2] < len(p[1]):
+                q = p[1][p[2]]
+                out.append((p[0], q, 'ERROR\t%s\t%s' % (e.get('state_code', ''), e.get('message', ''))))
+            pending.pop(pid, None)
+    return out, skipped
+
+
+def extract_node(s, i):
+    """The `{...}` node text starting at s[i]."""
+    if i >= len(s) or s[i] != '{':
+        return None
+    depth = 0
+    j = i
+    while j < len(s):
+        c = s[j]
+        if c == '\\':
+            j += 2
+            continue
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return s[i:j + 1]
+        j += 1
+    return None
+
+
+def psql(bindir, port, db, args, env=None, cwd=None, inp=None):
+    return subprocess.run([os.path.join(bindir, 'psql'), '-X', '-h', '127.0.0.1', '-p', str(port), '-d', db,
+                           '-v', 'ON_ERROR_STOP=0', '-q'] + args, env=env, cwd=cwd, input=inp,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+
+
+def capture(a):
+    bindir = a.bindir or default_bindir()
+    logdir = os.path.join(a.datadir, 'log')
+    regress = os.path.join(REPO, 'tests', 'upstream', 'src', 'test', 'regress')
+    libdir = os.path.join(MAIN_REPO, 'third_party', 'pg-ref-build', 'src', 'test', 'regress')
+    before = log_positions(logdir)
+    db = a.db
+    if a.createdb:
+        subprocess.run([os.path.join(bindir, 'dropdb'), '-h', '127.0.0.1', '-p', str(a.port), '--if-exists', db],
+                       check=True)
+        subprocess.run([os.path.join(bindir, 'createdb'), '-h', '127.0.0.1', '-p', str(a.port), db], check=True)
+    for setup in a.setup:
+        psql(bindir, a.port, db, ['-f', os.path.join(regress, 'sql', setup + '.sql'), '-v', 'abs_srcdir=' + regress,
+                                  '-v', 'abs_builddir=' + regress, '-v', 'libdir=' + os.path.abspath(libdir)],
+             cwd=regress)
+    env = dict(os.environ)
+    env['PGOPTIONS'] = ('-c debug_print_rewritten=on -c debug_print_plan=on -c debug_pretty_print=off '
+                        '-c log_min_error_statement=log')
+    for t in a.tests:
+        path = t if t.endswith('.sql') else os.path.join(regress, 'sql', t + '.sql')
+        psql(bindir, a.port, db, ['-f', path, '-v', 'abs_srcdir=' + regress, '-v', 'abs_builddir=' + regress,
+                                  '-v', 'libdir=' + os.path.abspath(libdir)], env=env, cwd=regress)
+    time.sleep(1.0)
+    entries = []
+    for f in sorted(glob.glob(os.path.join(logdir, '*.json'))):
+        with open(f, encoding='utf-8') as fh:
+            for k, line in enumerate(fh):
+                if k < before.get(f, 0):
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    continue
+    recs, skipped = pair_entries(entries, '')
+    seen = set()
+    n = {'tablefree': 0, 'catalog': 0, 'user': 0}
+    out = []
+    for stmt, q, exp in recs:
+        cls = classify(q)
+        n[cls] += 1
+        if cls == 'user':
+            continue
+        key = (q, exp)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((cls, stmt, q, exp))
+    mode = 'a' if a.append else 'w'
+    with open(a.output, mode, encoding='utf-8', newline='') as f:
+        for i, (cls, stmt, q, exp) in enumerate(out):
+            for v in (cls, stmt, q, exp):
+                if RS in v or US in v:
+                    sys.exit('unexpected separator')
+            f.write(US.join([a.label, cls, stmt, q, exp]) + RS + '\n')
+    print('paired %d (tablefree %d, catalog %d, user %d), %d unwrap failures; wrote %d distinct' %
+          (len(recs), n['tablefree'], n['catalog'], n['user'], skipped, len(out)))
+    if a.stats:
+        write_stats(bindir, a.port, db, a.stats)
+
+
+STATS_SQL = r"""
+select c.oid, c.relpages, c.reltuples, c.relallvisible, c.relallfrozen,
+       pg_relation_size(c.oid) / current_setting('block_size')::int as nblocks
+from pg_class c where c.oid < 16384 and c.relkind in ('r', 'i', 't', 'm') order by c.oid;
+"""
+
+WIDTH_SQL = r"""
+select s.starelid, s.staattnum, s.stainherit, s.stawidth, s.stanullfrac, s.stadistinct
+from pg_statistic s where s.starelid < 16384 order by 1, 2, 3;
+"""
+
+
+def write_stats(bindir, port, db, path):
+    """Relation sizes and pg_statistic summaries of the catalogs, one line each (the runner's stats file)."""
+    def q(sql):
+        r = subprocess.run([os.path.join(bindir, 'psql'), '-X', '-h', '127.0.0.1', '-p', str(port), '-d', db,
+                            '-At', '-F', '\t', '-c', 'set extra_float_digits = 3; ' + sql],
+                           capture_output=True, text=True, check=True)
+        return [l for l in r.stdout.splitlines() if l and l != 'SET']
+    with open(path, 'w', encoding='utf-8') as f:
+        for l in q(STATS_SQL):
+            f.write('rel\t' + l + '\n')
+        for l in q(WIDTH_SQL):
+            f.write('att\t' + l + '\n')
+
+
+def read_corpus(path):
+    with open(path, encoding='utf-8') as f:
+        data = f.read()
+    out = []
+    for rec in data.split(RS + '\n'):
+        if not rec:
+            continue
+        label, cls, stmt, q, exp = rec.split(US)
+        out.append((label, cls, stmt, q, exp))
+    return out
+
+
+def gap_category(got, exp):
+    if got.startswith('ERROR\t'):
+        parts = got.split('\t')
+        msg = parts[2] if len(parts) > 2 else ''
+        m = re.match(r'(planner: \w+[^:]*|internal function "[^"]*" is not implemented yet)', msg)
+        if m:
+            c = m.group(1)
+            if c.startswith('internal function'):
+                return 'fmgr: function not implemented'
+            return c
+        if exp.startswith('ERROR\t'):
+            return 'error text differs'
+        return 'error: ' + msg[:60]
+    if exp.startswith('ERROR\t'):
+        return 'reference errors, Loup planned'
+    # first differing field label
+    i = 0
+    while i < len(got) and i < len(exp) and got[i] == exp[i]:
+        i += 1
+    j = exp.rfind(' :', 0, i + 1)
+    k = exp.find(' ', j + 2)
+    field = exp[j + 2:k] if j >= 0 else '?'
+    node = exp.rfind('{', 0, i)
+    nk = exp.find(' ', node)
+    return 'differs at %s.%s' % (exp[node + 1:nk], field)
+
+
+def compare(a):
+    recs = read_corpus(a.corpus)
+    if a.cls:
+        recs = [r for r in recs if r[1] in a.cls]
+    inp = os.path.join(a.workdir, 'compare_input.txt')
+    os.makedirs(a.workdir, exist_ok=True)
+    with open(inp, 'w', encoding='utf-8', newline='') as f:
+        for label, cls, stmt, q, exp in recs:
+            f.write(q + RS + '\n')
+    cmd = [a.runner, inp]
+    if a.stats:
+        cmd.append(a.stats)
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    dt = time.time() - t0
+    outs = r.stdout.split(RS + '\n')
+    if len(outs) < len(recs):
+        print('runner produced %d results for %d records (exit %d)\n%s' % (len(outs), len(recs), r.returncode,
+                                                                          r.stderr[-3000:]))
+    same = 0
+    cats = {}
+    examples = {}
+    bycls = {}
+    for idx, (label, cls, stmt, q, exp) in enumerate(recs):
+        got = outs[idx] if idx < len(outs) else 'ERROR\tXX000\tplanner: runner died'
+        expected = exp[5:] if exp.startswith('PLAN\t') else exp
+        ok = got == expected
+        b = bycls.setdefault(cls, [0, 0])
+        b[1] += 1
+        if ok:
+            same += 1
+            b[0] += 1
+            continue
+        c = gap_category(got, exp)
+        cats[c] = cats.get(c, 0) + 1
+        examples.setdefault(c, []).append((stmt, got, expected))
+    print('%d records: %d identical, %d different (runner %.1f s)' % (len(recs), same, len(recs) - same, dt))
+    for cls, (s, n) in sorted(bycls.items()):
+        print('  %-10s %d / %d identical' % (cls, s, n))
+    for c, k in sorted(cats.items(), key=lambda x: -x[1]):
+        print('  %5d  %s' % (k, c))
+    if a.show:
+        for c, k in sorted(cats.items(), key=lambda x: -x[1]):
+            for stmt, got, exp in examples[c][:a.show]:
+                print('\n== %s\n-- %s' % (c, stmt.strip()[:300]))
+                i = 0
+                while i < len(got) and i < len(exp) and got[i] == exp[i]:
+                    i += 1
+                lo = max(0, i - 200)
+                print('   want: ...' + exp[lo:i + 200])
+                print('   got:  ...' + got[lo:i + 200])
+    if a.failures:
+        with open(a.failures, 'w', encoding='utf-8') as f:
+            for c, k in sorted(cats.items(), key=lambda x: -x[1]):
+                for stmt, got, exp in examples[c]:
+                    f.write('== %s\n-- %s\nwant: %s\ngot:  %s\n\n' % (c, stmt.strip(), exp, got))
+    return 0 if same == len(recs) else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    c = sub.add_parser('capture')
+    c.add_argument('--bindir')
+    c.add_argument('--port', type=int, default=55150)
+    c.add_argument('--datadir', default=os.path.join(REPO, 'tests', 'harness', 'tmp_check', 'planref'))
+    c.add_argument('--db', default='regression')
+    c.add_argument('--createdb', action='store_true', help='drop and create --db first')
+    c.add_argument('--setup', action='append', default=[], help='regress test run first without logging')
+    c.add_argument('--label', default='regress')
+    c.add_argument('--append', action='store_true')
+    c.add_argument('--stats', help='also write the catalog statistics file')
+    c.add_argument('-o', '--output', required=True)
+    c.add_argument('tests', nargs='*')
+    p = sub.add_parser('compare')
+    p.add_argument('--corpus', required=True)
+    p.add_argument('--runner', required=True)
+    p.add_argument('--stats')
+    p.add_argument('--class', dest='cls', action='append')
+    p.add_argument('--workdir', default=os.environ.get('TMPDIR', '.'))
+    p.add_argument('--show', type=int, default=0)
+    p.add_argument('--failures')
+    s = sub.add_parser('stats')
+    s.add_argument('--bindir')
+    s.add_argument('--port', type=int, default=55150)
+    s.add_argument('--db', default='postgres')
+    s.add_argument('-o', '--output', required=True)
+    a = ap.parse_args()
+    if a.cmd == 'capture':
+        capture(a)
+    elif a.cmd == 'compare':
+        sys.exit(compare(a))
+    else:
+        write_stats(a.bindir or default_bindir(), a.port, a.db, a.output)
+
+
+if __name__ == '__main__':
+    main()
