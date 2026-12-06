@@ -158,7 +158,7 @@ def run(args):
         for c in cases:
             f.write("### %s\n%s\n" % (c["n"], c["plan"] if c["plan"] else "-"))
     with open(args.out, "w", encoding="utf-8") as out:
-        subprocess.run([args.runner, plans_path], stdout=out, check=False)
+        subprocess.run([args.runner, plans_path, "--user", args.user], stdout=out, check=False)
     print("ran %d plans into %s" % (len(cases), args.out))
 
 
@@ -271,6 +271,7 @@ def main():
     r.add_argument("--cases", required=True)
     r.add_argument("--runner", required=True)
     r.add_argument("--out", required=True)
+    r.add_argument("--user", default=os.environ.get("USER", "postgres"))
     m = sub.add_parser("compare")
     m.add_argument("--cases", required=True)
     m.add_argument("--results", required=True)
