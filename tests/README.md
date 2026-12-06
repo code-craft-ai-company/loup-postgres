@@ -170,6 +170,26 @@ exits 1 when the table is out of date, `--report --missing` lists the prosrcs wi
 `tests/unit/fmgr/fmgr_test.lpscr` covers lookup, strictness metadata, collation, soft errors, type I/O round
 trips and the set-returning protocol.
 
+## Error locations
+
+An error's `LOCATION: routine, file.c:line` must be upstream's: the line where the `ereport(` / `elog(` /
+`ereturn(` / `errsave(` call starts (its `__LINE__`), not the line of `errmsg(`. `tools/lint/error_locations.py`
+checks every error site in source/ that names an upstream file and a literal line (`makeError(..., "file.c", N,
+"routine")`, `ErrorData(file = ..., line = ..., routine = ...)`, a module `const FILE`, and helpers that fix
+the file and take the line, to any depth) against third_party/postgresql-19.0: the line must start such a
+call inside that routine (macro uses, macro-defined functions and `#define`-renamed routines count). Line 0
+marks a report with no upstream counterpart and is not checked.
+
+```
+python3 -I tools/lint/error_locations.py [PATH...]     # findings (exit 1 if any), with "[fix: N]" where known
+python3 -I tools/lint/error_locations.py --areas       # findings and line-0 sites per area
+python3 -I tools/lint/error_locations.py --check       # exit 1 on findings not in tools/lint/error_locations.baseline
+                                                       # and on baseline entries that are fixed (then rewrite it:
+                                                       # --write-baseline)
+python3 -I tools/lint/error_locations.py --fix PATH    # rewrite the errmsg-line mistakes in PATH
+python3 -I tools/lint/error_locations_test.py          # the lint's own tests
+```
+
 ## Unit tests on the native lane
 
 `loup test` runs the unit tests under the interpreter. The server is a native `loup build --runtime libos`
