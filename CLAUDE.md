@@ -25,6 +25,11 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   (upstream's argv[0] progname is not available). `func` is a keyword. On the libOS lane `bytesFromInts(self.field)`
   aliases the field's list (use-after-free when the object dies): copy into a fresh local list first. Verify user-visible text against upstream by compiling the upstream C
   function in isolation and diffing (see how `--help` was checked in status/just-completed.md).
+- Module modes: logic shared by the server and unit tests is `@mode(host.dual)` (runs interpreted under `loup test` and
+  compiles native); `portable` forbids lists/classes; only I/O glue (postmaster, pqcomm, main) is `host.native`.
+  Unit tests: `tests/unit/<area>/*_test.lpscr`, `@mode(host.scripted)`, `from debug.assert import (expectEq, expect, ...)`.
+- Test servers: `tests/harness/loup_server.sh start|stop [PORT]` (pid file); never pgrep/pkill — a pattern can match
+  your own shell. Reference cluster for comparisons: initdb into tests/harness/tmp_check/, pg_ctl stop when done.
 - Roadmap: `tools/roadmap/roadmap_data.py` is the source; `build_roadmap.py --board|--link|--markdown`. Link-AI allows 120
   requests/minute per bot (the monitor shares it) and links items only to segments of an ACCEPTED roadmap.
 - Link-AI: this project's lead bot is `loup-postgres:lead` (the `linkai` skill; workspace paired at this folder).

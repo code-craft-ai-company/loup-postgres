@@ -8,5 +8,8 @@ cd "$(dirname "$0")/.."
 . tools/env.sh
 ulimit -c 0
 mkdir -p build
-loup build --runtime libos -o build/postgres "$@" 2>&1 | grep -v 'W_ANY_IN_AOT_MODE' || true
-test -x build/postgres
+set +o pipefail
+loup build --runtime libos -o build/postgres "$@" 2>&1 | grep -v "W_ANY_IN_AOT_MODE"
+status=${PIPESTATUS[0]}
+set -o pipefail
+exit "$status"

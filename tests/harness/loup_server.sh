@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Start or stop a private Loup server for testing; it is tracked by its pid file only (never pgrep/pkill).
+#   tests/harness/loup_server.sh start [PORT] [extra postgres args...]   (default port 54333)
+#   tests/harness/loup_server.sh stop  [PORT]
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cmd="${1:?start|stop}"; port="${2:-54333}"
+dir="tests/harness/tmp_check"; mkdir -p "$dir"
+pidfile="$dir/loup-$port.pid"; log="$dir/loup-$port.log"
+case "$cmd" in
+  start)
+    shift; shift || true
+    [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null && { echo "already running (pid $(cat "$pidfile"))"; exit 0; }
+    ./build/postgres -p "$port" -c TimeZone=America/Los_Angeles "$@" > "$log" 2>&1 &
+    echo $! > "$pidfile"
+    for _ in $(seq 1 50); do grep -q "ready to accept connections" "$log" 2>/dev/null && { echo "started pid $(cat "$pidfile") on 127.0.0.1:$port (log $log)"; exit 0; }; sleep 0.1; done
+    echo "server did not become ready; log:" >&2; cat "$log" >&2; exit 1 ;;
+  stop)
+    [ -f "$pidfile" ] || { echo "not running"; exit 0; }
+    kill "$(cat "$pidfile")" 2>/dev/null || true; rm -f "$pidfile"; echo "stopped" ;;
+  *) echo "usage: $0 start|stop [PORT]" >&2; exit 2 ;;
+esac
