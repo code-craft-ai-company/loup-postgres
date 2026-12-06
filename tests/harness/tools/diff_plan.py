@@ -9,8 +9,11 @@ for byte (costs included). The parse analysis is not needed: the Loup side start
 
     capture   run SQL files on a reference server with the debug_print_* settings, read its jsonlog, write a
               corpus of (label, class, statement, rewritten Query, reference plan or planning error)
-    compare   run the native runner (tests/harness/tools/plan_runner/) over a corpus and report identical /
-              different counts and the gap categories
+    compare   run the plan runner (tests/harness/tools/plan_runner/) over a corpus and report identical /
+              different counts and the gap categories. --runner is an executable taking the input file (and the
+              optional stats file): the libOS native build of the runner, or a script that does
+              `loup run main.loup "$@"` in that folder. Under Loup 1.36.0 the native build frees Paths that
+              are still in use (status/loup-asks/libos-path-over-release.md), so use the interpreter.
 
 Classes: `tablefree` (no relation in any range table, at any level), `catalog` (only relations with OIDs
 below FirstNormalObjectId), `user` (anything else: skipped). Statements whose trees mention any object
@@ -330,7 +333,8 @@ def compare(a):
     if a.stats:
         cmd.append(a.stats)
     t0 = time.time()
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # invalid UTF-8 in the output (a wrong datum image, say) must still compare, so keep the raw bytes
+    r = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='surrogateescape')
     dt = time.time() - t0
     outs = r.stdout.split(RS + '\n')
     if len(outs) < len(recs):
@@ -350,7 +354,7 @@ def compare(a):
             same += 1
             b[0] += 1
             continue
-        c = gap_category(got, exp)
+        c = gap_category(got, expected)
         cats[c] = cats.get(c, 0) + 1
         examples.setdefault(c, []).append((stmt, got, expected))
     print('%d records: %d identical, %d different (runner %.1f s)' % (len(recs), same, len(recs) - same, dt))
@@ -369,7 +373,7 @@ def compare(a):
                 print('   want: ...' + exp[lo:i + 200])
                 print('   got:  ...' + got[lo:i + 200])
     if a.failures:
-        with open(a.failures, 'w', encoding='utf-8') as f:
+        with open(a.failures, 'w', encoding='utf-8', errors='surrogateescape') as f:
             for c, k in sorted(cats.items(), key=lambda x: -x[1]):
                 for stmt, got, exp in examples[c]:
                     f.write('== %s\n-- %s\nwant: %s\ngot:  %s\n\n' % (c, stmt.strip(), exp, got))
@@ -377,6 +381,7 @@ def compare(a):
 
 
 def main():
+    sys.stdout.reconfigure(errors='backslashreplace')
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('capture')
