@@ -127,6 +127,50 @@ against 7 ns for a plain `int` return that throws on error). Functions that are 
 soft errors, so they can throw `PgError` and return the bare value; the generator then calls them directly
 (any function whose return type is not a Result is wrapped without `fmgrError`).
 
+### Regex and LIKE (tools/regex/bench.sh)
+
+Each case evaluates one operator REPS times on a 44,000-byte ASCII subject (`alt`: 2,000 bytes; `compile`: a
+new pattern each time, a 19-byte subject), natively in tools/regex/check against the reference server per row
+(fastest of 3 runs, shared 8-core machine, load ~3-5). "Before" is the engine as first ported, measured the
+same way.
+
+| case | reps | before ms | ratio | after ms | reference ms | ratio |
+|---|---|---|---|---|---|---|
+| literal `~ 'lazy cat'` | 200 | 299 | 6.2 | 151 | 48 | 3.1 |
+| class `~ '[a-z]+@[a-z]+\.com'` | 200 | 302 | 6.4 | 180 | 49 | 3.7 |
+| backref `~ '(\w+) fox \1'` | 20 | 1793 | 5.7 | 1570 | 313 | 5.0 |
+| alt `~ '^(a\|b)*c$'` | 200 | 15 | 4.9 | 7.5 | 3.1 | 2.4 |
+| icase `~ '(?i)DOG $'` | 200 | 298 | 5.7 | 143 | 49 | 2.9 |
+| compile (email pattern) | 2000 | 455 | 16.4 | 364 | 26 | 14.3 |
+| replace `regexp_replace(t, 'o', '0', 'g')` | 20 | 1892 | 31.9 | 86 | 52 | 1.7 |
+| like `like '%lazy cat%'` | 200 | 127 | 7.5 | 56 | 17 | 3.3 |
+
+(like's "before" is a first in-place version that still stepped over characters with a call per byte; the
+original list-based matcher, which first copied the text into a list at ~15 ns a byte, was not benchmarked.) What made the difference:
+- per regexec, the matcher state (`ExecVars`, ~30 list fields) and its lazy DFAs were allocated anew: they are
+  now kept in the `Regex` and reused (an object's empty list fields cost ~100 ns each natively; DFA
+  transitions depend only on the NFA, so they stay valid across subjects). regexp_replace runs a regexec per
+  match: its set-up went from 1.75 us to under 0.1 us;
+- an all-ASCII subject (`s.length() == s.byteLength()`) is read in place with `byteAt` instead of being
+  decoded into a chr list (~15 ns a byte); LIKE matches the string in place for the same reason;
+- the DFA scan loops: lastseen is written when the scan leaves a state set rather than at every chr, the
+  POSTSTATE end is tracked as the scan goes, `initialize` starts a lastseen epoch instead of clearing every
+  set, and fields are bound to locals (~20 ns a bind) only for scans longer than 32 chrs, so the ~300k short
+  scans of a backreference dissection do not pay the binds.
+
+Compile stays ~14x: its 180 us a pattern is spread over the whole compiler (profile, us per compile: parse
+50, subre-tree NFAs 71 of which optimize 47 and dupnfa 17, main optimize 48, colormap set-up 5, compact 6),
+every step a handful of `v.list[i]` reads and writes through `RegVars` at ~5-10 ns each plus pushes
+(~11 ns), against upstream's pointer walks. No single hot spot is left; the compiled-regex cache (32
+entries) means it is paid once per distinct pattern.
+
+Profiling method: there is no native profiler, so a script
+(`/mnt/data/myron/scratch/loup-postgresql/regex-perf/prof/mkprof.py`, kept outside the tree) copies the regex
+modules into an overlay, wraps chosen functions in `monotonicNs()` timers and counters, and builds
+tools/regex/check against the overlay; `check --bench=NAME,REPS` then prints calls, total and ns a call per
+wrapped function. Constructs were costed in isolation with a micro-benchmark
+(status/loup-asks/native-per-call-object-costs.md).
+
 ## Not yet
 
 - Non-internal languages (SQL functions, PL/pgSQL), and pg_proc rows created by CREATE FUNCTION: they need the
