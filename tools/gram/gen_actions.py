@@ -333,7 +333,9 @@ FUNCS = {
     "lappend": ("gram_lappend", ["list", "node"], "list", None, SUPPORT),
     "lcons": ("lcons", ["node", "list"], "list", None, SUPPORT),
     "list_concat": ("list_concat", ["list", "list"], "list", None, SUPPORT),
-    "list_length": ("list_length", ["list"], "int", None, SUPPORT),
+    # nodes/list.loup's, not a gram_support twin: same-named functions leak natively
+    # (status/loup-asks/native-same-name-function-leak.md).
+    "list_length": ("list_length", ["list"], "int", None, LIST),
     "linitial": ("linitial", ["list"], "opt", "Node", SUPPORT),
     "lsecond": ("lsecond", ["list"], "opt", "Node", SUPPORT),
     "lthird": ("lthird", ["list"], "opt", "Node", SUPPORT),
