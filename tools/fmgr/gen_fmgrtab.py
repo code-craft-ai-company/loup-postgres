@@ -19,7 +19,8 @@ Outputs (all under source/backend/utils/):
 An ADT function is taken when its name is the prosrc of an internal pg_proc entry and its Loup signature
 maps onto that entry's SQL argument and result types (the table in ARG / RET below). A parameter named
 `collid` receives the call's collation, one named `dts` (a DateTimeSettings) the session's date/time
-settings; a trailing `list[Option[string]]` the VARIADIC "any" arguments as
+settings, one named `sess` (an FmgrSession) the session's catalogs and search path, an int named `byteaOutput`
+the bytea_output setting; a trailing `list[Option[string]]` the VARIADIC "any" arguments as
 text. A function declared `(edits fc: FunctionCallInfo): int` is already in the fmgr convention (the
 set-returning functions are) and is used as is.
 
@@ -56,7 +57,16 @@ FAMILIES = [
     ("datetime", ["date", "timestamp"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
+    ("reg", ["regproc"]),
+    ("bytea", ["bytea", "encode", "varbit", "uuid"]),
 ]
+
+# family -> extra fmgrapi helpers its adapters call (parameter conventions below)
+FAMILY_FMGRAPI_EXTRA = {
+    "datetime": ["fcDateTimeSettings"],
+    "reg": ["fcSession"],
+    "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
+}
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
 ARG = {
@@ -95,8 +105,11 @@ RET = {
 # SQL types a string / int-array / text-array Loup value stands for
 STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown"}
 # (a plain list stands for an array only where NULL elements and dimensions cannot occur)
-INTARRAY_TYPES = {"int2vector", "oidvector"}
-TEXTARRAY_TYPES = {"_cstring"}
+# SQL types a `bytes` Loup value stands for: bytea; bit and varbit (upstream's VarBit without the varlena header:
+# the int32 bit length, little-endian, then the bits); uuid (its 16 bytes)
+BYTES_TYPES = {"bytea", "bit", "varbit", "uuid"}
+INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
+TEXTARRAY_TYPES = {"_cstring", "_text"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
 
 
@@ -348,7 +361,7 @@ def compatible(loup_type, sqltype, types):
     if loup_type in ("string", "Option[string]"):
         return sqltype in STRING_TYPES
     if loup_type == "bytes":
-        return sqltype == "bytea"
+        return sqltype in BYTES_TYPES
     if loup_type == "list[int]":
         return sqltype in INTARRAY_TYPES
     if loup_type == "list[string]":
@@ -379,6 +392,14 @@ def plan(proc, fn, types):
         if pname == "dts" and ptype == "DateTimeSettings":
             # the session's DateStyle, IntervalStyle, TimeZone, ... (date/time functions)
             args.append("fcDateTimeSettings(fc)")
+            continue
+        if pname == "sess" and ptype == "FmgrSession":
+            # the session's catalogs and search path (the reg* types)
+            args.append("fcSession(fc)")
+            continue
+        if pname == "byteaOutput" and ptype == "int":
+            # the bytea_output setting (byteaout)
+            args.append("fcByteaOutput(fc)")
             continue
         if ptype == "list[Option[string]]" and k == len(params) - 1:
             if proc.variadic != "any":
@@ -459,9 +480,10 @@ def emit_family(family, modules, adapters, natives):
     w("from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FmgrAdapter, fmgrError, argOptText, "
       "argOptWord, argOptNumeric, variadicTexts);")
     w("from common.ryu_common import (double_to_bits, bits_to_double, float_to_bits, bits_to_float);")
-    if family == "datetime":
+    if family in ("datetime", "bytea"):
         w("from backend.utils.fmgr.datum import (datumInterval, datumTimeTz);")
-        w("from backend.utils.fmgr.fmgrapi import (fcDateTimeSettings);")
+    if family in FAMILY_FMGRAPI_EXTRA:
+        w("from backend.utils.fmgr.fmgrapi import ({});".format(", ".join(FAMILY_FMGRAPI_EXTRA[family])))
     imports = {}
     for prosrc, (module, body) in adapters.items():
         imports.setdefault(module, []).append(prosrc)
