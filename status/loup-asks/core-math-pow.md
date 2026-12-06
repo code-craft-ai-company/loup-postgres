@@ -1,5 +1,9 @@
 # `core.math.pow` with an integer exponent: inexact, and throws for |y| >= 2^63 (Loup 1.36.0)
 
+Status: no longer used by loup-postgresql. `source/port/libm.loup` now computes `pow` with a port of
+glibc's own algorithm (ARM optimized-routines, `source/port/libm_aor.loup`), which gives glibc 2.43's
+bits on both lanes. The report below still applies to `core.math`.
+
 Under `loup run` / `loup test`, `core.math`'s `sin`, `exp`, `log`, ... return glibc's results bit for
 bit, and so does `pow` for a non-integer exponent. For an integer exponent `pow` takes a different route
 (repeated multiplication, by the look of it):
@@ -24,10 +28,5 @@ NumericOverflowError: conversion overflow: 100000000000000000000.0 does not fit 
 ```
 
 3. `pow(-0.0, 0.5)` returns `-0`. C99 (F.10.4.4) requires `+0` for `y > 0` that is not an odd integer.
-
-Workaround in loup-postgresql: `source/port/libm.loup` `pow` decides zero `x` and huge `y` itself. It
-computes integer exponents by square-and-multiply in double-double arithmetic with a single final
-rounding (`powi`), which matches glibc on all 3,152 cases of a stress set (subnormal results, |y| up to
-2^62, x near 1). Non-integer exponents still go to `core.math.pow`.
 
 Found by the generated test `tests/unit/adt/generated_float_math_test.lpscr` (`dpow`).
