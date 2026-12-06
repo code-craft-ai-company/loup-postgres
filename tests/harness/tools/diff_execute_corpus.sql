@@ -204,3 +204,18 @@ select conname from pg_conversion order by oid limit 3
 select cfgname from pg_ts_config
 select length(typname), typname from pg_type where oid < 22 order by 1, 2
 select upper(typname) from pg_type where oid between 16 and 19
+select oid, typname from pg_type where typtype = 'p' order by typname
+select amopfamily, amopstrategy from pg_amop where amopopr = 96 order by 1
+select relname, relnatts from pg_class where relnamespace = 11 and relkind = 'r' order by relnatts desc, relname limit 10
+select nspname, (select count(*) from pg_class c where c.relnamespace = n.oid) from pg_namespace n order by 1
+select typname from pg_type where typelem = 23 order by 1
+select proname, provolatile from pg_proc where proname = 'now' or proname = 'upper' order by 1
+select max(oid), min(proname) from pg_proc
+select count(*) from pg_attribute where attrelid = 1259
+select distinct typtype from pg_type order by 1
+select x from generate_series(1,12) x order by x::text desc
+select relkind, count(*) from pg_class group by relkind order by 2 desc, 1
+select opcname, opcintype from pg_opclass where opcmethod = 403 order by opcintype, opcname limit 8
+select x, x::text as t from generate_series(1,100) x order by x % 3, x desc limit 12
+select d from (values ('2024-03-01'::date), ('2023-01-01'), (null), ('2024-01-15')) v(d) order by d
+select t from generate_series(1,45) x, lateral (values (('2024-01-01'::timestamp + (x % 4 || ' days')::interval))) v(t) order by t desc limit 6
