@@ -10,6 +10,7 @@
   Running (wave 3, each verified against the reference's debug_print_parse / debug_print_plan / results):
   - E02.7/E02.8 parse analysis (owns nodes/nodeFuncs.loup)
   - E08.1/E08.3/E08.9 planner core with identical costs
+  - E09.10 arrays (ADT + executor ScalarArrayOp/ArrayExpr/subscripting)
   - native memory growth (parse ~1-20 KB/query, texteq ~64 B/call) + repeatable leak check
   Merged so far: executor (E07.1/E07.2: 172/204 reference plans identical natively; rest = missing catalog rows,
   functions, arrays, joins, Unique), lexer, grammar (tables + all actions: raw trees identical), node types, catalog generator + store,
