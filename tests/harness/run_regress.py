@@ -6,6 +6,7 @@ per-test verdicts in tests/compat/.
     python3 -I tests/harness/run_regress.py --target ref            # throwaway reference 19.0 cluster
     python3 -I tests/harness/run_regress.py --target loup --host /tmp/loup-sock --port 5432
     python3 -I tests/harness/run_regress.py --target ref --tests int4 boolean   # a subset
+    python3 -I tests/harness/run_regress.py --suite isolation --target ref      # the isolation suite
 
 The client side is always the reference build's pg_regress + psql (third_party/pg-ref, built by
 tools/build-reference.sh). Only the server differs. For --target ref the script initdb's and starts
@@ -33,8 +34,9 @@ HARNESS = ROOT / "tests" / "harness"
 COMPAT = ROOT / "tests" / "compat"
 
 SUITES = {
-    # name: (input dir under tests/upstream, schedule file or None)
-    "regress": ("src/test/regress", "parallel_schedule"),
+    # name: (input dir under tests/upstream, schedule file, driver binary in third_party/pg-ref/bin)
+    "regress": ("src/test/regress", "parallel_schedule", "pg_regress"),
+    "isolation": ("src/test/isolation", "isolation_schedule", "pg_isolation_regress"),
 }
 
 VERDICT = re.compile(r"^(not ok|ok)\s+(\d+)\s+([+-])\s+(\S+)\s+(?:#\s*(.*?)\s+)?(\d+)\s+ms")
@@ -82,10 +84,10 @@ def main():
     ap.add_argument("--tests", nargs="*", help="run these tests instead of the schedule (test_setup is prepended)")
     args = ap.parse_args()
 
-    for tool in ("pg_regress", "psql"):
+    for tool in ("pg_regress", "pg_isolation_regress", "isolationtester", "psql"):
         if not (REF / "bin" / tool).exists():
             sys.exit("run_regress: {} missing; run tools/build-reference.sh".format(REF / "bin" / tool))
-    indir, schedule = SUITES[args.suite]
+    indir, schedule, driver = SUITES[args.suite]
     inputdir = UPSTREAM / indir
     outdir = HARNESS / "out" / "{}-{}".format(args.suite, args.target)
     if outdir.exists():
@@ -100,12 +102,14 @@ def main():
     elif not host:
         sys.exit("run_regress: --host is required for --target loup")
 
-    cmd = [str(REF / "bin" / "pg_regress"), "--host", host, "--port", str(args.port),
+    cmd = [str(REF / "bin" / driver), "--host", host, "--port", str(args.port),
            "--bindir", str(REF / "bin"), "--dlpath", str(REF / "lib"),
            "--inputdir", str(inputdir), "--outputdir", str(outdir), "--expecteddir", str(inputdir),
            "--max-connections", "20"]
-    if args.tests:
+    if args.tests and args.suite == "regress":
         cmd += ["test_setup"] + [t for t in args.tests if t != "test_setup"]
+    elif args.tests:
+        cmd += args.tests
     else:
         cmd += ["--schedule", str(inputdir / schedule)]
     started = time.time()
@@ -125,7 +129,7 @@ def main():
             break
     if bail and not tests:
         # pg_regress gave up before running anything: every scheduled test counts as failed.
-        names = args.tests and (["test_setup"] + [t for t in args.tests if t != "test_setup"]) or [
+        names = args.tests or [
             n for line in (inputdir / schedule).read_text().splitlines() if line.startswith("test:")
             for n in line.split()[1:]]
         tests = [{"name": n, "ok": False, "parallel": False, "note": "not run: pg_regress bailed out", "ms": 0}
