@@ -1,0 +1,615 @@
+@mode(host.dual)
+
+# Pull-up of simple subqueries, single-row VALUES and constant functions in FROM into the parent query, and
+# removal of useless RTE_RESULT entries from the join tree. Outer joins, PlaceHolderVars, lateral references
+# and UNION ALL append relations give up with "not supported yet".
+# Upstream: src/backend/optimizer/prep/prepjointree.c (pull_up_subqueries, pull_up_simple_subquery,
+# is_simple_subquery, pull_up_simple_values, pull_up_constant_function, perform_pullup_replace_vars,
+# remove_useless_result_rtes), src/backend/rewrite/rewriteManip.c (OffsetVarNodes, ReplaceVarFromTargetList).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.bitmapset import (bms_next_member, bms_members, bms_add_member);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.nodeFuncs import (TreeWalker, expression_tree_walker, query_tree_walker);
+from backend.nodes.generated.nodetags import (T_Var, T_RangeTblRef, T_FromExpr, T_JoinExpr, T_CurrentOfExpr,
+    T_PlaceHolderVar, T_AppendRelInfo, T_Query, T_Const, T_SubLink, T_List);
+from backend.nodes.generated.primnodes import (Var, RangeTblRef, FromExpr, JoinExpr, CurrentOfExpr, Alias, Const,
+    TargetEntry);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, RangeTblFunction, RowMarkClause);
+from backend.nodes.generated.pathnodes import (PlaceHolderVar, AppendRelInfo);
+from backend.nodes.generated.node_enums import (RTE_SUBQUERY, RTE_VALUES, RTE_FUNCTION, RTE_RESULT, RTE_RELATION,
+    RTE_TABLEFUNC, RTE_JOIN, CMD_SELECT, JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI, JOIN_FULL, JOIN_RIGHT);
+from backend.catalog.generated.pg_type_d import (RECORDOID);
+from backend.utils.cache.lsyscache import (get_typtype);
+from backend.optimizer.util.optnodes import (ExprMutator, expression_tree_mutator, makeTargetEntry, nodeList,
+    notYet, planError, bms_union);
+from backend.optimizer.util.plancore import (PRoot, jointreeOf);
+from backend.optimizer.util.clauses import (contain_volatile_functions);
+from backend.optimizer.util.optnodes import (expression_returns_set);
+from backend.optimizer.util.vars_parser import (flatten_join_alias_for_parser);
+from backend.optimizer.prep.prepjointree import (replace_empty_jointree, preprocess_function_rtes);
+from backend.rewrite.rewriteManip import (checkExprHasSubLink);
+
+# ---------------------------------------------------------------- OffsetVarNodes
+
+func offset_relid_set(relids: Bitmapset?, offset: int): Bitmapset? {
+    var out: Bitmapset? = None;
+    for (m in bms_members(relids)) { out = Some(bms_add_member(out, m + offset)); }
+    return out;
+}
+
+class OffsetVarWalker : TreeWalker {
+    pub var offset: int = 0;
+    pub var sublevels_up: int = 0;
+
+    pub func constructor(offset: int, sublevels_up: int) {
+        super();
+        self.offset = offset;
+        self.sublevels_up = sublevels_up;
+    }
+
+    override pub modifier func visit(node: Node?): bool {
+        if (node == None) { return false; }
+        let n: Node = node!;
+        let tag = n.tag;
+        if (tag == T_Var) {
+            var v = n as Var;
+            if (v.varlevelsup == self.sublevels_up) {
+                safe {
+                    v.varno = v.varno + self.offset;
+                    v.varnullingrels = offset_relid_set(v.varnullingrels, self.offset);
+                    if (v.varnosyn > 0) { v.varnosyn = v.varnosyn + self.offset; }
+                }
+            }
+            return false;
+        }
+        if (tag == T_CurrentOfExpr) {
+            var c = n as CurrentOfExpr;
+            if (self.sublevels_up == 0) { safe { c.cvarno = c.cvarno + self.offset; } }
+            return false;
+        }
+        if (tag == T_RangeTblRef) {
+            var r = n as RangeTblRef;
+            if (self.sublevels_up == 0) { safe { r.rtindex = r.rtindex + self.offset; } }
+            return false;
+        }
+        if (tag == T_JoinExpr) {
+            var j = n as JoinExpr;
+            if (j.rtindex != 0 and self.sublevels_up == 0) { safe { j.rtindex = j.rtindex + self.offset; } }
+        }
+        if (tag == T_PlaceHolderVar) {
+            var p = n as PlaceHolderVar;
+            if (p.phlevelsup == self.sublevels_up) {
+                safe {
+                    p.phrels = offset_relid_set(p.phrels, self.offset);
+                    p.phnullingrels = offset_relid_set(p.phnullingrels, self.offset);
+                }
+            }
+        }
+        if (tag == T_AppendRelInfo) {
+            var a = n as AppendRelInfo;
+            if (self.sublevels_up == 0) {
+                safe {
+                    a.parent_relid = a.parent_relid + self.offset;
+                    a.child_relid = a.child_relid + self.offset;
+                }
+            }
+        }
+        if (tag == T_Query) {
+            let q = n as Query;
+            self.sublevels_up = self.sublevels_up + 1;
+            var res = false;
+            safe { res = query_tree_walker(q, edits: self, 0); }
+            self.sublevels_up = self.sublevels_up - 1;
+            return res;
+        }
+        var res = false;
+        safe { res = expression_tree_walker(node, edits: self); }
+        return res;
+    }
+}
+
+## OffsetVarNodes(node, offset, sublevels_up) for a Query.
+safe func OffsetVarNodesQuery(q: Query, offset: int): void {
+    var qq = q;
+    if (qq.resultRelation != 0) { qq.resultRelation = qq.resultRelation + offset; }
+    if (qq.mergeTargetRelation != 0) { qq.mergeTargetRelation = qq.mergeTargetRelation + offset; }
+    if (qq.onConflict != None) { throw notYet("ON CONFLICT in a pulled-up subquery"); }
+    for (rm in listCells(qq.rowMarks)) {
+        var rc: RowMarkClause = rm! as RowMarkClause;
+        rc.rti = rc.rti + offset;
+    }
+    var w = OffsetVarWalker(offset, 0);
+    query_tree_walker(q, edits: w, 0);
+}
+
+# ---------------------------------------------------------------- pullup_replace_vars
+
+## pullup_replace_vars_context (REPLACE_WRAP_NONE only).
+class ReplaceCtx {
+    pub let root: PRoot;
+    pub let targetlist: NodeList?;
+    pub let varno: int;
+    pub var hasSubLinks: bool = false;
+
+    pub func constructor(root: PRoot, targetlist: NodeList?, varno: int) {
+        self.root = root;
+        self.targetlist = targetlist;
+        self.varno = varno;
+    }
+}
+
+class PullupReplaceMutator : ExprMutator {
+    pub let ctx: ReplaceCtx;
+
+    pub func constructor(ctx: ReplaceCtx) {
+        super();
+        self.ctx = ctx;
+    }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        let node: Node = n!;
+        if (node.tag == T_Var) {
+            let v = node as Var;
+            if (v.varno == self.ctx.varno and v.varlevelsup == 0) {
+                if (v.varnullingrels != None) { throw notYet("pulling up a subquery below an outer join"); }
+                if (v.varattno == 0) { throw notYet("whole-row references to a pulled-up subquery"); }
+                if (v.varattno < 0) { return copyObject(n); }
+                for (e in listCells(self.ctx.targetlist)) {
+                    let tle: TargetEntry = e! as TargetEntry;
+                    if (tle.resno == v.varattno) {
+                        if (tle.resjunk) {
+                            throw planError("subquery " + self.ctx.varno.to_string() + " does not have attribute "
+                                + v.varattno.to_string(), "rewriteManip.c", 1900, "ReplaceVarFromTargetList");
+                        }
+                        let c = copyObject(tle.expr);
+                        if (checkExprHasSubLink(c)) { safe { self.ctx.hasSubLinks = true; } }
+                        return c;
+                    }
+                }
+                throw planError("could not find replacement targetlist entry for attno " + v.varattno.to_string(),
+                    "rewriteManip.c", 1880, "ReplaceVarFromTargetList");
+            }
+            return n;
+        }
+        if (node.tag == T_PlaceHolderVar) { throw notYet("PlaceHolderVars in subquery pull-up"); }
+        if (node.tag == T_SubLink) { throw notYet("sub-selects referencing a pulled-up subquery"); }
+        var me = self;
+        var r: Node? = None;
+        safe { r = expression_tree_mutator(n, edits: me); }
+        return r;
+    }
+}
+
+safe func pullup_replace_vars(expr: Node?, ctx: ReplaceCtx): Node? {
+    var m = PullupReplaceMutator(ctx);
+    return m.mutate(expr);
+}
+
+safe func pullup_replace_list(l: NodeList?, ctx: ReplaceCtx): NodeList? {
+    match (l) {
+        Some(x) => {
+            let r = pullup_replace_vars(Some(x), ctx);
+            match (r) {
+                Some(y) => {
+                    let yl = y as NodeList;
+                    return Some(yl);
+                }
+                None => { return None; }
+            }
+        }
+        None => { return None; }
+    }
+}
+
+safe func replace_vars_in_jointree(root: PRoot, jtnode: Node?, ctx: ReplaceCtx): void {
+    if (jtnode == None) { return; }
+    let n: Node = jtnode!;
+    if (n.tag == T_RangeTblRef) {
+        let rtr = n as RangeTblRef;
+        if (rtr.rtindex != ctx.varno) {
+            let rte: RangeTblEntry = root.q.rtable!.elems[rtr.rtindex - 1]! as RangeTblEntry;
+            if (rte.lateral) { throw notYet("LATERAL references in subquery pull-up"); }
+        }
+    } else if (n.tag == T_FromExpr) {
+        var f = n as FromExpr;
+        for (c in listCells(f.fromlist)) { replace_vars_in_jointree(root, c, ctx); }
+        f.quals = pullup_replace_vars(f.quals, ctx);
+    } else if (n.tag == T_JoinExpr) {
+        var j = n as JoinExpr;
+        replace_vars_in_jointree(root, j.larg, ctx);
+        replace_vars_in_jointree(root, j.rarg, ctx);
+        if (j.jointype == JOIN_FULL) { throw notYet("pulling up a subquery under a FULL JOIN"); }
+        j.quals = pullup_replace_vars(j.quals, ctx);
+    } else {
+        throw planError("unrecognized node type: " + n.tag.to_string(), "prepjointree.c", 2700,
+            "replace_vars_in_jointree");
+    }
+}
+
+## perform_pullup_replace_vars(root, rvcontext, containing_appendrel = NULL).
+safe func perform_pullup_replace_vars(root: PRoot, ctx: ReplaceCtx): void {
+    var parse = root.q;
+    parse.targetList = pullup_replace_list(parse.targetList, ctx);
+    parse.returningList = pullup_replace_list(parse.returningList, ctx);
+    if (parse.onConflict != None) { throw notYet("ON CONFLICT with a pulled-up subquery"); }
+    if (parse.mergeActionList != None) { throw notYet("MERGE with a pulled-up subquery"); }
+    parse.mergeJoinCondition = pullup_replace_vars(parse.mergeJoinCondition, ctx);
+    let jt: Node = parse.jointree!;
+    replace_vars_in_jointree(root, Some(jt), ctx);
+    parse.havingQual = pullup_replace_vars(parse.havingQual, ctx);
+    if (root.append_rel_list != None) { throw notYet("append relations in subquery pull-up"); }
+    for (e in listCells(parse.rtable)) {
+        var rte: RangeTblEntry = e! as RangeTblEntry;
+        rte.joinaliasvars = pullup_replace_list(rte.joinaliasvars, ctx);
+        rte.groupexprs = pullup_replace_list(rte.groupexprs, ctx);
+    }
+    if (ctx.hasSubLinks) { parse.hasSubLinks = true; }
+}
+
+# ---------------------------------------------------------------- simple subqueries
+
+## is_simple_subquery(root, subquery, rte, lowest_outer_join).
+safe func is_simple_subquery(root: PRoot, subquery: Query, rte: RangeTblEntry, under_outer_join: bool): bool {
+    if (subquery.commandType != CMD_SELECT) {
+        throw planError("subquery is bogus", "prepjointree.c", 2250, "is_simple_subquery");
+    }
+    if (subquery.setOperations != None) { return false; }
+    if (subquery.hasAggs or subquery.hasWindowFuncs or subquery.hasTargetSRFs or subquery.groupClause != None
+        or subquery.groupingSets != None or subquery.havingQual != None or subquery.sortClause != None
+        or subquery.distinctClause != None or subquery.limitOffset != None or subquery.limitCount != None
+        or subquery.hasForUpdate or subquery.cteList != None) {
+        return false;
+    }
+    if (rte.security_barrier) { return false; }
+    if (rte.lateral) { throw notYet("LATERAL subqueries (pull-up)"); }
+    if (contain_volatile_functions(root.env, listAsNode(subquery.targetList))) { return false; }
+    return true;
+}
+
+func listAsNode(l: NodeList?): Node? {
+    match (l) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+## CombineRangeTables(&dst_rtable, &dst_perminfos, src_rtable, src_perminfos).
+safe func CombineRangeTables(parse: Query, sub: Query): void {
+    var q = parse;
+    let offset = list_length(q.rteperminfos);
+    var rt = listCells(q.rtable);
+    for (e in listCells(sub.rtable)) {
+        var rte: RangeTblEntry = e! as RangeTblEntry;
+        if (rte.perminfoindex != 0) { rte.perminfoindex = rte.perminfoindex + offset; }
+        rt.push(e);
+    }
+    q.rtable = nodeList(rt);
+    var pi = listCells(q.rteperminfos);
+    for (p in listCells(sub.rteperminfos)) { pi.push(p); }
+    q.rteperminfos = nodeList(pi);
+}
+
+## pull_up_simple_subquery(root, jtnode, rte, lowest_outer_join, containing_appendrel = NULL).
+safe func pull_up_simple_subquery(root: PRoot, jtnode: Node, rte: RangeTblEntry, under_outer_join: bool): Node {
+    var parse = root.q;
+    let rtr = jtnode as RangeTblRef;
+    let varno = rtr.rtindex;
+    let c = copyObject(rte.subquery);
+    let subquery: Query = c! as Query;
+    var subroot = PRoot(root.env, subquery, root.g);
+    subroot.query_level = root.query_level;
+    subroot.plan_name = root.plan_name;
+    subroot.alternative_plan_name = root.alternative_plan_name;
+    subroot.parent_root = root.parent_root;
+    subroot.parentR = root.parentR;
+    subroot.wt_param_id = -1;
+    preprocess_relation_rtes_for_pullup(subroot);
+    replace_empty_jointree(subquery);
+    if (subquery.hasSubLinks) { throw notYet("sub-selects (pull_up_sublinks)"); }
+    preprocess_function_rtes(subroot);
+    pull_up_subqueries(subroot);
+    var subhasJoinRTEs = false;
+    for (e in listCells(subquery.rtable)) {
+        let r: RangeTblEntry = e! as RangeTblEntry;
+        if (r.rtekind == RTE_JOIN) { subhasJoinRTEs = true; }
+    }
+    if (subhasJoinRTEs) {
+        let tl = flatten_join_alias_for_parser(subquery, listAsNode(subquery.targetList), 0);
+        match (tl) {
+            Some(x) => {
+                let xl = x as NodeList;
+                subquery.targetList = Some(xl);
+            }
+            None => { subquery.targetList = None; }
+        }
+    }
+    if (not is_simple_subquery(root, subquery, rte, under_outer_join)) { return jtnode; }
+    let rtoffset = list_length(parse.rtable);
+    OffsetVarNodesQuery(subquery, rtoffset);
+    if (subroot.append_rel_list != None or subroot.join_alias_phvs != None) {
+        throw notYet("append relations in subquery pull-up");
+    }
+    var ctx = ReplaceCtx(root, subquery.targetList, varno);
+    if (parse.groupingSets != None) { throw notYet("grouping sets with a pulled-up subquery"); }
+    perform_pullup_replace_vars(root, ctx);
+    CombineRangeTables(parse, subquery);
+    var rm = listCells(parse.rowMarks);
+    for (x in listCells(subquery.rowMarks)) { rm.push(x); }
+    parse.rowMarks = nodeList(rm);
+    if (root.g.lastPHId != 0 or root.append_rel_list != None) {
+        throw notYet("placeholders / append relations in subquery pull-up");
+    }
+    var r = rte;
+    r.subquery = None;
+    if (subquery.hasSubLinks) { parse.hasSubLinks = true; }
+    if (subquery.hasRowSecurity) { parse.hasRowSecurity = true; }
+    let sjt: FromExpr = subquery.jointree! as FromExpr;
+    if (sjt.quals == None and list_length(sjt.fromlist) == 1) {
+        let only: Node = sjt.fromlist!.elems[0]!;
+        return only;
+    }
+    return sjt;
+}
+
+## preprocess_relation_rtes for a subquery being pulled up (inheritance flags).
+safe func preprocess_relation_rtes_for_pullup(subroot: PRoot): void {
+    for (e in listCells(subroot.q.rtable)) {
+        let rte: RangeTblEntry = e! as RangeTblEntry;
+        if (rte.rtekind == RTE_RELATION and rte.inh) { throw notYet("inheritance in a pulled-up subquery"); }
+    }
+}
+
+## is_simple_values(root, rte).
+safe func is_simple_values(root: PRoot, rte: RangeTblEntry): bool {
+    if (list_length(rte.values_lists) != 1) { return false; }
+    let vl = listAsNode(rte.values_lists);
+    if (expression_returns_set(vl) or contain_volatile_functions(root.env, vl)) { return false; }
+    let rt = listCells(root.q.rtable);
+    if (rt.length() != 1) { return false; }
+    let first: Node = rt[0]!;
+    return first == rte;
+}
+
+## pull_up_simple_values(root, jtnode, rte).
+safe func pull_up_simple_values(root: PRoot, jtnode: Node, rte: RangeTblEntry): Node {
+    var parse = root.q;
+    let rtr = jtnode as RangeTblRef;
+    let c: Node? = copyObject(rte.values_lists!.elems[0]);
+    let values_list: NodeList = c! as NodeList;
+    var tlist: list[Node?] = [];
+    var attrno = 1;
+    for (v in listCells(Some(values_list))) {
+        let te = makeTargetEntry(v, attrno, None, false);
+        tlist.push(Some(te));
+        attrno = attrno + 1;
+    }
+    var ctx = ReplaceCtx(root, nodeList(tlist), rtr.rtindex);
+    perform_pullup_replace_vars(root, ctx);
+    var nrte = RangeTblEntry();
+    nrte.rtekind = RTE_RESULT;
+    var a = Alias();
+    a.aliasname = Some("*RESULT*");
+    a.colnames = None;
+    nrte.eref = Some(a);
+    parse.rtable = nodeList([Some(nrte)]);
+    return jtnode;
+}
+
+## pull_up_constant_function(root, jtnode, rte, containing_appendrel = NULL).
+safe func pull_up_constant_function(root: PRoot, jtnode: Node, rte: RangeTblEntry): Node {
+    if (rte.funcordinality) { return jtnode; }
+    if (list_length(rte.functions) != 1) { return jtnode; }
+    let rtf: RangeTblFunction = rte.functions!.elems[0]! as RangeTblFunction;
+    match (rtf.funcexpr) {
+        Some(fe) => {
+            if (fe.tag != T_Const) { return jtnode; }
+        }
+        None => { return jtnode; }
+    }
+    if (rtf.funccolcount != 1) { return jtnode; }
+    if (rtf.funccolnames != None) { return jtnode; }
+    let k: Const = rtf.funcexpr! as Const;
+    if (k.consttype == RECORDOID) { return jtnode; }
+    let tt = get_typtype(root.env.cache, k.consttype);
+    if (tt == "c" or tt == "p") { return jtnode; }
+    if (tt == "d") { throw notYet("constant domain function results in FROM"); }
+    let rtr = jtnode as RangeTblRef;
+    if (root.q.groupingSets != None) { throw notYet("grouping sets with a pulled-up function"); }
+    let te = makeTargetEntry(rtf.funcexpr, 1, None, false);
+    var ctx = ReplaceCtx(root, nodeList([Some(te)]), rtr.rtindex);
+    perform_pullup_replace_vars(root, ctx);
+    var r = rte;
+    r.rtekind = RTE_RESULT;
+    r.functions = None;
+    r.lateral = false;
+    return jtnode;
+}
+
+func is_simple_union_all(q: Query): bool {
+    if (q.setOperations == None) { return false; }
+    return true;
+}
+
+## pull_up_subqueries_recurse(root, jtnode, lowest_outer_join, containing_appendrel = NULL).
+safe func pull_up_subqueries_recurse(root: PRoot, jtnode: Node, under_outer_join: bool): Node {
+    if (jtnode.tag == T_RangeTblRef) {
+        let rtr = jtnode as RangeTblRef;
+        let rte: RangeTblEntry = root.q.rtable!.elems[rtr.rtindex - 1]! as RangeTblEntry;
+        if (rte.rtekind == RTE_SUBQUERY) {
+            let sq: Query = rte.subquery! as Query;
+            if (is_simple_subquery(root, sq, rte, under_outer_join)) {
+                return pull_up_simple_subquery(root, jtnode, rte, under_outer_join);
+            }
+            if (is_simple_union_all(sq)) { throw notYet("UNION ALL subqueries (pull_up_simple_union_all)"); }
+        }
+        if (rte.rtekind == RTE_VALUES and not under_outer_join and is_simple_values(root, rte)) {
+            return pull_up_simple_values(root, jtnode, rte);
+        }
+        if (rte.rtekind == RTE_FUNCTION) { return pull_up_constant_function(root, jtnode, rte); }
+        return jtnode;
+    }
+    if (jtnode.tag == T_FromExpr) {
+        var f = jtnode as FromExpr;
+        var out: list[Node?] = [];
+        for (c in listCells(f.fromlist)) {
+            let cn: Node = c!;
+            out.push(Some(pull_up_subqueries_recurse(root, cn, under_outer_join)));
+        }
+        f.fromlist = nodeList(out);
+        return jtnode;
+    }
+    if (jtnode.tag == T_JoinExpr) {
+        var j = jtnode as JoinExpr;
+        var below = under_outer_join;
+        if (j.jointype != JOIN_INNER) { below = true; }
+        let l: Node = j.larg!;
+        let r: Node = j.rarg!;
+        j.larg = Some(pull_up_subqueries_recurse(root, l, below));
+        j.rarg = Some(pull_up_subqueries_recurse(root, r, below));
+        return jtnode;
+    }
+    throw planError("unrecognized node type: " + jtnode.tag.to_string(), "prepjointree.c", 1200,
+        "pull_up_subqueries_recurse");
+}
+
+## pull_up_subqueries(root).
+pub safe func pull_up_subqueries(root: PRoot): void {
+    var q = root.q;
+    let jt: Node = q.jointree!;
+    let r = pull_up_subqueries_recurse(root, jt, false);
+    q.jointree = Some(r);
+}
+
+# ---------------------------------------------------------------- remove_useless_result_rtes
+
+class QualsRef {
+    pub var quals: Node? = None;
+
+    pub func constructor() { }
+}
+
+func get_result_relid(root: PRoot, jtnode: Node): int {
+    if (jtnode.tag != T_RangeTblRef) { return 0; }
+    let rtr = jtnode as RangeTblRef;
+    let rte: RangeTblEntry = root.q.rtable!.elems[rtr.rtindex - 1]! as RangeTblEntry;
+    if (rte.rtekind != RTE_RESULT) { return 0; }
+    return rtr.rtindex;
+}
+
+func concatQuals(a: Node?, b: Node?): Node? {
+    var out: list[Node?] = [];
+    for (x in listCells(asNL(a))) { out.push(x); }
+    for (x in listCells(asNL(b))) { out.push(x); }
+    match (nodeList(out)) {
+        Some(l) => {
+            let n: Node = l;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+func asNL(n: Node?): NodeList? {
+    match (n) {
+        Some(x) => {
+            if (x.tag != T_List) { throw notYet("non-list quals in remove_useless_result_rtes"); }
+            let l = x as NodeList;
+            return Some(l);
+        }
+        None => { return None; }
+    }
+}
+
+safe func makeFromExpr1(child: Node, quals: Node?): Node {
+    var f = FromExpr();
+    f.fromlist = nodeList([Some(child)]);
+    f.quals = quals;
+    return f;
+}
+
+safe func remove_useless_results_recurse(root: PRoot, jtnode: Node, parent_quals: QualsRef?): Node {
+    if (jtnode.tag == T_RangeTblRef) { return jtnode; }
+    if (jtnode.tag == T_FromExpr) {
+        var f = jtnode as FromExpr;
+        var kept: list[Node?] = [];
+        let items = listCells(f.fromlist);
+        var remaining = items.length();
+        var myq = QualsRef();
+        myq.quals = f.quals;
+        for (c in items) {
+            let cn: Node = c!;
+            let child = remove_useless_results_recurse(root, cn, Some(myq));
+            if (remaining > 1 and get_result_relid(root, child) != 0) {
+                remaining = remaining - 1;
+                continue;
+            }
+            kept.push(Some(child));
+        }
+        f.quals = myq.quals;
+        f.fromlist = nodeList(kept);
+        let topjt: Node = root.q.jointree!;
+        if (kept.length() == 1 and not (topjt == jtnode) and (f.quals == None or parent_quals != None)) {
+            if (f.quals != None) {
+                var pq: QualsRef = parent_quals!;
+                pq.quals = concatQuals(f.quals, pq.quals);
+            }
+            let only: Node = kept[0]!;
+            return only;
+        }
+        return jtnode;
+    }
+    if (jtnode.tag == T_JoinExpr) {
+        var j = jtnode as JoinExpr;
+        var jq = QualsRef();
+        jq.quals = j.quals;
+        var lparent: QualsRef? = None;
+        if (j.jointype == JOIN_INNER) { lparent = Some(jq); } else if (j.jointype == JOIN_LEFT) { lparent = parent_quals; }
+        var rparent: QualsRef? = None;
+        if (j.jointype == JOIN_INNER or j.jointype == JOIN_LEFT) { rparent = Some(jq); }
+        let l0: Node = j.larg!;
+        let r0: Node = j.rarg!;
+        let l = remove_useless_results_recurse(root, l0, lparent);
+        let r = remove_useless_results_recurse(root, r0, rparent);
+        j.larg = Some(l);
+        j.rarg = Some(r);
+        j.quals = jq.quals;
+        if (j.jointype == JOIN_INNER) {
+            var keep: Node? = None;
+            if (get_result_relid(root, l) != 0) { keep = Some(r); }
+            else if (get_result_relid(root, r) != 0) { keep = Some(l); }
+            match (keep) {
+                Some(k) => {
+                    if (j.quals != None and parent_quals == None) { return makeFromExpr1(k, j.quals); }
+                    if (j.quals != None) {
+                        var pq: QualsRef = parent_quals!;
+                        pq.quals = concatQuals(j.quals, pq.quals);
+                    }
+                    return k;
+                }
+                None => { }
+            }
+        } else if (j.jointype == JOIN_LEFT or j.jointype == JOIN_SEMI) {
+            if (get_result_relid(root, r) != 0) { throw notYet("removing an RTE_RESULT under an outer join"); }
+        }
+        return jtnode;
+    }
+    throw planError("unrecognized node type: " + jtnode.tag.to_string(), "prepjointree.c", 3600,
+        "remove_useless_results_recurse");
+}
+
+## remove_useless_result_rtes(root).
+pub safe func remove_useless_result_rtes_full(root: PRoot): void {
+    if (root.g.lastPHId != 0) { throw notYet("placeholders in remove_useless_result_rtes"); }
+    if (root.append_rel_list != None) { throw notYet("append relations in remove_useless_result_rtes"); }
+    if (root.rowMarks != None) { throw notYet("row marks in remove_useless_result_rtes"); }
+    var q = root.q;
+    let jt: Node = q.jointree!;
+    let r = remove_useless_results_recurse(root, jt, None);
+    q.jointree = Some(r);
+}
