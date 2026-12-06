@@ -39,3 +39,7 @@
   overlay (fix A5 design, `specs/catalog-store.md`). Native bootstrap 0.33 s, 50 MB. Post-bootstrap initdb SQL rows need
   the executor.
 - `tools/errcodes/gen_errcodes.py`: all 269 SQLSTATEs in `backend.utils.errcodes`, identical to upstream errcodes.h.
+- **E09.2** float4/float8 (`source/backend/utils/adt/float.loup`): Ryu shortest output (d2s/f2s), strtod/strtof
+  with direct decimal→binary32 rounding, %g output for extra_float_digits <= 0, all float.c errors with upstream
+  locations; 26,927 reference-derived cases (outputs at extra_float_digits 1, 0, -15, 3, -1, -5). Native lane: all
+  pass except math functions (Loup's native libm; follow-up agent porting exact implementations).

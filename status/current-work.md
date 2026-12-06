@@ -6,10 +6,13 @@
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
   --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
   - E09.4 text/varchar/char/name + string functions (in progress)
+  - E09.2 follow-up: pure-Loup libm matching glibc bit for bit on the native lane (in progress)
   - E02.3/E02.5 grammar tables + LR driver + syntax-error parity (in progress)
   - E02.6 node types: gen_node_support port, nodeToString/stringToNode (in progress)
   - E09.2 float4/float8 with Ryu output (in progress)
   - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
+  - E09.2 float4/float8: merged (Ryu output, correctly rounded input, 26,927 reference cases). Native math functions
+    still differ from glibc (follow-up running).
   - E02.1/E02.2 lexer + keywords: merged (all scan.l errors, 499 pg_get_keywords rows identical).
   - E03.2/E03.4 slice: catalog store + syscache/namespace lookups merged; bootstrap catalogs = reference row for row.
   - E03.1 genbki port: merged; all 70 genbki outputs byte-identical to upstream.
@@ -30,6 +33,8 @@
 5. `bnot` of INT64_MIN throws under `loup run` (Stage0 correct): status/loup-asks/bnot-int64-min.md.
 8. Module-level `let` initialised from an imported const sees None: status/loup-asks/module-let-imported-const.md.
 9. `list.reverse()`, `list[int].join()`, `byteLength()` on a matched Option[string] don't lower natively: status/loup-asks/native-unlowered-list-string-methods.md.
+10. core.math pow inexact / libOS math inaccurate / float32 widening under reinterpret: status/loup-asks/core-math-pow.md,
+   libos-core-math-accuracy.md, reinterpret-widened-float32.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 
