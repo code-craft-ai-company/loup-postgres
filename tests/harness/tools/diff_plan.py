@@ -415,6 +415,160 @@ def gap_category(got, exp):
     return 'differs at %s.%s' % (exp[node + 1:nk], field)
 
 
+# ---- session settings: the SET / RESET statements of a test's SQL file in force at each of its statements
+
+def split_sql(text):
+    """The statements of a psql script (semicolon-terminated; quotes, dollar quotes and comments respected;
+    backslash meta-command lines are statements of their own)."""
+    out = []
+    cur = []
+    i = 0
+    n = len(text)
+    at_line_start = True
+    while i < n:
+        c = text[i]
+        if at_line_start and c == '\\' and not ''.join(cur).strip():
+            j = text.find('\n', i)
+            j = n if j < 0 else j
+            out.append(text[i:j])
+            cur = []
+            i = j
+            continue
+        at_line_start = c == '\n'
+        if c == '-' and text.startswith('--', i):
+            j = text.find('\n', i)
+            j = n if j < 0 else j
+            cur.append(' ')
+            i = j
+            continue
+        if c == '/' and text.startswith('/*', i):
+            depth = 0
+            j = i
+            while j < n:
+                if text.startswith('/*', j):
+                    depth += 1
+                    j += 2
+                elif text.startswith('*/', j):
+                    depth -= 1
+                    j += 2
+                    if depth == 0:
+                        break
+                else:
+                    j += 1
+            cur.append(' ')
+            i = j
+            continue
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == "'" and text.startswith("''", j):
+                    j += 2
+                elif text[j] == "'":
+                    break
+                else:
+                    j += 1
+            cur.append(text[i:j + 1])
+            i = j + 1
+            continue
+        if c == '$':
+            m = re.match(r'\$([A-Za-z_][A-Za-z_0-9]*)?\$', text[i:])
+            if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == '_')):
+                tag = m.group(0)
+                j = text.find(tag, i + len(tag))
+                j = n if j < 0 else j + len(tag)
+                cur.append(text[i:j])
+                i = j
+                continue
+        if c == ';':
+            st = ''.join(cur).strip()
+            if st:
+                out.append(st)
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    st = ''.join(cur).strip()
+    if st:
+        out.append(st)
+    return out
+
+
+def norm_stmt(t):
+    t = re.sub(r'--[^\n]*', ' ', t)
+    return ' '.join(t.replace(';', ' ').split())
+
+
+SET_RE = re.compile(r'^SET\s+(?:(SESSION|LOCAL)\s+)?([A-Za-z_][A-Za-z_0-9.]*)\s*(?:=|\s+TO\s+)(.*)$', re.I | re.S)
+RESET_RE = re.compile(r'^RESET\s+([A-Za-z_][A-Za-z_0-9.]*)\s*$', re.I)
+END_RE = re.compile(r'^(COMMIT|ROLLBACK|END|ABORT)\b', re.I)
+
+
+def settings_track(stmts):
+    """[(normalized statement, settings string)]: the non-default settings in force when each statement ran."""
+    session = {}
+    local = {}
+    out = []
+    for st in stmts:
+        cur = dict(session)
+        cur.update(local)
+        out.append((norm_stmt(st), '\t'.join('%s=%s' % kv for kv in sorted(cur.items()))))
+        m = SET_RE.match(st)
+        if m:
+            name = m.group(2).lower()
+            val = m.group(3).strip().strip("'").strip('"')
+            if val.lower() == 'default':
+                (local if m.group(1) and m.group(1).upper() == 'LOCAL' else session).pop(name, None)
+            elif m.group(1) and m.group(1).upper() == 'LOCAL':
+                local[name] = val
+            else:
+                session[name] = val
+            continue
+        m = RESET_RE.match(st)
+        if m:
+            if m.group(1).lower() == 'all':
+                session.clear()
+            else:
+                session.pop(m.group(1).lower(), None)
+            continue
+        if END_RE.match(st):
+            local.clear()
+    return out
+
+
+def record_settings(recs):
+    """The settings string of each record, from its test's SQL file (tests/upstream/.../sql/<test>.sql)."""
+    regress = os.path.join(REPO, 'tests', 'upstream', 'src', 'test', 'regress', 'sql')
+    tracks = {}
+    pos = {}
+    out = []
+    for label, cls, stmt, q, exp in recs:
+        test = label.split('/', 1)[-1]
+        if test not in tracks:
+            path = os.path.join(regress, test + '.sql')
+            try:
+                with open(path, encoding='utf-8', errors='surrogateescape') as fh:
+                    tracks[test] = settings_track(split_sql(fh.read()))
+            except OSError:
+                tracks[test] = []
+            pos[test] = 0
+        tr = tracks[test]
+        key = norm_stmt(stmt)
+        found = -1
+        for j in list(range(pos[test], len(tr))) + list(range(0, pos[test])):
+            if tr[j][0] == key:
+                found = j
+                break
+        if found >= 0:
+            pos[test] = found
+            out.append(tr[found][1])
+        elif tr:
+            out.append(tr[min(pos[test], len(tr) - 1)][1])
+        else:
+            out.append('')
+    return out
+
+
 def compare(a):
     recs = read_corpus(a.corpus)
     if a.cls:
@@ -422,10 +576,14 @@ def compare(a):
     inp = os.path.join(a.workdir, 'compare_input.txt')
     os.makedirs(a.workdir, exist_ok=True)
     with open(inp, 'w', encoding='utf-8', newline='') as f:
-        for label, cls, stmt, q, exp in recs:
+        sets = record_settings(recs)
+        for (label, cls, stmt, q, exp), st in zip(recs, sets):
             # the stats section the runner plans the record with (that of its test)
             if a.stats:
                 f.write('@stats ' + label + '\n')
+            # the planner settings its test had SET when it ran
+            if st:
+                f.write('@set ' + st + '\n')
             f.write(q + RS + '\n')
     cmd = [a.runner, os.path.abspath(inp)]
     if a.stats:

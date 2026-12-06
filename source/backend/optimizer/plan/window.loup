@@ -1,0 +1,531 @@
+@mode(host.dual)
+
+# Window functions in the upper planner: the window functions of the target list by window clause, the frame
+# optimization of the ranking functions' support functions, active window ordering and naming, the window input
+# target and pathkeys, and the WindowAgg paths with their costs. Run conditions (pushed down from an outer query
+# into a subquery scan) give up with "not supported yet".
+# Upstream: src/backend/optimizer/plan/planner.c, util/clauses.c (find_window_functions), path/costsize.c
+# (cost_windowagg, get_windowclause_startup_tuples), util/pathnode.c (create_windowagg_path),
+# utils/adt/windowfuncs.c (the SupportRequestOptimizeWindowClause answers).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, QualCost);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.bitmapset import (bms_add_member, bms_is_member);
+from backend.nodes.nodeFuncs import (TreeWalker, expression_tree_walker);
+from backend.nodes.generated.nodetags import (T_WindowFunc, T_SubLink, T_Const, T_WindowAgg);
+from backend.nodes.generated.primnodes import (WindowFunc, Const);
+from backend.nodes.generated.parsenodes import (WindowClause, SortGroupClause);
+from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget, WindowAggPath, PlannerInfo);
+from backend.nodes.generated.node_enums import (UPPERREL_WINDOW);
+from backend.catalog.catstore import (Datum);
+from backend.catalog.generated.syscache_ids import (PROCOID);
+from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_prosupport, Anum_pg_proc_proname);
+from backend.catalog.generated.pg_type_d import (INT2OID, INT4OID, INT8OID);
+from backend.utils.cache.syscache import (SearchSysCache1);
+from backend.optimizer.util.optnodes import (notYet, planError, nodeList, asList);
+from backend.optimizer.util.plancore import (PRoot, pathCells, asPath, asTarget, targetExprs,
+    get_pathtarget_sortgroupref, create_empty_pathtarget, copy_pathtarget, fmin);
+from backend.optimizer.util.clauses import (is_parallel_safe);
+from backend.optimizer.util.datumimage import (readSigned);
+from backend.optimizer.util.relnode import (fetch_upper_rel);
+from backend.optimizer.util.pathnode import (add_path, set_cheapest, create_sort_path);
+from backend.optimizer.util.tlist import (add_column_to_pathtarget, add_new_columns_to_pathtarget,
+    get_sortgrouplist_exprs);
+from backend.optimizer.util.vars import (pull_var_clause, PVC_INCLUDE_AGGREGATES, PVC_RECURSE_WINDOWFUNCS,
+    PVC_INCLUDE_PLACEHOLDERS);
+from backend.optimizer.util.plancat import (get_typavgwidth);
+from backend.optimizer.path.pathkeys import (make_pathkeys_for_sortclauses, make_pathkeys_for_sortclauses_extended,
+    append_pathkeys, pathkeys_count_contained_in);
+from backend.optimizer.path.costsize import (add_function_cost, cost_qual_eval_node, set_pathtarget_cost_width,
+    clamp_row_est, clamp_width_est);
+from backend.utils.adt.selfuncs_groups import (estimate_num_groups);
+
+const FRAMEOPTION_NONDEFAULT: int = 1;
+const FRAMEOPTION_RANGE: int = 2;
+const FRAMEOPTION_ROWS: int = 4;
+const FRAMEOPTION_GROUPS: int = 8;
+const FRAMEOPTION_START_UNBOUNDED_PRECEDING: int = 32;
+const FRAMEOPTION_END_UNBOUNDED_FOLLOWING: int = 256;
+const FRAMEOPTION_END_CURRENT_ROW: int = 1024;
+const FRAMEOPTION_END_OFFSET_PRECEDING: int = 4096;
+const FRAMEOPTION_END_OFFSET_FOLLOWING: int = 16384;
+const DEFAULT_INEQ_SEL: float = 0.3333333333333333;
+
+## WindowFuncLists: the distinct window functions of each winref.
+pub class WindowFuncLists {
+    pub var numWindowFuncs: int = 0;
+    pub var maxWinRef: int = 0;
+    pub var windowFuncs: list[list[WindowFunc]] = [];
+
+    pub func constructor() { }
+}
+
+class FindWindowFuncs : TreeWalker {
+    pub var lists: WindowFuncLists;
+
+    pub func constructor(lists: WindowFuncLists) {
+        super();
+        self.lists = lists;
+    }
+
+    override pub modifier func visit(n: Node?): bool {
+        if (n == None) { return false; }
+        let node: Node = n!;
+        if (node.tag == T_WindowFunc) {
+            let wf: WindowFunc = node as WindowFunc;
+            if (wf.winref > self.lists.maxWinRef) {
+                throw planError("WindowFunc contains out-of-range winref " + wf.winref.to_string(), "clauses.c", 250,
+                    "find_window_functions_walker");
+            }
+            var l = self.lists;
+            var fl = l.windowFuncs[wf.winref];
+            var dup = false;
+            for (x in fl) { if (equal(Some(x), Some(node))) { dup = true; } }
+            if (not dup) { fl.push(wf); }
+            safe {
+                var ws = l.windowFuncs;
+                ws[wf.winref] = fl;
+                l.windowFuncs = ws;
+                l.numWindowFuncs = l.numWindowFuncs + 1;
+            }
+            return false;
+        }
+        if (node.tag == T_SubLink) { throw notYet("sub-selects with window functions"); }
+        var res = false;
+        safe { res = expression_tree_walker(n, edits: self); }
+        return res;
+    }
+}
+
+## find_window_functions(clause, maxWinRef).
+pub safe func find_window_functions(clause: Node?, maxWinRef: int): WindowFuncLists {
+    var lists = WindowFuncLists();
+    lists.maxWinRef = maxWinRef;
+    var ws: list[list[WindowFunc]] = [];
+    var i = 0;
+    while (i <= maxWinRef) {
+        ws.push([]);
+        i = i + 1;
+    }
+    lists.windowFuncs = ws;
+    var w = FindWindowFuncs(lists);
+    w.visit(clause);
+    return lists;
+}
+
+func wcOf(n: Node?): WindowClause {
+    let w: WindowClause = n! as WindowClause;
+    return w;
+}
+
+## The frame options a window function's support function answers SupportRequestOptimizeWindowClause with
+## (-1: no support function, or one that does not handle the request).
+func optimized_frame(root: PRoot, winfnoid: int): int {
+    match (SearchSysCache1(root.env.cache, PROCOID, Datum.Int(winfnoid))) {
+        Some(t) => {
+            let sup = t.getOid(Anum_pg_proc_prosupport);
+            if (sup == 0) { return -1; }
+            match (SearchSysCache1(root.env.cache, PROCOID, Datum.Int(sup))) {
+                Some(s) => {
+                    let name = s.getText(Anum_pg_proc_proname);
+                    if (name == "window_row_number_support" or name == "window_rank_support"
+                        or name == "window_dense_rank_support" or name == "window_percent_rank_support"
+                        or name == "window_cume_dist_support" or name == "window_ntile_support") {
+                        return FRAMEOPTION_NONDEFAULT | FRAMEOPTION_ROWS | FRAMEOPTION_START_UNBOUNDED_PRECEDING
+                            | FRAMEOPTION_END_CURRENT_ROW;
+                    }
+                    throw notYet("window support function " + name);
+                }
+                None => { return -1; }
+            }
+        }
+        None => { return -1; }
+    }
+}
+
+## optimize_window_clauses(root, wflists).
+pub safe func optimize_window_clauses(root: PRoot, wflists: WindowFuncLists): void {
+    let wcs = listCells(root.q.windowClause);
+    var wl = wflists;
+    for (e in wcs) {
+        var wc = wcOf(e);
+        let funcs = wl.windowFuncs[wc.winref];
+        if (funcs.length() == 0) { continue; }
+        var optimized = 0;
+        var all = true;
+        var i = 0;
+        for (wf in funcs) {
+            let fo = optimized_frame(root, wf.winfnoid);
+            if (fo < 0) {
+                all = false;
+                break;
+            }
+            if (i == 0) {
+                optimized = fo;
+            } else if (optimized != fo) {
+                all = false;
+                break;
+            }
+            i = i + 1;
+        }
+        if (all and wc.frameOptions != optimized) {
+            wc.frameOptions = optimized;
+            if (wcs.length() == 1) { continue; }
+            for (e2 in wcs) {
+                let existing = wcOf(e2);
+                if (existing == wc) { continue; }
+                if (equal(lnode(wc.partitionClause), lnode(existing.partitionClause))
+                    and equal(lnode(wc.orderClause), lnode(existing.orderClause))
+                    and wc.frameOptions == existing.frameOptions and equal(wc.startOffset, existing.startOffset)
+                    and equal(wc.endOffset, existing.endOffset)) {
+                    var moved = wl.windowFuncs[existing.winref];
+                    for (wf in wl.windowFuncs[wc.winref]) {
+                        var f = wf;
+                        f.winref = existing.winref;
+                        moved.push(f);
+                    }
+                    var ws = wl.windowFuncs;
+                    ws[existing.winref] = moved;
+                    ws[wc.winref] = [];
+                    wl.windowFuncs = ws;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+func lnode(l: NodeList?): Node? {
+    match (l) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+func sgcOf(n: Node?): SortGroupClause {
+    let s: SortGroupClause = n! as SortGroupClause;
+    return s;
+}
+
+## list_concat_unique(list_copy(partitionClause), orderClause).
+func unique_order(wc: WindowClause): list[Node?] {
+    var out: list[Node?] = [];
+    for (x in listCells(wc.partitionClause)) { out.push(x); }
+    for (x in listCells(wc.orderClause)) {
+        var seen = false;
+        for (y in out) { if (equal(x, y)) { seen = true; } }
+        if (not seen) { out.push(x); }
+    }
+    return out;
+}
+
+## common_prefix_cmp(a, b).
+func common_prefix_cmp(a: list[Node?], b: list[Node?]): int {
+    var i = 0;
+    while (i < a.length() and i < b.length()) {
+        let sa = sgcOf(a[i]);
+        let sb = sgcOf(b[i]);
+        if (sa.tleSortGroupRef > sb.tleSortGroupRef) { return -1; }
+        if (sa.tleSortGroupRef < sb.tleSortGroupRef) { return 1; }
+        if (sa.sortop > sb.sortop) { return -1; }
+        if (sa.sortop < sb.sortop) { return 1; }
+        if (sa.nulls_first and not sb.nulls_first) { return -1; }
+        if (not sa.nulls_first and sb.nulls_first) { return 1; }
+        i = i + 1;
+    }
+    if (a.length() > b.length()) { return -1; }
+    if (a.length() < b.length()) { return 1; }
+    return 0;
+}
+
+## select_active_windows(root, wflists) (glibc's qsort is a merge sort: stable).
+pub func select_active_windows(root: PRoot, wflists: WindowFuncLists): list[WindowClause] {
+    var wcs: list[WindowClause] = [];
+    var keys: list[list[Node?]] = [];
+    for (e in listCells(root.q.windowClause)) {
+        let wc = wcOf(e);
+        if (wflists.windowFuncs[wc.winref].length() == 0) { continue; }
+        wcs.push(wc);
+        keys.push(unique_order(wc));
+    }
+    # stable insertion sort
+    var i = 1;
+    while (i < wcs.length()) {
+        let w = wcs[i];
+        let k = keys[i];
+        var j = i - 1;
+        while (j >= 0 and common_prefix_cmp(keys[j], k) > 0) {
+            wcs[j + 1] = wcs[j];
+            keys[j + 1] = keys[j];
+            j = j - 1;
+        }
+        wcs[j + 1] = w;
+        keys[j + 1] = k;
+        i = i + 1;
+    }
+    return wcs;
+}
+
+## name_active_windows(activeWindows).
+pub safe func name_active_windows(active: list[WindowClause]): void {
+    var next_n = 1;
+    for (wc0 in active) {
+        var wc = wc0;
+        if (wc.name != None) { continue; }
+        var newname = "";
+        while (true) {
+            newname = "w" + next_n.to_string();
+            next_n = next_n + 1;
+            var taken = false;
+            for (wc2 in active) {
+                match (wc2.name) {
+                    Some(nm) => { if (nm == newname) { taken = true; } }
+                    None => { }
+                }
+            }
+            if (not taken) { break; }
+        }
+        wc.name = Some(newname);
+    }
+}
+
+func grouping_is_sortable(l: NodeList?): bool {
+    for (e in listCells(l)) { if (sgcOf(e).sortop == 0) { return false; } }
+    return true;
+}
+
+## make_pathkeys_for_window(root, wc, tlist).
+pub safe func make_pathkeys_for_window(root: PRoot, wc0: WindowClause, tlist: NodeList?): NodeList? {
+    var wc = wc0;
+    if (not grouping_is_sortable(wc.partitionClause)) {
+        throw planError("could not implement window PARTITION BY", "planner.c", 6300, "make_pathkeys_for_window");
+    }
+    if (not grouping_is_sortable(wc.orderClause)) {
+        throw planError("could not implement window ORDER BY", "planner.c", 6306, "make_pathkeys_for_window");
+    }
+    var window_pathkeys: NodeList? = None;
+    if (wc.partitionClause != None) {
+        let sp = make_pathkeys_for_sortclauses_extended(root, wc.partitionClause, tlist, true, false, false);
+        wc.partitionClause = sp.sortclauses;
+        window_pathkeys = sp.pathkeys;
+    }
+    if (wc.orderClause != None) {
+        let ob = make_pathkeys_for_sortclauses(root, wc.orderClause, tlist);
+        if (window_pathkeys != None) {
+            window_pathkeys = append_pathkeys(window_pathkeys, ob);
+        } else {
+            window_pathkeys = ob;
+        }
+    }
+    return window_pathkeys;
+}
+
+## make_window_input_target(root, final_target, activeWindows).
+pub safe func make_window_input_target(root: PRoot, final_target: PathTarget, active: list[WindowClause]): PathTarget {
+    var sgrefs: Bitmapset? = None;
+    for (wc in active) {
+        for (e in listCells(wc.partitionClause)) { sgrefs = Some(bms_add_member(sgrefs, sgcOf(e).tleSortGroupRef)); }
+        for (e in listCells(wc.orderClause)) { sgrefs = Some(bms_add_member(sgrefs, sgcOf(e).tleSortGroupRef)); }
+    }
+    for (e in listCells(root.processed_groupClause)) {
+        sgrefs = Some(bms_add_member(sgrefs, sgcOf(e).tleSortGroupRef));
+    }
+    var input_target = create_empty_pathtarget();
+    var flattenable: list[Node?] = [];
+    var i = 0;
+    for (expr in targetExprs(final_target)) {
+        let sgref = get_pathtarget_sortgroupref(final_target, i);
+        if (sgref != 0 and bms_is_member(sgref, sgrefs)) {
+            add_column_to_pathtarget(input_target, expr, sgref);
+        } else {
+            flattenable.push(expr);
+        }
+        i = i + 1;
+    }
+    let vars = pull_var_clause(lnode(nodeList(flattenable)),
+        PVC_INCLUDE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS | PVC_INCLUDE_PLACEHOLDERS);
+    add_new_columns_to_pathtarget(input_target, vars);
+    return set_pathtarget_cost_width(root, input_target);
+}
+
+## get_windowclause_startup_tuples(root, wc, input_tuples).
+safe func get_windowclause_startup_tuples(root: PRoot, wc: WindowClause, input_tuples: float): float {
+    let fo = wc.frameOptions;
+    var partition_tuples = input_tuples;
+    if (wc.partitionClause != None) {
+        let pe = get_sortgrouplist_exprs(wc.partitionClause, root.q.targetList);
+        let num_partitions = estimate_num_groups(root, nodeList(pe), input_tuples, None);
+        partition_tuples = input_tuples / num_partitions;
+    }
+    var peer_tuples = 1.0;
+    if (wc.orderClause != None) {
+        let oe = get_sortgrouplist_exprs(wc.orderClause, root.q.targetList);
+        let num_groups = estimate_num_groups(root, nodeList(oe), partition_tuples, None);
+        peer_tuples = partition_tuples / num_groups;
+    }
+    var return_tuples = 1.0;
+    if ((fo & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) != 0) {
+        return_tuples = partition_tuples;
+    } else if ((fo & FRAMEOPTION_END_CURRENT_ROW) != 0) {
+        if ((fo & FRAMEOPTION_ROWS) != 0) {
+            return_tuples = 1.0;
+        } else if ((fo & (FRAMEOPTION_RANGE | FRAMEOPTION_GROUPS)) != 0) {
+            if (wc.orderClause == None) { return_tuples = partition_tuples; } else { return_tuples = peer_tuples; }
+        }
+    } else if ((fo & FRAMEOPTION_END_OFFSET_PRECEDING) != 0) {
+        return_tuples = 1.0;
+    } else if ((fo & FRAMEOPTION_END_OFFSET_FOLLOWING) != 0) {
+        var end_offset_value = partition_tuples / peer_tuples * DEFAULT_INEQ_SEL;
+        match (wc.endOffset) {
+            Some(eo) => {
+                if (eo.tag == T_Const) {
+                    let c: Const = eo as Const;
+                    if (c.constisnull) {
+                        end_offset_value = 1.0;
+                    } else if (c.consttype == INT2OID) {
+                        end_offset_value = readSigned(c.constvalue, 0, 2) as float;
+                    } else if (c.consttype == INT4OID) {
+                        end_offset_value = readSigned(c.constvalue, 0, 4) as float;
+                    } else if (c.consttype == INT8OID) {
+                        end_offset_value = readSigned(c.constvalue, 0, 8) as float;
+                    }
+                }
+            }
+            None => { }
+        }
+        if ((fo & FRAMEOPTION_ROWS) != 0) {
+            return_tuples = end_offset_value + 1.0;
+        } else if ((fo & (FRAMEOPTION_RANGE | FRAMEOPTION_GROUPS)) != 0) {
+            return_tuples = peer_tuples * (end_offset_value + 1.0);
+        }
+    }
+    if (wc.partitionClause != None or wc.orderClause != None) {
+        return_tuples = fmin(return_tuples + 1.0, partition_tuples);
+    } else {
+        return_tuples = fmin(return_tuples, partition_tuples);
+    }
+    return clamp_row_est(return_tuples);
+}
+
+## create_windowagg_path(root, rel, subpath, target, windowFuncs, runCondition, winclause, qual, topwindow) with
+## cost_windowagg.
+safe func create_windowagg_path(root: PRoot, rel: RelOptInfo, subpath: Path, target: PathTarget,
+    windowFuncs: list[WindowFunc], wc: WindowClause, topwindow: bool): WindowAggPath {
+    var p = WindowAggPath();
+    p.pathtype = T_WindowAgg;
+    p.parent = Some(rel);
+    p.pathtarget = Some(target);
+    p.parallel_aware = false;
+    p.parallel_safe = rel.consider_parallel and subpath.parallel_safe;
+    p.parallel_workers = subpath.parallel_workers;
+    p.pathkeys = subpath.pathkeys;
+    p.subpath = Some(subpath);
+    p.winclause = Some(wc);
+    p.qual = None;
+    p.runCondition = None;
+    p.topwindow = topwindow;
+    let s = root.env.settings;
+    let env = root.env;
+    let pi: PlannerInfo = root;
+    let input_tuples = subpath.rows;
+    var startup_cost = subpath.startup_cost;
+    var total_cost = subpath.total_cost;
+    for (wf in windowFuncs) {
+        let fc = add_function_cost(Some(pi), env, wf.winfnoid, Some(wf), QualCost());
+        startup_cost = startup_cost + fc.startup;
+        var wfunccost = fc.per_tuple;
+        let ac = cost_qual_eval_node(env, Some(pi), lnode(wf.args));
+        startup_cost = startup_cost + ac.startup;
+        wfunccost = wfunccost + ac.per_tuple;
+        let fl = cost_qual_eval_node(env, Some(pi), wf.aggfilter);
+        startup_cost = startup_cost + fl.startup;
+        wfunccost = wfunccost + fl.per_tuple;
+        total_cost = total_cost + wfunccost * input_tuples;
+    }
+    let ncols = list_length(wc.partitionClause) + list_length(wc.orderClause);
+    total_cost = total_cost + s.cpu_operator_cost * (ncols as float) * input_tuples;
+    total_cost = total_cost + s.cpu_tuple_cost * input_tuples;
+    p.rows = input_tuples;
+    p.disabled_nodes = subpath.disabled_nodes;
+    p.startup_cost = startup_cost;
+    p.total_cost = total_cost;
+    let startup_tuples = get_windowclause_startup_tuples(root, wc, input_tuples);
+    if (startup_tuples > 1.0) {
+        p.startup_cost = p.startup_cost + (total_cost - startup_cost) / input_tuples * (startup_tuples - 1.0);
+    }
+    p.startup_cost = p.startup_cost + target.cost.startup;
+    p.total_cost = p.total_cost + target.cost.startup + target.cost.per_tuple * p.rows;
+    return p;
+}
+
+## create_one_window_path(root, window_rel, path, input_target, output_target, wflists, activeWindows).
+safe func create_one_window_path(root: PRoot, window_rel: RelOptInfo, path0: Path, input_target: PathTarget,
+    output_target: PathTarget, wflists: WindowFuncLists, active: list[WindowClause]): void {
+    var path = path0;
+    var window_target = input_target;
+    var k = 0;
+    for (wc in active) {
+        let window_pathkeys = make_pathkeys_for_window(root, wc, root.processed_tlist);
+        let cc = pathkeys_count_contained_in(window_pathkeys, path.pathkeys);
+        if (cc[0] != 1) {
+            if (cc[1] == 0 or not root.env.settings.enable_incremental_sort) {
+                let sp = create_sort_path(root, window_rel, path, window_pathkeys, -1.0);
+                let spp: Path = sp;
+                path = spp;
+            } else {
+                throw notYet("incremental sort paths");
+            }
+        }
+        let funcs = wflists.windowFuncs[wc.winref];
+        if (k < active.length() - 1) {
+            var tuple_width = window_target.width;
+            window_target = copy_pathtarget(window_target);
+            for (wf in funcs) {
+                add_column_to_pathtarget(window_target, Some(wf), 0);
+                tuple_width = tuple_width + get_typavgwidth(root.env, wf.wintype, -1);
+            }
+            window_target.width = clamp_width_est(tuple_width);
+        } else {
+            window_target = output_target;
+        }
+        let topwindow = k == active.length() - 1;
+        for (wf in funcs) {
+            if (wf.runCondition != None) { throw notYet("window run conditions"); }
+        }
+        let wp = create_windowagg_path(root, window_rel, path, window_target, funcs, wc, topwindow);
+        let wpp: Path = wp;
+        path = wpp;
+        k = k + 1;
+    }
+    add_path(window_rel, path);
+}
+
+## create_window_paths(root, input_rel, input_target, output_target, output_target_parallel_safe, wflists,
+## activeWindows).
+pub safe func create_window_paths(root: PRoot, input_rel: RelOptInfo, input_target: PathTarget,
+    output_target: PathTarget, output_target_parallel_safe: bool, wflists: WindowFuncLists,
+    active: list[WindowClause]): RelOptInfo {
+    var window_rel = fetch_upper_rel(root, UPPERREL_WINDOW, None);
+    var aw: list[Node?] = [];
+    for (wc in active) { aw.push(Some(wc)); }
+    if (input_rel.consider_parallel and output_target_parallel_safe
+        and is_parallel_safe(root.env, root, lnode(nodeList(aw)))) {
+        window_rel.consider_parallel = true;
+    }
+    window_rel.serverid = input_rel.serverid;
+    window_rel.userid = input_rel.userid;
+    window_rel.useridiscurrent = input_rel.useridiscurrent;
+    let cheapest = asPath(input_rel.cheapest_total_path);
+    for (path in pathCells(input_rel.pathlist)) {
+        let cc = pathkeys_count_contained_in(root.window_pathkeys, path.pathkeys);
+        if (path == cheapest or cc[0] == 1 or cc[1] > 0) {
+            create_one_window_path(root, window_rel, path, input_target, output_target, wflists, active);
+        }
+    }
+    set_cheapest(window_rel);
+    return window_rel;
+}
