@@ -1,0 +1,1324 @@
+@mode(host.dual)
+
+# The json and jsonb processing functions (roadmap E09.15). Upstream: src/backend/utils/adt/jsonfuncs.c: the
+# getters (-> ->> #> #>> and json(b)_extract_path(_text)), json(b)_array_length, json(b)_object_keys,
+# json(b)_array_elements(_text), json(b)_strip_nulls, jsonb_pretty, and the jsonb modifiers (||, -, #-,
+# jsonb_set, jsonb_set_lax, jsonb_insert: IteratorConcat, setPath).
+#
+# The json functions walk the tape the parser records (common/jsonapi.loup) instead of running semantic actions
+# while parsing. A json value was validated when it was made, so the only errors parsing can raise are the ones
+# de-escaping strings raises (\u0000, lone surrogates); the structural errors of a function ("cannot call ...
+# on an array") are raised before parsing, as upstream raises them at the first token, except for a scalar,
+# whose error follows its lexing. Not here yet: json(b)_each(_text), json(b)_populate_record(set) and
+# json(b)_to_record(set) (they return records: no composite types yet).
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_ARRAY_SUBSCRIPT_ERROR,
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_INTERNAL_ERROR);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FuncCallContext, fmgrInternalError, fcMaxStackDepth,
+    SRF_IS_FIRSTCALL, SRF_FIRSTCALL_INIT, SRF_PERCALL_SETUP, SRF_RETURN_NEXT_REF, SRF_RETURN_NEXT_NULL,
+    SRF_RETURN_DONE, PG_ARGISNULL);
+from backend.utils.adt.numeric import (numeric_out);
+from common.jsonapi import (JsonLexContext, json_lex, tapeType, tapeAux, tapeStart, tapeLen, tapeEnd, tapeNext,
+    tapeLength, tapeRawText, tapeStringValue, jsonSubstr, JSON_SUCCESS, JSON_TOKEN_STRING, JSON_TOKEN_NUMBER,
+    JSON_TOKEN_OBJECT_START, JSON_TOKEN_OBJECT_END, JSON_TOKEN_ARRAY_START, JSON_TOKEN_ARRAY_END, JSON_TOKEN_TRUE,
+    JSON_TOKEN_FALSE, JSON_TOKEN_NULL);
+from backend.utils.adt.jsonb_util import (JsonbValue, JsonbIterator, JsonbInState, JsonbIteratorInit,
+    JsonbIteratorNext, JsonbExtractScalar, JsonContainerIsArray, JsonContainerIsObject, JsonContainerIsScalar,
+    JsonContainerSize, getKeyValueByString, getIthJsonbValueFromContainer, jsonbNumericAt, jbBytesString,
+    jbSliceBytes, JsonbValueToJsonb, IsAJsonbScalar, pushBeginArray, pushBeginObject, pushEndArray,
+    pushEndObject, pushStringText, pushStringBytes, pushNull, pushJsonbValue, pushScalarValue, jsonbBuildResult,
+    jbvNull, jbvString, jbvNumeric, jbvBool, jbvArray, jbvObject, jbvBinary,
+    WJB_DONE, WJB_KEY, WJB_VALUE, WJB_ELEM, WJB_BEGIN_ARRAY, WJB_END_ARRAY, WJB_BEGIN_OBJECT, WJB_END_OBJECT);
+from backend.utils.adt.jsonb import (jsonParseError, parseJsonOrError, JsonbToCString, JsonbToCStringIndent,
+    escapeJsonText, escapeJsonBytes, appendText, jsonbFromString);
+from backend.utils.adt.jsonb_op import (jsonTextArray);
+
+const INT_MIN: int = -2147483648;
+
+func paramError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, message, "jsonfuncs.c", line, routine));
+}
+
+## strtoint(s, &endptr, 10) succeeding on the whole string (leading white space and a sign allowed), else None.
+pub func strtoint(s: string): Option[int] {
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n) {
+        let c = s.byteAt(i);
+        if (c == 32 or (c >= 9 and c <= 13)) { i = i + 1; } else { break; }
+    }
+    var neg = false;
+    if (i < n and (s.byteAt(i) == 43 or s.byteAt(i) == 45)) {
+        neg = s.byteAt(i) == 45;
+        i = i + 1;
+    }
+    let digitsStart = i;
+    var v = 0;
+    var overflow = false;
+    while (i < n and s.byteAt(i) >= 48 and s.byteAt(i) <= 57) {
+        if (v < 10000000000000) { v = v * 10 + (s.byteAt(i) - 48); } else { overflow = true; }
+        i = i + 1;
+    }
+    if (i == digitsStart or i != n) { return None; }
+    if (neg) { v = 0 - v; }
+    if (overflow or v > 2147483647 or v < INT_MIN) { return None; }
+    return Some(v);
+}
+
+## The number of dimensions of an array argument (ARR_NDIM).
+pub func arrayNdim(d: Datum): int {
+    match d {
+        Datum.Array(a) => { return a.ndim; }
+        _ => { return 0; }
+    }
+}
+
+func anyNull(xs: list[Option[string]]): bool {
+    for (x in xs) {
+        match x {
+            Some(s) => {}
+            None => { return true; }
+        }
+    }
+    return false;
+}
+
+func optStr(x: Option[string]): string {
+    match x {
+        Some(s) => { return s; }
+        None => { return ""; }
+    }
+}
+
+# ================================================================ json (text) functions
+
+## Parse a json value for a processing function (de-escaping strings), throwing its error.
+pub func parseJsonDoc(js: string, maxStackDepth: int): JsonLexContext {
+    var lex = JsonLexContext(js, true, true);
+    safe { lex.maxStackBytes = maxStackDepth * 1024; }
+    match parseJsonOrError(edits: lex) {
+        Some(e) => { throw PgError(e); }
+        None => {}
+    }
+    return lex;
+}
+
+## The type of the first token of a json value (its top-level kind), lexed without de-escaping.
+func jsonTopToken(js: string): int {
+    var lex = JsonLexContext(js, false, false);
+    let r = json_lex(edits: lex);
+    if (r != JSON_SUCCESS) { throw PgError(jsonParseError(r, lex)); }
+    return lex.tokenType;
+}
+
+func isContainerToken(t: int): bool { return t == JSON_TOKEN_OBJECT_START or t == JSON_TOKEN_ARRAY_START; }
+
+# The value at tape entry i as a getter returns it: Some(None) a NULL result (as text, a json null).
+func getterValue(lex: JsonLexContext, i: int, asText: bool): Option[Option[string]] {
+    let t = tapeType(lex, i);
+    if (asText and t == JSON_TOKEN_STRING) { return Some(Some(tapeStringValue(lex, i))); }
+    if (asText and t == JSON_TOKEN_NULL) { return Some(None); }
+    return Some(Some(tapeRawText(lex, i)));
+}
+
+# get_worker's walk: the match of the path from level `level` in the value at entry i; None when nothing
+# matches (the last full match wins, as upstream's callbacks override earlier results).
+func getPath(lex: JsonLexContext, i: int, level: int, names: list[Option[string]], hasNames: bool,
+        idxs: list[int], hasIdxs: bool, asText: bool): Option[Option[string]] {
+    if (level == names.length()) { return getterValue(lex, i, asText); }
+    let t = tapeType(lex, i);
+    if (t == JSON_TOKEN_OBJECT_START and hasNames) {
+        let end = tapeAux(lex, i);
+        var result: Option[Option[string]] = None;
+        match names[level] {
+            Some(name) => {
+                var j = i + 1;
+                while (j < end) {
+                    if (tapeStringValue(lex, j) == name) {
+                        match getPath(lex, j + 1, level + 1, names, hasNames, idxs, hasIdxs, asText) {
+                            Some(r) => { result = Some(r); }
+                            None => {}
+                        }
+                    }
+                    j = tapeNext(lex, j + 1);
+                }
+            }
+            None => {}
+        }
+        return result;
+    }
+    if (t == JSON_TOKEN_ARRAY_START and hasIdxs) {
+        let end = tapeAux(lex, i);
+        var idx = idxs[level];
+        if (idx < 0 and idx != INT_MIN) {
+            var n = 0;
+            var j = i + 1;
+            while (j < end) {
+                n = n + 1;
+                j = tapeNext(lex, j);
+            }
+            if (0 - idx <= n) { idx = idx + n; }
+        }
+        var k = 0;
+        var j = i + 1;
+        while (j < end) {
+            if (k == idx) { return getPath(lex, j, level + 1, names, hasNames, idxs, hasIdxs, asText); }
+            k = k + 1;
+            j = tapeNext(lex, j);
+        }
+    }
+    return None;
+}
+
+# get_worker
+func getWorker(js: string, names: list[Option[string]], hasNames: bool, idxs: list[int], hasIdxs: bool,
+        asText: bool, maxStackDepth: int): Option[string] {
+    let lex = parseJsonDoc(js, maxStackDepth);
+    if (names.length() == 0) {
+        # the whole value: a scalar from the start of the input (leading white space kept) to its end
+        let t = tapeType(lex, 0);
+        if (asText and t == JSON_TOKEN_STRING) { return Some(tapeStringValue(lex, 0)); }
+        if (asText and t == JSON_TOKEN_NULL) { return None; }
+        if (isContainerToken(t)) { return Some(tapeRawText(lex, 0)); }
+        return Some(jsonSubstr(js, 0, tapeEnd(lex, 0)));
+    }
+    match getPath(lex, 0, 0, names, hasNames, idxs, hasIdxs, asText) {
+        Some(r) => { return r; }
+        None => { return None; }
+    }
+}
+
+## json_object_field (json -> text)
+pub func json_object_field(js: string, key: string, maxStackDepth: int): Option[string] {
+    return getWorker(js, [Some(key)], true, [], false, false, maxStackDepth);
+}
+
+## json_object_field_text (json ->> text)
+pub func json_object_field_text(js: string, key: string, maxStackDepth: int): Option[string] {
+    return getWorker(js, [Some(key)], true, [], false, true, maxStackDepth);
+}
+
+## json_array_element (json -> int)
+pub func json_array_element(js: string, element: int, maxStackDepth: int): Option[string] {
+    return getWorker(js, [None], false, [element], true, false, maxStackDepth);
+}
+
+## json_array_element_text (json ->> int)
+pub func json_array_element_text(js: string, element: int, maxStackDepth: int): Option[string] {
+    return getWorker(js, [None], false, [element], true, true, maxStackDepth);
+}
+
+# get_path_all
+func jsonPathAll(edits fc: FunctionCallInfo, asText: bool): int {
+    let js = jsonArgText(fc, 0);
+    let path = jsonTextArray(fc.argref[1]);
+    if (anyNull(path)) {
+        safe { fc.setNull(); }
+        return 0;
+    }
+    var idxs: list[int] = [];
+    for (p in path) {
+        let s = optStr(p);
+        if (s == "") {
+            idxs.push(INT_MIN);
+        } else {
+            match strtoint(s) {
+                Some(v) => { idxs.push(v); }
+                None => { idxs.push(INT_MIN); }
+            }
+        }
+    }
+    match getWorker(js, path, true, idxs, true, asText, fcMaxStackDepth(fc)) {
+        Some(r) => { safe { fc.setResult(Datum.Text(r)); } }
+        None => { safe { fc.setNull(); } }
+    }
+    return 0;
+}
+
+func jsonArgText(fc: FunctionCallInfo, i: int): string {
+    match fc.argref[i] {
+        Datum.Text(s) => { return s; }
+        _ => { throw fmgrInternalError("argument is not a text datum", "jsonfuncs.loup", 0, "jsonArgText"); }
+    }
+}
+
+## json_extract_path (json #> text[])
+pub func json_extract_path(edits fc: FunctionCallInfo): int { return jsonPathAll(edits: fc, false); }
+
+## json_extract_path_text (json #>> text[])
+pub func json_extract_path_text(edits fc: FunctionCallInfo): int { return jsonPathAll(edits: fc, true); }
+
+## json_array_length
+pub func json_array_length(js: string): int {
+    let top = jsonTopToken(js);
+    if (top == JSON_TOKEN_OBJECT_START) {
+        throw paramError("cannot get array length of a non-array", 1904, "alen_object_start");
+    }
+    if (top != JSON_TOKEN_ARRAY_START) {
+        throw paramError("cannot get array length of a scalar", 1918, "alen_scalar");
+    }
+    var lex = JsonLexContext(js, false, true);
+    match parseJsonOrError(edits: lex) {
+        Some(e) => { throw PgError(e); }
+        None => {}
+    }
+    var n = 0;
+    let end = tapeAux(lex, 0);
+    var j = 1;
+    while (j < end) {
+        n = n + 1;
+        j = tapeNext(lex, j);
+    }
+    return n;
+}
+
+# Rows of a value-per-call SRF computed on the first call: stateRef holds them, state[0] the next one and
+# state[1 + k] whether row k is NULL.
+
+func srfStart(edits fc: FunctionCallInfo, rows: list[Datum], nulls: list[bool]): void {
+    var funcctx = SRF_FIRSTCALL_INIT(edits: fc);
+    var st: list[int] = [0];
+    for (b in nulls) {
+        if (b) { st.push(1); } else { st.push(0); }
+    }
+    safe {
+        funcctx.setStateRef(rows);
+        funcctx.setState(st);
+    }
+}
+
+func srfNext(edits fc: FunctionCallInfo): int {
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    let next = funcctx.state[0];
+    if (next < funcctx.stateRef.length()) {
+        var st = funcctx.state;
+        st[0] = next + 1;
+        safe { funcctx.setState(st); }
+        if (funcctx.state[1 + next] != 0) { return SRF_RETURN_NEXT_NULL(edits: fc, edits: funcctx); }
+        return SRF_RETURN_NEXT_REF(edits: fc, edits: funcctx, funcctx.stateRef[next]);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+## json_object_keys
+pub func json_object_keys(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        let js = jsonArgText(fc, 0);
+        let top = jsonTopToken(js);
+        if (top == JSON_TOKEN_ARRAY_START) {
+            throw paramError("cannot call json_object_keys on an array", 816, "okeys_array_start");
+        }
+        let lex = parseJsonDoc(js, fcMaxStackDepth(fc));
+        if (top != JSON_TOKEN_OBJECT_START) {
+            throw paramError("cannot call json_object_keys on a scalar", 831, "okeys_scalar");
+        }
+        var rows: list[Datum] = [];
+        var nulls: list[bool] = [];
+        let end = tapeAux(lex, 0);
+        var j = 1;
+        while (j < end) {
+            rows.push(Datum.Text(tapeStringValue(lex, j)));
+            nulls.push(false);
+            j = tapeNext(lex, j + 1);
+        }
+        srfStart(edits: fc, rows, nulls);
+    }
+    return srfNext(edits: fc);
+}
+
+# elements_worker
+func jsonElements(edits fc: FunctionCallInfo, funcname: string, asText: bool): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        let js = jsonArgText(fc, 0);
+        let top = jsonTopToken(js);
+        if (top == JSON_TOKEN_OBJECT_START) {
+            throw paramError("cannot call " + funcname + " on a non-array", 2422, "elements_object_start");
+        }
+        let lex = parseJsonDoc(js, fcMaxStackDepth(fc));
+        if (top != JSON_TOKEN_ARRAY_START) {
+            throw paramError("cannot call " + funcname + " on a scalar", 2437, "elements_scalar");
+        }
+        var rows: list[Datum] = [];
+        var nulls: list[bool] = [];
+        let end = tapeAux(lex, 0);
+        var j = 1;
+        while (j < end) {
+            let t = tapeType(lex, j);
+            if (asText and t == JSON_TOKEN_NULL) {
+                rows.push(noRef());
+                nulls.push(true);
+            } else if (asText and t == JSON_TOKEN_STRING) {
+                rows.push(Datum.Text(tapeStringValue(lex, j)));
+                nulls.push(false);
+            } else {
+                rows.push(Datum.Text(tapeRawText(lex, j)));
+                nulls.push(false);
+            }
+            j = tapeNext(lex, j);
+        }
+        srfStart(edits: fc, rows, nulls);
+    }
+    return srfNext(edits: fc);
+}
+
+## json_array_elements
+pub func json_array_elements(edits fc: FunctionCallInfo): int {
+    return jsonElements(edits: fc, "json_array_elements", false);
+}
+
+## json_array_elements_text
+pub func json_array_elements_text(edits fc: FunctionCallInfo): int {
+    return jsonElements(edits: fc, "json_array_elements_text", true);
+}
+
+# json_strip_nulls' re-serialization of the value at entry i.
+func stripNullsJson(lex: JsonLexContext, i: int, edits out: list[int], stripInArrays: bool): void {
+    let t = tapeType(lex, i);
+    if (t == JSON_TOKEN_OBJECT_START) {
+        out.push(123);
+        let end = tapeAux(lex, i);
+        var j = i + 1;
+        while (j < end) {
+            let v = j + 1;
+            if (tapeType(lex, v) != JSON_TOKEN_NULL) {
+                if (out[out.length() - 1] != 123) { out.push(44); }
+                escapeJsonText(edits: out, tapeStringValue(lex, j));
+                out.push(58);
+                stripNullsJson(lex, v, edits: out, stripInArrays);
+            }
+            j = tapeNext(lex, v);
+        }
+        out.push(125);
+        return;
+    }
+    if (t == JSON_TOKEN_ARRAY_START) {
+        out.push(91);
+        let end = tapeAux(lex, i);
+        var j = i + 1;
+        while (j < end) {
+            if (not (stripInArrays and tapeType(lex, j) == JSON_TOKEN_NULL)) {
+                if (out.length() > 0 and out[out.length() - 1] != 91) { out.push(44); }
+                stripNullsJson(lex, j, edits: out, stripInArrays);
+            }
+            j = tapeNext(lex, j);
+        }
+        out.push(93);
+        return;
+    }
+    if (t == JSON_TOKEN_STRING) {
+        escapeJsonText(edits: out, tapeStringValue(lex, i));
+        return;
+    }
+    appendText(edits: out, tapeRawText(lex, i));
+}
+
+## json_strip_nulls(json, bool)
+pub func json_strip_nulls(js: string, stripInArrays: bool, maxStackDepth: int): string {
+    let lex = parseJsonDoc(js, maxStackDepth);
+    var out: list[int] = [];
+    stripNullsJson(lex, 0, edits: out, stripInArrays);
+    return bytesFromInts(out).toString();
+}
+
+# ================================================================ jsonb functions
+
+## JsonbValueAsText: None for a json null.
+pub func JsonbValueAsText(d: bytes, v: JsonbValue): Option[string] {
+    let t = v.vtype;
+    if (t == jbvNull) { return None; }
+    if (t == jbvBool) {
+        if (v.boolean) { return Some("true"); }
+        return Some("false");
+    }
+    if (t == jbvString) { return Some(jbBytesString(d, v.off, v.len)); }
+    if (t == jbvNumeric) { return Some(numeric_out(jsonbNumericAt(d, v.off))); }
+    if (t == jbvBinary) { return Some(JsonbToCString(d, v.off)); }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "unrecognized jsonb type: " + t.to_string(), "jsonfuncs.c",
+        1841, "JsonbValueAsText"));
+}
+
+## jsonb_object_field (jsonb -> text)
+pub func jsonb_object_field(d: bytes, key: string): Option[bytes] {
+    if (not JsonContainerIsObject(d, 0)) { return None; }
+    var v = JsonbValue();
+    if (getKeyValueByString(d, 0, key, edits: v)) { return Some(JsonbValueToJsonb(d, v)); }
+    return None;
+}
+
+## jsonb_object_field_text (jsonb ->> text)
+pub func jsonb_object_field_text(d: bytes, key: string): Option[string] {
+    if (not JsonContainerIsObject(d, 0)) { return None; }
+    var v = JsonbValue();
+    if (getKeyValueByString(d, 0, key, edits: v)) { return JsonbValueAsText(d, v); }
+    return None;
+}
+
+# The element index of jsonb_array_element(_text), negative subscripts counted from the end; -1 for none.
+func elementIndex(d: bytes, element: int): int {
+    if (element >= 0) { return element; }
+    let n = JsonContainerSize(d, 0);
+    if (0 - element > n) { return -1; }
+    return element + n;
+}
+
+## jsonb_array_element (jsonb -> int)
+pub func jsonb_array_element(d: bytes, element: int): Option[bytes] {
+    if (not JsonContainerIsArray(d, 0)) { return None; }
+    let idx = elementIndex(d, element);
+    if (idx < 0) { return None; }
+    var v = JsonbValue();
+    if (getIthJsonbValueFromContainer(d, 0, idx, edits: v)) { return Some(JsonbValueToJsonb(d, v)); }
+    return None;
+}
+
+## jsonb_array_element_text (jsonb ->> int)
+pub func jsonb_array_element_text(d: bytes, element: int): Option[string] {
+    if (not JsonContainerIsArray(d, 0)) { return None; }
+    let idx = elementIndex(d, element);
+    if (idx < 0) { return None; }
+    var v = JsonbValue();
+    if (getIthJsonbValueFromContainer(d, 0, idx, edits: v)) { return JsonbValueAsText(d, v); }
+    return None;
+}
+
+# jsonb_get_element: the value at `path`, into `res`; false for none. `res` of type jbvBinary at offset 0
+# with len -1 stands for the whole jsonb (an empty path on a container).
+func jsonbGetElement(d: bytes, path: list[Option[string]], edits res: JsonbValue): bool {
+    var haveObject = false;
+    var haveArray = false;
+    var c = 0;
+    var have = false;
+    if (JsonContainerIsObject(d, 0)) {
+        haveObject = true;
+    } else if (JsonContainerIsArray(d, 0) and not JsonContainerIsScalar(d, 0)) {
+        haveArray = true;
+    } else if (path.length() <= 0) {
+        have = getIthJsonbValueFromContainer(d, 0, 0, edits: res);
+    }
+    if (path.length() <= 0 and not have) {
+        res.vtype = jbvBinary;
+        res.off = 0;
+        res.len = -1;
+        return true;
+    }
+    for (var i = 0; i < path.length(); i = i + 1) {
+        let key = optStr(path[i]);
+        if (haveObject) {
+            have = getKeyValueByString(d, c, key, edits: res);
+        } else if (haveArray) {
+            var index = 0;
+            match strtoint(key) {
+                Some(l) => { index = l; }
+                None => { return false; }
+            }
+            if (index < 0) {
+                let n = JsonContainerSize(d, c);
+                if (index == INT_MIN or 0 - index > n) { return false; }
+                index = n + index;
+            }
+            have = getIthJsonbValueFromContainer(d, c, index, edits: res);
+        } else {
+            return false;
+        }
+        if (not have) { return false; }
+        if (i == path.length() - 1) { break; }
+        if (res.vtype == jbvBinary) {
+            c = res.off;
+            haveObject = JsonContainerIsObject(d, c);
+            haveArray = JsonContainerIsArray(d, c);
+        } else {
+            haveObject = false;
+            haveArray = false;
+        }
+    }
+    return true;
+}
+
+# get_jsonb_path_all
+func jsonbPathAll(edits fc: FunctionCallInfo, asText: bool): int {
+    let path = jsonTextArray(fc.argref[1]);
+    if (anyNull(path)) {
+        safe { fc.setNull(); }
+        return 0;
+    }
+    match fc.argref[0] {
+        Datum.Bytes(d) => {
+            var v = JsonbValue();
+            if (not jsonbGetElement(d, path, edits: v)) {
+                safe { fc.setNull(); }
+                return 0;
+            }
+            if (v.vtype == jbvBinary and v.len < 0) {
+                if (asText) {
+                    safe { fc.setResult(Datum.Text(JsonbToCString(d, 0))); }
+                } else {
+                    safe { fc.setResult(Datum.Bytes(jbSliceBytes(d, 0, d.length()))); }
+                }
+                return 0;
+            }
+            if (asText) {
+                match JsonbValueAsText(d, v) {
+                    Some(s) => { safe { fc.setResult(Datum.Text(s)); } }
+                    None => { safe { fc.setNull(); } }
+                }
+            } else {
+                safe { fc.setResult(Datum.Bytes(JsonbValueToJsonb(d, v))); }
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "get_jsonb_path_all");
+}
+
+## jsonb_extract_path (jsonb #> text[])
+pub func jsonb_extract_path(edits fc: FunctionCallInfo): int { return jsonbPathAll(edits: fc, false); }
+
+## jsonb_extract_path_text (jsonb #>> text[])
+pub func jsonb_extract_path_text(edits fc: FunctionCallInfo): int { return jsonbPathAll(edits: fc, true); }
+
+## jsonb_array_length
+pub func jsonb_array_length(d: bytes): int {
+    if (JsonContainerIsScalar(d, 0)) {
+        throw paramError("cannot get array length of a scalar", 1881, "jsonb_array_length");
+    }
+    if (not JsonContainerIsArray(d, 0)) {
+        throw paramError("cannot get array length of a non-array", 1885, "jsonb_array_length");
+    }
+    return JsonContainerSize(d, 0);
+}
+
+## jsonb_object_keys
+pub func jsonb_object_keys(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        var rows: list[Datum] = [];
+        var nulls: list[bool] = [];
+        match fc.argref[0] {
+            Datum.Bytes(d) => {
+                if (JsonContainerIsScalar(d, 0)) {
+                    throw paramError("cannot call jsonb_object_keys on a scalar", 584, "jsonb_object_keys");
+                }
+                if (JsonContainerIsArray(d, 0)) {
+                    throw paramError("cannot call jsonb_object_keys on an array", 589, "jsonb_object_keys");
+                }
+                var it = JsonbIteratorInit(d, 0);
+                var v = JsonbValue();
+                var skipNested = false;
+                var r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+                while (r != WJB_DONE) {
+                    skipNested = true;
+                    if (r == WJB_KEY) {
+                        rows.push(Datum.Text(jbBytesString(d, v.off, v.len)));
+                        nulls.push(false);
+                    }
+                    r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+                }
+            }
+            _ => { throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_object_keys"); }
+        }
+        srfStart(edits: fc, rows, nulls);
+    }
+    return srfNext(edits: fc);
+}
+
+# elements_worker_jsonb
+func jsonbElements(edits fc: FunctionCallInfo, asText: bool): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        var rows: list[Datum] = [];
+        var nulls: list[bool] = [];
+        match fc.argref[0] {
+            Datum.Bytes(d) => {
+                if (JsonContainerIsScalar(d, 0)) {
+                    throw paramError("cannot extract elements from a scalar", 2231, "elements_worker_jsonb");
+                }
+                if (not JsonContainerIsArray(d, 0)) {
+                    throw paramError("cannot extract elements from an object", 2235, "elements_worker_jsonb");
+                }
+                var it = JsonbIteratorInit(d, 0);
+                var v = JsonbValue();
+                var skipNested = false;
+                var r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+                while (r != WJB_DONE) {
+                    skipNested = true;
+                    if (r == WJB_ELEM) {
+                        if (asText) {
+                            match JsonbValueAsText(d, v) {
+                                Some(s) => {
+                                    rows.push(Datum.Text(s));
+                                    nulls.push(false);
+                                }
+                                None => {
+                                    rows.push(noRef());
+                                    nulls.push(true);
+                                }
+                            }
+                        } else {
+                            rows.push(Datum.Bytes(JsonbValueToJsonb(d, v)));
+                            nulls.push(false);
+                        }
+                    }
+                    r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+                }
+            }
+            _ => { throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_array_elements"); }
+        }
+        srfStart(edits: fc, rows, nulls);
+    }
+    return srfNext(edits: fc);
+}
+
+## jsonb_array_elements
+pub func jsonb_array_elements(edits fc: FunctionCallInfo): int { return jsonbElements(edits: fc, false); }
+
+## jsonb_array_elements_text
+pub func jsonb_array_elements_text(edits fc: FunctionCallInfo): int { return jsonbElements(edits: fc, true); }
+
+## pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL) of an iterator token over `d`.
+pub func pushIterToken(edits st: JsonbInState, d: bytes, r: int, v: JsonbValue): void {
+    if (r == WJB_BEGIN_ARRAY) {
+        pushBeginArray(edits: st, false);
+    } else if (r == WJB_BEGIN_OBJECT) {
+        pushBeginObject(edits: st);
+    } else if (r == WJB_END_ARRAY) {
+        pushEndArray(edits: st);
+    } else if (r == WJB_END_OBJECT) {
+        pushEndObject(edits: st);
+    } else if (r == WJB_KEY) {
+        pushScalarValue(edits: st, d, v);
+    } else {
+        pushJsonbValue(edits: st, d, v);
+    }
+}
+
+## jsonb_strip_nulls(jsonb, bool)
+pub func jsonb_strip_nulls(d: bytes, stripInArrays: bool): bytes {
+    if (JsonContainerIsScalar(d, 0)) { return jbSliceBytes(d, 0, d.length()); }
+    var st = JsonbInState();
+    var it = JsonbIteratorInit(d, 0);
+    var v = JsonbValue();
+    var k = JsonbValue();
+    var lastWasKey = false;
+    var typ = JsonbIteratorNext(d, edits: it, edits: v, false);
+    while (typ != WJB_DONE) {
+        var skip = false;
+        if (typ == WJB_KEY) {
+            safe {
+                k.vtype = v.vtype;
+                k.off = v.off;
+                k.len = v.len;
+            }
+            lastWasKey = true;
+            skip = true;
+        } else {
+            if (lastWasKey) {
+                lastWasKey = false;
+                if (typ == WJB_VALUE and v.vtype == jbvNull) {
+                    skip = true;
+                } else {
+                    pushScalarValue(edits: st, d, k);
+                }
+            }
+            if (not skip and stripInArrays and typ == WJB_ELEM and v.vtype == jbvNull) { skip = true; }
+            if (not skip) {
+                if (typ == WJB_VALUE or typ == WJB_ELEM) {
+                    pushScalarValue(edits: st, d, v);
+                } else if (typ == WJB_BEGIN_ARRAY) {
+                    pushBeginArray(edits: st, false);
+                } else if (typ == WJB_BEGIN_OBJECT) {
+                    pushBeginObject(edits: st);
+                } else if (typ == WJB_END_ARRAY) {
+                    pushEndArray(edits: st);
+                } else {
+                    pushEndObject(edits: st);
+                }
+            }
+        }
+        typ = JsonbIteratorNext(d, edits: it, edits: v, false);
+    }
+    return jsonbBuildResult(st);
+}
+
+## jsonb_pretty
+pub func jsonb_pretty(d: bytes): string { return JsonbToCStringIndent(d, 0); }
+
+# IteratorConcat of the jsonbs a and b into `st`.
+func iteratorConcat(edits st: JsonbInState, a: bytes, b: bytes): void {
+    var it1 = JsonbIteratorInit(a, 0);
+    var it2 = JsonbIteratorInit(b, 0);
+    var v1 = JsonbValue();
+    var v2 = JsonbValue();
+    let rk1 = JsonbIteratorNext(a, edits: it1, edits: v1, false);
+    let rk2 = JsonbIteratorNext(b, edits: it2, edits: v2, false);
+    if (rk1 == WJB_BEGIN_OBJECT and rk2 == WJB_BEGIN_OBJECT) {
+        pushBeginObject(edits: st);
+        var r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        while (r1 != WJB_END_OBJECT) {
+            pushIterToken(edits: st, a, r1, v1);
+            r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        }
+        var r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        while (r2 != WJB_DONE) {
+            pushIterToken(edits: st, b, r2, v2);
+            r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        }
+    } else if (rk1 == WJB_BEGIN_ARRAY and rk2 == WJB_BEGIN_ARRAY) {
+        pushBeginArray(edits: st, false);
+        var r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        while (r1 != WJB_END_ARRAY) {
+            pushJsonbValue(edits: st, a, v1);
+            r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        }
+        var r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        while (r2 != WJB_END_ARRAY) {
+            pushJsonbValue(edits: st, b, v2);
+            r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        }
+        pushEndArray(edits: st);
+    } else if (rk1 == WJB_BEGIN_OBJECT) {
+        pushBeginArray(edits: st, false);
+        pushBeginObject(edits: st);
+        var r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        while (r1 != WJB_DONE) {
+            pushIterToken(edits: st, a, r1, v1);
+            r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        }
+        var r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        while (r2 != WJB_DONE) {
+            pushIterToken(edits: st, b, r2, v2);
+            r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        }
+    } else {
+        pushBeginArray(edits: st, false);
+        var r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        while (r1 != WJB_END_ARRAY) {
+            pushIterToken(edits: st, a, r1, v1);
+            r1 = JsonbIteratorNext(a, edits: it1, edits: v1, true);
+        }
+        pushBeginObject(edits: st);
+        var r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        while (r2 != WJB_DONE) {
+            pushIterToken(edits: st, b, r2, v2);
+            r2 = JsonbIteratorNext(b, edits: it2, edits: v2, true);
+        }
+        pushEndArray(edits: st);
+    }
+}
+
+## jsonb_concat (||)
+pub func jsonb_concat(a: bytes, b: bytes): bytes {
+    if (JsonContainerIsObject(a, 0) == JsonContainerIsObject(b, 0)) {
+        if (JsonContainerSize(a, 0) == 0 and not JsonContainerIsScalar(b, 0)) { return jbSliceBytes(b, 0, b.length()); }
+        if (JsonContainerSize(b, 0) == 0 and not JsonContainerIsScalar(a, 0)) { return jbSliceBytes(a, 0, a.length()); }
+    }
+    var st = JsonbInState();
+    iteratorConcat(edits: st, a, b);
+    return jsonbBuildResult(st);
+}
+
+func stringEqualsKey(d: bytes, v: JsonbValue, key: string): bool {
+    if (v.vtype != jbvString or v.len != key.byteLength()) { return false; }
+    for (var i = 0; i < v.len; i = i + 1) {
+        if ((d[v.off + i] as int) != key.byteAt(i)) { return false; }
+    }
+    return true;
+}
+
+## jsonb_delete (jsonb - text)
+pub func jsonb_delete(d: bytes, key: string): bytes {
+    if (JsonContainerIsScalar(d, 0)) { throw paramError("cannot delete from scalar", 4701, "jsonb_delete"); }
+    if (JsonContainerSize(d, 0) == 0) { return jbSliceBytes(d, 0, d.length()); }
+    var st = JsonbInState();
+    var it = JsonbIteratorInit(d, 0);
+    var v = JsonbValue();
+    var skipNested = false;
+    var r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+    while (r != WJB_DONE) {
+        skipNested = true;
+        if ((r == WJB_ELEM or r == WJB_KEY) and stringEqualsKey(d, v, key)) {
+            if (r == WJB_KEY) { let x = JsonbIteratorNext(d, edits: it, edits: v, true); }
+        } else {
+            pushIterToken(edits: st, d, r, v);
+        }
+        r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+    }
+    return jsonbBuildResult(st);
+}
+
+## jsonb_delete_array (jsonb - text[])
+pub func jsonb_delete_array(edits fc: FunctionCallInfo): int {
+    if (arrayNdim(fc.argref[1]) > 1) {
+        throw PgError(makeError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts", "jsonfuncs.c",
+            4752, "jsonb_delete_array"));
+    }
+    let keys = jsonTextArray(fc.argref[1]);
+    match fc.argref[0] {
+        Datum.Bytes(d) => {
+            if (JsonContainerIsScalar(d, 0)) {
+                throw paramError("cannot delete from scalar", 4757, "jsonb_delete_array");
+            }
+            if (JsonContainerSize(d, 0) == 0 or keys.length() == 0) {
+                safe { fc.setResult(Datum.Bytes(jbSliceBytes(d, 0, d.length()))); }
+                return 0;
+            }
+            var st = JsonbInState();
+            var it = JsonbIteratorInit(d, 0);
+            var v = JsonbValue();
+            var skipNested = false;
+            var r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+            while (r != WJB_DONE) {
+                skipNested = true;
+                var found = false;
+                if ((r == WJB_ELEM or r == WJB_KEY) and v.vtype == jbvString) {
+                    for (k in keys) {
+                        match k {
+                            Some(s) => { if (stringEqualsKey(d, v, s)) { found = true; } }
+                            None => {}
+                        }
+                        if (found) { break; }
+                    }
+                }
+                if (found) {
+                    if (r == WJB_KEY) { let x = JsonbIteratorNext(d, edits: it, edits: v, true); }
+                } else {
+                    pushIterToken(edits: st, d, r, v);
+                }
+                r = JsonbIteratorNext(d, edits: it, edits: v, skipNested);
+            }
+            safe { fc.setResult(Datum.Bytes(jsonbBuildResult(st))); }
+            return 0;
+        }
+        _ => {}
+    }
+    throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_delete_array");
+}
+
+## jsonb_delete_idx (jsonb - int)
+pub func jsonb_delete_idx(d: bytes, idx0: int): bytes {
+    if (JsonContainerIsScalar(d, 0)) { throw paramError("cannot delete from scalar", 4834, "jsonb_delete_idx"); }
+    if (JsonContainerIsObject(d, 0)) {
+        throw paramError("cannot delete from object using integer index", 4839, "jsonb_delete_idx");
+    }
+    if (JsonContainerSize(d, 0) == 0) { return jbSliceBytes(d, 0, d.length()); }
+    var it = JsonbIteratorInit(d, 0);
+    var v = JsonbValue();
+    var r = JsonbIteratorNext(d, edits: it, edits: v, false);
+    let n = v.nElems;
+    var idx = idx0;
+    if (idx < 0) {
+        if (0 - idx > n) { idx = n; } else { idx = n + idx; }
+    }
+    if (idx >= n) { return jbSliceBytes(d, 0, d.length()); }
+    var st = JsonbInState();
+    pushBeginArray(edits: st, false);
+    var i = 0;
+    r = JsonbIteratorNext(d, edits: it, edits: v, true);
+    while (r != WJB_DONE) {
+        var skip = false;
+        if (r == WJB_ELEM) {
+            if (i == idx) { skip = true; }
+            i = i + 1;
+        }
+        if (not skip) { pushIterToken(edits: st, d, r, v); }
+        r = JsonbIteratorNext(d, edits: it, edits: v, true);
+    }
+    return jsonbBuildResult(st);
+}
+
+# ---------------------------------------------------------------- setPath
+
+const JB_PATH_CREATE: int = 1;
+const JB_PATH_DELETE: int = 2;
+const JB_PATH_REPLACE: int = 4;
+const JB_PATH_INSERT_BEFORE: int = 8;
+const JB_PATH_INSERT_AFTER: int = 16;
+const JB_PATH_CREATE_OR_INSERT: int = 25;
+const JB_PATH_FILL_GAPS: int = 32;
+const JB_PATH_CONSISTENT_POSITION: int = 64;
+
+## The arguments of a setPath walk: the path, and the new value `nv` read against its jsonb `nd`.
+class SetPathArgs {
+    pub var path: list[Option[string]] = [];
+    pub var nv: JsonbValue = JsonbValue();
+    pub var opType: int = 0;
+
+    pub func constructor() {}
+}
+
+func replaceKeyError(line: int, routine: string, detail: string, hint: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INVALID_PARAMETER_VALUE,
+        message = "cannot replace existing key", detail = detail, hint = hint, file = "jsonfuncs.c", line = line,
+        routine = routine));
+}
+
+func pushNewValue(edits st: JsonbInState, nd: bytes, a: SetPathArgs): void { pushJsonbValue(edits: st, nd, a.nv); }
+
+func pushKeyText(edits st: JsonbInState, key: string): void { pushStringText(edits: st, key); }
+
+# Copy the rest of a container value (after its BEGIN token was pushed) from the iterator.
+func copyNested(edits st: JsonbInState, d: bytes, edits it: JsonbIterator, edits v: JsonbValue): void {
+    var walking = 1;
+    while (walking != 0) {
+        let r = JsonbIteratorNext(d, edits: it, edits: v, false);
+        if (r == WJB_BEGIN_ARRAY or r == WJB_BEGIN_OBJECT) { walking = walking + 1; }
+        if (r == WJB_END_ARRAY or r == WJB_END_OBJECT) { walking = walking - 1; }
+        pushIterToken(edits: st, d, r, v);
+    }
+}
+
+func setPath(edits it: JsonbIterator, d: bytes, a: SetPathArgs, nd: bytes, edits st: JsonbInState, level: int): void {
+    let pathLen = a.path.length();
+    match a.path[level] {
+        Some(s) => {}
+        None => {
+            throw PgError(makeError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "path element at position "
+                + (level + 1).to_string() + " is null", "jsonfuncs.c", 5215, "setPath"));
+        }
+    }
+    var v = JsonbValue();
+    let r = JsonbIteratorNext(d, edits: it, edits: v, false);
+    if (r == WJB_BEGIN_ARRAY) {
+        if ((a.opType & JB_PATH_FILL_GAPS) != 0 and level <= pathLen - 1 and v.rawScalar) {
+            throw replaceKeyError(5234, "setPath",
+                "The path assumes key is a composite object, but it is a scalar value.", "");
+        }
+        pushBeginArray(edits: st, false);
+        setPathArray(edits: it, d, a, nd, edits: st, level, v.nElems);
+        let r2 = JsonbIteratorNext(d, edits: it, edits: v, false);
+        pushEndArray(edits: st);
+    } else if (r == WJB_BEGIN_OBJECT) {
+        pushBeginObject(edits: st);
+        setPathObject(edits: it, d, a, nd, edits: st, level, v.nElems);
+        let r2 = JsonbIteratorNext(d, edits: it, edits: v, true);
+        pushEndObject(edits: st);
+    } else if (r == WJB_ELEM or r == WJB_VALUE) {
+        if ((a.opType & JB_PATH_FILL_GAPS) != 0 and level <= pathLen - 1) {
+            throw replaceKeyError(5265, "setPath",
+                "The path assumes key is a composite object, but it is a scalar value.", "");
+        }
+        pushJsonbValue(edits: st, d, v);
+    } else {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "unrecognized iterator result: " + r.to_string(),
+            "jsonfuncs.c", 5274, "setPath"));
+    }
+}
+
+func setPathObject(edits it: JsonbIterator, d: bytes, a: SetPathArgs, nd: bytes, edits st: JsonbInState, level: int,
+        npairs: int): void {
+    let pathLen = a.path.length();
+    var done = false;
+    var pathelem = "";
+    if (level >= pathLen) {
+        done = true;
+    } else {
+        match a.path[level] {
+            Some(s) => { pathelem = s; }
+            None => { done = true; }
+        }
+    }
+    if (npairs == 0 and (a.opType & JB_PATH_CREATE_OR_INSERT) != 0 and level == pathLen - 1) {
+        pushKeyText(edits: st, pathelem);
+        pushNewValue(edits: st, nd, a);
+    }
+    var k = JsonbValue();
+    var v = JsonbValue();
+    for (var i = 0; i < npairs; i = i + 1) {
+        var r = JsonbIteratorNext(d, edits: it, edits: k, true);
+        if (not done and stringEqualsKey(d, k, pathelem)) {
+            done = true;
+            if (level == pathLen - 1) {
+                if ((a.opType & (JB_PATH_INSERT_BEFORE | JB_PATH_INSERT_AFTER)) != 0) {
+                    throw replaceKeyError(5335, "setPathObject", "",
+                        "Try using the function jsonb_set to replace key value.");
+                }
+                r = JsonbIteratorNext(d, edits: it, edits: v, true);
+                if ((a.opType & JB_PATH_DELETE) == 0) {
+                    pushScalarValue(edits: st, d, k);
+                    pushNewValue(edits: st, nd, a);
+                }
+            } else {
+                pushScalarValue(edits: st, d, k);
+                setPath(edits: it, d, a, nd, edits: st, level + 1);
+            }
+        } else {
+            if ((a.opType & JB_PATH_CREATE_OR_INSERT) != 0 and not done and level == pathLen - 1
+                    and i == npairs - 1) {
+                pushKeyText(edits: st, pathelem);
+                pushNewValue(edits: st, nd, a);
+            }
+            pushScalarValue(edits: st, d, k);
+            r = JsonbIteratorNext(d, edits: it, edits: v, false);
+            pushIterToken(edits: st, d, r, v);
+            if (r == WJB_BEGIN_ARRAY or r == WJB_BEGIN_OBJECT) { copyNested(edits: st, d, edits: it, edits: v); }
+        }
+    }
+    if (not done and (a.opType & JB_PATH_FILL_GAPS) != 0 and level < pathLen - 1) {
+        pushKeyText(edits: st, pathelem);
+        pushPath(edits: st, level, a, nd);
+    }
+}
+
+func setPathArray(edits it: JsonbIterator, d: bytes, a: SetPathArgs, nd: bytes, edits st: JsonbInState, level: int,
+        nelems: int): void {
+    let pathLen = a.path.length();
+    var idx = nelems;
+    var done = false;
+    if (level < pathLen) {
+        match a.path[level] {
+            Some(c) => {
+                match strtoint(c) {
+                    Some(x) => { idx = x; }
+                    None => {
+                        throw PgError(makeError(ERRCODE_INVALID_TEXT_REPRESENTATION, "path element at position "
+                            + (level + 1).to_string() + " is not an integer: \"" + c + "\"", "jsonfuncs.c", 5439,
+                            "setPathArray"));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if (idx < 0) {
+        if (0 - idx > nelems) {
+            if ((a.opType & JB_PATH_CONSISTENT_POSITION) != 0) {
+                throw paramError("path element at position " + (level + 1).to_string() + " is out of range: "
+                    + idx.to_string(), 5456, "setPathArray");
+            }
+            idx = INT_MIN;
+        } else {
+            idx = nelems + idx;
+        }
+    }
+    if ((a.opType & JB_PATH_FILL_GAPS) == 0) {
+        if (idx > 0 and idx > nelems) { idx = nelems; }
+    }
+    if ((idx == INT_MIN or nelems == 0) and level == pathLen - 1 and (a.opType & JB_PATH_CREATE_OR_INSERT) != 0) {
+        if ((a.opType & JB_PATH_FILL_GAPS) != 0 and nelems == 0 and idx > 0) { pushNulls(edits: st, idx); }
+        pushNewValue(edits: st, nd, a);
+        done = true;
+    }
+    var v = JsonbValue();
+    for (var i = 0; i < nelems; i = i + 1) {
+        if (i == idx and level < pathLen) {
+            done = true;
+            if (level == pathLen - 1) {
+                let r = JsonbIteratorNext(d, edits: it, edits: v, true);
+                if ((a.opType & (JB_PATH_INSERT_BEFORE | JB_PATH_CREATE)) != 0) { pushNewValue(edits: st, nd, a); }
+                if ((a.opType & (JB_PATH_INSERT_AFTER | JB_PATH_INSERT_BEFORE)) != 0) { pushJsonbValue(edits: st, d, v); }
+                if ((a.opType & (JB_PATH_INSERT_AFTER | JB_PATH_REPLACE)) != 0) { pushNewValue(edits: st, nd, a); }
+            } else {
+                setPath(edits: it, d, a, nd, edits: st, level + 1);
+            }
+        } else {
+            let r = JsonbIteratorNext(d, edits: it, edits: v, false);
+            pushIterToken(edits: st, d, r, v);
+            if (r == WJB_BEGIN_ARRAY or r == WJB_BEGIN_OBJECT) { copyNested(edits: st, d, edits: it, edits: v); }
+        }
+    }
+    if ((a.opType & JB_PATH_CREATE_OR_INSERT) != 0 and not done and level == pathLen - 1) {
+        if ((a.opType & JB_PATH_FILL_GAPS) != 0 and idx > nelems) { pushNulls(edits: st, idx - nelems); }
+        pushNewValue(edits: st, nd, a);
+        done = true;
+    }
+    if (not done and (a.opType & JB_PATH_FILL_GAPS) != 0 and level < pathLen - 1) {
+        if (idx > 0) { pushNulls(edits: st, idx - nelems); }
+        pushPath(edits: st, level, a, nd);
+    }
+}
+
+func pushNulls(edits st: JsonbInState, n: int): void {
+    for (var i = 0; i < n; i = i + 1) { pushNull(edits: st); }
+}
+
+# push_path: the missing rest of the path as nested empty objects / arrays, the new value at its end.
+func pushPath(edits st: JsonbInState, level: int, a: SetPathArgs, nd: bytes): void {
+    let pathLen = a.path.length();
+    # tpath[i - (level + 1)]: whether the container for path element i is an array
+    var kinds: list[int] = [];
+    for (var i = level + 1; i < pathLen; i = i + 1) {
+        let c = optStr(a.path[i]);
+        var isArray = false;
+        match strtoint(c) {
+            Some(x) => { isArray = true; }
+            None => {}
+        }
+        if (isArray) {
+            pushBeginArray(edits: st, false);
+            kinds.push(jbvArray);
+            let lindex = strtoint(c)!;
+            pushNulls(edits: st, lindex);
+        } else {
+            pushBeginObject(edits: st);
+            kinds.push(jbvObject);
+            pushStringText(edits: st, c);
+        }
+    }
+    pushNewValue(edits: st, nd, a);
+    var i = kinds.length() - 1;
+    while (i >= 0) {
+        if (kinds[i] == jbvArray) { pushEndArray(edits: st); } else { pushEndObject(edits: st); }
+        i = i - 1;
+    }
+}
+
+# JsonbToJsonbValue: a root scalar as its scalar, else the root container.
+func rootValue(d: bytes): JsonbValue {
+    var v = JsonbValue();
+    if (JsonContainerIsScalar(d, 0) and JsonbExtractScalar(d, 0, edits: v)) { return v; }
+    var r = JsonbValue();
+    safe {
+        r.vtype = jbvBinary;
+        r.off = 0;
+        r.len = d.length();
+    }
+    return r;
+}
+
+func subscriptsError(line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts", "jsonfuncs.c", line,
+        routine));
+}
+
+func runSetPath(d: bytes, a: SetPathArgs, nd: bytes): bytes {
+    var st = JsonbInState();
+    var it = JsonbIteratorInit(d, 0);
+    setPath(edits: it, d, a, nd, edits: st, 0);
+    return jsonbBuildResult(st);
+}
+
+func setArgs(path: list[Option[string]], nv: JsonbValue, opType: int): SetPathArgs {
+    var a = SetPathArgs();
+    safe {
+        a.path = path;
+        a.nv = nv;
+        a.opType = opType;
+    }
+    return a;
+}
+
+# jsonb_set's work, the arguments already read.
+func jsonbSetWorker(edits fc: FunctionCallInfo, d: bytes, nd: bytes, create: bool): int {
+    if (arrayNdim(fc.argref[1]) > 1) { throw subscriptsError(4899, "jsonb_set"); }
+    if (JsonContainerIsScalar(d, 0)) { throw paramError("cannot set path in scalar", 4904, "jsonb_set"); }
+    let path = jsonTextArray(fc.argref[1]);
+    if ((JsonContainerSize(d, 0) == 0 and not create) or path.length() == 0) {
+        safe { fc.setResult(Datum.Bytes(jbSliceBytes(d, 0, d.length()))); }
+        return 0;
+    }
+    var op = JB_PATH_REPLACE;
+    if (create) { op = JB_PATH_CREATE; }
+    let a = setArgs(path, rootValue(nd), op);
+    safe { fc.setResult(Datum.Bytes(runSetPath(d, a, nd))); }
+    return 0;
+}
+
+## jsonb_set(jsonb, text[], jsonb, bool)
+pub func jsonb_set(edits fc: FunctionCallInfo): int {
+    let create = fc.args[3] != 0;
+    match fc.argref[0] {
+        Datum.Bytes(d) => {
+            match fc.argref[2] {
+                Datum.Bytes(nd) => { return jsonbSetWorker(edits: fc, d, nd, create); }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_set");
+}
+
+func deletePathWorker(edits fc: FunctionCallInfo, d: bytes): int {
+    if (arrayNdim(fc.argref[1]) > 1) { throw subscriptsError(5005, "jsonb_delete_path"); }
+    if (JsonContainerIsScalar(d, 0)) { throw paramError("cannot delete path in scalar", 5010, "jsonb_delete_path"); }
+    let path = jsonTextArray(fc.argref[1]);
+    if (JsonContainerSize(d, 0) == 0 or path.length() == 0) {
+        safe { fc.setResult(Datum.Bytes(jbSliceBytes(d, 0, d.length()))); }
+        return 0;
+    }
+    let a = setArgs(path, JsonbValue(), JB_PATH_DELETE);
+    safe { fc.setResult(Datum.Bytes(runSetPath(d, a, d))); }
+    return 0;
+}
+
+## jsonb_delete_path (jsonb #- text[])
+pub func jsonb_delete_path(edits fc: FunctionCallInfo): int {
+    match fc.argref[0] {
+        Datum.Bytes(d) => { return deletePathWorker(edits: fc, d); }
+        _ => {}
+    }
+    throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_delete_path");
+}
+
+func treatmentError(line: int): PgError {
+    return paramError("null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or "
+        + "\"raise_exception\"", line, "jsonb_set_lax");
+}
+
+## jsonb_set_lax(jsonb, text[], jsonb, bool, text) (not strict)
+pub func jsonb_set_lax(edits fc: FunctionCallInfo): int {
+    if (PG_ARGISNULL(fc, 0) or PG_ARGISNULL(fc, 1) or PG_ARGISNULL(fc, 3)) {
+        safe { fc.setNull(); }
+        return 0;
+    }
+    if (PG_ARGISNULL(fc, 4)) { throw treatmentError(4939); }
+    if (not PG_ARGISNULL(fc, 2)) { return jsonb_set(edits: fc); }
+    let handle = jsonArgText(fc, 4);
+    if (handle == "raise_exception") {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_NULL_VALUE_NOT_ALLOWED,
+            message = "JSON value must not be null",
+            detail = "Exception was raised because null_value_treatment is \"raise_exception\".",
+            hint = "To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.",
+            file = "jsonfuncs.c", line = 4952, routine = "jsonb_set_lax"));
+    }
+    if (handle == "use_json_null") {
+        let nullDoc = jsonbFromString("null", 2048, false)!;
+        match fc.argref[0] {
+            Datum.Bytes(d) => { return jsonbSetWorker(edits: fc, d, nullDoc, fc.args[3] != 0); }
+            _ => {}
+        }
+        throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_set_lax");
+    }
+    if (handle == "delete_key") { return jsonb_delete_path(edits: fc); }
+    if (handle == "return_target") {
+        match fc.argref[0] {
+            Datum.Bytes(d) => {
+                safe { fc.setResult(Datum.Bytes(jbSliceBytes(d, 0, d.length()))); }
+                return 0;
+            }
+            _ => {}
+        }
+        throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_set_lax");
+    }
+    throw treatmentError(4983);
+}
+
+## jsonb_insert(jsonb, text[], jsonb, bool)
+pub func jsonb_insert(edits fc: FunctionCallInfo): int {
+    let after = fc.args[3] != 0;
+    match fc.argref[0] {
+        Datum.Bytes(d) => {
+            match fc.argref[2] {
+                Datum.Bytes(nd) => {
+                    if (arrayNdim(fc.argref[1]) > 1) { throw subscriptsError(5050, "jsonb_insert"); }
+                    if (JsonContainerIsScalar(d, 0)) {
+                        throw paramError("cannot set path in scalar", 5055, "jsonb_insert");
+                    }
+                    let path = jsonTextArray(fc.argref[1]);
+                    if (path.length() == 0) {
+                        safe { fc.setResult(Datum.Bytes(jbSliceBytes(d, 0, d.length()))); }
+                        return 0;
+                    }
+                    var op = JB_PATH_INSERT_BEFORE;
+                    if (after) { op = JB_PATH_INSERT_AFTER; }
+                    let a = setArgs(path, rootValue(nd), op);
+                    safe { fc.setResult(Datum.Bytes(runSetPath(d, a, nd))); }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    throw fmgrInternalError("argument is not a bytes datum", "jsonfuncs.loup", 0, "jsonb_insert");
+}
