@@ -11,3 +11,8 @@ fi
 # Modules import each other by their path under source/ (e.g. `from common.pg_version import (...)`).
 _LOUP_PG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 export LOUPPATH="${_LOUP_PG_ROOT}/source${LOUPPATH:+:${LOUPPATH}}"
+# Working space lives on /mnt/data, never on /tmp (a RAM-backed tmpfs on this machine): scratch files go in
+# $LOUP_PG_SCRATCH/<task>/, and TMPDIR points there so compilers and tools keep their temporaries off tmpfs.
+export LOUP_PG_SCRATCH="${LOUP_PG_SCRATCH:-/mnt/data/myron/scratch/loup-postgresql}"
+mkdir -p "$LOUP_PG_SCRATCH/tmp"
+export TMPDIR="$LOUP_PG_SCRATCH/tmp"

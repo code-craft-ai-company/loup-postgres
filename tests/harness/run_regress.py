@@ -4,7 +4,7 @@ Run an upstream pg_regress suite (installcheck mode: no --temp-instance; pg_regr
 per-test verdicts in tests/compat/.
 
     python3 -I tests/harness/run_regress.py --target ref            # throwaway reference 19.0 cluster
-    python3 -I tests/harness/run_regress.py --target loup --host /tmp/loup-sock --port 5432
+    python3 -I tests/harness/run_regress.py --target loup --host 127.0.0.1 --port 54333
     python3 -I tests/harness/run_regress.py --target ref --tests int4 boolean   # a subset
     python3 -I tests/harness/run_regress.py --suite isolation --target ref      # the isolation suite
 
