@@ -41,7 +41,9 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   None (status/loup-asks/module-let-imported-const.md): build such tables lazily. Floats: never call `core.math` directly, use `source/port/libm.loup`
   (integer-exponent `pow` is inexact and huge exponents throw; the libOS lane's sin/exp/... are not glibc's);
   widen `float32` with an explicit `x as float` (implicit widening keeps the float32 bits under `reinterpret`). Natively every `Result`/`Option`
-  return heap-allocates (115-180 ns a call against 7 ns for a plain return): mind it on per-row paths (specs/fmgr.md). Repros in `status/loup-asks/`. Verify user-visible text against upstream by compiling the upstream C
+  return heap-allocates (115-180 ns a call against 7 ns for a plain return): mind it on per-row paths (specs/fmgr.md). Natively each empty list field of a new object costs ~100 ns and `let x = o.f` of a
+  class/string field ~20 ns: reuse per-call state objects, read strings in place with `byteAt` rather than
+  copying them into lists (status/loup-asks/native-per-call-object-costs.md). Repros in `status/loup-asks/`. Verify user-visible text against upstream by compiling the upstream C
   function in isolation and diffing (see how `--help` was checked in status/just-completed.md).
 - Module modes: logic shared by the server and unit tests is `@mode(host.dual)` (runs interpreted under `loup test` and
   compiles native); `portable` forbids lists/classes; only I/O glue (postmaster, pqcomm, main) is `host.native`.
