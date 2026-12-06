@@ -9,11 +9,10 @@
   --no-ff, runs `tools/test.sh` + `tools/build.sh` (+ native checks) on main, resolves the Link-AI item, removes the worktree.
   Running (wave 3, each verified against the reference's debug_print_parse / debug_print_plan / results):
   - E02.7/E02.8 parse analysis (owns nodes/nodeFuncs.loup)
-  - planner native over-release workaround (libos-path-over-release.md) so the server can plan natively
   - E09.10 arrays (ADT + executor ScalarArrayOp/ArrayExpr/subscripting)
   - native memory growth (parse ~1-20 KB/query, texteq ~64 B/call) + repeatable leak check
-  Merged so far: planner core (1,408/2,744 regress plans identical incl. costs, interpreted; native blocked by
-  over-release), executor (E07.1/E07.2: 172/204 reference plans identical natively; rest = missing catalog rows,
+  Merged so far: planner core (1,408/2,744 regress plans identical incl. costs; native = interpreted after the
+  typed-unwrap workaround; native runner build peaks at 4.9 GB — watch the server build), executor (E07.1/E07.2: 172/204 reference plans identical natively; rest = missing catalog rows,
   functions, arrays, joins, Unique), lexer, grammar (tables + all actions: raw trees identical), node types, catalog generator + store,
   errcodes, fmgr (one Datum, fmgrtab by OID), types: bool/int/oid, float4/8 (+ pure-Loup libm), text family,
   numeric/money, date/time + time zones.
