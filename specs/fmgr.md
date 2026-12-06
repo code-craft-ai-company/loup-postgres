@@ -19,8 +19,10 @@ value-per-call set-returning protocol.
 - A by-value datum is one Loup `int`, with upstream's word semantics: int2/int4/int8/oid their value, bool 0/1,
   `"char"` its byte, float8 its IEEE bit pattern (`Float8GetDatum` / `DatumGetFloat8`), float4 the 32-bit
   pattern. Comparisons and copies are integer operations; no allocation.
-- A by-reference value is `enum Datum { Word, Text, Bytes, IntArray, TextArray }` (numeric adds a lane). It is
-  also the stand-alone form of any datum, by-value ones as `Datum.Word`.
+- A by-reference value is `enum Datum { Word, Text, Bytes, IntArray, TextArray, Numeric }`. It is also the
+  stand-alone form of any datum, by-value ones as `Datum.Word`. `Numeric` carries numeric.loup's packed value,
+  a struct (sign, weight, dscale, NBASE digits): an enum whose payload is a class cannot be a struct field
+  (E_STRUCT_CLASS_FIELD on `FmgrResult.value`). money is by value (its int8 word).
 - NULL is never a Datum: it is a separate flag (`argnull`, `isnull`, `FmgrResult.isnull`), as upstream.
 - There is no `as` downcast anywhere (the native downcast-not-retained bug), and the call frame holds only
   monomorphic lists (`list[int]`, `list[bool]`, `list[Datum]`), not generic containers of boxed values.
@@ -71,11 +73,12 @@ function). `generate_series_int4`, `generate_series_step_int4`, `generate_series
 
 `tools/fmgr/gen_fmgrtab.py` reads pg_proc.dat and pg_type.dat (through tools/catalog/catalog_model) and the
 `pub func` signatures of the adt modules of each family (int: bool, int, int8, oid; float: float; text: varlena,
-varchar, name, char, oracle_compat, quote, cryptohashfuncs). For every internal-language, non-aggregate pg_proc
+varchar, name, char, oracle_compat, quote, cryptohashfuncs; numeric: numeric, cash). For every internal-language, non-aggregate pg_proc
 entry (3149, as upstream's fmgr_builtins) whose prosrc has a Loup function with a compatible signature, it writes
 one adapter `fmgr_<prosrc>(edits fc: FunctionCallInfo): int` that reads the lanes, calls the function, and
 stores the result; `Result` errors go through `fmgrError` (soft for input functions, hard otherwise), an
-`Option` result of None sets NULL, a `collid` parameter receives `fc.fncollation`, and a trailing
+`Option` result of None sets NULL, an `Option[int]` / `Option[Numeric]` parameter receives a possibly-NULL
+argument of a non-strict function (`argOptWord`, `argOptNumeric`; int8_sum), a `collid` parameter receives `fc.fncollation`, and a trailing
 `list[Option[string]]` receives the VARIADIC "any" arguments converted by their types' output functions.
 A function already written as `(edits fc: FunctionCallInfo): int` is used as it is. `fmgrtab.loup` holds the
 rows (foid, nargs, strict, retset, prosrc, VARIADIC "any"), `fmgr_last_builtin_oid`, and the bootstrap pg_type

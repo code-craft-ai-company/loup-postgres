@@ -41,6 +41,30 @@ database default collation must be C, as in the regression database) and writes
 python3 -I tests/harness/tools/diff_types.py --port 55080 --text --quiet --emit-loup tests/unit/adt
 ```
 
+### numeric and money (E09.3): a sampled unit corpus plus a native check
+
+`--numeric` takes about 27,700 cases from the reference server: numeric input with typmods, arithmetic,
+comparison, rounding, the transcendental functions, casts, in_range and hashing on a value corpus plus the
+constants of numeric.sql and numeric_big.sql (including numeric_big's num_data arithmetic, sqrt, ln, log and
+power at numeric(1000,800)), and the money functions (`lc_monetary` C; the runner sets it). It writes:
+
+- `tests/unit/adt/generated_numeric_{input,arith,func,misc}_test.lpscr` and `generated_money_test.lpscr`: a
+  sample of the corpus (strides per family; the transcendental functions only on short arguments), about
+  12,800 cases and 45 s of interpreted CPU. `tools/test.sh --quick` skips them.
+- `tests/native/numeric/`: every case, as a native program (`main.loup`, `numeric_native_check.lppkg`).
+  The cases with thousands of digits or slow exp/ln/power would take minutes each interpreted; natively the
+  whole corpus runs in about 4 s.
+
+```
+python3 -I tests/harness/tools/diff_types.py --port 55100 --numeric --quiet --emit-loup tests/unit/adt \
+    --emit-native tests/native/numeric
+tools/numeric_native_check.sh      # builds build/numeric_native_check/ (~1 min), runs it; exit 1 on a mismatch
+```
+
+Run the native check after changing numeric.loup or cash.loup (the interpreted sample does not reach the big
+cases, and the native lane's libm differs from the interpreter's). The case format is the same in both:
+`prosrc|R|args|ok|value` or `prosrc|R|args|err|sqlstate|file|line|routine|message[|detail]`.
+
 ## Function manager
 
 Every generated test calls the functions through the function manager (E12.1): `fmgr_info` by the pg_proc OID

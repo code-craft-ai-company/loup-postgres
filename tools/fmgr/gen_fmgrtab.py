@@ -50,7 +50,7 @@ FAMILIES = [
     ("int", ["bool", "int", "int8", "oid"]),
     ("float", ["float"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
-    # ("numeric", ["numeric"]),   # E09.3: add the Datum.Numeric variant first (datum.loup)
+    ("numeric", ["numeric", "cash"]),
 ]
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
@@ -62,6 +62,8 @@ ARG = {
     "string": "datumText(fc.argref[{i}])",
     "bytes": "datumBytes(fc.argref[{i}])",
     "Option[string]": "argOptText(fc, {i})",
+    "Option[int]": "argOptWord(fc, {i})",
+    "Option[Numeric]": "argOptNumeric(fc, {i})",
     "list[int]": "datumIntArray(fc.argref[{i}])",
     "list[string]": "datumTextArray(fc.argref[{i}])",
     "Numeric": "datumNumeric(fc.argref[{i}])",
@@ -217,6 +219,10 @@ def compatible(loup_type, sqltype, types):
         return True
     if t is None:
         return False
+    if loup_type == "Option[int]":
+        loup_type = "int"
+    if loup_type == "Option[Numeric]":
+        loup_type = "Numeric"
     if loup_type == "int":
         return t.byval and sqltype not in ("bool", "float4", "float8")
     if loup_type == "bool":
@@ -323,9 +329,9 @@ def emit_family(family, modules, adapters, natives):
     w("# the result (backend.utils.fmgr.fmgrapi has the convention).")
     w("")
     w("from backend.utils.fmgr.datum import (Datum, BoolGetDatum, datumText, datumBytes, datumIntArray, "
-      "datumTextArray);")
+      "datumTextArray, datumNumeric);")
     w("from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FmgrAdapter, fmgrError, argOptText, "
-      "variadicTexts);")
+      "argOptWord, argOptNumeric, variadicTexts);")
     w("from common.ryu_common import (double_to_bits, bits_to_double, float_to_bits, bits_to_float);")
     imports = {}
     for prosrc, (module, body) in adapters.items():

@@ -86,3 +86,11 @@ function.
   - `core.math.sqrt` (~66 ns).
 - NaN payloads and signs: `nan-constant-folding.md` and `nan-operand-propagation.md` describe two ways
   the lanes differ on NaN bits. The ports avoid both.
+
+## Note from E09.3 (numeric)
+
+- numeric (E09.3) uses float `log10` only for estimates that upstream truncates to int (result weights, the
+  working precision of ln/log/power). Natively `log10(10)` is 0.9999999999999998 and `log10(100)`
+  1.9999999999999996, which truncate one too low: 125 of the 27,657 native numeric cases printed one digit
+  too many. numeric.loup now takes those estimates exactly (`ilog10` on integer digits, `log10_est` exact at
+  powers of ten); the native numeric check (`tools/numeric_native_check.sh`) passes all cases.

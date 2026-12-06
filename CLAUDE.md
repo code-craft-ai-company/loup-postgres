@@ -23,8 +23,10 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   runtime.entropy()). Run it: `build/postgres -p 54333`; it listens on 127.0.0.1 only (no Unix sockets in Loup yet). Modules import by path under `source/` (`from common.pg_version import (...)`);
   `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.0 facts learned the hard way: `for (x in xs)` needs parentheses; lists use
   `.length()`; `s.substring(start, end)`; native `args()` EXCLUDES the program name and `executablePath()` is symlink-resolved
-  (upstream's argv[0] progname is not available). `func` is a keyword. On the libOS lane `bytesFromInts(self.field)`
-  aliases the field's list (use-after-free when the object dies): copy into a fresh local list first.
+  (upstream's argv[0] progname is not available). `func`, `borrow` and `from` are keywords (not usable as names). On the libOS lane `bytesFromInts(self.field)`
+  aliases the field's list (use-after-free when the object dies): copy into a fresh local list first. Natively, passing a
+  struct that holds a list, or indexing a string parameter with `byteAt`, costs O(size) per call (status/loup-asks/native-struct-arg-copies-list.md):
+  hoist `let b = v.buf` out of per-element loops.
   `int` arithmetic is checked (overflow throws): decide SQL overflow first (`source/common/int.loup`). `bnot INT64_MIN`
   throws under `loup run` (write `-1 - x`); calling a fn-typed struct field on a value bound from `opt!` does not lower
   natively (read the field into a local first). Natively a downcast whose object you keep must initialise a `let`/`var`
