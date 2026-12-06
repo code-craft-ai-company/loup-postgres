@@ -1,105 +1,149 @@
-# libOS native build frees an object that is still referenced (planner Paths, Loup 1.36.0)
+# libOS native build: a value taken with `x!` (or a cast) and stored in an Option field is not retained (Loup 1.36.0)
 
-Under `loup build --runtime libos`, the planner frees a `GroupResultPath` while a `ProjectionPath.subpath`
-still points to it. The memory is then reused: a later read finds another node's tag, or a fresh
-GroupResultPath with `pathtype` 0. `loup run` (the interpreter) gives the right answer for the same code.
-The plan runner therefore fails on every table-free SELECT with "plan creation for path type 0". On other
-records it prints garbage error text, and after about 840 records it hits `panic: reached an unreachable
-expression`.
+Under `loup build --runtime libos`, an object reached through a force-unwrap `x!` (alone, or followed by a
+cast `x! as T`), or a cast assigned to an existing variable (`v = p as T;`), is stored in an `Option` field
+(`o.f = Some(...)`) without a retain. When the other owners release it, it is freed while the field still
+points to it; the memory is reused and later reads see another object (or the release of the field frees it a
+second time). `loup run` is correct.
 
-I could not reduce it to a program without the project modules. Each piece on its own keeps the object alive:
-add_path, set_cheapest, a ProjectionPath built over a borrowed parameter, and replacing the path list. The
-failure appears only when they are combined as below, with only the GroupResultPath itself built differently.
+In loup-postgresql this broke the planner: set_cheapest ended with
+`rel.cheapest_total_path = Some(cheapest_total!);`. The next set_cheapest on the same rel overwrote the field and
+released the GroupResultPath once too often, while a ProjectionPath.subpath still pointed to it. The plan runner
+then failed every table-free SELECT with "plan creation for path type 0", printed garbage error text on other
+records, and after about 840 records hit `panic: reached an unreachable expression`.
 
-Repro (package in any folder, `LOUPPATH=<repo>/source`, manifest with `delivery = "native"`):
+## Minimal repro (no project modules)
+
+`main.loup` in a package with `entry = "main.loup"`, `delivery = "native"`:
 
 ```loup
 @mode(host.native)
 
-from backend.nodes.equalfuncs import (equal);
-from backend.nodes.generated.pathnodes import (Path, GroupResultPath, ProjectionPath, PathTarget, RelOptInfo);
-from backend.nodes.generated.nodetags import (T_Result, T_ProjectionPath);
-from backend.optimizer.util.plancore import (pathCells, pathList, asPath, pathTarget);
-from backend.optimizer.util.pathnode import (is_projection_capable_path, listNode, set_cheapest, add_path);
-
-safe func mk(rel: RelOptInfo, target: PathTarget): GroupResultPath {
-    var p = GroupResultPath();
-    p.pathtype = T_Result;
-    p.parent = Some(rel);
-    p.pathtarget = Some(target);
-    p.rows = 1.0;
-    p.total_cost = 0.01;
-    return p;
+class Obj {
+    pub var v: int = 0;
+    pub func constructor(v: int) { self.v = v; }
 }
 
-safe func proj(rel: RelOptInfo, subpath0: Path, target: PathTarget): ProjectionPath {
-    var subpath = subpath0;
-    if (subpath.tag == T_ProjectionPath) {
-        let spp = subpath as ProjectionPath;
-        subpath = asPath(spp.subpath);
+class Sub : Obj {
+    pub func constructor(v: int) { super(v); }
+}
+
+class Holder {
+    pub var item: Obj? = None;
+    pub func constructor() {}
+}
+
+# stores `Some(po!)`: the unwrapped object is not retained
+safe func inlineUnwrap(h0: Holder, po: Obj?): void {
+    var h = h0;
+    h.item = Some(po!);
+}
+
+# the same through an unannotated let
+safe func letUnwrap(h0: Holder, po: Obj?): void {
+    var h = h0;
+    let c = po!;
+    h.item = Some(c);
+}
+
+# the same with the type written out: correct
+safe func typedLetUnwrap(h0: Holder, po: Obj?): void {
+    var h = h0;
+    let c: Obj = po!;
+    h.item = Some(c);
+}
+
+# unwrap + downcast in one unannotated let
+safe func letUnwrapCast(h0: Holder, po: Obj?): void {
+    var h = h0;
+    let s = po! as Sub;
+    h.item = Some(s);
+}
+
+# a downcast assigned to an existing variable
+safe func assignCast(h0: Holder, p: Obj): void {
+    var h = h0;
+    var x: Obj = Obj(1);
+    x = p as Sub;
+    h.item = Some(x);
+}
+
+# the unwrapped value read by match: correct
+safe func matchUnwrap(h0: Holder, po: Obj?): void {
+    var h = h0;
+    match (po) {
+        Some(c) => { h.item = Some(c); }
+        None => { }
     }
-    var p = ProjectionPath();
-    p.pathtype = T_Result;
-    p.parent = Some(rel);
-    p.pathtarget = Some(target);
-    p.subpath = Some(subpath);
-    let oldtarget = pathTarget(subpath);
-    if (is_projection_capable_path(subpath) or equal(listNode(oldtarget.exprs), listNode(target.exprs))) {
-        p.dummypp = true;
-        p.rows = subpath.rows;
-    }
-    return p;
 }
 
-safe func apply(rel: RelOptInfo, target: PathTarget): void {
-    var r = rel;
-    var out: list[Path] = [];
-    for (subpath in pathCells(r.pathlist)) { out.push(proj(r, subpath, target)); }
-    r.pathlist = pathList(out);
-    set_cheapest(r);
-}
-
-safe func show(label: string, rel: RelOptInfo): void {
-    var junk: list[GroupResultPath] = [];
+safe func trial(kind: int): int {
+    let keep: Obj = Sub(335);
+    let h = Holder();
+    if (kind == 0) { inlineUnwrap(h, Some(keep)); }
+    if (kind == 1) { letUnwrap(h, Some(keep)); }
+    if (kind == 2) { typedLetUnwrap(h, Some(keep)); }
+    if (kind == 3) { letUnwrapCast(h, Some(keep)); }
+    if (kind == 4) { assignCast(h, keep); }
+    if (kind == 5) { matchUnwrap(h, Some(keep)); }
+    # `keep` is still referenced by the local; dropping the stored copy must not free it
+    h.item = None;
+    var junk: list[Obj] = [];
     var i = 0;
-    while (i < 50) { junk.push(GroupResultPath()); i = i + 1; }
-    for (p in pathCells(rel.pathlist)) {
-        let pp = p as ProjectionPath;
-        let sp = pp.subpath! as Path;
-        println(label + " sub pathtype " + sp.pathtype.to_string());
+    while (i < 100) { junk.push(Obj(-1)); i = i + 1; }
+    return keep.v;
+}
+
+func main(): void {
+    let names = ["h.item = Some(po!)", "let c = po!; h.item = Some(c)", "let c: Obj = po!; h.item = Some(c)",
+        "let s = po! as Sub; h.item = Some(s)", "x = p as Sub; h.item = Some(x)", "match (po) { Some(c) => h.item = Some(c) }"];
+    var k = 0;
+    while (k < 6) {
+        println(trial(k).to_string() + "  " + names[k]);
+        k = k + 1;
     }
 }
-
-safe func run(variant: int): void {
-    let t = PathTarget();
-    let t2 = PathTarget();
-    var rel = RelOptInfo();
-    if (variant == 0) {
-        rel.pathlist = pathList([mk(rel, t)]);
-    } else {
-        add_path(rel, mk(rel, t));
-    }
-    set_cheapest(rel);
-    apply(rel, t2);
-    show("variant " + variant.to_string(), rel);
-}
-
-safe func main(): void {
-    run(0);
-    run(1);
-}
 ```
 
 ```
-$ loup build --runtime libos -o nat1 && ./nat1
-variant 0 sub pathtype 335
-variant 1 sub pathtype 0        <- the subpath was freed and its memory reused (want 335)
+$ loup build --runtime libos -o min && ./min
+-1  h.item = Some(po!)                             <- freed and reused (want 335)
+-1  let c = po!; h.item = Some(c)                  <- freed
+335  let c: Obj = po!; h.item = Some(c)
+-1  let s = po! as Sub; h.item = Some(s)           <- freed
+-1  x = p as Sub; h.item = Some(x)                 <- freed
+335  match (po) { Some(c) => h.item = Some(c) }
 ```
 
-The only difference between the two variants is whether the GroupResultPath reaches `rel.pathlist` through
-`add_path` (source/backend/optimizer/util/pathnode.loup) or through a list literal. When `add_path(rel, p)`
-runs alone, followed by dropping the list, the path survives. So the extra release probably happens in
-set_cheapest, or in the projection built over a path that add_path stored.
+`loup run` of the same file (as host.scripted with `main();` appended) prints 335 on every line.
+Expected: 335 on every line on every lane.
 
-Workaround in loup-postgresql: the plan comparison runs the plan runner under `loup run`
-(tests/harness/tools/plan_runner/, about 0.25 s a record). The planner is not wired into the native server yet.
+## Which forms are affected (libOS lane, 100 objects each)
+
+Measured with a wider probe (`$LOUP_PG_SCRATCH/planner-native/p2/main.loup`): one object owned by a local, the
+form under test stores it, the stored reference is dropped, the allocator is churned, the object is read back.
+
+| form (`po: Obj?` parameter unless noted) | freed early |
+| --- | --- |
+| `h.item = Some(po!)`; also `Some(opt!)` for a local `var`/`let` Option, and `Some(other.item!)` | 100 |
+| `let c = po!;` (or `var c = po!;`, or `let d = c;` after it), then `h.item = Some(c)` | 100 |
+| `let s = po! as Sub;` or `po! as Obj`, then `h.item = Some(s)`; `h.item = Some(po! as Sub)` | 100 |
+| `x = p as Sub;` (existing variable), then `h.item = Some(x)` | 100 |
+| `let c: Obj = po!;` / `var c: Obj = po!;` / `let s: Sub = po! as Sub;`, then stored | 0 |
+| `let n = po!; let s = n as Sub;` then `Some(s)` stored; `let s = p as Sub` from a parameter | 0 |
+| `let c = po!;` then `h.obj = c` (non-Option field), `l.push(Some(c))`, `let o: Obj? = Some(c); h.item = o` | 0 |
+| `match (po) { Some(c) => ... }`; `return po!` or `let p = po! as Sub; return p;` in a helper, stored by the caller | 0 |
+| `x = po!` into a typed `var x: Obj`; `x = s` where `s` is a typed `let` | 0 |
+
+So the missing retain is on `Some(v)` stored directly into an Option field when `v` is the unwrap / cast
+expression itself or an unannotated binding of it. Writing the type on the binding avoids it.
+
+## Workaround in loup-postgresql
+
+Every `x!` / `x! as T` binding in source/backend/optimizer/ carries its type (`let c: T = x!;`,
+`let s: Sub = x! as Sub;`); `Some(x!)` stored inline is hoisted into a typed `let`; casts are never assigned to an
+existing variable. With that, the native plan runner gives the interpreter's results (CLAUDE.md pitfalls).
+
+Related: native-downcast-not-retained.md (the `r = x! as T;` and inline `Some(x! as T)` forms, found in the
+raw-parse actions; its "a `let` is enough" finding does not hold for an unannotated `let s = po! as Sub` whose
+source is a parameter Option).
