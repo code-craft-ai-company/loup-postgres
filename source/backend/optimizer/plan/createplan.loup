@@ -14,7 +14,11 @@ from backend.nodes.generated.nodetags import (T_List, T_Var, T_Result, T_SeqScan
     T_MergeAppend, T_RecursiveUnion, T_NestLoop, T_MergeJoin, T_HashJoin, T_RelabelType, T_IndexScan,
     T_IndexOnlyScan, T_BitmapHeapScan, T_IndexPath, T_BitmapAndPath, T_BitmapOrPath, T_OpExpr, T_RowCompareExpr,
     T_ScalarArrayOpExpr, T_NullTest, T_PlaceHolderVar, T_AggPath, T_UniquePath);
-from backend.nodes.generated.pathnodes import (WindowAggPath, SubqueryScanPath);
+from backend.nodes.generated.pathnodes import (WindowAggPath, SubqueryScanPath, AppendPath, MergeAppendPath,
+    SetOpPath);
+from backend.nodes.generated.nodetags import (T_MergeAppend);
+from backend.nodes.generated.plannodes import (Append, MergeAppend, SetOp);
+from backend.nodes.generated.node_enums import (SETOP_HASHED);
 from backend.nodes.generated.nodetags import (T_FuncExpr, T_TableFuncScan);
 from backend.nodes.generated.primnodes import (FuncExpr);
 from backend.nodes.generated.plannodes import (TableFuncScan);
@@ -42,11 +46,12 @@ from backend.catalog.generated.pg_type_d import (INT8OID, RECORDOID);
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_relnatts);
 from backend.utils.cache.syscache import (SearchSysCache1, SearchSysCache2);
 from backend.utils.cache.lsyscache import (get_typ_typrelid, get_typtype, get_typcollation);
-from backend.optimizer.util.optnodes import (makeVar, makeVarFromTargetEntry, makeTargetEntry, exprType, exprTypmod, exprCollation,
+from backend.optimizer.util.optnodes import (makeVar, makeBoolConst, makeVarFromTargetEntry, makeTargetEntry, exprType, exprTypmod, exprCollation,
     planError, notYet, nodeList, bms_union, bms_is_subset, asList);
 from backend.optimizer.util.plancore import (PRoot, rtFetch, pathTarget, pathParent, asPath, targetExprs, pathReqOuter);
 from backend.optimizer.util.pathnode import (is_projection_capable_path, listNode);
-from backend.optimizer.util.tlist import (tles, tlist_same_exprs, apply_tlist_labeling, get_sortgroupref_tle);
+from backend.optimizer.util.tlist import (tles, tlist_same_exprs, apply_tlist_labeling, get_sortgroupref_tle,
+    get_sortgroupclause_tle);
 from backend.optimizer.util.lsys import (get_opfamily_member_for_cmptype);
 from backend.optimizer.path.equivclass import (asEM, find_ec_member_matching_expr, find_computable_ec_member,
     is_redundant_with_indexclauses);
@@ -56,7 +61,8 @@ from backend.nodes.generated.plannodes import (Memoize);
 from backend.optimizer.util.predtest import (predicate_implied_by, predicate_implied_by_proofs);
 from backend.optimizer.prep.prepqual import (make_ands_explicit);
 from backend.nodes.makefuncs import (make_orclause);
-from backend.optimizer.path.pathkeys import (pks, pkEC);
+from backend.optimizer.path.pathkeys import (pks, pkEC, pathkeys_count_contained_in);
+from backend.parser.parse_relation import (get_tle_by_resno);
 from backend.optimizer.path.costsize import (cost_qual_eval_node, cost_sort, clamp_row_est);
 from backend.optimizer.path.costjoin import (IS_OUTER_JOIN);
 from backend.optimizer.util.restrictinfo import (extract_actual_join_clauses, get_actual_clauses);
@@ -129,7 +135,193 @@ pub safe func create_plan_recurse(root: PRoot, best_path: Path, flags: int): Pla
         return create_join_plan(root, jp);
     }
     if (t == T_ModifyTable) { return create_modifytable_plan(root, best_path, create_plan_recurse); }
+    if (t == T_Append) {
+        let ap: AppendPath = best_path as AppendPath;
+        return create_append_plan(root, ap, flags);
+    }
+    if (t == T_MergeAppend) {
+        let mp: MergeAppendPath = best_path as MergeAppendPath;
+        return create_merge_append_plan(root, mp, flags);
+    }
+    if (t == T_SetOp) {
+        let sp: SetOpPath = best_path as SetOpPath;
+        return create_setop_plan(root, sp, flags);
+    }
     throw notYet("plan creation for path type " + t.to_string());
+}
+
+# ---------------------------------------------------------------- Append / MergeAppend / SetOp
+
+func pathsOf(l: NodeList?): list[Path] {
+    var out: list[Path] = [];
+    for (e in listCells(l)) { out.push(asPath(e)); }
+    return out;
+}
+
+func planNodes(ps: list[Plan]): NodeList? {
+    var out: list[Node?] = [];
+    for (p in ps) {
+        let n: Node = p;
+        out.push(Some(n));
+    }
+    return nodeList(out);
+}
+
+func sameInts(a: list[int], b: list[int]): bool {
+    if (a.length() != b.length()) { return false; }
+    var i = 0;
+    while (i < a.length()) {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+## The Sort (or incremental sort) an ordered Append / MergeAppend puts above a child that is not ordered enough.
+safe func sort_append_child(root: PRoot, sc: SortCols, pathkeys: NodeList?, subpath: Path, limit_tuples: float): Plan {
+    let cc = pathkeys_count_contained_in(pathkeys, subpath.pathkeys);
+    if (cc[0] != 0) { return sc.lefttree; }
+    if (root.env.settings.enable_incremental_sort and cc[1] > 0) { throw notYet("incremental sort paths"); }
+    var sort_plan = make_sort(root, sc);
+    label_sort_with_costsize(root, sort_plan, limit_tuples);
+    return sort_plan;
+}
+
+## create_append_plan(root, best_path, flags).
+safe func create_append_plan(root: PRoot, best_path: AppendPath, flags: int): Plan {
+    var tlist = build_path_tlist(root, best_path);
+    let orig_tlist_length = list_length(tlist);
+    var tlist_was_changed = false;
+    let pathkeys = best_path.pathkeys;
+    let rel = pathParent(best_path);
+    if (best_path.subpaths == None) {
+        let k = makeBoolConst(false, false);
+        let kn: Node = k;
+        let q = nodeList([Some(kn)]);
+        var plan = make_one_row_result(tlist, listNode(q), rel);
+        copy_generic_path_info(plan, best_path);
+        return plan;
+    }
+    var plan = Append();
+    plan.targetlist = tlist;
+    plan.qual = None;
+    plan.lefttree = None;
+    plan.righttree = None;
+    plan.apprelids = rel.relids;
+    plan.child_append_relid_sets = best_path.child_append_relid_sets;
+    var nodeSortColIdx: list[int]? = None;
+    if (pathkeys != None) {
+        let nsc = prepare_sort_from_pathkeys(root, plan, pathkeys, rel.relids, None, true);
+        nodeSortColIdx = Some(nsc.sortColIdx);
+        tlist_was_changed = orig_tlist_length != list_length(plan.targetlist);
+    }
+    var subplans: list[Plan] = [];
+    for (subpath in pathsOf(best_path.subpaths)) {
+        var subplan = create_plan_recurse(root, subpath, CP_EXACT_TLIST);
+        if (pathkeys != None) {
+            let sc = prepare_sort_from_pathkeys(root, subplan, pathkeys, pathParent(subpath).relids, nodeSortColIdx,
+                false);
+            if (not sameInts(sc.sortColIdx, nodeSortColIdx!)) {
+                throw planError("Append child's targetlist doesn't match Append", "createplan.c", 1346,
+                    "create_append_plan");
+            }
+            subplan = sort_append_child(root, sc, pathkeys, subpath, best_path.limit_tuples);
+        }
+        subplans.push(subplan);
+    }
+    plan.part_prune_index = -1;
+    if (root.env.settings.enable_partition_pruning) {
+        if (extract_actual_clauses(rel.baserestrictinfo, false) != None or best_path.param_info != None) {
+            throw notYet("run-time partition pruning of an Append");
+        }
+    }
+    plan.appendplans = planNodes(subplans);
+    plan.nasyncplans = 0;
+    plan.first_partial_plan = best_path.first_partial_path;
+    copy_generic_path_info(plan, best_path);
+    if (tlist_was_changed and (flags & (CP_EXACT_TLIST | CP_SMALL_TLIST)) != 0) {
+        throw notYet("sort columns added to an Append's target list");
+    }
+    return plan;
+}
+
+## create_merge_append_plan(root, best_path, flags).
+safe func create_merge_append_plan(root: PRoot, best_path: MergeAppendPath, flags: int): Plan {
+    var node = MergeAppend();
+    let tlist = build_path_tlist(root, best_path);
+    let orig_tlist_length = list_length(tlist);
+    let pathkeys = best_path.pathkeys;
+    let rel = pathParent(best_path);
+    copy_generic_path_info(node, best_path);
+    node.targetlist = tlist;
+    node.qual = None;
+    node.lefttree = None;
+    node.righttree = None;
+    node.apprelids = rel.relids;
+    node.child_append_relid_sets = best_path.child_append_relid_sets;
+    let nsc = prepare_sort_from_pathkeys(root, node, pathkeys, rel.relids, None, true);
+    node.numCols = nsc.sortColIdx.length();
+    node.sortColIdx = Some(nsc.sortColIdx);
+    node.sortOperators = Some(nsc.sortOperators);
+    node.collations = Some(nsc.collations);
+    node.nullsFirst = Some(nsc.nullsFirst);
+    let tlist_was_changed = orig_tlist_length != list_length(node.targetlist);
+    var subplans: list[Plan] = [];
+    for (subpath in pathsOf(best_path.subpaths)) {
+        let subplan = create_plan_recurse(root, subpath, CP_EXACT_TLIST);
+        let sc = prepare_sort_from_pathkeys(root, subplan, pathkeys, pathParent(subpath).relids, Some(nsc.sortColIdx),
+            false);
+        if (not sameInts(sc.sortColIdx, nsc.sortColIdx)) {
+            throw planError("MergeAppend child's targetlist doesn't match MergeAppend", "createplan.c", 1544,
+                "create_merge_append_plan");
+        }
+        subplans.push(sort_append_child(root, sc, pathkeys, subpath, best_path.limit_tuples));
+    }
+    node.part_prune_index = -1;
+    if (root.env.settings.enable_partition_pruning) {
+        if (extract_actual_clauses(rel.baserestrictinfo, false) != None) {
+            throw notYet("run-time partition pruning of a MergeAppend");
+        }
+    }
+    node.mergeplans = planNodes(subplans);
+    if (tlist_was_changed and (flags & (CP_EXACT_TLIST | CP_SMALL_TLIST)) != 0) {
+        throw notYet("sort columns added to a MergeAppend's target list");
+    }
+    return node;
+}
+
+## create_setop_plan(root, best_path, flags) and make_setop.
+safe func create_setop_plan(root: PRoot, best_path: SetOpPath, flags: int): Plan {
+    let tlist = build_path_tlist(root, best_path);
+    let leftplan = create_plan_recurse(root, asPath(best_path.leftpath), flags | CP_LABEL_TLIST);
+    let rightplan = create_plan_recurse(root, asPath(best_path.rightpath), flags | CP_LABEL_TLIST);
+    var node = SetOp();
+    node.targetlist = tlist;
+    node.qual = None;
+    node.lefttree = Some(leftplan);
+    node.righttree = Some(rightplan);
+    var cmpColIdx: list[int] = [];
+    var cmpOperators: list[int] = [];
+    var cmpCollations: list[int] = [];
+    var cmpNullsFirst: list[bool] = [];
+    for (e in listCells(best_path.groupList)) {
+        let sortcl: SortGroupClause = e! as SortGroupClause;
+        let tle = get_sortgroupclause_tle(sortcl, tlist);
+        cmpColIdx.push(tle.resno);
+        if (best_path.strategy == SETOP_HASHED) { cmpOperators.push(sortcl.eqop); } else { cmpOperators.push(sortcl.sortop); }
+        cmpCollations.push(exprCollation(tle.expr));
+        cmpNullsFirst.push(sortcl.nulls_first);
+    }
+    node.cmd = best_path.cmd;
+    node.strategy = best_path.strategy;
+    node.numCols = cmpColIdx.length();
+    node.cmpColIdx = Some(cmpColIdx);
+    node.cmpOperators = Some(cmpOperators);
+    node.cmpCollations = Some(cmpCollations);
+    node.cmpNullsFirst = Some(cmpNullsFirst);
+    node.numGroups = best_path.numGroups;
+    copy_generic_path_info(node, best_path);
+    return node;
 }
 
 ## copy_generic_path_info(dest, src).
@@ -704,7 +896,20 @@ pub safe func prepare_sort_from_pathkeys(root: PRoot, lefttree0: Plan, pathkeys:
             tle = Some(get_sortgroupref_tle(ec.ec_sortref, tlist));
             pk_datatype = asEM(ec.ec_members!.elems[0]).em_datatype;
         } else if (reqColIdx != None) {
-            throw notYet("prepare_sort_from_pathkeys with required columns");
+            # only the TLE at the requested position; none (or no match) falls through to a resjunk entry
+            let req: list[int] = reqColIdx!;
+            match (get_tle_by_resno(tlist, req[numsortkeys])) {
+                Some(t) => {
+                    match (find_ec_member_matching_expr(ec, t.expr, relids)) {
+                        Some(em) => {
+                            pk_datatype = em.em_datatype;
+                            tle = Some(t);
+                        }
+                        None => { }
+                    }
+                }
+                None => { }
+            }
         } else {
             for (t in tles(tlist)) {
                 match (find_ec_member_matching_expr(ec, t.expr, relids)) {

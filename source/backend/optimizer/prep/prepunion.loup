@@ -1,0 +1,627 @@
+@mode(host.dual)
+
+# Planning of set operations (UNION, INTERSECT, EXCEPT) that were not flattened into an append relation:
+# each leaf query is planned as a subquery and scanned by a SubqueryScan; UNION becomes an Append (plus
+# HashAggregate, Sort + Unique or MergeAppend + Unique for UNION without ALL), INTERSECT / EXCEPT a SetOp.
+# Recursive unions (WITH RECURSIVE) give up with notYet.
+# Upstream: src/backend/optimizer/prep/prepunion.c.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length, listInts);
+from backend.nodes.bitmapset import (bms_add_members, bms_union);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.generated.nodetags import (T_RangeTblRef, T_SetOperationStmt, T_Const);
+from backend.nodes.generated.primnodes import (RangeTblRef, TargetEntry, Var);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, SetOperationStmt, SortGroupClause);
+from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget);
+from backend.nodes.generated.node_enums import (SETOP_UNION, SETOP_INTERSECT, SETOP_EXCEPT, SETOPCMD_INTERSECT,
+    SETOPCMD_INTERSECT_ALL, SETOPCMD_EXCEPT, SETOPCMD_EXCEPT_ALL, SETOP_HASHED, SETOP_SORTED, UPPERREL_SETOP,
+    UPPERREL_FINAL, RTE_SUBQUERY, RELOPT_UPPER_REL, AGG_HASHED, AGGSPLIT_SIMPLE, COERCE_IMPLICIT_CAST,
+    TOTAL_COST);
+from backend.parser.parse_node import (ParseState, ParseEnv, AnalyzeHooks);
+from backend.parser.parse_coerce import (coerce_to_common_type);
+from backend.optimizer.util.optnodes import (notYet, planError, nodeList, makeVar, makeTargetEntry, exprType,
+    exprTypmod, exprCollation);
+from backend.optimizer.util.plancore import (PRoot, choose_plan_name, pathCells, asPath, pathTarget, pathParent);
+from backend.optimizer.util.relnode import (setup_simple_rel_arrays, build_simple_rel, fetch_upper_rel);
+from backend.optimizer.util.pathnode import (add_path, set_cheapest, is_dummy_rel, create_subqueryscan_path,
+    create_sort_path, apply_projection_to_path, create_projection_path, pathkeys_contained_in);
+from backend.optimizer.util.pathnode_append import (AppendPathInput, create_append_path, create_merge_append_path,
+    create_setop_path);
+from backend.optimizer.util.tlist import (create_pathtarget, make_tlist_from_pathtarget, tlist_same_datatypes,
+    tlist_same_collations);
+from backend.optimizer.util.clauses import (applyRelabelType);
+from backend.optimizer.path.pathkeys import (convert_subquery_pathkeys, make_pathkeys_for_sortclauses,
+    pathkeys_count_contained_in, get_cheapest_path_for_pathkeys);
+from backend.optimizer.path.equivclass import (add_setop_child_rel_equivalences);
+from backend.optimizer.path.allpaths_subquery import (set_subquery_size_estimates);
+from backend.optimizer.plan.grouping import (create_agg_path, create_unique_path, grouping_is_sortable,
+    grouping_is_hashable);
+from backend.utils.adt.selfuncs_groups import (estimate_num_groups);
+from port.libm import (rint);
+
+## What recurse_set_operations returns besides the rel: the tlist (*pTargetList) and *istrivial_tlist.
+class SetopChild {
+    pub var rel: RelOptInfo;
+    pub var tlist: NodeList? = None;
+    pub var trivial: bool = true;
+
+    pub func constructor(rel: RelOptInfo) { self.rel = rel; }
+}
+
+func rtrIndex(n: Node): int {
+    let rtr: RangeTblRef = n as RangeTblRef;
+    return rtr.rtindex;
+}
+
+func asSetop(n: Node?): SetOperationStmt {
+    let x: Node = n!;
+    let op: SetOperationStmt = x as SetOperationStmt;
+    return op;
+}
+
+func subrootOf(rel: RelOptInfo): PRoot {
+    let n: Node = rel.subroot!;
+    let sr: PRoot = n as PRoot;
+    return sr;
+}
+
+## plan_set_operations(root).
+pub safe func plan_set_operations(root: PRoot): RelOptInfo {
+    var r = root;
+    let parse = root.q;
+    let topop = asSetop(parse.setOperations);
+    r.ec_merging_done = true;
+    setup_simple_rel_arrays(r);
+    var node: Node? = topop.larg;
+    while (node != None and node!.tag == T_SetOperationStmt) {
+        let op = asSetop(node);
+        node = op.larg;
+    }
+    let leftmostRTE: RangeTblEntry = r.rtes[rtrIndex(node!)]!;
+    let leftmostQuery: Query = leftmostRTE.subquery! as Query;
+    if (root.hasRecursion) { throw notYet("recursive queries"); }
+    let topn: Node = topop;
+    let res = recurse_set_operations(r, topn, None, topop.colTypes, topop.colCollations, leftmostQuery.targetList);
+    r.processed_tlist = res.tlist;
+    return res.rel;
+}
+
+## A ParseState for coerce_to_common_type(NULL, ...).
+func plannerParseState(root: PRoot): ParseState {
+    return ParseState(ParseEnv(root.env.cache, [11], AnalyzeHooks()));
+}
+
+## recurse_set_operations(setOp, root, parentOp, colTypes, colCollations, refnames_tlist, &pTargetList,
+## &istrivial_tlist).
+safe func recurse_set_operations(root: PRoot, setOp: Node, parentOp: SetOperationStmt?, colTypes: NodeList?,
+    colCollations: NodeList?, refnames_tlist: NodeList?): SetopChild {
+    var r = root;
+    if (setOp.tag == T_RangeTblRef) {
+        let rtindex = rtrIndex(setOp);
+        let rte: RangeTblEntry = r.rtes[rtindex]!;
+        let subquery: Query = rte.subquery! as Query;
+        var rel = build_simple_rel(r, rtindex, None);
+        let plan_name = choose_plan_name(root.plannerShared, "setop", true);
+        var popn: Node? = None;
+        match (parentOp) {
+            Some(po) => {
+                let pn: Node = po;
+                popn = Some(pn);
+            }
+            None => { }
+        }
+        let hooks = root.plannerShared.hooks;
+        let subroot = hooks.subquery_planner(root.g, subquery, Some(plan_name), Some(root), None, false,
+            root.tuple_fraction, popn);
+        let srn: Node = subroot;
+        rel.subroot = Some(srn);
+        if (root.plan_params != None) {
+            throw planError("unexpected outer reference in set operation subquery", "prepunion.c", 260,
+                "recurse_set_operations");
+        }
+        var out = SetopChild(rel);
+        let t = generate_setop_tlist(root, colTypes, colCollations, rtindex, true, subroot.processed_tlist,
+            refnames_tlist, out);
+        out.tlist = t;
+        rel.reltarget = Some(create_pathtarget(root, t));
+        return out;
+    }
+    if (setOp.tag == T_SetOperationStmt) {
+        let op: SetOperationStmt = setOp as SetOperationStmt;
+        var res = SetopChild(RelOptInfo());
+        if (op.op == SETOP_UNION) {
+            res = generate_union_paths(r, op, refnames_tlist);
+        } else {
+            res = generate_nonunion_paths(r, op, refnames_tlist);
+        }
+        var rel = res.rel;
+        if (not tlist_same_datatypes(res.tlist, colTypes, false)
+            or not tlist_same_collations(res.tlist, colCollations, false)) {
+            var dummy = SetopChild(rel);
+            let nt = generate_setop_tlist(root, colTypes, colCollations, 0, false, res.tlist, refnames_tlist, dummy);
+            res.tlist = nt;
+            let target = create_pathtarget(root, nt);
+            var newpaths: list[Node?] = [];
+            for (subpath in pathCells(rel.pathlist)) {
+                if (subpath.param_info != None) { throw notYet("parameterized set operation paths"); }
+                let path = apply_projection_to_path(root, pathParent(subpath), subpath, target);
+                let pn: Node = path;
+                newpaths.push(Some(pn));
+            }
+            rel.pathlist = nodeList(newpaths);
+            if (rel.partial_pathlist != None) { throw notYet("partial set operation paths"); }
+        }
+        postprocess_setop_rel(root, rel);
+        return res;
+    }
+    throw planError("unrecognized node type: " + setOp.tag.to_string(), "prepunion.c", 350,
+        "recurse_set_operations");
+}
+
+## build_setop_child_paths(root, rel, trivial_tlist, child_tlist, interesting_pathkeys, pNumGroups): returns
+## the estimated number of groups (always computed; callers that pass NULL ignore it).
+safe func build_setop_child_paths(root: PRoot, rel: RelOptInfo, trivial_tlist: bool, child_tlist: NodeList?,
+    interesting_pathkeys: NodeList?, wantGroups: bool): float {
+    var rl = rel;
+    let subroot = subrootOf(rel);
+    let setop_pathkeys = subroot.setop_pathkeys;
+    if (interesting_pathkeys != None) {
+        add_setop_child_rel_equivalences(root, rel, child_tlist, interesting_pathkeys);
+    }
+    set_subquery_size_estimates(root, rel);
+    let final_rel = fetch_upper_rel(subroot, UPPERREL_FINAL, None);
+    rl.consider_parallel = final_rel.consider_parallel;
+    let cheapest_input_path: Path = final_rel.cheapest_total_path! as Path;
+    for (sp in pathCells(final_rel.pathlist)) {
+        var subpath = sp;
+        if (is_dummy_rel(final_rel)) { throw notYet("dummy set operation inputs"); }
+        if (subpath == cheapest_input_path) {
+            let pathkeys = convert_subquery_pathkeys(root, rel, subpath.pathkeys,
+                make_tlist_from_pathtarget(pathTarget(subpath)));
+            add_path(rel, create_subqueryscan_path(root, rel, subpath, trivial_tlist, pathkeys, None));
+        }
+        if (interesting_pathkeys == None) { continue; }
+        let cc = pathkeys_count_contained_in(setop_pathkeys, subpath.pathkeys);
+        let is_sorted = cc[0] != 0;
+        let presorted_keys = cc[1];
+        if (not is_sorted) {
+            let limittuples = subroot.limit_tuples;
+            let incr = root.env.settings.enable_incremental_sort;
+            if (subpath != cheapest_input_path and (presorted_keys == 0 or not incr)) { continue; }
+            if (presorted_keys == 0 or not incr) {
+                let s = create_sort_path(subroot, final_rel, subpath, setop_pathkeys, limittuples);
+                subpath = s;
+            } else {
+                throw notYet("incremental sort paths");
+            }
+        }
+        if (subpath != cheapest_input_path) {
+            let pathkeys = convert_subquery_pathkeys(root, rel, subpath.pathkeys,
+                make_tlist_from_pathtarget(pathTarget(subpath)));
+            add_path(rel, create_subqueryscan_path(root, rel, subpath, trivial_tlist, pathkeys, None));
+        }
+    }
+    if (rel.consider_parallel and rel.lateral_relids == None and final_rel.partial_pathlist != None) {
+        throw notYet("partial set operation paths");
+    }
+    postprocess_setop_rel(root, rel);
+    if (not wantGroups) { return 0.0; }
+    let subquery = subroot.q;
+    let cheapest: Path = rel.cheapest_total_path! as Path;
+    if (subquery.groupClause != None or subquery.groupingSets != None or subquery.distinctClause != None
+        or subroot.hasHavingQual or subquery.hasAggs) {
+        return cheapest.rows;
+    }
+    return estimate_num_groups(subroot, get_tlist_exprs(subroot.q.targetList), cheapest.rows, None);
+}
+
+## get_tlist_exprs(tlist, includeJunk = false).
+func get_tlist_exprs(tlist: NodeList?): NodeList? {
+    var out: list[Node?] = [];
+    for (e in listCells(tlist)) {
+        let tle: TargetEntry = e! as TargetEntry;
+        if (tle.resjunk) { continue; }
+        out.push(tle.expr);
+    }
+    return nodeList(out);
+}
+
+func pathNode(p: Path): Node? {
+    let n: Node = p;
+    return Some(n);
+}
+
+## generate_union_paths(op, root, refnames_tlist, &pTargetList).
+safe func generate_union_paths(root: PRoot, op: SetOperationStmt, refnames_tlist: NodeList?): SetopChild {
+    var r = root;
+    var relids: Bitmapset? = None;
+    var cheapest: list[Path] = [];
+    var ordered: list[Path] = [];
+    var partial: list[Path] = [];
+    var partial_paths_valid = true;
+    var consider_parallel = true;
+    var groupList: NodeList? = None;
+    var try_sorted = false;
+    var union_pathkeys: NodeList? = None;
+    let children = plan_union_children(r, op, refnames_tlist);
+    var tlist_list: list[NodeList?] = [];
+    for (c in children) { tlist_list.push(c.tlist); }
+    let tlist = generate_append_tlist(op.colTypes, op.colCollations, tlist_list, refnames_tlist);
+    if (not op.all) {
+        groupList = generate_setop_grouplist(op, tlist);
+        if (grouping_is_sortable(op.groupClauses)) {
+            try_sorted = true;
+            union_pathkeys = make_pathkeys_for_sortclauses(r, groupList, tlist);
+            r.query_pathkeys = union_pathkeys;
+        }
+    }
+    for (c in children) {
+        if (c.rel.rtekind == RTE_SUBQUERY) {
+            build_setop_child_paths(r, c.rel, c.trivial, c.tlist, union_pathkeys, false);
+        }
+    }
+    for (c in children) {
+        let rel = c.rel;
+        relids = bms_add_members(relids, rel.relids);
+        if (is_dummy_rel(rel)) { continue; }
+        let cp: Path = rel.cheapest_total_path! as Path;
+        cheapest.push(cp);
+        if (try_sorted) {
+            match (get_cheapest_path_for_pathkeys(pathCells(rel.pathlist), union_pathkeys, None, TOTAL_COST,
+                false)) {
+                Some(op_) => { ordered.push(op_); }
+                None => { try_sorted = false; }
+            }
+        }
+        if (consider_parallel) {
+            if (not rel.consider_parallel) {
+                consider_parallel = false;
+                partial_paths_valid = false;
+            } else if (rel.partial_pathlist == None) {
+                partial_paths_valid = false;
+            } else {
+                partial.push(asPath(listCells(rel.partial_pathlist)[0]));
+            }
+        }
+    }
+    var result_rel = fetch_upper_rel(r, UPPERREL_SETOP, relids);
+    result_rel.reltarget = Some(create_setop_pathtarget(r, tlist, cheapest));
+    result_rel.consider_parallel = consider_parallel;
+    result_rel.consider_startup = root.tuple_fraction > 0.0;
+    var out = SetopChild(result_rel);
+    out.tlist = tlist;
+    if (cheapest.length() == 0) { throw notYet("dummy set operation results"); }
+    var inp = AppendPathInput();
+    inp.subpaths = cheapest;
+    var apath = create_append_path(r, result_rel, inp, None, None, 0, false, -1.0);
+    apath.pathkeys = None;
+    result_rel.rows = apath.rows;
+    if (partial_paths_valid) { throw notYet("parallel Append for UNION"); }
+    if (not op.all) {
+        let can_sort = grouping_is_sortable(groupList);
+        let can_hash = grouping_is_hashable(groupList);
+        let first_path = cheapest[0];
+        var dNumGroups = apath.rows;
+        if (cheapest.length() == 1 and pathParent(first_path).reloptkind != RELOPT_UPPER_REL) {
+            dNumGroups = estimate_num_groups(r, pathTarget(first_path).exprs, first_path.rows, None);
+        }
+        let rt: PathTarget = result_rel.reltarget! as PathTarget;
+        if (can_hash) {
+            let path = create_agg_path(r, result_rel, apath, rt, AGG_HASHED, AGGSPLIT_SIMPLE, groupList, None, None,
+                dNumGroups);
+            add_path(result_rel, path);
+        }
+        if (can_sort) {
+            var path: Path = apath;
+            if (groupList != None) {
+                let s = create_sort_path(r, result_rel, path, make_pathkeys_for_sortclauses(r, groupList, tlist), -1.0);
+                path = s;
+            }
+            let u = create_unique_path(r, result_rel, path, list_length(path.pathkeys), dNumGroups);
+            add_path(result_rel, u);
+        }
+        if (try_sorted and groupList != None) {
+            let m = create_merge_append_path(r, result_rel, ordered, None, union_pathkeys, None);
+            let u = create_unique_path(r, result_rel, m, list_length(tlist), dNumGroups);
+            add_path(result_rel, u);
+        }
+    } else {
+        add_path(result_rel, apath);
+    }
+    return out;
+}
+
+## generate_nonunion_paths(op, root, refnames_tlist, &pTargetList).
+safe func generate_nonunion_paths(root: PRoot, op: SetOperationStmt, refnames_tlist: NodeList?): SetopChild {
+    var r = root;
+    let save_fraction = root.tuple_fraction;
+    r.tuple_fraction = 0.0;
+    let ln: Node = op.larg!;
+    let rn: Node = op.rarg!;
+    var left = recurse_set_operations(r, ln, Some(op), op.colTypes, op.colCollations, refnames_tlist);
+    var right = recurse_set_operations(r, rn, Some(op), op.colTypes, op.colCollations, refnames_tlist);
+    var dummy = SetopChild(left.rel);
+    let tlist = generate_setop_tlist(r, op.colTypes, op.colCollations, 0, false, left.tlist, refnames_tlist, dummy);
+    let groupList = generate_setop_grouplist(op, tlist);
+    let can_sort = grouping_is_sortable(groupList);
+    let can_hash = grouping_is_hashable(groupList);
+    if (not can_sort and not can_hash) {
+        var opname = "EXCEPT";
+        if (op.op == SETOP_INTERSECT) { opname = "INTERSECT"; }
+        throw notYet("set operations that can neither sort nor hash (" + opname + ")");
+    }
+    var nonunion_pathkeys: NodeList? = None;
+    if (can_sort) {
+        nonunion_pathkeys = make_pathkeys_for_sortclauses(r, groupList, tlist);
+        r.query_pathkeys = nonunion_pathkeys;
+    }
+    var dLeftGroups = 0.0;
+    var dRightGroups = 0.0;
+    if (left.rel.rtekind == RTE_SUBQUERY) {
+        dLeftGroups = build_setop_child_paths(r, left.rel, left.trivial, left.tlist, nonunion_pathkeys, true);
+    } else {
+        dLeftGroups = left.rel.rows;
+    }
+    if (right.rel.rtekind == RTE_SUBQUERY) {
+        dRightGroups = build_setop_child_paths(r, right.rel, right.trivial, right.tlist, nonunion_pathkeys, true);
+    } else {
+        dRightGroups = right.rel.rows;
+    }
+    r.tuple_fraction = save_fraction;
+    if (op.op != SETOP_EXCEPT and dLeftGroups > dRightGroups) {
+        let tmp = left;
+        left = right;
+        right = tmp;
+        let td = dLeftGroups;
+        dLeftGroups = dRightGroups;
+        dRightGroups = td;
+    }
+    let lrel = left.rel;
+    let rrel = right.rel;
+    let lpath: Path = lrel.cheapest_total_path! as Path;
+    let rpath: Path = rrel.cheapest_total_path! as Path;
+    var result_rel = fetch_upper_rel(r, UPPERREL_SETOP, bms_union(lrel.relids, rrel.relids));
+    if (op.op == SETOP_EXCEPT) {
+        result_rel.reltarget = Some(create_setop_pathtarget(r, tlist, [lpath]));
+    } else {
+        result_rel.reltarget = Some(create_setop_pathtarget(r, tlist, [lpath, rpath]));
+    }
+    var out = SetopChild(result_rel);
+    out.tlist = tlist;
+    if (is_dummy_rel(lrel) or is_dummy_rel(rrel)) { throw notYet("dummy set operation inputs"); }
+    var dNumGroups = dLeftGroups;
+    var dNumOutputRows = dNumGroups;
+    if (op.op == SETOP_EXCEPT) {
+        if (op.all) { dNumOutputRows = lpath.rows; }
+    } else {
+        if (op.all) {
+            dNumOutputRows = lpath.rows;
+            if (rpath.rows < dNumOutputRows) { dNumOutputRows = rpath.rows; }
+        }
+    }
+    result_rel.rows = dNumOutputRows;
+    var cmd = SETOPCMD_INTERSECT;
+    if (op.op == SETOP_INTERSECT) {
+        if (op.all) { cmd = SETOPCMD_INTERSECT_ALL; }
+    } else if (op.op == SETOP_EXCEPT) {
+        if (op.all) { cmd = SETOPCMD_EXCEPT_ALL; } else { cmd = SETOPCMD_EXCEPT; }
+    } else {
+        throw planError("unrecognized set op: " + op.op.to_string(), "prepunion.c", 1313, "generate_nonunion_paths");
+    }
+    if (can_hash) {
+        let path = create_setop_path(r, result_rel, lpath, rpath, cmd, SETOP_HASHED, groupList, dNumGroups,
+            dNumOutputRows);
+        add_path(result_rel, path);
+    }
+    if (can_sort) {
+        var slpath: Path = lpath;
+        let lpk = make_pathkeys_for_sortclauses(r, groupList, left.tlist);
+        if (not pathkeys_contained_in(lpk, lpath.pathkeys)) {
+            match (get_cheapest_path_for_pathkeys(pathCells(lrel.pathlist), nonunion_pathkeys, None, TOTAL_COST,
+                false)) {
+                Some(p) => { slpath = p; }
+                None => {
+                    let s = create_sort_path(r, pathParent(lpath), lpath, lpk, -1.0);
+                    slpath = s;
+                }
+            }
+        }
+        var srpath: Path = rpath;
+        let rpk = make_pathkeys_for_sortclauses(r, groupList, right.tlist);
+        if (not pathkeys_contained_in(rpk, rpath.pathkeys)) {
+            match (get_cheapest_path_for_pathkeys(pathCells(rrel.pathlist), nonunion_pathkeys, None, TOTAL_COST,
+                false)) {
+                Some(p) => { srpath = p; }
+                None => {
+                    let s = create_sort_path(r, pathParent(rpath), rpath, rpk, -1.0);
+                    srpath = s;
+                }
+            }
+        }
+        let path = create_setop_path(r, result_rel, slpath, srpath, cmd, SETOP_SORTED, groupList, dNumGroups,
+            dNumOutputRows);
+        add_path(result_rel, path);
+    }
+    return out;
+}
+
+## plan_union_children(root, top_union, refnames_tlist, &tlist_list, &istrivial_tlist).
+safe func plan_union_children(root: PRoot, top_union: SetOperationStmt, refnames_tlist: NodeList?): list[SetopChild] {
+    let tn: Node = top_union;
+    var pending: list[Node] = [tn];
+    var result: list[SetopChild] = [];
+    while (pending.length() > 0) {
+        let setOp = pending[0];
+        var rest: list[Node] = [];
+        var i = 1;
+        while (i < pending.length()) {
+            rest.push(pending[i]);
+            i = i + 1;
+        }
+        pending = rest;
+        if (setOp.tag == T_SetOperationStmt) {
+            let op: SetOperationStmt = setOp as SetOperationStmt;
+            if (op.op == top_union.op and (op.all == top_union.all or op.all)
+                and equal(listNodeOf(op.colTypes), listNodeOf(top_union.colTypes))
+                and equal(listNodeOf(op.colCollations), listNodeOf(top_union.colCollations))) {
+                let l: Node = op.larg!;
+                let rr: Node = op.rarg!;
+                var np: list[Node] = [l, rr];
+                for (x in pending) { np.push(x); }
+                pending = np;
+                continue;
+            }
+        }
+        var parentOp: SetOperationStmt? = None;
+        if (not top_union.all) { parentOp = Some(top_union); }
+        result.push(recurse_set_operations(root, setOp, parentOp, top_union.colTypes, top_union.colCollations,
+            refnames_tlist));
+    }
+    return result;
+}
+
+func listNodeOf(l: NodeList?): Node? {
+    match (l) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+## postprocess_setop_rel(root, rel).
+safe func postprocess_setop_rel(root: PRoot, rel: RelOptInfo): void {
+    set_cheapest(rel);
+}
+
+## generate_setop_tlist(colTypes, colCollations, varno, hack_constants, input_tlist, refnames_tlist,
+## &trivial_tlist): the trivial flag goes to out.trivial.
+safe func generate_setop_tlist(root: PRoot, colTypes: NodeList?, colCollations: NodeList?, varno: int,
+    hack_constants: bool, input_tlist: NodeList?, refnames_tlist: NodeList?, out: SetopChild): NodeList? {
+    var o = out;
+    o.trivial = true;
+    let types = listInts(colTypes);
+    let colls = listInts(colCollations);
+    let inputs = listCells(input_tlist);
+    let refs = listCells(refnames_tlist);
+    var tlist: list[Node?] = [];
+    var n = types.length();
+    if (colls.length() < n) { n = colls.length(); }
+    if (inputs.length() < n) { n = inputs.length(); }
+    if (refs.length() < n) { n = refs.length(); }
+    var resno = 1;
+    var i = 0;
+    while (i < n) {
+        let colType = types[i];
+        let colColl = colls[i];
+        let inputtle: TargetEntry = inputs[i]! as TargetEntry;
+        let reftle: TargetEntry = refs[i]! as TargetEntry;
+        var expr: Node? = None;
+        if (hack_constants and inputtle.expr != None and inputtle.expr!.tag == T_Const) {
+            expr = inputtle.expr;
+        } else {
+            let v = makeVar(varno, inputtle.resno, exprType(inputtle.expr), exprTypmod(inputtle.expr),
+                exprCollation(inputtle.expr), 0);
+            let vn: Node = v;
+            expr = Some(vn);
+        }
+        if (exprType(expr) != colType) {
+            expr = coerce_to_common_type(plannerParseState(root), expr, colType, "UNION/INTERSECT/EXCEPT");
+            o.trivial = false;
+        }
+        if (exprCollation(expr) != colColl) {
+            expr = applyRelabelType(expr, exprType(expr), exprTypmod(expr), colColl, COERCE_IMPLICIT_CAST, -1, false);
+            o.trivial = false;
+        }
+        var tle = makeTargetEntry(expr, resno, reftle.resname, false);
+        resno = resno + 1;
+        tle.ressortgroupref = tle.resno;
+        tlist.push(Some(tle));
+        i = i + 1;
+    }
+    return nodeList(tlist);
+}
+
+## generate_append_tlist(colTypes, colCollations, input_tlists, refnames_tlist).
+safe func generate_append_tlist(colTypes: NodeList?, colCollations: NodeList?, input_tlists: list[NodeList?],
+    refnames_tlist: NodeList?): NodeList? {
+    let types = listInts(colTypes);
+    var colTypmods: list[int] = [];
+    for (t in types) { colTypmods.push(-1); }
+    var first = true;
+    for (subtlist in input_tlists) {
+        var colindex = 0;
+        for (e in listCells(subtlist)) {
+            let subtle: TargetEntry = e! as TargetEntry;
+            if (colindex < types.length()) {
+                if (exprType(subtle.expr) == types[colindex]) {
+                    let subtypmod = exprTypmod(subtle.expr);
+                    if (first) {
+                        colTypmods[colindex] = subtypmod;
+                    } else if (subtypmod != colTypmods[colindex]) {
+                        colTypmods[colindex] = -1;
+                    }
+                } else {
+                    colTypmods[colindex] = -1;
+                }
+            }
+            colindex = colindex + 1;
+        }
+        first = false;
+    }
+    let colls = listInts(colCollations);
+    let refs = listCells(refnames_tlist);
+    var tlist: list[Node?] = [];
+    var resno = 1;
+    var i = 0;
+    while (i < types.length() and i < colls.length() and i < refs.length()) {
+        let reftle: TargetEntry = refs[i]! as TargetEntry;
+        let v = makeVar(0, resno, types[i], colTypmods[i], colls[i], 0);
+        let vn: Node = v;
+        var tle = makeTargetEntry(Some(vn), resno, reftle.resname, false);
+        resno = resno + 1;
+        tle.ressortgroupref = tle.resno;
+        tlist.push(Some(tle));
+        i = i + 1;
+    }
+    return nodeList(tlist);
+}
+
+## generate_setop_grouplist(op, targetlist).
+safe func generate_setop_grouplist(op: SetOperationStmt, targetlist: NodeList?): NodeList? {
+    let c = copyObject(listNodeOf(op.groupClauses));
+    var grouplist: NodeList? = None;
+    match (c) {
+        Some(x) => {
+            let nl: NodeList = x as NodeList;
+            grouplist = Some(nl);
+        }
+        None => { }
+    }
+    let gl = listCells(grouplist);
+    var k = 0;
+    for (e in listCells(targetlist)) {
+        let tle: TargetEntry = e! as TargetEntry;
+        var sgc: SortGroupClause = gl[k]! as SortGroupClause;
+        k = k + 1;
+        sgc.tleSortGroupRef = tle.ressortgroupref;
+    }
+    return grouplist;
+}
+
+## create_setop_pathtarget(root, tlist, child_pathlist).
+safe func create_setop_pathtarget(root: PRoot, tlist: NodeList?, child_pathlist: list[Path]): PathTarget {
+    var reltarget = create_pathtarget(root, tlist);
+    var parent_rows = 0.0;
+    var parent_size = 0.0;
+    for (path in child_pathlist) {
+        parent_rows = parent_rows + path.rows;
+        let pt: PathTarget = pathParent(path).reltarget! as PathTarget;
+        parent_size = parent_size + (pt.width as float) * path.rows;
+    }
+    if (parent_rows > 0.0) { reltarget.width = rint(parent_size / parent_rows) as int; }
+    return reltarget;
+}
