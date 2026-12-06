@@ -1,0 +1,336 @@
+@mode(host.dual)
+
+# strtod(3) and strtof(3) as glibc implements them (the C library functions float8in / float4in call):
+# correctly rounded decimal and hexadecimal input, "inf" / "infinity" / "nan" / "nan(chars)" in any
+# letter case, an optional sign, and ERANGE when a nonzero value rounds to zero or a finite value
+# rounds to infinity. Only the C locale ('.' as the decimal point) exists here, as in PostgreSQL's
+# backend (LC_NUMERIC is always C).
+#
+# strtof rounds the decimal value directly to binary32 (never through a double: see float4in in
+# float.c for why that matters). Fast paths: up to 15 significant digits with a decimal exponent within
+# +/-22 is one exact IEEE double operation (Clinger), and up to 7 digits within +/-10 one binary32
+# operation; everything else goes through the exact decimal of source/port/hpdecimal.loup.
+
+from common.ryu_common import (double_to_bits, float_to_bits);
+from port.hpdecimal import (Decimal, makeDecimal, decimalToBinary, BinaryRounding, MAX_DIGITS);
+
+const DOUBLE_NAN_BITS: int = 9221120237041090560;
+const DOUBLE_INF_BITS: int = 9218868437227405312;
+const DOUBLE_SIGN_BIT: int = -9223372036854775808;
+const FLOAT_NAN_BITS: int = 2143289344;
+const FLOAT_INF_BITS: int = 2139095040;
+const FLOAT_SIGN_BIT: int = 2147483648;
+
+## The outcome of a conversion: the result's bit pattern (double: int64 bits; float: uint32 bits),
+## the byte offset just past the text converted (`start` when nothing was), and C's errno == ERANGE.
+pub struct StrtodResult {
+    pub let bits: int;
+    pub let end: int;
+    pub let erange: bool;
+}
+
+# What the text says, before rounding to a format.
+# kind: 0 nothing recognised, 1 infinity, 2 NaN, 3 decimal (dec), 4 hexadecimal (hexMant * 2^hexExp,
+# hexSticky: nonzero bits below hexMant's last bit).
+struct Scanned {
+    let kind: int;
+    let negative: bool;
+    let end: int;
+    let dec: Decimal;
+    let hexMant: int;
+    let hexExp: int;
+    let hexSticky: bool;
+}
+
+func lower(c: int): int {
+    if (c >= 65 and c <= 90) { return c + 32; }
+    return c;
+}
+
+# Case-insensitive match of the ASCII word `w` at byte p of s.
+func matchWord(s: string, p: int, w: string): bool {
+    let n = w.byteLength();
+    if (p + n > s.byteLength()) { return false; }
+    for (i in 0..n) {
+        if (lower(s.byteAt(p + i)) != w.byteAt(i)) { return false; }
+    }
+    return true;
+}
+
+func isDigit(c: int): bool { return c >= 48 and c <= 57; }
+
+func hexValue(c: int): int {
+    if (c >= 48 and c <= 57) { return c - 48; }
+    if (c >= 97 and c <= 102) { return c - 87; }
+    if (c >= 65 and c <= 70) { return c - 55; }
+    return -1;
+}
+
+func noDigits(): Decimal { return makeDecimal([], 0, false); }
+
+func nothing(start: int): Scanned {
+    return Scanned(kind = 0, negative = false, end = start, dec = noDigits(), hexMant = 0, hexExp = 0,
+        hexSticky = false);
+}
+
+# Reads an optional exponent ([eE] or [pP], sign, digits) at p; returns (end, value) with end == p when
+# there is none. The value saturates at +/-1000000, far beyond any finite or nonzero result.
+struct ExpPart {
+    let end: int;
+    let value: int;
+}
+
+func scanExponent(s: string, p: int, marker: int): ExpPart {
+    let n = s.byteLength();
+    if (p >= n or lower(s.byteAt(p)) != marker) { return ExpPart(end = p, value = 0); }
+    var q = p + 1;
+    var neg = false;
+    if (q < n and (s.byteAt(q) == 43 or s.byteAt(q) == 45)) {
+        neg = s.byteAt(q) == 45;
+        q = q + 1;
+    }
+    if (q >= n or not isDigit(s.byteAt(q))) { return ExpPart(end = p, value = 0); }
+    var e = 0;
+    while (q < n and isDigit(s.byteAt(q))) {
+        if (e < 1000000) { e = e * 10 + (s.byteAt(q) - 48); }
+        q = q + 1;
+    }
+    if (neg) { e = -e; }
+    return ExpPart(end = q, value = e);
+}
+
+func scanHex(s: string, start: int, p0: int, negative: bool): Scanned {
+    # p0 is just past "0x". A hex number needs at least one hex digit (before or after the point).
+    let n = s.byteLength();
+    var p = p0;
+    var mant = 0;
+    var exp = 0;
+    var sticky = false;
+    var sawDigit = false;
+    var sawDot = false;
+    while (p < n) {
+        let c = s.byteAt(p);
+        if (c == 46) {
+            if (sawDot) { break; }
+            sawDot = true;
+            p = p + 1;
+            continue;
+        }
+        let h = hexValue(c);
+        if (h < 0) { break; }
+        sawDigit = true;
+        if (mant < 72057594037927936) {
+            mant = mant * 16 + h;
+            if (sawDot) { exp = exp - 4; }
+        } else {
+            if (h != 0) { sticky = true; }
+            if (not sawDot) { exp = exp + 4; }
+        }
+        p = p + 1;
+    }
+    if (not sawDigit) {
+        # Only the "0" of "0x" is a number.
+        return Scanned(kind = 3, negative = negative, end = p0 - 1, dec = noDigits(), hexMant = 0, hexExp = 0,
+            hexSticky = false);
+    }
+    let ep = scanExponent(s, p, 112);
+    return Scanned(kind = 4, negative = negative, end = ep.end, dec = noDigits(), hexMant = mant,
+        hexExp = exp + ep.value, hexSticky = sticky);
+}
+
+func scan(s: string, start: int): Scanned {
+    let n = s.byteLength();
+    var p = start;
+    # Leading white space (C isspace: space, \t \n \v \f \r).
+    while (p < n and (s.byteAt(p) == 32 or (s.byteAt(p) >= 9 and s.byteAt(p) <= 13))) { p = p + 1; }
+    var negative = false;
+    if (p < n and (s.byteAt(p) == 43 or s.byteAt(p) == 45)) {
+        negative = s.byteAt(p) == 45;
+        p = p + 1;
+    }
+    if (matchWord(s, p, "inf")) {
+        var e = p + 3;
+        if (matchWord(s, p, "infinity")) { e = p + 8; }
+        return Scanned(kind = 1, negative = negative, end = e, dec = noDigits(), hexMant = 0, hexExp = 0,
+            hexSticky = false);
+    }
+    if (matchWord(s, p, "nan")) {
+        var e = p + 3;
+        if (e < n and s.byteAt(e) == 40) {
+            # nan(n-char-sequence): letters, digits and '_' up to ')'.
+            var q = e + 1;
+            while (q < n) {
+                let c = s.byteAt(q);
+                if (isDigit(c) or (lower(c) >= 97 and lower(c) <= 122) or c == 95) {
+                    q = q + 1;
+                } else {
+                    break;
+                }
+            }
+            if (q < n and s.byteAt(q) == 41) { e = q + 1; }
+        }
+        return Scanned(kind = 2, negative = negative, end = e, dec = noDigits(), hexMant = 0, hexExp = 0,
+            hexSticky = false);
+    }
+    if (p + 1 < n and s.byteAt(p) == 48 and lower(s.byteAt(p + 1)) == 120) {
+        return scanHex(s, start, p + 2, negative);
+    }
+    var digits: list[int] = [];
+    var dp = 0;
+    var trunc = false;
+    var sawDigit = false;
+    var sawDot = false;
+    while (p < n) {
+        let c = s.byteAt(p);
+        if (c == 46) {
+            if (sawDot) { break; }
+            sawDot = true;
+            p = p + 1;
+            continue;
+        }
+        if (not isDigit(c)) { break; }
+        sawDigit = true;
+        if (c == 48 and digits.length() == 0) {
+            # A leading zero: only moves the decimal point when after it.
+            if (sawDot) { dp = dp - 1; }
+        } else {
+            if (digits.length() < MAX_DIGITS) {
+                digits.push(c - 48);
+            } else if (c != 48) {
+                trunc = true;
+            }
+            if (not sawDot) { dp = dp + 1; }
+        }
+        p = p + 1;
+    }
+    if (not sawDigit) { return nothing(start); }
+    let ep = scanExponent(s, p, 101);
+    if (digits.length() > 0) { dp = dp + ep.value; }
+    let dec = makeDecimal(digits, dp, trunc);
+    return Scanned(kind = 3, negative = negative, end = ep.end, dec = dec, hexMant = 0, hexExp = 0,
+        hexSticky = false);
+}
+
+## Rounds mant * 2^exp (plus a sticky bit below mant's last bit) to the binary format with `mantbits`
+## fraction bits, `expbits` exponent bits, half to even. mant < 2^61.
+func roundBinary(mant: int, exp: int, sticky: bool, mantbits: int, expbits: int): BinaryRounding {
+    if (mant == 0) { return BinaryRounding(bits = 0, overflow = false); }
+    let maxBiased = (1 << expbits) - 1;
+    let bias = (1 << (expbits - 1)) - 1;
+    let minLsb = 1 - bias - mantbits;
+    var len = 0;
+    var m = mant;
+    while (m > 0) {
+        m = m >> 1;
+        len = len + 1;
+    }
+    let topExp = len - 1 + exp;
+    var lsbExp = topExp - mantbits;
+    if (lsbExp < minLsb) { lsbExp = minLsb; }
+    let shift = lsbExp - exp;
+    var rounded = 0;
+    if (shift <= 0) {
+        rounded = mant << -shift;
+    } else if (shift > 61) {
+        rounded = 0;
+    } else {
+        rounded = mant >> shift;
+        let rem = mant & ((1 << shift) - 1);
+        let half = 1 << (shift - 1);
+        if (rem > half or (rem == half and (sticky or (rounded & 1) == 1))) { rounded = rounded + 1; }
+    }
+    if (rounded >= (2 << mantbits)) {
+        rounded = rounded >> 1;
+        lsbExp = lsbExp + 1;
+    }
+    if (rounded < (1 << mantbits)) { return BinaryRounding(bits = rounded, overflow = false); }
+    let biased = lsbExp + mantbits + bias;
+    if (biased >= maxBiased) { return BinaryRounding(bits = maxBiased << mantbits, overflow = true); }
+    return BinaryRounding(bits = (biased << mantbits) | (rounded - (1 << mantbits)), overflow = false);
+}
+
+func pow10(k: int): float {
+    var r = 1.0;
+    for (i in 0..k) { r = r * 10.0; }
+    return r;
+}
+
+func pow10f(k: int): float32 {
+    var r: float32 = 1.0f32;
+    for (i in 0..k) { r = r * 10.0f32; }
+    return r;
+}
+
+# The significant digits of `dec` as an integer (nd <= 18).
+func digitsValue(dec: Decimal): int {
+    var m = 0;
+    for (x in dec.d) { m = m * 10 + x; }
+    return m;
+}
+
+## strtod(s + start, &end): the double the text at byte `start` of `s` denotes.
+pub func strtod(s: string, start: int): StrtodResult {
+    let sc = scan(s, start);
+    var sign = 0;
+    if (sc.negative) { sign = DOUBLE_SIGN_BIT; }
+    if (sc.kind == 0) { return StrtodResult(bits = 0, end = start, erange = false); }
+    if (sc.kind == 1) { return StrtodResult(bits = DOUBLE_INF_BITS | sign, end = sc.end, erange = false); }
+    if (sc.kind == 2) { return StrtodResult(bits = DOUBLE_NAN_BITS | sign, end = sc.end, erange = false); }
+    var r = BinaryRounding(bits = 0, overflow = false);
+    var nonzero = false;
+    if (sc.kind == 4) {
+        nonzero = sc.hexMant != 0;
+        r = roundBinary(sc.hexMant, sc.hexExp, sc.hexSticky, 52, 11);
+    } else {
+        let dec = sc.dec;
+        nonzero = dec.d.length() > 0;
+        let e10 = dec.dp - dec.d.length();
+        if (nonzero and not dec.trunc and dec.d.length() <= 15 and e10 >= -22 and e10 <= 22) {
+            # Exact operands, one correctly rounded IEEE operation.
+            let m = digitsValue(dec) as float;
+            var v = m;
+            if (e10 >= 0) {
+                v = m * pow10(e10);
+            } else {
+                v = m / pow10(-e10);
+            }
+            return StrtodResult(bits = double_to_bits(v) | sign, end = sc.end, erange = false);
+        }
+        r = decimalToBinary(dec, 52, 11, -1023);
+    }
+    let erange = r.overflow or (nonzero and r.bits == 0);
+    return StrtodResult(bits = r.bits | sign, end = sc.end, erange = erange);
+}
+
+## strtof(s + start, &end): the float the text at byte `start` of `s` denotes, rounded once.
+pub func strtof(s: string, start: int): StrtodResult {
+    let sc = scan(s, start);
+    var sign = 0;
+    if (sc.negative) { sign = FLOAT_SIGN_BIT; }
+    if (sc.kind == 0) { return StrtodResult(bits = 0, end = start, erange = false); }
+    if (sc.kind == 1) { return StrtodResult(bits = FLOAT_INF_BITS | sign, end = sc.end, erange = false); }
+    if (sc.kind == 2) { return StrtodResult(bits = FLOAT_NAN_BITS | sign, end = sc.end, erange = false); }
+    var r = BinaryRounding(bits = 0, overflow = false);
+    var nonzero = false;
+    if (sc.kind == 4) {
+        nonzero = sc.hexMant != 0;
+        r = roundBinary(sc.hexMant, sc.hexExp, sc.hexSticky, 23, 8);
+    } else {
+        let dec = sc.dec;
+        nonzero = dec.d.length() > 0;
+        let e10 = dec.dp - dec.d.length();
+        if (nonzero and not dec.trunc and dec.d.length() <= 7 and e10 >= -10 and e10 <= 10) {
+            let m = digitsValue(dec) as float32;
+            var v = m;
+            if (e10 >= 0) {
+                v = m * pow10f(e10);
+            } else {
+                v = m / pow10f(-e10);
+            }
+            return StrtodResult(bits = float_to_bits(v) | sign, end = sc.end, erange = false);
+        }
+        r = decimalToBinary(dec, 23, 8, -127);
+    }
+    let erange = r.overflow or (nonzero and r.bits == 0);
+    return StrtodResult(bits = r.bits | sign, end = sc.end, erange = erange);
+}
