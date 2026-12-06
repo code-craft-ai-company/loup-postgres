@@ -427,9 +427,9 @@ def compare(a):
             if a.stats:
                 f.write('@stats ' + label + '\n')
             f.write(q + RS + '\n')
-    cmd = [a.runner, inp]
+    cmd = [a.runner, os.path.abspath(inp)]
     if a.stats:
-        cmd.append(a.stats)
+        cmd.append(os.path.abspath(a.stats))
     t0 = time.time()
     # invalid UTF-8 in the output (a wrong datum image, say) must still compare, so keep the raw bytes
     r = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='surrogateescape')
