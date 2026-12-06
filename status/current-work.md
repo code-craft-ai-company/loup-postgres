@@ -6,30 +6,15 @@
   (`tests/harness/diff_psql.sh tests/compat/wire/syntax-errors.cases`); valid statements return 0A000.
   Scoreboard: regress 0/243, isolation 0/139 (reference 243/243, 139/139).
 - Parallel agents in worktrees (`.claude/worktrees/`, branches `worktree-agent-*`); the lead reviews, merges with
-  --no-ff, runs `loup test --strict tests/unit` + `tools/build.sh` on main, resolves the Link-AI item, removes the worktree:
-  - E09.3 numeric + money (in progress; moving onto the new fmgr)
-  - E09.7/E09.8 date/time types + time-zone library (in progress)
-  - E09.2 follow-up: pure-Loup libm matching glibc bit for bit on the native lane (in progress)
-  - E02.3/E02.4 gram.y semantic actions → raw parse trees, diffed against debug_print_raw_parse (in progress)
-  - E09.2 float4/float8 with Ryu output (in progress)
-  - E12.1 fmgr merged: Datum = int word + enum for by-ref values, NULL flag apart; generated fmgrtab by pg_proc OID
-    (468 of 3,149 internal functions implemented); fmgroids identical (3,415). Catalog store not yet on the new Datum.
-  - E09.1 bool/int2/int4/int8/oid: merged 008a2ea.
-  - E09.4 text/varchar/char/name/"char" + string functions: merged (10,884 reference cases, native = interpreted).
-    Value types to unify before the executor: builtins' VarDatum vs catstore's Datum.
-  - E09.2 float4/float8: merged (Ryu output, correctly rounded input, 26,927 reference cases). Native math functions
-    still differ from glibc (follow-up running).
-  - E02.6 node types merged: gen_node_support outputs byte-identical; 874 catalog/logged trees round-trip natively.
-  - E02.3/E02.5 grammar engine merged: bison's tables (verified 3 ways), syntax errors = reference on 46,469
-    regress queries + 200,000 mutations; semantic actions pending (need E02.6 nodes).
-  - E02.1/E02.2 lexer + keywords: merged (all scan.l errors, 499 pg_get_keywords rows identical).
-  - E03.2/E03.4 slice: catalog store + syscache/namespace lookups merged; bootstrap catalogs = reference row for row.
-  - E03.1 genbki port: merged; all 70 genbki outputs byte-identical to upstream.
-- Link-AI: workspace paired (`tc-app-server:loup-postgresql`); bot `loup-postgres:lead` enrolled, lead of project
-  `loup-postgres`, avatar dynamo. `#coordination` = ch_7Y75DKG7FX6Y, kickoff posted (msg_8R23S11SC813). Stop hook in
-  `.claude/settings.json` writes an auto checkpoint each turn. Each session: `persona claim`, then one `monitor` in the background;
-  `persona release` + `lead release` when it ends.
-- Open (maintainer): on-disk / WAL compatibility with real PostgreSQL 19.0 (`specs/postgresql-improvements.md`).
+  --no-ff, runs `tools/test.sh` + `tools/build.sh` (+ native checks) on main, resolves the Link-AI item, removes the worktree.
+  Running (wave 3, each verified against the reference's debug_print_parse / debug_print_plan / results):
+  - E02.7/E02.8 parse analysis (owns nodes/nodeFuncs.loup)
+  - E07.1/E07.2 executor framework + ExprState interpreter, catalog seq scan
+  - E08.1/E08.3/E08.9 planner core with identical costs
+  - native memory growth (parse ~1-20 KB/query, texteq ~64 B/call) + repeatable leak check
+  Merged so far: lexer, grammar (tables + all actions: raw trees identical), node types, catalog generator + store,
+  errcodes, fmgr (one Datum, fmgrtab by OID), types: bool/int/oid, float4/8 (+ pure-Loup libm), text family,
+  numeric/money, date/time + time zones.
 
 ## Loup asks to file (Loup → `loup` repo issues / Link-AI liaison with loup:lead)
 1. libOS lane use-after-free: `bytesFromInts(self.data)` returns bytes sharing a class field's list; when the object is
@@ -47,6 +32,7 @@
 11. Native: objects in a generic class's list[V] never freed; `as`-narrowed values pushed to a list not retained:
    status/loup-asks/native-generic-list-leak.md, native-downcast-not-retained.md.
 12. A user class named List/Array/Dict/Tuple/Map is miscompiled natively: status/loup-asks/native-class-named-list.md.
+13. Interpreter resolves a local named `D` in `D | H` as a type: status/loup-asks/interp-local-named-D-bor.md.
 7. `loup build` cache misses edits to imported modules outside the package: status/loup-asks/build-cache-external-imports.md.
 6. Calling a fn-typed struct field on a value from `opt!` does not lower natively: status/loup-asks/fn-field-call-after-force-unwrap.md.
 

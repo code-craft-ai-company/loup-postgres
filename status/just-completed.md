@@ -61,3 +61,11 @@
   by-ref enum, NULL flag apart — chosen by native benchmark), generated `fmgrtab` by pg_proc OID replacing the per-type
   tables (`tools/fmgr/gen_fmgrtab.py --check/--report/--verify-fmgroids`), fmgroids identical to upstream (3,415),
   soft errors via InputFunctionCallSafe, value-per-call SRFs (generate_series int4/int8). `specs/fmgr.md`.
+- **E09.2 follow-up** pure-Loup libm (`source/port/`, licences in `source/port/LICENSES.md`): both lanes identical; 15/23
+  functions bit-exact with glibc 2.43; sin/cos/tan/asin/acos/atan/atan2 correctly rounded (differ from glibc's LGPL IBM
+  code on 0.01-0.2% of inputs, 1 ulp); cbrt differs on ~51% (glibc's is not correctly rounded). `tools/native_test.sh`.
+- **E02.3/E02.4/E02.5** all 3,476 gram.y actions translated by `tools/gram/gen_actions.py` (0 overrides);
+  `raw_parser()` trees byte-identical to debug_print_raw_parse on 246,672 queries incl. all action errors.
+- **E09.3** numeric + money: 27,657 reference cases natively (`tools/numeric_native_check.sh`).
+- **E09.7/E09.8** date/time types + src/timezone port: 83,998 reference cases natively (`tools/datetime/check.sh`);
+  zone files from the reference install for now (`specs/timezone.md`).
