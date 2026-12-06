@@ -1,0 +1,1170 @@
+@mode(host.dual)
+
+# Planning routines for sub-selects: SubLinks become SubPlans (correlated or hashed) or initPlans, correlation
+# Vars become PARAM_EXEC Params, and ANY / EXISTS sub-selects in WHERE / JOIN ON are turned into semi or anti
+# joins when they can be.
+# Upstream: src/backend/optimizer/plan/subselect.c (make_subplan, build_subplan, convert_testexpr,
+# hashability tests, convert_VALUES_to_ANY, convert_ANY_sublink_to_join, convert_EXISTS_sublink_to_join,
+# simplify_EXISTS_query, convert_EXISTS_to_ANY, SS_replace_correlation_vars, SS_process_sublinks,
+# SS_identify_outer_params, SS_charge_for_initplans, SS_compute_initplan_cost, SS_make_initplan_output_param,
+# SS_make_initplan_from_plan). SS_finalize_plan is in subselect_finalize.loup, SS_attach_initplans in
+# createplan.loup.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length, lappend_oid);
+from backend.nodes.bitmapset import (bms_add_member, bms_next_member, bms_is_member, bms_members);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.value import (makeString);
+from backend.nodes.generated.nodetags import (T_Var, T_Param, T_Aggref, T_GroupingFunc, T_PlaceHolderVar,
+    T_MergeSupportFunc, T_ReturningExpr, T_SubLink, T_SubPlan, T_AlternativeSubPlan, T_Query, T_OpExpr,
+    T_RowCompareExpr, T_RelabelType, T_Const, T_IntList, T_List, T_RangeTblRef, T_FromExpr, T_JoinExpr);
+from backend.nodes.generated.primnodes import (Var, Param, Aggref, GroupingFunc, SubLink, SubPlan,
+    AlternativeSubPlan, OpExpr, BoolExpr, RowCompareExpr, RelabelType, Const, TargetEntry, FromExpr, JoinExpr,
+    RangeTblRef, Alias, ScalarArrayOpExpr);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry);
+from backend.nodes.generated.pathnodes import (PlannerGlobal, PlannerParamItem, RelOptInfo, Path, PathTarget, PlaceHolderVar);
+from backend.nodes.generated.plannodes import (Plan, Material);
+from backend.nodes.generated.node_enums import (EXISTS_SUBLINK, ALL_SUBLINK, ANY_SUBLINK, ROWCOMPARE_SUBLINK,
+    EXPR_SUBLINK, MULTIEXPR_SUBLINK, ARRAY_SUBLINK, CTE_SUBLINK, PARAM_EXEC, PARAM_SUBLINK, CMD_SELECT, CMD_MERGE,
+    RTE_SUBQUERY, RTE_VALUES, RTE_JOIN, RTE_RESULT, RTE_GROUP, JOIN_SEMI, JOIN_ANTI, JOIN_INNER, JOIN_LEFT,
+    JOIN_RIGHT, JOIN_FULL);
+from backend.catalog.generated.pg_type_d import (BOOLOID, VOIDOID, RECORDOID, INT8OID);
+
+from backend.catalog.generated.syscache_ids import (OPEROID);
+from backend.catalog.generated.pg_operator_d import (Anum_pg_operator_oprcanhash, Anum_pg_operator_oprcode);
+from backend.catalog.catstore import (Datum);
+from backend.utils.cache.syscache import (SearchSysCache1);
+from backend.utils.cache.lsyscache import (func_strict, get_promoted_array_type, get_commutator);
+from backend.optimizer.util.optnodes import (ExprMutator, expression_tree_mutator, ExprVisitor,
+    expression_tree_walker, query_tree_walker, exprType, exprTypmod, exprCollation, makeVarFromTargetEntry, makeTargetEntry,
+    nodeList, asList, planError, notYet, bms_is_subset, bms_is_empty, listConcat);
+from backend.optimizer.util.plancore import (PRoot, PlannerShared, choose_plan_name, jointreeOf, asPath,
+    asTarget, pathCells);
+from backend.optimizer.util.paramassign import (generate_new_exec_param, replace_outer_var, replace_outer_agg,
+    replace_outer_grouping);
+from backend.optimizer.util.relnode import (fetch_upper_rel);
+from backend.optimizer.util.pathnode import (get_cheapest_fractional_path);
+from backend.optimizer.util.clauses import (eval_const_expressions, contain_volatile_functions, contain_exec_param,
+    contain_subplans, expr_is_nonnullable, NOTNULL_SOURCE_CATALOG, NOTNULL_SOURCE_HASHTABLE);
+from backend.optimizer.util.nonnullable import (find_nonnullable_vars, mbms_is_member);
+from backend.optimizer.util.vars_parser import (flatten_join_alias_for_parser);
+from backend.optimizer.plan.grouping import (flatten_group_exprs, op_is_safe_index_member);
+from backend.optimizer.util.vars import (pull_varnos, pull_varnos_of_level, contain_vars_of_level,
+    contain_var_clause);
+from backend.optimizer.util.lsys import (op_hashjoinable, ARRAY_EQ_OP, RECORD_EQ_OP);
+from backend.optimizer.util.constfold import (makeNullConst);
+from backend.optimizer.prep.prepqual import (is_andclause, is_orclause, boolArgs, make_andclause, make_orclause,
+    canonicalize_qual, make_ands_implicit, make_ands_explicit);
+from backend.optimizer.path.costsize import (cost_subplan, get_hash_memory_limit, cost_material,
+    ExecMaterializesOutput);
+from backend.optimizer.plan.createplan import (create_plan);
+from backend.nodes.makefuncs import (make_opclause);
+from backend.rewrite.rewriteManip import (IncrementVarSublevelsUp);
+from backend.optimizer.prep.pullup import (OffsetVarNodesQuery, OffsetVarWalker, CombineRangeTables,
+    preprocess_relation_rtes_for_pullup);
+from backend.optimizer.prep.prepjointree import (replace_empty_jointree);
+
+
+# ---------------------------------------------------------------- small helpers
+
+func intList(vals: list[int]): NodeList? {
+    if (vals.length() == 0) { return None; }
+    let l = NodeList(T_IntList);
+    safe { l.ints = vals; }
+    return Some(l);
+}
+
+func intsOf(l: NodeList?): list[int] {
+    match (l) {
+        Some(x) => { return x.ints; }
+        None => { return []; }
+    }
+}
+
+safe func appendNode(l: NodeList?, n: Node): NodeList? {
+    var items = listCells(l);
+    items.push(Some(n));
+    return nodeList(items);
+}
+
+## get_first_col_type(plan): [coltype, coltypmod, colcollation] of the plan's first output column.
+func get_first_col_type(plan: Plan): list[int] {
+    let tl = listCells(plan.targetlist);
+    if (tl.length() > 0) {
+        let n: Node = tl[0]!;
+        let tent: TargetEntry = n as TargetEntry;
+        if (not tent.resjunk) {
+            return [exprType(tent.expr), exprTypmod(tent.expr), exprCollation(tent.expr)];
+        }
+    }
+    return [VOIDOID, -1, 0];
+}
+
+## sublinktype_to_string(subLinkType).
+func sublinktype_to_string(t: int): string {
+    if (t == EXISTS_SUBLINK) { return "exists"; }
+    if (t == ALL_SUBLINK) { return "all"; }
+    if (t == ANY_SUBLINK) { return "any"; }
+    if (t == ROWCOMPARE_SUBLINK) { return "rowcompare"; }
+    if (t == EXPR_SUBLINK) { return "expr"; }
+    if (t == MULTIEXPR_SUBLINK) { return "multiexpr"; }
+    if (t == ARRAY_SUBLINK) { return "array"; }
+    if (t == CTE_SUBLINK) { return "cte"; }
+    return "???";
+}
+
+# ---------------------------------------------------------------- make_subplan / build_subplan
+
+## The outputs of convert_EXISTS_to_ANY: the rewritten sub-select, its test expression and the params.
+class ExistsToAny {
+    pub var query: Query? = None;
+    pub var testexpr: Node? = None;
+    pub var paramIds: list[int] = [];
+
+    pub func constructor() { }
+}
+
+## make_subplan(root, orig_subquery, subLinkType, subLinkId, testexpr, isTopQual).
+safe func make_subplan(root: PRoot, orig_subquery: Query, subLinkType: int, subLinkId: int, testexpr: Node?,
+    isTopQual: bool): Node? {
+    let sublinkstr = sublinktype_to_string(subLinkType);
+    let c = copyObject(Some(orig_subquery));
+    let subquery: Query = c! as Query;
+    var simple_exists = false;
+    if (subLinkType == EXISTS_SUBLINK) { simple_exists = simplify_EXISTS_query(root, subquery); }
+    var tuple_fraction = 0.0;
+    if (subLinkType == EXISTS_SUBLINK) {
+        tuple_fraction = 1.0;
+    } else if (subLinkType == ALL_SUBLINK or subLinkType == ANY_SUBLINK) {
+        tuple_fraction = 0.5;
+    }
+    let hooks = root.plannerShared.hooks;
+    let plan_name = choose_plan_name(root.plannerShared, sublinkstr, true);
+    let subroot = hooks.subquery_planner(root.g, subquery, Some(plan_name), Some(root), None, false,
+        tuple_fraction, None);
+    let plan_params = root.plan_params;
+    var r = root;
+    r.plan_params = None;
+    let final_rel = fetch_upper_rel(subroot, 7, None);
+    let best_path = get_cheapest_fractional_path(final_rel, tuple_fraction);
+    let plan = create_plan(subroot, best_path);
+    var result = build_subplan(root, plan, best_path, subroot, plan_params, subLinkType, subLinkId, testexpr, [],
+        false, isTopQual);
+    if (simple_exists and result != None and result!.tag == T_SubPlan) {
+        let c2 = copyObject(Some(orig_subquery));
+        let subquery2: Query = c2! as Query;
+        simplify_EXISTS_query(root, subquery2);
+        let ea = convert_EXISTS_to_ANY(root, subquery2);
+        match (ea.query) {
+            Some(q2) => {
+                let plan_name2 = choose_plan_name(root.plannerShared, "exists_to_any", true);
+                let subroot2 = hooks.subquery_planner(root.g, q2, Some(plan_name2), Some(root), Some(subroot), false,
+                    0.0, None);
+                let plan_params2 = root.plan_params;
+                r.plan_params = None;
+                let final_rel2 = fetch_upper_rel(subroot2, 7, None);
+                let best_path2 = asPath(final_rel2.cheapest_total_path);
+                if (subpath_is_hashable(root, best_path2, true)) {
+                    let plan2 = create_plan(subroot2, best_path2);
+                    let hp = build_subplan(root, plan2, best_path2, subroot2, plan_params2, ANY_SUBLINK, 0,
+                        ea.testexpr, ea.paramIds, true, true);
+                    var asplan = AlternativeSubPlan();
+                    let first: Node = result!;
+                    let second: Node = hp!;
+                    asplan.subplans = nodeList([Some(first), Some(second)]);
+                    let an: Node = asplan;
+                    result = Some(an);
+                    r.hasAlternativeSubPlans = true;
+                }
+            }
+            None => { }
+        }
+    }
+    return result;
+}
+
+## build_subplan(root, plan, path, subroot, plan_params, subLinkType, subLinkId, testexpr, testexpr_paramids,
+## unknownEqFalse). `hasTestParamids` tells an empty testexpr_paramids list (NIL) from a given one.
+safe func build_subplan(root: PRoot, plan0: Plan, path: Path, subroot: PRoot, plan_params: NodeList?,
+    subLinkType: int, subLinkId: int, testexpr: Node?, testexpr_paramids: list[int], hasTestParamids: bool,
+    unknownEqFalse: bool): Node? {
+    var plan = plan0;
+    var splan = SubPlan();
+    splan.subLinkType = subLinkType;
+    splan.plan_name = subroot.plan_name;
+    splan.testexpr = None;
+    splan.paramIds = None;
+    let fc = get_first_col_type(plan);
+    splan.firstColType = fc[0];
+    splan.firstColTypmod = fc[1];
+    splan.firstColCollation = fc[2];
+    splan.useHashTable = false;
+    splan.unknownEqFalse = unknownEqFalse;
+    splan.parallel_safe = plan.parallel_safe;
+    var parParam: list[int] = [];
+    var args: list[Node?] = [];
+    for (e in listCells(plan_params)) {
+        let pn: Node = e!;
+        let pitem: PlannerParamItem = pn as PlannerParamItem;
+        var arg = pitem.item;
+        let at = arg!.tag;
+        if (at == T_Aggref or at == T_GroupingFunc or at == T_ReturningExpr) {
+            var m = ProcessSublinks(root, false, true);
+            arg = m.mutate(arg);
+        }
+        parParam.push(pitem.paramId);
+        args.push(arg);
+    }
+    splan.parParam = intList(parParam);
+    splan.args = nodeList(args);
+    var result: Node? = None;
+    if (parParam.length() == 0 and subLinkType == EXISTS_SUBLINK) {
+        let prm = generate_new_exec_param(root, BOOLOID, -1, 0);
+        splan.setParam = intList([prm.paramid]);
+        splan.isInitPlan = true;
+        let pn: Node = prm;
+        result = Some(pn);
+    } else if (parParam.length() == 0 and subLinkType == EXPR_SUBLINK) {
+        let first: Node = listCells(plan.targetlist)[0]!;
+        let te: TargetEntry = first as TargetEntry;
+        let prm = generate_new_exec_param(root, exprType(te.expr), exprTypmod(te.expr), exprCollation(te.expr));
+        splan.setParam = intList([prm.paramid]);
+        splan.isInitPlan = true;
+        let pn: Node = prm;
+        result = Some(pn);
+    } else if (parParam.length() == 0 and subLinkType == ARRAY_SUBLINK) {
+        let first: Node = listCells(plan.targetlist)[0]!;
+        let te: TargetEntry = first as TargetEntry;
+        let arraytype = get_promoted_array_type(root.env.cache, exprType(te.expr));
+        if (arraytype == 0) {
+            throw planError("could not find array type for datatype " + exprType(te.expr).to_string(),
+                "subselect.c", 470, "build_subplan");
+        }
+        let prm = generate_new_exec_param(root, arraytype, exprTypmod(te.expr), exprCollation(te.expr));
+        splan.setParam = intList([prm.paramid]);
+        splan.isInitPlan = true;
+        let pn: Node = prm;
+        result = Some(pn);
+    } else if (parParam.length() == 0 and subLinkType == ROWCOMPARE_SUBLINK) {
+        let gp = generate_subquery_params(root, plan.targetlist);
+        splan.paramIds = intList(gp.ids);
+        result = convert_testexpr(root, testexpr, gp.nodes);
+        splan.setParam = intList(gp.ids);
+        splan.isInitPlan = true;
+    } else if (subLinkType == MULTIEXPR_SUBLINK) {
+        throw notYet("MULTIEXPR sub-selects (UPDATE ... SET (a, b) = (SELECT ...))");
+    } else {
+        if (testexpr != None and not hasTestParamids) {
+            let gp = generate_subquery_params(root, plan.targetlist);
+            splan.paramIds = intList(gp.ids);
+            splan.testexpr = convert_testexpr(root, testexpr, gp.nodes);
+        } else {
+            splan.testexpr = testexpr;
+            splan.paramIds = intList(testexpr_paramids);
+        }
+        if (subLinkType == ANY_SUBLINK and parParam.length() == 0 and subplan_is_hashable(root, plan, unknownEqFalse)
+            and testexpr_is_hashable(root, splan.testexpr, intsOf(splan.paramIds))) {
+            splan.useHashTable = true;
+        } else if (parParam.length() == 0 and root.env.settings.enable_material
+            and not ExecMaterializesOutput(plan.tag)) {
+            plan = materialize_finished_plan(root, plan);
+        }
+        let sn: Node = splan;
+        result = Some(sn);
+        splan.isInitPlan = false;
+    }
+    var g = root.g;
+    let pln: Node = plan;
+    g.subplans = appendNode(g.subplans, pln);
+    let ptn: Node = path;
+    g.subpaths = appendNode(g.subpaths, ptn);
+    let srn: Node = subroot;
+    g.subroots = appendNode(g.subroots, srn);
+    splan.plan_id = list_length(g.subplans);
+    if (splan.isInitPlan) {
+        var r = root;
+        let sn: Node = splan;
+        r.init_plans = appendNode(r.init_plans, sn);
+    }
+    if (parParam.length() == 0 and not splan.isInitPlan and not splan.useHashTable) {
+        g.rewindPlanIDs = Some(bms_add_member(g.rewindPlanIDs, splan.plan_id));
+    }
+    cost_subplan(root.env, splan, plan);
+    return result;
+}
+
+## materialize_finished_plan(subplan) (createplan.c).
+pub safe func materialize_finished_plan(root: PRoot, subplan0: Plan): Plan {
+    var subplan = subplan0;
+    var matplan = Material();
+    matplan.targetlist = subplan.targetlist;
+    matplan.qual = None;
+    matplan.lefttree = Some(subplan);
+    matplan.righttree = None;
+    matplan.initPlan = subplan.initPlan;
+    subplan.initPlan = None;
+    let ic = SS_compute_initplan_cost(matplan.initPlan);
+    subplan.startup_cost = subplan.startup_cost - ic.cost;
+    subplan.total_cost = subplan.total_cost - ic.cost;
+    var matpath = Path();
+    cost_material(root.env, matpath, root.env.settings.enable_material, subplan.disabled_nodes, subplan.startup_cost,
+        subplan.total_cost, subplan.plan_rows, subplan.plan_width);
+    matplan.disabled_nodes = subplan.disabled_nodes;
+    matplan.startup_cost = matpath.startup_cost + ic.cost;
+    matplan.total_cost = matpath.total_cost + ic.cost;
+    matplan.plan_rows = subplan.plan_rows;
+    matplan.plan_width = subplan.plan_width;
+    matplan.parallel_aware = false;
+    matplan.parallel_safe = subplan.parallel_safe;
+    return matplan;
+}
+
+## generate_subquery_params' outputs: the Params and their ids.
+class SubqueryParams {
+    pub var nodes: list[Node?] = [];
+    pub var ids: list[int] = [];
+
+    pub func constructor() { }
+}
+
+## generate_subquery_params(root, tlist, &paramIds).
+safe func generate_subquery_params(root: PRoot, tlist: NodeList?): SubqueryParams {
+    var out = SubqueryParams();
+    for (e in listCells(tlist)) {
+        let n: Node = e!;
+        let tent: TargetEntry = n as TargetEntry;
+        if (tent.resjunk) { continue; }
+        let param = generate_new_exec_param(root, exprType(tent.expr), exprTypmod(tent.expr), exprCollation(tent.expr));
+        let pn: Node = param;
+        out.nodes.push(Some(pn));
+        out.ids.push(param.paramid);
+    }
+    return out;
+}
+
+## generate_subquery_vars(root, tlist, varno).
+safe func generate_subquery_vars(tlist: NodeList?, varno: int): list[Node?] {
+    var result: list[Node?] = [];
+    for (e in listCells(tlist)) {
+        let n: Node = e!;
+        let tent: TargetEntry = n as TargetEntry;
+        if (tent.resjunk) { continue; }
+        let v = makeVarFromTargetEntry(varno, tent);
+        let vn: Node = v;
+        result.push(Some(vn));
+    }
+    return result;
+}
+
+class ConvertTestexpr : ExprMutator {
+    pub let subst: list[Node?];
+
+    pub func constructor(subst: list[Node?]) {
+        super();
+        self.subst = subst;
+    }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        let node: Node = n!;
+        if (node.tag == T_Param) {
+            let p: Param = node as Param;
+            if (p.paramkind == PARAM_SUBLINK) {
+                if (p.paramid <= 0 or p.paramid > self.subst.length()) {
+                    throw planError("unexpected PARAM_SUBLINK ID: " + p.paramid.to_string(), "subselect.c", 700,
+                        "convert_testexpr_mutator");
+                }
+                return copyObject(self.subst[p.paramid - 1]);
+            }
+        }
+        if (node.tag == T_SubLink) { return n; }
+        var me = self;
+        safe { return expression_tree_mutator(n, edits: me); }
+    }
+}
+
+## convert_testexpr(root, testexpr, subst_nodes).
+safe func convert_testexpr(root: PRoot, testexpr: Node?, subst_nodes: list[Node?]): Node? {
+    var m = ConvertTestexpr(subst_nodes);
+    return m.mutate(testexpr);
+}
+
+# ---------------------------------------------------------------- hashability
+
+## EstimateTupleHashTableSpace(nentries, tupleWidth, additionalsize) (execGrouping.c; simplehash's
+## tuplehash_estimate_space: 16-byte TupleHashEntryData slots, a 48-byte table header, fill factor 0.9).
+func estimate_tuple_hash_table_space(nentries0: float, tupleWidth: int): float {
+    let nentries = nentries0 / 0.9;
+    if (nentries >= 4294967296.0) { return 1.8446744073709552e19; }
+    var size: int = nentries as int;
+    if (size < 2) { size = 2; }
+    var p = 1;
+    while (p < size) { p = p * 2; }
+    let sh_space = ((16 * p + 48) as float);
+    let tuples_space = nentries0 * ((16 + MAXALIGN8(tupleWidth)) as float);
+    return sh_space + tuples_space;
+}
+
+func MAXALIGN8(n: int): int { return (n + 7) & (0 - 8); }
+
+## EstimateSubplanHashTableSpace(nentries, tupleWidth, unknownEqFalse) (nodeSubplan.c).
+func estimate_subplan_hash_table_space(nentries0: float, tupleWidth: int, unknownEqFalse: bool): float {
+    let tab1space = estimate_tuple_hash_table_space(nentries0, tupleWidth);
+    if (unknownEqFalse) { return tab1space; }
+    var nentries = nentries0 / 16.0;
+    if (nentries < 1.0) { nentries = 1.0; }
+    return tab1space + estimate_tuple_hash_table_space(nentries, tupleWidth);
+}
+
+safe func subplan_is_hashable(root: PRoot, plan: Plan, unknownEqFalse: bool): bool {
+    let space = estimate_subplan_hash_table_space(plan.plan_rows, plan.plan_width, unknownEqFalse);
+    return space < get_hash_memory_limit(root.env);
+}
+
+safe func subpath_is_hashable(root: PRoot, path: Path, unknownEqFalse: bool): bool {
+    let space = estimate_subplan_hash_table_space(path.rows, asTarget(path.pathtarget).width, unknownEqFalse);
+    return space < get_hash_memory_limit(root.env);
+}
+
+safe func testexpr_is_hashable(root: PRoot, testexpr: Node?, param_ids: list[int]): bool {
+    if (testexpr == None) { return false; }
+    let t: Node = testexpr!;
+    if (t.tag == T_OpExpr) {
+        return test_opexpr_is_hashable(root, t as OpExpr, param_ids);
+    }
+    if (is_andclause(testexpr)) {
+        for (a in listCells(boolArgs(testexpr))) {
+            let an: Node = a!;
+            if (an.tag != T_OpExpr) { return false; }
+            if (not test_opexpr_is_hashable(root, an as OpExpr, param_ids)) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
+safe func test_opexpr_is_hashable(root: PRoot, testexpr: OpExpr, param_ids: list[int]): bool {
+    if (not hash_ok_operator(root, testexpr)) { return false; }
+    let args = listCells(testexpr.args);
+    if (args.length() != 2) { return false; }
+    if (contain_exec_param(args[0], param_ids)) { return false; }
+    if (contain_var_clause(args[1])) { return false; }
+    return true;
+}
+
+## hash_ok_operator(expr).
+safe func hash_ok_operator(root: PRoot, expr: OpExpr): bool {
+    let opid = expr.opno;
+    let args = listCells(expr.args);
+    if (args.length() != 2) { return false; }
+    # RANGE_EQ_OP 3882, MULTIRANGE_EQ_OP 2862
+    if (opid == ARRAY_EQ_OP or opid == RECORD_EQ_OP or opid == 3882 or opid == 2862) {
+        return op_hashjoinable(root.env.cache, opid, exprType(args[0]));
+    }
+    match (SearchSysCache1(root.env.cache, OPEROID, Datum.Int(opid))) {
+        Some(tup) => {
+            if (not tup.getBool(Anum_pg_operator_oprcanhash)) { return false; }
+            if (not func_strict(root.env.cache, tup.getOid(Anum_pg_operator_oprcode))) { return false; }
+            return true;
+        }
+        None => {
+            throw planError("cache lookup failed for operator " + opid.to_string(), "subselect.c", 880,
+                "hash_ok_operator");
+        }
+    }
+}
+
+# ---------------------------------------------------------------- EXISTS simplification
+
+## simplify_EXISTS_query(root, query): strips what an EXISTS does not need; false if it cannot.
+pub safe func simplify_EXISTS_query(root: PRoot, query: Query): bool {
+    var q = query;
+    if (q.commandType != CMD_SELECT or q.setOperations != None or q.hasAggs or q.groupingSets != None
+        or q.hasWindowFuncs or q.hasTargetSRFs or q.hasModifyingCTE or q.havingQual != None
+        or q.limitOffset != None or q.rowMarks != None) {
+        return false;
+    }
+    if (q.limitCount != None) {
+        let node = eval_const_expressions(root.env, Some(root), q.limitCount);
+        q.limitCount = node;
+        if (node == None or node!.tag != T_Const) { return false; }
+        let limit: Const = node! as Const;
+        if (not limit.constisnull and readInt8(limit) <= 0) { return false; }
+        q.limitCount = None;
+    }
+    q.targetList = None;
+    q.groupClause = None;
+    q.windowClause = None;
+    q.distinctClause = None;
+    q.sortClause = None;
+    q.hasDistinctOn = false;
+    if (q.hasGroupRTE) {
+        for (e in listCells(q.rtable)) {
+            let rte: RangeTblEntry = e! as RangeTblEntry;
+            if (rte.rtekind == RTE_GROUP) {
+                rte.rtekind = RTE_RESULT;
+                rte.groupexprs = None;
+                break;
+            }
+        }
+        q.hasGroupRTE = false;
+    }
+    return true;
+}
+
+## contain_aggs_of_level(node, levelsup) (rewriteManip.c): an Aggref or GroupingFunc of that level?
+class AggsOfLevel : ExprVisitor {
+    pub var sublevels_up: int = 0;
+
+    pub func constructor(level: int) {
+        super();
+        self.sublevels_up = level;
+    }
+
+    override pub modifier func visit(n: Node?): bool {
+        if (n == None) { return false; }
+        let node: Node = n!;
+        if (node.tag == T_Aggref) {
+            if ((node as Aggref).agglevelsup == self.sublevels_up) { return true; }
+        } else if (node.tag == T_GroupingFunc) {
+            if ((node as GroupingFunc).agglevelsup == self.sublevels_up) { return true; }
+        } else if (node.tag == T_Query) {
+            let q: Query = node as Query;
+            self.sublevels_up = self.sublevels_up + 1;
+            var me = self;
+            var r = false;
+            safe { r = query_tree_walker(q, edits: me, 0); }
+            self.sublevels_up = self.sublevels_up - 1;
+            return r;
+        }
+        var me2 = self;
+        safe { return expression_tree_walker(n, edits: me2); }
+    }
+}
+
+safe func containsAggsOfLevel(node: Node?, levelsup: int): bool {
+    var w = AggsOfLevel(levelsup);
+    return w.visit(node);
+}
+
+## The int8 value of a by-value int8 Const.
+func readInt8(c: Const): int {
+    let img = c.constvalue;
+    var v = 0;
+    var i = 7;
+    while (i >= 0) {
+        v = (v << 8) | (img[i] & 255);
+        i = i - 1;
+    }
+    return v;
+}
+
+## convert_EXISTS_to_ANY(root, subselect, &testexpr, &paramIds).
+safe func convert_EXISTS_to_ANY(root: PRoot, subselect: Query): ExistsToAny {
+    var out = ExistsToAny();
+    var sq = subselect;
+    var jt = jointreeOf(sq);
+    var whereClause = jt.quals;
+    jt.quals = None;
+    let sqn: Node = sq;
+    if (contain_vars_of_level(Some(sqn), 1)) { return out; }
+    if (contain_volatile_functions(root.env, whereClause)) { return out; }
+    let subroot = PRoot(root.env, sq, root.g);
+    whereClause = eval_const_expressions(root.env, Some(subroot), whereClause);
+    whereClause = canonicalize_qual(whereClause, false);
+    let wl = make_ands_implicit(whereClause);
+    var leftargs: list[Node?] = [];
+    var rightargs: list[Node?] = [];
+    var opids: list[int] = [];
+    var opcollations: list[int] = [];
+    var newWhere: list[Node?] = [];
+    for (e in listCells(wl)) {
+        let en: Node = e!;
+        if (en.tag == T_OpExpr) {
+            var expr: OpExpr = en as OpExpr;
+            if (hash_ok_operator(root, expr)) {
+                let args = listCells(expr.args);
+                let leftarg = args[0];
+                let rightarg = args[1];
+                if (contain_vars_of_level(leftarg, 1)) {
+                    leftargs.push(leftarg);
+                    rightargs.push(rightarg);
+                    opids.push(expr.opno);
+                    opcollations.push(expr.inputcollid);
+                    continue;
+                }
+                if (contain_vars_of_level(rightarg, 1)) {
+                    expr.opno = get_commutator(root.env.cache, expr.opno);
+                    if (expr.opno != 0 and hash_ok_operator(root, expr)) {
+                        leftargs.push(rightarg);
+                        rightargs.push(leftarg);
+                        opids.push(expr.opno);
+                        opcollations.push(expr.inputcollid);
+                        continue;
+                    }
+                    return out;
+                }
+            }
+        }
+        newWhere.push(e);
+    }
+    if (leftargs.length() == 0) { return out; }
+    let nw: Node? = nodeList(newWhere);
+    let ra: Node? = nodeList(rightargs);
+    let la: Node? = nodeList(leftargs);
+    if (contain_vars_of_level(nw, 1) or contain_vars_of_level(ra, 1)) { return out; }
+    if (root.q.hasAggs and (containsAggsOfLevel(nw, 1) or containsAggsOfLevel(ra, 1))) { return out; }
+    if (contain_vars_of_level(la, 0)) { return out; }
+    if (contain_subplans(la)) { return out; }
+    IncrementVarSublevelsUp(la, -1, 1);
+    if (newWhere.length() > 0) { jt.quals = make_ands_explicit(nodeList(newWhere)); }
+    var tlist: list[Node?] = [];
+    var testlist: list[Node?] = [];
+    var paramids: list[int] = [];
+    var resno = 1;
+    var k = 0;
+    while (k < leftargs.length()) {
+        let rightarg = rightargs[k];
+        let param = generate_new_exec_param(root, exprType(rightarg), exprTypmod(rightarg), exprCollation(rightarg));
+        let te = makeTargetEntry(rightarg, resno, None, false);
+        let ten: Node = te;
+        tlist.push(Some(ten));
+        resno = resno + 1;
+        let pn: Node = param;
+        let op = make_opclause(opids[k], BOOLOID, false, leftargs[k], Some(pn), 0, opcollations[k]);
+        let opn: Node = op;
+        testlist.push(Some(opn));
+        paramids.push(param.paramid);
+        k = k + 1;
+    }
+    sq.targetList = nodeList(tlist);
+    out.testexpr = make_ands_explicit(nodeList(testlist));
+    out.paramIds = paramids;
+    out.query = Some(sq);
+    return out;
+}
+
+# ---------------------------------------------------------------- SS_replace_correlation_vars
+
+class ReplaceCorrelationVars : ExprMutator {
+    pub let root: PRoot;
+
+    pub func constructor(root: PRoot) {
+        super();
+        self.root = root;
+    }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        let node: Node = n!;
+        let t = node.tag;
+        if (t == T_Var) {
+            let v: Var = node as Var;
+            if (v.varlevelsup > 0) {
+                var p: Param? = None;
+                safe { p = Some(replace_outer_var(self.root, v)); }
+                let pp: Param = p!;
+                return Some(pp);
+            }
+        } else if (t == T_PlaceHolderVar) {
+            throw notYet("outer-level PlaceHolderVars in a sub-select");
+        } else if (t == T_Aggref) {
+            let a: Aggref = node as Aggref;
+            if (a.agglevelsup > 0) {
+                var p: Param? = None;
+                safe { p = Some(replace_outer_agg(self.root, a)); }
+                let pp: Param = p!;
+                return Some(pp);
+            }
+        } else if (t == T_GroupingFunc) {
+            let gf: GroupingFunc = node as GroupingFunc;
+            if (gf.agglevelsup > 0) {
+                var p: Param? = None;
+                safe { p = Some(replace_outer_grouping(self.root, gf)); }
+                let pp: Param = p!;
+                return Some(pp);
+            }
+        } else if (t == T_MergeSupportFunc) {
+            if (self.root.q.commandType != CMD_MERGE) { throw notYet("MERGE support functions in a sub-select"); }
+        } else if (t == T_ReturningExpr) {
+            throw notYet("RETURNING expressions in a sub-select");
+        }
+        var me = self;
+        safe { return expression_tree_mutator(n, edits: me); }
+    }
+}
+
+## SS_replace_correlation_vars(root, expr).
+pub safe func SS_replace_correlation_vars(root: PRoot, expr: Node?): Node? {
+    var m = ReplaceCorrelationVars(root);
+    return m.mutate(expr);
+}
+
+# ---------------------------------------------------------------- SS_process_sublinks
+
+class ProcessSublinks : ExprMutator {
+    pub let root: PRoot;
+    pub let isTopQual: bool;
+    pub let skipPHVs: bool;
+
+    pub func constructor(root: PRoot, isTopQual: bool, skipPHVs: bool) {
+        super();
+        self.root = root;
+        self.isTopQual = isTopQual;
+        self.skipPHVs = skipPHVs;
+    }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        let node: Node = n!;
+        let t = node.tag;
+        if (t == T_SubLink) {
+            let sublink: SubLink = node as SubLink;
+            var loc = ProcessSublinks(self.root, false, self.skipPHVs);
+            var testexpr: Node? = None;
+            safe { testexpr = loc.mutate(sublink.testexpr); }
+            let sq: Query = sublink.subselect! as Query;
+            var r: Node? = None;
+            safe { r = make_subplan(self.root, sq, sublink.subLinkType, sublink.subLinkId, testexpr, self.isTopQual); }
+            return r;
+        }
+        if (t == T_PlaceHolderVar) {
+            let phv: PlaceHolderVar = node as PlaceHolderVar;
+            if (phv.phlevelsup > 0 or self.skipPHVs) { return n; }
+        } else if (t == T_Aggref) {
+            if ((node as Aggref).agglevelsup > 0) { return n; }
+        } else if (t == T_GroupingFunc) {
+            if ((node as GroupingFunc).agglevelsup > 0) { return n; }
+        } else if (t == T_ReturningExpr) {
+            throw notYet("RETURNING expressions in a sub-select");
+        }
+        if (is_andclause(n)) {
+            var loc = ProcessSublinks(self.root, self.isTopQual, self.skipPHVs);
+            var newargs: list[Node?] = [];
+            for (a in listCells(boolArgs(n))) {
+                var na: Node? = None;
+                safe { na = loc.mutate(a); }
+                if (is_andclause(na)) {
+                    for (x in listCells(boolArgs(na))) { newargs.push(x); }
+                } else {
+                    newargs.push(na);
+                }
+            }
+            var b: BoolExpr? = None;
+            safe { b = Some(make_andclause(nodeList(newargs))); }
+            let bb: BoolExpr = b!;
+            return Some(bb);
+        }
+        if (is_orclause(n)) {
+            var loc = ProcessSublinks(self.root, self.isTopQual, self.skipPHVs);
+            var newargs: list[Node?] = [];
+            for (a in listCells(boolArgs(n))) {
+                var na: Node? = None;
+                safe { na = loc.mutate(a); }
+                if (is_orclause(na)) {
+                    for (x in listCells(boolArgs(na))) { newargs.push(x); }
+                } else {
+                    newargs.push(na);
+                }
+            }
+            var b: BoolExpr? = None;
+            safe { b = Some(make_orclause(nodeList(newargs))); }
+            let bb: BoolExpr = b!;
+            return Some(bb);
+        }
+        var loc = ProcessSublinks(self.root, false, self.skipPHVs);
+        safe { return expression_tree_mutator(n, edits: loc); }
+    }
+}
+
+## SS_process_sublinks(root, expr, isQual).
+pub safe func SS_process_sublinks(root: PRoot, expr: Node?, isQual: bool): Node? {
+    var m = ProcessSublinks(root, isQual, false);
+    return m.mutate(expr);
+}
+
+# ---------------------------------------------------------------- outer params, initplan costs
+
+## SS_identify_outer_params(root).
+pub safe func SS_identify_outer_params(root: PRoot): void {
+    if (root.g.paramExecTypes == None) { return; }
+    var outer_params: Bitmapset? = None;
+    var proot: PRoot? = root.parentR;
+    while (proot != None) {
+        let p: PRoot = proot!;
+        for (e in listCells(p.plan_params)) {
+            let n: Node = e!;
+            let pitem: PlannerParamItem = n as PlannerParamItem;
+            outer_params = Some(bms_add_member(outer_params, pitem.paramId));
+        }
+        for (e in listCells(p.init_plans)) {
+            let n: Node = e!;
+            let sp: SubPlan = n as SubPlan;
+            for (x in intsOf(sp.setParam)) { outer_params = Some(bms_add_member(outer_params, x)); }
+        }
+        if (p.wt_param_id >= 0) { outer_params = Some(bms_add_member(outer_params, p.wt_param_id)); }
+        proot = p.parentR;
+    }
+    var r = root;
+    r.outer_params = outer_params;
+}
+
+## SS_compute_initplan_cost's outputs.
+pub class InitplanCost {
+    pub var cost: float = 0.0;
+    pub var unsafeInitplans: bool = false;
+
+    pub func constructor() { }
+}
+
+## SS_compute_initplan_cost(init_plans, &initplan_cost, &unsafe_initplans).
+pub safe func SS_compute_initplan_cost(init_plans: NodeList?): InitplanCost {
+    var out = InitplanCost();
+    for (e in listCells(init_plans)) {
+        let n: Node = e!;
+        let sp: SubPlan = n as SubPlan;
+        out.cost = out.cost + sp.startup_cost + sp.per_call_cost;
+        if (not sp.parallel_safe) { out.unsafeInitplans = true; }
+    }
+    return out;
+}
+
+## SS_charge_for_initplans(root, final_rel).
+pub safe func SS_charge_for_initplans(root: PRoot, final_rel: RelOptInfo): void {
+    if (root.init_plans == None) { return; }
+    let ic = SS_compute_initplan_cost(root.init_plans);
+    for (p in pathCells(final_rel.pathlist)) {
+        var path = p;
+        path.startup_cost = path.startup_cost + ic.cost;
+        path.total_cost = path.total_cost + ic.cost;
+        if (ic.unsafeInitplans) { path.parallel_safe = false; }
+    }
+    var fr = final_rel;
+    if (ic.unsafeInitplans) {
+        fr.partial_pathlist = None;
+        fr.consider_parallel = false;
+    } else {
+        for (p in pathCells(final_rel.partial_pathlist)) {
+            var path = p;
+            path.startup_cost = path.startup_cost + ic.cost;
+            path.total_cost = path.total_cost + ic.cost;
+        }
+    }
+}
+
+## SS_make_initplan_output_param(root, resulttype, resulttypmod, resultcollation).
+pub safe func SS_make_initplan_output_param(root: PRoot, resulttype: int, resulttypmod: int, resultcollation: int): Param {
+    return generate_new_exec_param(root, resulttype, resulttypmod, resultcollation);
+}
+
+## SS_make_initplan_from_plan(root, subroot, plan, prm).
+pub safe func SS_make_initplan_from_plan(root: PRoot, subroot: PRoot, plan: Plan, prm: Param): void {
+    var g = root.g;
+    let pln: Node = plan;
+    g.subplans = appendNode(g.subplans, pln);
+    var items = listCells(g.subpaths);
+    items.push(None);
+    g.subpaths = nodeList(items);
+    let srn: Node = subroot;
+    g.subroots = appendNode(g.subroots, srn);
+    var node = SubPlan();
+    node.subLinkType = EXPR_SUBLINK;
+    node.plan_id = list_length(g.subplans);
+    node.plan_name = subroot.plan_name;
+    node.isInitPlan = true;
+    let fc = get_first_col_type(plan);
+    node.firstColType = fc[0];
+    node.firstColTypmod = fc[1];
+    node.firstColCollation = fc[2];
+    node.parallel_safe = plan.parallel_safe;
+    node.setParam = intList([prm.paramid]);
+    var r = root;
+    let nn: Node = node;
+    r.init_plans = appendNode(r.init_plans, nn);
+    cost_subplan(subroot.env, node, plan);
+}
+
+# ---------------------------------------------------------------- sub-selects to joins
+
+## convert_VALUES_to_ANY(root, testexpr, values): `x = ANY (VALUES (..), (..))` as a ScalarArrayOpExpr, or None.
+pub safe func convert_VALUES_to_ANY(root: PRoot, testexpr: Node?, values: Query): Node? {
+    if (testexpr == None or testexpr!.tag != T_OpExpr) { return None; }
+    let op: OpExpr = testexpr! as OpExpr;
+    let args = listCells(op.args);
+    if (args.length() != 2 or list_length(values.targetList) > 1 or values.limitCount != None
+        or values.limitOffset != None or values.sortClause != None or list_length(values.rtable) != 1) {
+        return None;
+    }
+    let rte: RangeTblEntry = listCells(values.rtable)[0]! as RangeTblEntry;
+    let leftop = args[0];
+    let rightop = args[1];
+    let lists = listCells(rte.values_lists);
+    let vl: Node? = rte.values_lists;
+    if (rte.rtekind != RTE_VALUES or lists.length() < 2 or contain_volatile_functions(root.env, vl)) { return None; }
+    throw notYet("VALUES lists in ANY sub-selects (convert_VALUES_to_ANY)");
+}
+
+## The RTE addRangeTableEntryForSubquery(pstate, subselect, NULL, lateral, false) makes.
+safe func make_subquery_rte(subselect: Query, lateral: bool): RangeTblEntry {
+    var rte = RangeTblEntry();
+    rte.rtekind = RTE_SUBQUERY;
+    rte.subquery = Some(subselect);
+    rte.alias = None;
+    var colnames: list[Node?] = [];
+    for (e in listCells(subselect.targetList)) {
+        let n: Node = e!;
+        let te: TargetEntry = n as TargetEntry;
+        if (te.resjunk) { continue; }
+        var name = "";
+        match (te.resname) {
+            Some(s) => { name = s; }
+            None => { }
+        }
+        colnames.push(Some(makeString(name)));
+    }
+    var eref = Alias();
+    eref.aliasname = Some("unnamed_subquery");
+    eref.colnames = nodeList(colnames);
+    rte.eref = Some(eref);
+    rte.lateral = lateral;
+    rte.inFromCl = false;
+    return rte;
+}
+
+safe func appendRte(parse: Query, rte: RangeTblEntry): int {
+    var q = parse;
+    let rn: Node = rte;
+    q.rtable = appendNode(q.rtable, rn);
+    return list_length(q.rtable);
+}
+
+## add_antijoin_rte(parse): the RTE_JOIN of an anti join made from a sub-select.
+safe func add_antijoin_rte(parse: Query): int {
+    var rte = RangeTblEntry();
+    rte.rtekind = RTE_JOIN;
+    rte.jointype = JOIN_ANTI;
+    rte.joinmergedcols = 0;
+    rte.alias = None;
+    var eref = Alias();
+    eref.aliasname = Some("*ANTI*");
+    rte.eref = Some(eref);
+    rte.lateral = false;
+    rte.inh = false;
+    rte.inFromCl = false;
+    return appendRte(parse, rte);
+}
+
+## convert_ANY_sublink_to_join(root, sublink, under_not, available_rels): a semi (anti) JoinExpr with no larg,
+## or None.
+pub safe func convert_ANY_sublink_to_join(root: PRoot, sublink: SubLink, under_not: bool,
+    available_rels: Bitmapset?): JoinExpr? {
+    let parse = root.q;
+    let subselect: Query = sublink.subselect! as Query;
+    if (under_not and (not sublink_testexpr_is_not_nullable(root, sublink)
+        or not query_outputs_are_not_nullable(root, subselect))) {
+        return None;
+    }
+    let sqn: Node = subselect;
+    let sub_ref_outer_relids = pull_varnos_of_level(None, Some(sqn), 1);
+    let use_lateral = not bms_is_empty(sub_ref_outer_relids);
+    if (not bms_is_subset(sub_ref_outer_relids, available_rels)) { return None; }
+    let upper_varnos = pull_varnos(Some(root), sublink.testexpr);
+    if (bms_is_empty(upper_varnos)) { return None; }
+    if (not bms_is_subset(upper_varnos, available_rels)) { return None; }
+    if (contain_volatile_functions(root.env, sublink.testexpr)) { return None; }
+    let rte = make_subquery_rte(subselect, use_lateral);
+    let rtindex = appendRte(parse, rte);
+    var rtr = RangeTblRef();
+    rtr.rtindex = rtindex;
+    let subquery_vars = generate_subquery_vars(subselect.targetList, rtindex);
+    let quals = convert_testexpr(root, sublink.testexpr, subquery_vars);
+    var result = JoinExpr();
+    if (under_not) { result.jointype = JOIN_ANTI; } else { result.jointype = JOIN_SEMI; }
+    result.isNatural = false;
+    result.larg = None;
+    let rn: Node = rtr;
+    result.rarg = Some(rn);
+    result.quals = quals;
+    result.alias = None;
+    if (under_not) { result.rtindex = add_antijoin_rte(parse); } else { result.rtindex = 0; }
+    return Some(result);
+}
+
+## query_outputs_are_not_nullable(query) (clauses.c): is every output column of the query provably non-null?
+safe func query_outputs_are_not_nullable(root: PRoot, query: Query): bool {
+    if (query.setOperations != None) { return false; }
+    if (query.groupingSets != None) { return false; }
+    var subroot = PRoot(root.env, query, root.g);
+    subroot.plannerShared = root.plannerShared;
+    var safe_quals: list[Node?] = [];
+    var nonnullable_vars: list[Bitmapset?] = [];
+    var computed_nonnullable_vars = false;
+    for (e in listCells(query.targetList)) {
+        let tle: TargetEntry = e! as TargetEntry;
+        if (tle.resjunk) { continue; }
+        var expr = tle.expr;
+        while (expr != None and expr!.tag == T_RelabelType) {
+            let r: RelabelType = expr! as RelabelType;
+            expr = r.arg;
+        }
+        if (expr == None) { return false; }
+        if (query.hasGroupRTE) { expr = flatten_group_exprs(subroot, expr); }
+        expr = flatten_join_alias_for_parser(query, expr, 0);
+        if (expr_is_nonnullable(root.env, Some(subroot), expr, NOTNULL_SOURCE_CATALOG)) { continue; }
+        let en: Node = expr!;
+        if (en.tag == T_Var and (en as Var).varlevelsup == 0) {
+            let v: Var = en as Var;
+            if (not computed_nonnullable_vars) {
+                find_subquery_safe_quals(query.jointree, edits: safe_quals);
+                let sqn0: Node = nodeList(safe_quals)!;
+                let sq = flatten_join_alias_for_parser(query, Some(sqn0), 0);
+                nonnullable_vars = find_nonnullable_vars(root.env, sq);
+                computed_nonnullable_vars = true;
+            }
+            if (not mbms_is_member(v.varno, v.varattno + 7, nonnullable_vars)) { return false; }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+## find_subquery_safe_quals(jtnode, &safe_quals): the quals of the join tree that hold for every output row.
+safe func find_subquery_safe_quals(jtnode: Node?, edits safe_quals: list[Node?]): void {
+    if (jtnode == None) { return; }
+    let n: Node = jtnode!;
+    if (n.tag == T_RangeTblRef) { return; }
+    if (n.tag == T_FromExpr) {
+        let f: FromExpr = n as FromExpr;
+        for (c in listCells(f.fromlist)) { find_subquery_safe_quals(c, edits: safe_quals); }
+        if (f.quals != None) { safe_quals.push(f.quals); }
+        return;
+    }
+    if (n.tag == T_JoinExpr) {
+        let j: JoinExpr = n as JoinExpr;
+        let jt = j.jointype;
+        if (jt == JOIN_INNER) {
+            find_subquery_safe_quals(j.larg, edits: safe_quals);
+            find_subquery_safe_quals(j.rarg, edits: safe_quals);
+            if (j.quals != None) { safe_quals.push(j.quals); }
+        } else if (jt == JOIN_LEFT or jt == JOIN_SEMI or jt == JOIN_ANTI) {
+            find_subquery_safe_quals(j.larg, edits: safe_quals);
+        } else if (jt == JOIN_RIGHT) {
+            find_subquery_safe_quals(j.rarg, edits: safe_quals);
+        } else if (jt == JOIN_FULL) {
+            # nothing is safe
+        } else {
+            throw planError("unrecognized join type: " + jt.to_string(), "clauses.c", 2330, "find_subquery_safe_quals");
+        }
+        return;
+    }
+    throw planError("unrecognized node type: " + n.tag.to_string(), "clauses.c", 2336, "find_subquery_safe_quals");
+}
+
+## sublink_testexpr_is_not_nullable(root, sublink).
+safe func sublink_testexpr_is_not_nullable(root: PRoot, sublink: SubLink): bool {
+    let testexpr = sublink.testexpr;
+    var outer_exprs: list[Node?] = [];
+    var inner_exprs: list[Node?] = [];
+    if (sublink.subLinkType != ANY_SUBLINK or testexpr == None) { return false; }
+    let te: Node = testexpr!;
+    if (te.tag == T_OpExpr) {
+        let opexpr: OpExpr = te as OpExpr;
+        let args = listCells(opexpr.args);
+        if (args.length() != 2) { return false; }
+        if (not op_is_safe_index_member(root, opexpr.opno)) { return false; }
+        outer_exprs.push(args[0]);
+        inner_exprs.push(args[1]);
+    } else if (is_andclause(testexpr) or is_orclause(testexpr)) {
+        for (a in listCells(boolArgs(testexpr))) {
+            if (a == None or a!.tag != T_OpExpr) { return false; }
+            let opexpr: OpExpr = a! as OpExpr;
+            let args = listCells(opexpr.args);
+            if (args.length() != 2) { return false; }
+            if (not op_is_safe_index_member(root, opexpr.opno)) { return false; }
+            outer_exprs.push(args[0]);
+            inner_exprs.push(args[1]);
+        }
+    } else if (te.tag == T_RowCompareExpr) {
+        let rc: RowCompareExpr = te as RowCompareExpr;
+        for (opno in intsOf(rc.opnos)) {
+            if (not op_is_safe_index_member(root, opno)) { return false; }
+        }
+        for (x in listCells(rc.largs)) { outer_exprs.push(x); }
+        for (x in listCells(rc.rargs)) { inner_exprs.push(x); }
+    } else {
+        return false;
+    }
+    for (e0 in inner_exprs) {
+        var e = e0;
+        while (e != None and e!.tag == T_RelabelType) {
+            let r: RelabelType = e! as RelabelType;
+            e = r.arg;
+        }
+        if (e == None or e!.tag != T_Param) { return false; }
+        let p: Param = e! as Param;
+        if (p.paramkind != PARAM_SUBLINK) { return false; }
+    }
+    let oen: Node = nodeList(outer_exprs)!;
+    let flat = flatten_join_alias_for_parser(root.q, Some(oen), 0);
+    for (e in listCells(asList(flat))) {
+        if (not expr_is_nonnullable(root.env, Some(root), e, NOTNULL_SOURCE_HASHTABLE)) { return false; }
+    }
+    return true;
+}
+
+## convert_EXISTS_sublink_to_join(root, sublink, under_not, available_rels).
+pub safe func convert_EXISTS_sublink_to_join(root: PRoot, sublink: SubLink, under_not: bool,
+    available_rels: Bitmapset?): JoinExpr? {
+    var parse = root.q;
+    let sq0: Query = sublink.subselect! as Query;
+    if (sq0.cteList != None) { return None; }
+    let cp = copyObject(sublink.subselect);
+    var subselect: Query = cp! as Query;
+    if (not simplify_EXISTS_query(root, subselect)) { return None; }
+    var jt: FromExpr = subselect.jointree! as FromExpr;
+    var whereClause = jt.quals;
+    jt.quals = None;
+    let sqn: Node = subselect;
+    if (contain_vars_of_level(Some(sqn), 1)) { return None; }
+    if (not contain_vars_of_level(whereClause, 1)) { return None; }
+    if (contain_volatile_functions(root.env, whereClause)) { return None; }
+    jt.quals = whereClause;
+    var subroot = PRoot(root.env, subselect, root.g);
+    subroot.plannerShared = root.plannerShared;
+    preprocess_relation_rtes_for_pullup(subroot);
+    var jt2: FromExpr = subselect.jointree! as FromExpr;
+    whereClause = jt2.quals;
+    jt2.quals = None;
+    replace_empty_jointree(subselect);
+    let rtoffset = list_length(parse.rtable);
+    OffsetVarNodesQuery(subselect, rtoffset);
+    var ow = OffsetVarWalker(rtoffset, 0);
+    ow.visit(whereClause);
+    IncrementVarSublevelsUp(Some(sqn), -1, 1);
+    IncrementVarSublevelsUp(whereClause, -1, 1);
+    let clause_varnos = pull_varnos(Some(root), whereClause);
+    var upper_varnos: Bitmapset? = None;
+    for (varno in bms_members(clause_varnos)) {
+        if (varno <= rtoffset) { upper_varnos = Some(bms_add_member(upper_varnos, varno)); }
+    }
+    if (not bms_is_subset(upper_varnos, available_rels)) { return None; }
+    CombineRangeTables(parse, subselect);
+    var result = JoinExpr();
+    if (under_not) { result.jointype = JOIN_ANTI; } else { result.jointype = JOIN_SEMI; }
+    result.isNatural = false;
+    result.larg = None;
+    let jt3: FromExpr = subselect.jointree! as FromExpr;
+    if (list_length(jt3.fromlist) == 1) {
+        result.rarg = listCells(jt3.fromlist)[0];
+    } else {
+        let jn: Node = jt3;
+        result.rarg = Some(jn);
+    }
+    result.usingClause = None;
+    result.join_using_alias = None;
+    result.quals = whereClause;
+    result.alias = None;
+    if (under_not) { result.rtindex = add_antijoin_rte(parse); } else { result.rtindex = 0; }
+    return Some(result);
+}
