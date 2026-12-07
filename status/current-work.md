@@ -33,7 +33,18 @@
   multirangetypes 3,804 -> 335; CREATE TYPE AS RANGE; pg_input_is_valid; fmgr 1,457. Not built natively after its
   last two fixes (multirange(anyrange), subtype_opclass). Open: range_typanalyze (ANALYZE on a range column may
   fail), range GiST/SP-GiST, DROP TYPE, pg_input_error_info (needs SRFs in FROM returning rows).
-  Next gaps: executor IndexScan/BitmapHeapScan (catalog lookups get index plans), EXPLAIN, geometric types.
+  Geometry merged (b6eebef): all of geo_ops.c; diff_geo 13,561/13,561 function cases, 524/588 SQL natively; circle
+  passes; geometry diff 5,141 -> 32 lines; fmgr 1,695/3,149. First native build of the range merge was clean.
+  Indexes merged (dfb5f0f): IndexScan/IndexOnlyScan/Bitmap* executor nodes (catalog index plans run), nbtree for
+  heap tables, CREATE/DROP INDEX, maintenance + HOT, VACUUM of indexes, plancat. create_index 3,809 -> 3,300,
+  btree_index 742 -> 670. Open: PRIMARY KEY/UNIQUE constraints, expression/partial indexes, MIN/MAX via index,
+  predtest on x = ANY(array), REINDEX.
+  NATIVE-ONLY BUG (2026-12-07): lookupTypeCacheOperators returns a nonzero eq_opr for types with no btree/hash
+  opclass (json, point, ...) natively (interpreted: 0). ANALYZE on such a column fails "cache lookup failed for
+  function 0"; DISTINCT gives "could not implement DISTINCT". Absent in main's 18:05 binary (before the test_setup,
+  ranges and geometry merges). Probe: scratch/lead/probe. Pre-existing: GROUP BY / UNION on json give planner
+  errors instead of upstream's "could not identify an equality operator".
+  Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
   diff_analyze 30,672/31,999 identical. Native checker builds in diff_syntax now take the build lock (61ca3bc).
