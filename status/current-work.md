@@ -28,7 +28,11 @@
   the reference for test_setup's tables), CTAS/SELECT INTO, INHERITS, CREATE FUNCTION (sql/internal; regress.so via a
   registry, only binary_coercible runs), btree/hash opclasses, GRANT/REVOKE, tablespaces (in place), enums, COPY via
   heap_multi_insert. test_setup diff 245 -> 62 lines (left: point_in/path_in, CreateRangeStmt). Full suite 2/243,
-  no crash (run with the build lock free). Range/multirange agent still running.
+  no crash (run with the build lock free).
+  Range/multirange merged (93658df): diff_ranges 924/1,123 identical; rangetypes regress diff 2,074 -> 409 lines,
+  multirangetypes 3,804 -> 335; CREATE TYPE AS RANGE; pg_input_is_valid; fmgr 1,457. Not built natively after its
+  last two fixes (multirange(anyrange), subtype_opclass). Open: range_typanalyze (ANALYZE on a range column may
+  fail), range GiST/SP-GiST, DROP TYPE, pg_input_error_info (needs SRFs in FROM returning rows).
   Next gaps: executor IndexScan/BitmapHeapScan (catalog lookups get index plans), EXPLAIN, geometric types.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
