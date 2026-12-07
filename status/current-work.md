@@ -16,7 +16,11 @@
   statements 43; eager aggregation 31. Parameterized nested-loop plans are fenced with notYet (native stack overflow
   in libOS release: status/loup-asks/native-release-recursion-param-nestloop.md).
   FIRST pg_regress score on main e98d207: 1/243 (md5). Causes: the server dies silently ~101 s into group 3
-  (geometry/horology/regex/... 19 parallel), so ~180 later tests get "connection refused" (lead hunting it);
+  (geometry/horology/regex/... 19 parallel), so ~180 later tests get "connection refused". Diagnosed: opr_sanity's
+  pg_proc self-joins (9M row pairs) grow the native server to 7.8 GB (alone it answers correctly, 0 rows); with an
+  agent's 7.5 GB build alongside, the kernel kills it. Cause: Loup never frees Result payloads natively
+  (ak_18RDPN0DADN9); Loup fixed it on main (per-site verdict, loup#2500 VBP-2), ships in 1.36.2. Until then run
+  pg_regress only when no native build is running, and re-measure on 1.36.2;
   test_setup fails (VACUUM x18, CREATE FUNCTION x8, INHERITS x5, CTAS, CreateRangeStmt, GRANT, opclass, tablespace,
   CREATE TYPE) so later tests lack its tables; missing builtins 1,574 (range_constructor2 353, multirange_in 116,
   pg_input_is_valid 97, range_in 71, extract_date 70, box_in 69, macaddr8/cidr_in 56, numeric_to_char/number 46).
