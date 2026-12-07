@@ -60,7 +60,8 @@ FAMILIES = [
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
-    ("reg", ["regproc", "partitionfuncs", "enum_funcs", "acl_funcs"]),
+    ("reg", ["regproc", "partitionfuncs", "enum_funcs", "acl_funcs", "ruleutils_fmgr", "backend.catalog.pg_publication",
+             "backend.catalog.objectaddress"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
@@ -125,7 +126,7 @@ RET = {
 }
 
 # SQL types a string / int-array / text-array Loup value stands for
-STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json",
+STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json", "pg_node_tree",
                 # aclitem: its function-manager form (source/backend/utils/adt/aclitem_codec.loup)
                 "aclitem"}
 # (a plain list stands for an array only where NULL elements and dimensions cannot occur)
