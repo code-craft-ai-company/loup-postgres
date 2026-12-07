@@ -17,7 +17,9 @@ Outputs (all under source/backend/utils/):
   fmgroids.loup               F_<PRONAME>[_<ARGTYPES>] constants, named and numbered as fmgroids.h
 
 An ADT function is taken when its name is the prosrc of an internal pg_proc entry and its Loup signature
-maps onto that entry's SQL argument and result types (the table in ARG / RET below). A parameter named
+maps onto that entry's SQL argument and result types (the table in ARG / RET below). A `bytes` parameter named
+`buf` for an SQL `internal` argument is a binary receive function's message (upstream's StringInfo), passed as
+Datum.Bytes. A parameter named
 `collid` receives the call's collation, one named `dts` (a DateTimeSettings) the session's date/time
 settings, one named `sess` (an FmgrSession) the session's catalogs and search path, an int named `byteaOutput`
 the bytea_output setting, an int named `maxStackDepth` the max_stack_depth setting in kB (the json family's
@@ -68,6 +70,8 @@ FAMILIES = [
     ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs"]),
     # jsonpath (E09.16)
     ("jsonpath", ["jsonpath", "jsonpath_exec"]),
+    # the geometric types (geo_ops.c, geo_selfuncs.c, the index-free part of geo_spgist.c)
+    ("geo", ["geo_ops", "geo_selfuncs", "geo_spgist"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
@@ -126,8 +130,10 @@ STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json
 # SQL types a `bytes` Loup value stands for: bytea; bit and varbit (upstream's VarBit without the varlena header:
 # the int32 bit length, little-endian, then the bits); uuid (its 16 bytes); tid (its 6 bytes);
 # jsonb (upstream's Jsonb without the varlena header: the root container); jsonpath (upstream's JsonPath without
-# the varlena header: the uint32 header, then the flattened items)
-BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath"}
+# the varlena header: the uint32 header, then the flattened items); the geometric types (their structs, path and
+# polygon without the varlena header: source/backend/utils/adt/geo_decls.loup)
+BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath",
+               "point", "lseg", "path", "box", "polygon", "line", "circle"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
@@ -434,6 +440,11 @@ def plan(proc, fn, types, family=None):
             continue
         if ptype not in ARG:
             return "parameter type %s" % ptype
+        if pname == "buf" and ptype == "bytes" and i < proc.nargs and proc.argtypes[i] == "internal":
+            # a binary receive function (typreceive): the message bytes (upstream's StringInfo) as Datum.Bytes
+            args.append(ARG[ptype].format(i=i))
+            i += 1
+            continue
         if i >= proc.nargs:
             return "more parameters than pg_proc arguments"
         if not compatible(ptype, proc.argtypes[i], types):
