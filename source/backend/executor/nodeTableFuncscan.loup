@@ -1,0 +1,301 @@
+@mode(host.dual)
+
+# The TableFuncScan node for JSON_TABLE (roadmap E09.16): all the rows of the table function computed into a
+# tuplestore at the first fetch, then read row by row. Upstream: src/backend/executor/nodeTableFuncscan.c
+# (ExecInitTableFuncScan, TableFuncNext, tfuncFetchRows, tfuncLoadRows, ExecReScanTableFuncScan) and the JSON_TABLE
+# routine of src/backend/utils/adt/jsonpath_exec.c (JsonTableInitOpaque, JsonTableInitPlan,
+# JsonTableResetRowPattern, JsonTablePlanNextRow / ScanNextRow / JoinNextRow, JsonTableResetNestedPlan,
+# JsonTableGetValue). XMLTABLE is not supported (there is no xml type).
+#
+# The JsonTablePlan tree is flattened into a list of plan states that refer to each other by index.
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (listCells, listInts);
+from backend.nodes.generated.nodetags import (T_JsonTablePathScan, T_JsonTableSiblingJoin);
+from backend.nodes.generated.plannodes import (TableFuncScan);
+from backend.nodes.generated.primnodes import (TableFunc, JsonExpr, JsonTablePathScan, JsonTableSiblingJoin,
+    JsonTablePath, Const);
+from backend.nodes.generated.value import (StringValue);
+from backend.nodes.generated.node_enums import (TFT_JSON_TABLE);
+from backend.utils.fmgr.datum import (Datum, noRef, datumBytes);
+from backend.utils.adt.jsonpath_exec import (JsonPathVariable, JsonPathOutcome, JsonPathQueryItems);
+from backend.executor.execnodes import (PlanState, EState, ExprState, TupleDesc, TupleTableSlot, execNotSupported,
+    execError);
+from backend.executor.execTypes import (exprType, exprTypmod, constDatum, nodeOf);
+from backend.executor.execExpr import (ExecInitExpr);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.executor.execTuplestore import (Tuplestore);
+from backend.executor.execScan import (ScanState, buildContext);
+
+## JsonTablePlanState.
+class JtPlan {
+    pub var isScan: bool = true;
+    pub var path: bytes;
+    pub var errorOnError: bool = false;
+    pub var nested: int = -1;
+    pub var left: int = -1;
+    pub var right: int = -1;
+    pub var parent: int = -1;
+    pub var found: list[bytes] = [];
+    pub var iter: int = 0;
+    pub var current: bytes;
+    pub var currentNull: bool = true;
+    pub var ordinal: int = 0;
+
+    pub func constructor() {
+        self.path = bytesFromInts([]);
+        self.current = bytesFromInts([]);
+    }
+}
+
+pub class TableFuncScanState : ScanState {
+    var docexpr: ExprState;
+    var passing: list[ExprState] = [];
+    var passingNames: list[string] = [];
+    var passingTypes: list[int] = [];
+    var passingTypmods: list[int] = [];
+    var colvalexprs: list[ExprState] = [];
+    var hasColExpr: list[bool] = [];
+    var colplan: list[int] = [];
+    var plans: list[JtPlan] = [];
+    var vars: list[JsonPathVariable] = [];
+    var natts: int = 0;
+    var tstore: Tuplestore;
+    var loaded: bool = false;
+
+    pub func constructor(plan: Node?, estate: EState, desc: TupleDesc) {
+        super(plan, estate);
+        self.docexpr = ExprState();
+        self.tstore = Tuplestore(desc);
+        self.natts = desc.natts;
+    }
+
+    pub modifier func setDocExpr(e: ExprState): void { self.docexpr = e; }
+
+    pub modifier func addPassing(e: ExprState, name: string, typid: int, typmod: int): void {
+        self.passing.push(e);
+        self.passingNames.push(name);
+        self.passingTypes.push(typid);
+        self.passingTypmods.push(typmod);
+    }
+
+    pub modifier func addColumn(e: ExprState, has: bool): void {
+        self.colvalexprs.push(e);
+        self.hasColExpr.push(has);
+        self.colplan.push(-1);
+    }
+
+    ## JsonTableInitPlan: the plan states of `plan` (below `parent`); returns the index of its state.
+    pub safe modifier func initPlan(plan: Node?, parent: int): int {
+        let n = nodeOf(plan);
+        var ps = JtPlan();
+        ps.parent = parent;
+        let idx = self.plans.length();
+        self.plans.push(ps);
+        if (n.tag == T_JsonTablePathScan) {
+            let scan = n as JsonTablePathScan;
+            let p: JsonTablePath = scan.path! as JsonTablePath;
+            let c: Const = p.value! as Const;
+            self.plans[idx].path = datumBytes(constDatum(c).ref);
+            self.plans[idx].errorOnError = scan.errorOnError;
+            var i = scan.colMin;
+            while (i >= 0 and i <= scan.colMax) {
+                self.colplan[i] = idx;
+                i = i + 1;
+            }
+            match scan.child {
+                Some(ch) => {
+                    let k = self.initPlan(scan.child, idx);
+                    self.plans[idx].nested = k;
+                }
+                None => {}
+            }
+        } else if (n.tag == T_JsonTableSiblingJoin) {
+            let join = n as JsonTableSiblingJoin;
+            self.plans[idx].isScan = false;
+            let l = self.initPlan(join.lplan, parent);
+            let r = self.initPlan(join.rplan, parent);
+            self.plans[idx].left = l;
+            self.plans[idx].right = r;
+        } else {
+            throw execError("invalid JsonTablePlan " + n.tag.to_string(), "jsonpath_exec.c", 0, "JsonTableInitPlan");
+        }
+        return idx;
+    }
+
+    ## JsonTableResetRowPattern.
+    safe modifier func resetRowPattern(i: int, item: bytes): void {
+        var out = JsonPathOutcome();
+        let found = JsonPathQueryItems(item, self.plans[i].path, self.plans[i].errorOnError, self.vars, edits: out);
+        if (out.error) {
+            self.plans[i].found = [];
+        } else {
+            self.plans[i].found = found;
+        }
+        self.plans[i].iter = 0;
+        self.plans[i].current = bytesFromInts([]);
+        self.plans[i].currentNull = true;
+        self.plans[i].ordinal = 0;
+    }
+
+    safe modifier func planNextRow(i: int): bool {
+        if (self.plans[i].isScan) { return self.scanNextRow(i); }
+        if (not self.planNextRow(self.plans[i].left)) {
+            if (not self.planNextRow(self.plans[i].right)) { return false; }
+        }
+        return true;
+    }
+
+    ## JsonTablePlanScanNextRow.
+    safe modifier func scanNextRow(i: int): bool {
+        let nested = self.plans[i].nested;
+        if (not self.plans[i].currentNull) {
+            if (nested >= 0 and self.planNextRow(nested)) { return true; }
+        }
+        let it = self.plans[i].iter;
+        if (it >= self.plans[i].found.length()) {
+            self.plans[i].current = bytesFromInts([]);
+            self.plans[i].currentNull = true;
+            return false;
+        }
+        let row = self.plans[i].found[it];
+        self.plans[i].iter = it + 1;
+        self.plans[i].current = row;
+        self.plans[i].currentNull = false;
+        self.plans[i].ordinal = self.plans[i].ordinal + 1;
+        if (nested >= 0) {
+            self.resetNestedPlan(nested);
+            self.planNextRow(nested);
+        }
+        return true;
+    }
+
+    ## JsonTableResetNestedPlan.
+    safe modifier func resetNestedPlan(i: int): void {
+        if (self.plans[i].isScan) {
+            let parent = self.plans[i].parent;
+            if (not self.plans[parent].currentNull) {
+                let item = self.plans[parent].current;
+                self.resetRowPattern(i, item);
+            }
+        } else {
+            self.resetNestedPlan(self.plans[i].left);
+            self.resetNestedPlan(self.plans[i].right);
+        }
+    }
+
+    ## tfuncFetchRows + tfuncLoadRows with the JSON_TABLE routine.
+    safe modifier func fetchRows(): void {
+        self.tstore.clear();
+        # JsonTableInitOpaque: the PASSING arguments
+        var vars: list[JsonPathVariable] = [];
+        for (var i = 0; i < self.passing.length(); i = i + 1) {
+            let w = ExecEvalExpr(edits: self.passing[i], edits: self.ps_ExprContext);
+            vars.push(JsonPathVariable(self.passingNames[i], self.passingTypes[i], self.passingTypmods[i], w,
+                self.passing[i].regref[0], self.passing[i].regnull[0]));
+        }
+        self.vars = vars;
+        for (var i = 0; i < self.plans.length(); i = i + 1) {
+            self.plans[i].found = [];
+            self.plans[i].iter = 0;
+            self.plans[i].currentNull = true;
+            self.plans[i].ordinal = 0;
+        }
+        ExecEvalExpr(edits: self.docexpr, edits: self.ps_ExprContext);
+        if (self.docexpr.regnull[0]) { return; }
+        let doc = datumBytes(self.docexpr.regref[0]);
+        self.resetRowPattern(0, doc);
+        var slot = self.ss_ScanTupleSlot;
+        while (self.planNextRow(0)) {
+            slot.clear();
+            for (var col = 0; col < self.natts; col = col + 1) {
+                let p = self.colplan[col];
+                if (self.plans[p].currentNull) {
+                    slot.values[col] = 0;
+                    slot.refs[col] = noRef();
+                    slot.isnull[col] = true;
+                } else if (self.hasColExpr[col]) {
+                    let saveWord = self.ps_ExprContext.caseValue_datum;
+                    let saveRef = self.ps_ExprContext.caseValue_ref;
+                    let saveNull = self.ps_ExprContext.caseValue_isNull;
+                    self.ps_ExprContext.caseValue_datum = 0;
+                    self.ps_ExprContext.caseValue_ref = Datum.Bytes(self.plans[p].current);
+                    self.ps_ExprContext.caseValue_isNull = false;
+                    let w = ExecEvalExpr(edits: self.colvalexprs[col], edits: self.ps_ExprContext);
+                    self.ps_ExprContext.caseValue_datum = saveWord;
+                    self.ps_ExprContext.caseValue_ref = saveRef;
+                    self.ps_ExprContext.caseValue_isNull = saveNull;
+                    slot.values[col] = w;
+                    slot.isnull[col] = self.colvalexprs[col].regnull[0];
+                    if (self.colvalexprs[col].resultByRef) {
+                        slot.refs[col] = self.colvalexprs[col].regref[0];
+                    } else {
+                        slot.refs[col] = noRef();
+                    }
+                } else {
+                    slot.values[col] = self.plans[p].ordinal;
+                    slot.refs[col] = noRef();
+                    slot.isnull[col] = false;
+                }
+            }
+            slot.storeVirtual();
+            self.tstore.putSlot(edits: slot);
+        }
+    }
+
+    ## TableFuncNext.
+    override pub safe modifier func accessNext(): TupleTableSlot {
+        if (not self.loaded) {
+            self.fetchRows();
+            self.tstore.rescan();
+            self.loaded = true;
+        }
+        self.tstore.getSlot(edits: self.ss_ScanTupleSlot);
+        return self.ss_ScanTupleSlot;
+    }
+
+    ## ExecReScanTableFuncScan: computed again when a parameter changed, else read again.
+    override pub safe modifier func rescan(): void {
+        if (self.chgParam.length() > 0) {
+            self.loaded = false;
+        } else if (self.loaded) {
+            self.tstore.rescan();
+        }
+    }
+}
+
+## ExecInitTableFuncScan.
+pub safe func ExecInitTableFuncScan(node: Node, estate: EState, eflags: int): PlanState {
+    let plan = node as TableFuncScan;
+    let tf: TableFunc = plan.tablefunc! as TableFunc;
+    if (tf.functype != TFT_JSON_TABLE) { throw execNotSupported("XMLTABLE"); }
+    var desc = TupleDesc();
+    let names = listCells(tf.colnames);
+    let types = listInts(tf.coltypes);
+    let typmods = listInts(tf.coltypmods);
+    let colls = listInts(tf.colcollations);
+    for (var i = 0; i < types.length(); i = i + 1) {
+        let nm: StringValue = names[i]! as StringValue;
+        desc.addAttr(nm.sval!, types[i], typmods[i], colls[i]);
+    }
+    var ts = TableFuncScanState(Some(node), estate, desc);
+    ts.setScanType(desc);
+    ts.initScanCommon(plan.scanrelid);
+    let ctx = buildContext(ts);
+    ts.setDocExpr(ExecInitExpr(tf.docexpr, ctx));
+    let je: JsonExpr = tf.docexpr! as JsonExpr;
+    let pnames = listCells(je.passing_names);
+    let pvals = listCells(tf.passingvalexprs);
+    for (var i = 0; i < pvals.length(); i = i + 1) {
+        let nm: StringValue = pnames[i]! as StringValue;
+        ts.addPassing(ExecInitExpr(pvals[i], ctx), nm.sval!, exprType(pvals[i]), exprTypmod(pvals[i]));
+    }
+    for (c in listCells(tf.colvalexprs)) {
+        match c {
+            Some(e) => { ts.addColumn(ExecInitExpr(c, ctx), true); }
+            None => { ts.addColumn(ExprState(), false); }
+        }
+    }
+    ts.initPlan(tf.plan, -1);
+    return ts;
+}

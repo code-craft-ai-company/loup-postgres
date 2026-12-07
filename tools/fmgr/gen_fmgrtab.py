@@ -55,7 +55,7 @@ FAMILIES = [
     ("float", ["float"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
     ("numeric", ["numeric", "cash"]),
-    ("datetime", ["date", "timestamp"]),
+    ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs"]),
@@ -66,6 +66,8 @@ FAMILIES = [
     ("agg", ["float_agg", "numeric_agg", "aggstate"]),
     # json and jsonb (E09.15)
     ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs"]),
+    # jsonpath (E09.16)
+    ("jsonpath", ["jsonpath", "jsonpath_exec"]),
     # range and multirange types
     ("range", ["rangetypes", "multirangetypes", "misc"]),
 ]
@@ -73,7 +75,7 @@ FAMILIES = [
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
 # datumBytes(): natively, a `bytes` value returned out of a match is copied (status/loup-asks/
 # native-bytes-copied-on-store.md), and a jsonb can be large
-BIND_BYTES_FAMILIES = {"json"}
+BIND_BYTES_FAMILIES = {"json", "jsonpath"}
 
 # family -> extra fmgrapi helpers its adapters call (parameter conventions below)
 FAMILY_FMGRAPI_EXTRA = {
@@ -81,6 +83,7 @@ FAMILY_FMGRAPI_EXTRA = {
     "reg": ["fcSession"],
     "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
     "json": ["fcMaxStackDepth", "fmgrInternalError"],
+    "jsonpath": ["fmgrInternalError"],
 }
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
@@ -122,8 +125,9 @@ STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json
 # (a plain list stands for an array only where NULL elements and dimensions cannot occur)
 # SQL types a `bytes` Loup value stands for: bytea; bit and varbit (upstream's VarBit without the varlena header:
 # the int32 bit length, little-endian, then the bits); uuid (its 16 bytes); tid (its 6 bytes);
-# jsonb (upstream's Jsonb without the varlena header: the root container)
-BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid"}
+# jsonb (upstream's Jsonb without the varlena header: the root container); jsonpath (upstream's JsonPath without
+# the varlena header: the uint32 header, then the flattened items)
+BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
