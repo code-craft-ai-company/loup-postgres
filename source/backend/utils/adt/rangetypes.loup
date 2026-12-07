@@ -1,0 +1,1900 @@
+@mode(host.dual)
+
+# Range types: I/O (text and binary), constructors, accessors, the operators, set operations, the btree and hash
+# support functions, range_intersect_agg's transition function, the canonical and subtype_diff functions of the
+# built-in range types, and the support functions the other range modules share (range_serialize,
+# range_deserialize, range_cmp_bounds, make_range, ...). Upstream: src/backend/utils/adt/rangetypes.c (function
+# names are upstream's pg_proc.prosrc, so the generated function table maps pg_proc entries to them).
+#
+# Representation: a range value is Datum.Bytes holding upstream's RangeType without its 4-byte varlena header:
+# the range type's OID (4 bytes, little-endian), the lower and upper bound values when present (each laid out as
+# heap_fill_tuple lays out an attribute: aligned to the subtype's typalign counting the varlena header that is not
+# held, a packable varlena of at most 126 data bytes with a 1-byte header), then the flags byte. So the stored
+# form of a range (a heap tuple, a Const) is the varlena header plus these bytes, exactly upstream's, and
+# pg_column_size, the page layout and the binary I/O are upstream's.
+#
+# A bound value is held while a range is taken apart (range_deserialize) as the subtype's datum: its word for a
+# by-value subtype (RangeBound.val), its Datum otherwise (RangeBound.ref). The bound values a range holds are
+# converted to and from their stored form here (`fetchBoundValue`, `writeBoundValue`) for every subtype whose
+# representation the server has (by-value types, text-like types, numeric, bytea, bit, varbit, jsonb, uuid,
+# name, interval, timetz, and ranges and multiranges themselves).
+#
+# The type cache entry (lookup_type_cache(rngtypid, TYPECACHE_RANGE_INFO)) is `RangeTypeInfo`, built on first use
+# per range type and kept for the process (range_get_typcache): the subtype's storage, the collation, and call
+# frames for the subtype's comparison function and the canonical function, reused by every call (a by-value bound
+# comparison allocates nothing). For the subtypes whose btree comparison is a plain comparison of their words
+# (int2, int4, int8, oid, date, time, timestamp, timestamptz, money) the comparison is made inline.
+#
+# Not here (no index access methods yet): range_sortsupport, the GiST and SP-GiST support functions
+# (rangetypes_gist.c, rangetypes_spgist.c).
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_DATA_EXCEPTION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+    ERRCODE_DATETIME_VALUE_OUT_OF_RANGE, ERRCODE_SYNTAX_ERROR, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_UNDEFINED_FUNCTION, ERRCODE_INTERNAL_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_PROTOCOL_VIOLATION);
+from backend.utils.fmgr.datum import (Datum, BoolGetDatum, Float8GetDatum, noRef);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, ErrorSaveContext, InvalidOid,
+    InitFunctionCallInfoData, FunctionCallInvoke, setArg, setArgRef, setArgNull, fmgrError, fmgrLookup,
+    SOFT_ERROR_OCCURRED, fmgrInternalError, get_fn_expr_argtype, SRF_IS_FIRSTCALL, SRF_FIRSTCALL_INIT,
+    SRF_PERCALL_SETUP, SRF_RETURN_NEXT_REF, SRF_RETURN_DONE, FuncCallContext);
+from backend.utils.fmgr.fmgrtypes import (FmgrTypeRow, FmgrRangeRow);
+from backend.utils.cache.typcache import (typeRow, rangeRow, isRangeType, isMultirangeType, format_type_be);
+from backend.utils.adt.numeric import (Numeric, numeric_sub, numeric_lt, numeric_float8_no_overflow);
+from backend.utils.adt.datetypes import (Interval, TimeTzADT, IS_VALID_DATE, DATE_NOT_FINITE);
+from common.hashfn import (hash_bytes_uint32, hash_uint32_extended, u32ToInt32);
+from common.ryu_common import (double_to_bits, bits_to_double);
+
+# ---------------------------------------------------------------- rangetypes.h
+
+pub const RANGE_EMPTY: int = 1;
+pub const RANGE_LB_INC: int = 2;
+pub const RANGE_UB_INC: int = 4;
+pub const RANGE_LB_INF: int = 8;
+pub const RANGE_UB_INF: int = 16;
+pub const RANGE_LB_NULL: int = 32;
+pub const RANGE_UB_NULL: int = 64;
+pub const RANGE_CONTAIN_EMPTY: int = 128;
+
+pub func RANGE_HAS_LBOUND(flags: int): bool { return (flags & (RANGE_EMPTY | RANGE_LB_NULL | RANGE_LB_INF)) == 0; }
+pub func RANGE_HAS_UBOUND(flags: int): bool { return (flags & (RANGE_EMPTY | RANGE_UB_NULL | RANGE_UB_INF)) == 0; }
+
+const INT32_MAX: int = 2147483647;
+const INT64_MAX: int = 9223372036854775807;
+const USECS_PER_SEC: float = 1000000.0;
+const M32: int = 4294967295;
+
+## Either bound of a range (RangeBound, not what is stored): `val` the bound's word for a by-value subtype, `ref`
+## its value otherwise (noRef() for a by-value subtype or no value).
+pub struct RangeBound {
+    pub let val: int;
+    pub let ref: Datum;
+    pub let infinite: bool;
+    pub let inclusive: bool;
+    pub let lower: bool;
+}
+
+## A range taken apart (range_deserialize): its bounds, whether it is empty, and its flags byte.
+pub struct RangeParts {
+    pub let lower: RangeBound;
+    pub let upper: RangeBound;
+    pub let empty: bool;
+    pub let flags: int;
+}
+
+## `b` with other inclusive / lower flags (the bound flips of range_minus, bounds_adjacent, ...).
+pub func boundWith(b: RangeBound, inclusive: bool, lower: bool): RangeBound {
+    return RangeBound(val = b.val, ref = b.ref, infinite = b.infinite, inclusive = inclusive, lower = lower);
+}
+
+## A finite bound holding the datum `val` / `ref`.
+pub func makeBound(val: int, ref: Datum, infinite: bool, inclusive: bool, lower: bool): RangeBound {
+    return RangeBound(val = val, ref = ref, infinite = infinite, inclusive = inclusive, lower = lower);
+}
+
+func rngError(sqlstate: string, msg: string, line: int, routine: string): ErrorData {
+    return makeError(sqlstate, msg, "rangetypes.c", line, routine);
+}
+
+func rngInternal(msg: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, msg, "rangetypes.c", line, routine));
+}
+
+## ereturn(escontext, ...): save `e` into `esc` when there is one, else throw it.
+pub func rngSoftError(esc: Option[ErrorSaveContext], e: ErrorData): void {
+    match esc {
+        Some(c) => { safe { c.save(e); } }
+        None => { throw PgError(e); }
+    }
+}
+
+# ---------------------------------------------------------------- the type cache entry
+
+# How a subtype's values are stored inside a range, and which Datum holds them in memory.
+pub const SUB_BYVAL_SIGNED: int = 0;
+pub const SUB_BYVAL_UNSIGNED: int = 1;
+pub const SUB_TEXT: int = 2;
+pub const SUB_BYTES: int = 3;
+pub const SUB_NUMERIC: int = 4;
+pub const SUB_NAME: int = 5;
+pub const SUB_INTERVAL: int = 6;
+pub const SUB_TIMETZ: int = 7;
+pub const SUB_FIXED_BYTES: int = 8;
+pub const SUB_CSTRING: int = 9;
+pub const SUB_UNSUPPORTED: int = 10;
+
+## How values of type `typid` are held (the SUB_* constants), as heaptuple.loup stores them.
+pub func subtypeKind(typid: int): int {
+    let t = typeRow(typid);
+    if (t.typbyval) {
+        if (typid == 16 or typid == 18 or typid == 26 or typid == 28 or typid == 29 or typid == 700
+            or t.typname.startsWith("reg")) {
+            return SUB_BYVAL_UNSIGNED;
+        }
+        return SUB_BYVAL_SIGNED;
+    }
+    if (typid == 19) { return SUB_NAME; }
+    if (typid == 25 or typid == 1043 or typid == 1042 or typid == 114 or typid == 142 or typid == 194) {
+        return SUB_TEXT;
+    }
+    if (typid == 17 or typid == 1560 or typid == 1562 or typid == 3802) { return SUB_BYTES; }
+    if (t.typtype == "r" or t.typtype == "m") { return SUB_BYTES; }
+    if (typid == 1700) { return SUB_NUMERIC; }
+    if (typid == 1186) { return SUB_INTERVAL; }
+    if (typid == 1266) { return SUB_TIMETZ; }
+    if (t.typlen == -2) { return SUB_CSTRING; }
+    if (t.typlen > 0 and (typid == 2950 or typid == 27)) { return SUB_FIXED_BYTES; }
+    return SUB_UNSUPPORTED;
+}
+
+# The alignment in bytes of a typalign letter.
+func alignOfLetter(a: string): int {
+    if (a == "c") { return 1; }
+    if (a == "s") { return 2; }
+    if (a == "d") { return 8; }
+    return 4;
+}
+
+## Whether the btree comparison function `cmpproc` compares the words of its arguments as signed integers
+## (btint2cmp, btint4cmp, btint8cmp, btoidcmp, cash_cmp, date_cmp, time_cmp, timestamp_cmp, timestamptz_cmp).
+func plainWordCmp(cmpproc: int): bool {
+    return cmpproc == 350 or cmpproc == 351 or cmpproc == 842 or cmpproc == 356 or cmpproc == 377
+        or cmpproc == 1092 or cmpproc == 1107 or cmpproc == 2045 or cmpproc == 1314;
+}
+
+## A range type's type cache entry (TypeCacheEntry with TYPECACHE_RANGE_INFO): see the header.
+pub class RangeTypeInfo {
+    pub let type_id: int;
+    pub let subtype: int;
+    pub let multirange: int;
+    pub let rng_collation: int;
+    ## The range type's own typalign in bytes (a multirange lays its ranges out with it).
+    pub let rangeAlign: int;
+    pub let typlen: int;
+    pub let typbyval: bool;
+    pub let typalign: int;
+    ## TYPE_IS_PACKABLE: a varlena subtype whose typstorage is not 'p'.
+    pub let packable: bool;
+    pub let subKind: int;
+    pub let cmpProc: int;
+    pub let fastCmp: bool;
+    pub let canonicalProc: int;
+    pub let subdiffProc: int;
+    pub let cmpFc: FunctionCallInfo;
+    pub let subdiffFc: FunctionCallInfo;
+    pub let canonicalFinfo: FmgrInfo;
+
+    pub func constructor(rr: FmgrRangeRow) {
+        let st = typeRow(rr.rngsubtype);
+        let rt = typeRow(rr.rngtypid);
+        self.type_id = rr.rngtypid;
+        self.subtype = rr.rngsubtype;
+        self.multirange = rr.rngmultitypid;
+        self.rng_collation = rr.rngcollation;
+        self.rangeAlign = alignOfLetter(rt.typalign);
+        self.typlen = st.typlen;
+        self.typbyval = st.typbyval;
+        self.typalign = alignOfLetter(st.typalign);
+        self.packable = st.typlen == -1 and st.typstorage != "p";
+        self.subKind = subtypeKind(rr.rngsubtype);
+        self.cmpProc = rr.cmpproc;
+        self.fastCmp = plainWordCmp(rr.cmpproc);
+        self.canonicalProc = rr.rngcanonical;
+        self.subdiffProc = rr.rngsubdiff;
+        if (rr.cmpproc == InvalidOid) {
+            throw rngInternal("cache lookup failed for comparison function of range subtype", 0, "load_rangetype_info");
+        }
+        let cmpInfo = fmgrLookup(rr.cmpproc);
+        self.cmpFc = InitFunctionCallInfoData(cmpInfo, 2, rr.rngcollation, None, None);
+        var sd = cmpInfo;
+        if (rr.rngsubdiff != InvalidOid) { sd = fmgrLookup(rr.rngsubdiff); }
+        self.subdiffFc = InitFunctionCallInfoData(sd, 2, rr.rngcollation, None, None);
+        var cf = cmpInfo;
+        if (rr.rngcanonical != InvalidOid) { cf = fmgrLookup(rr.rngcanonical); }
+        self.canonicalFinfo = cf;
+    }
+}
+
+var rangeInfos: list[RangeTypeInfo] = [];
+var rangeInfoIndex: dict[int, int] = {};
+
+## range_get_typcache / lookup_type_cache(rngtypid, TYPECACHE_RANGE_INFO): "type %u is not a range type" when
+## `rngtypid` is not one.
+pub func range_get_typcache(rngtypid: int): RangeTypeInfo {
+    if (rangeInfoIndex.contains(rngtypid)) { return rangeInfos[rangeInfoIndex[rngtypid]]; }
+    if (not isRangeType(rngtypid)) {
+        throw rngInternal("type " + rngtypid.to_string() + " is not a range type", 1969, "range_get_typcache");
+    }
+    let info = RangeTypeInfo(rangeRow(rngtypid));
+    rangeInfos.push(info);
+    rangeInfoIndex[rngtypid] = rangeInfos.length() - 1;
+    return info;
+}
+
+# ---------------------------------------------------------------- reading the stored form
+
+func rngLe32(b: bytes, off: int): int {
+    return (b[off] as int) | ((b[off + 1] as int) << 8) | ((b[off + 2] as int) << 16) | ((b[off + 3] as int) << 24);
+}
+
+func le16(b: bytes, off: int): int { return (b[off] as int) | ((b[off + 1] as int) << 8); }
+
+func le64(b: bytes, off: int): int {
+    let lo = rngLe32(b, off);
+    var hi = rngLe32(b, off + 4);
+    if (hi >= 2147483648) { hi = hi - 4294967296; }
+    return (hi << 32) | lo;
+}
+
+## RangeTypeGetOid: the range type of range value `r`.
+pub func RangeTypeGetOid(r: bytes): int { return rngLe32(r, 0); }
+
+## range_get_flags: the flags byte (the value's last byte).
+pub func range_get_flags(r: bytes): int { return r[r.length() - 1] as int; }
+
+## RangeIsEmpty.
+pub func RangeIsEmpty(r: bytes): bool { return (range_get_flags(r) & RANGE_EMPTY) != 0; }
+
+# The position `off` (an index into a value held without its varlena header) aligned to `a` as upstream aligns
+# the same position counted from the varlena header.
+func alignHeld(off: int, a: int): int {
+    let p = off + 4;
+    return (p + a - 1) / a * a - 4;
+}
+
+## The word of a by-value datum of length `typlen` stored at `off` (fetch_att), sign- or zero-extended as the
+## server's words are.
+func fetchWord(b: bytes, off: int, typlen: int, signed: bool): int {
+    if (typlen == 8) { return le64(b, off); }
+    if (typlen == 4) {
+        let v = rngLe32(b, off);
+        if (signed and v >= 2147483648) { return v - 4294967296; }
+        return v;
+    }
+    if (typlen == 2) {
+        let v = le16(b, off);
+        if (signed and v >= 32768) { return v - 65536; }
+        return v;
+    }
+    let v = b[off] as int;
+    if (signed and v >= 128) { return v - 256; }
+    return v;
+}
+
+## The bytes [lo, hi) of `b` as a list.
+func sliceInts(b: bytes, lo: int, hi: int): list[int] {
+    var out: list[int] = [];
+    for (var i = lo; i < hi; i = i + 1) { out.push(b[i] as int); }
+    return out;
+}
+
+## The size of the stored datum at `off` (att_addlength_pointer): typlen, or the varlena's whole size, or a
+## cstring's length plus its NUL.
+func storedSize(info: RangeTypeInfo, b: bytes, off: int): int {
+    if (info.typlen > 0) { return info.typlen; }
+    if (info.typlen == -1) {
+        let h = b[off] as int;
+        if ((h & 1) == 1) { return h >> 1; }
+        return rngLe32(b, off) >> 2;
+    }
+    var n = 0;
+    while ((b[off + n] as int) != 0) { n = n + 1; }
+    return n + 1;
+}
+
+## A numeric from its varlena payload (`n` bytes at `off`): numeric.c's short and long formats.
+pub func rangeNumericFromBytes(b: bytes, off: int, n: int): Numeric {
+    let h = le16(b, off);
+    if ((h & 49152) == 49152) { return Numeric(sign = h, weight = 0, dscale = 0, digits = []); }
+    var digits: list[int] = [];
+    if ((h & 49152) == 32768) {
+        var sign = 0;
+        if ((h & 8192) != 0) { sign = 16384; }
+        let dscale = (h & 8064) >> 7;
+        var weight = h & 63;
+        if ((h & 64) != 0) { weight = weight - 64; }
+        var o = off + 2;
+        while (o + 1 < off + n) {
+            digits.push(le16(b, o));
+            o = o + 2;
+        }
+        return Numeric(sign = sign, weight = weight, dscale = dscale, digits = digits);
+    }
+    var weight = le16(b, off + 2);
+    if (weight >= 32768) { weight = weight - 65536; }
+    var o = off + 4;
+    while (o + 1 < off + n) {
+        digits.push(le16(b, o));
+        o = o + 2;
+    }
+    return Numeric(sign = h & 49152, weight = weight, dscale = h & 16383, digits = digits);
+}
+
+## The by-reference datum stored at `off` (fetch_att of a by-reference subtype).
+func fetchRef(info: RangeTypeInfo, b: bytes, off: int): Datum {
+    let kind = info.subKind;
+    if (info.typlen == -1) {
+        let h = b[off] as int;
+        var hdr = 4;
+        var size = 0;
+        if ((h & 1) == 1) {
+            hdr = 1;
+            size = h >> 1;
+        } else {
+            size = rngLe32(b, off) >> 2;
+        }
+        if (kind == SUB_TEXT) { return Datum.Text(bytesFromInts(sliceInts(b, off + hdr, off + size)).toString()); }
+        if (kind == SUB_BYTES) { return Datum.Bytes(bytesFromInts(sliceInts(b, off + hdr, off + size))); }
+        if (kind == SUB_NUMERIC) { return Datum.Numeric(rangeNumericFromBytes(b, off + hdr, size - hdr)); }
+        throw unsupportedSubtype(info);
+    }
+    if (kind == SUB_NAME) {
+        var n = 0;
+        while (n < 64 and (b[off + n] as int) != 0) { n = n + 1; }
+        return Datum.Text(bytesFromInts(sliceInts(b, off, off + n)).toString());
+    }
+    if (kind == SUB_INTERVAL) {
+        return Datum.Interval(Interval(time = le64(b, off), day = fetchWord(b, off + 8, 4, true),
+            month = fetchWord(b, off + 12, 4, true)));
+    }
+    if (kind == SUB_TIMETZ) {
+        return Datum.TimeTz(TimeTzADT(time = le64(b, off), zone = fetchWord(b, off + 8, 4, true)));
+    }
+    if (kind == SUB_CSTRING) {
+        var n = 0;
+        while ((b[off + n] as int) != 0) { n = n + 1; }
+        return Datum.Text(bytesFromInts(sliceInts(b, off, off + n)).toString());
+    }
+    if (kind == SUB_FIXED_BYTES) { return Datum.Bytes(bytesFromInts(sliceInts(b, off, off + info.typlen))); }
+    throw unsupportedSubtype(info);
+}
+
+func unsupportedSubtype(info: RangeTypeInfo): PgError {
+    return PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "range subtype " + format_type_be(info.subtype)
+        + " is not supported yet", "rangetypes.loup", 0, "range_deserialize"));
+}
+
+## range_deserialize: take range `r` apart.
+pub func range_deserialize(info: RangeTypeInfo, r: bytes): RangeParts {
+    let flags = r[r.length() - 1] as int;
+    var off = 4;
+    var lval = 0;
+    var lref = noRef();
+    var uval = 0;
+    var uref = noRef();
+    let signed = info.subKind != SUB_BYVAL_UNSIGNED;
+    if (RANGE_HAS_LBOUND(flags)) {
+        if (info.typbyval) {
+            lval = fetchWord(r, off, info.typlen, signed);
+        } else {
+            lref = fetchRef(info, r, off);
+        }
+        off = off + storedSize(info, r, off);
+    }
+    if (RANGE_HAS_UBOUND(flags)) {
+        if (not (info.typlen == -1 and (r[off] as int) != 0)) { off = alignHeld(off, info.typalign); }
+        if (info.typbyval) {
+            uval = fetchWord(r, off, info.typlen, signed);
+        } else {
+            uref = fetchRef(info, r, off);
+        }
+    }
+    let lower = RangeBound(val = lval, ref = lref, infinite = (flags & RANGE_LB_INF) != 0,
+        inclusive = (flags & RANGE_LB_INC) != 0, lower = true);
+    let upper = RangeBound(val = uval, ref = uref, infinite = (flags & RANGE_UB_INF) != 0,
+        inclusive = (flags & RANGE_UB_INC) != 0, lower = false);
+    return RangeParts(lower = lower, upper = upper, empty = (flags & RANGE_EMPTY) != 0, flags = flags);
+}
+
+## The by-value words of a range's bounds when the subtype is by value: [flags, lower word, upper word] (a bound
+## that is absent reads 0). The hot paths use this instead of range_deserialize: it builds no bound objects.
+func boundWords(info: RangeTypeInfo, r: bytes, edits out: list[int]): void {
+    let flags = r[r.length() - 1] as int;
+    var off = 4;
+    let signed = info.subKind != SUB_BYVAL_UNSIGNED;
+    var lw = 0;
+    var uw = 0;
+    if (RANGE_HAS_LBOUND(flags)) {
+        lw = fetchWord(r, off, info.typlen, signed);
+        off = off + info.typlen;
+    }
+    if (RANGE_HAS_UBOUND(flags)) {
+        off = alignHeld(off, info.typalign);
+        uw = fetchWord(r, off, info.typlen, signed);
+    }
+    out[0] = flags;
+    out[1] = lw;
+    out[2] = uw;
+}
+
+## The end of the bound values of a range whose flags are `flags` and whose bound data starts at `start` of `b`
+## (a range's or a multirange's held bytes: positions aligned as upstream aligns them), as multirange_get_range
+## walks them.
+pub func rangeDataEnd(info: RangeTypeInfo, b: bytes, start: int, flags: int): int {
+    var off = start;
+    if (RANGE_HAS_LBOUND(flags)) { off = off + storedSize(info, b, off); }
+    if (RANGE_HAS_UBOUND(flags)) {
+        if (not (info.typlen == -1 and (b[off] as int) != 0)) { off = alignHeld(off, info.typalign); }
+        off = off + storedSize(info, b, off);
+    }
+    return off;
+}
+
+## The position `off` of held bytes aligned to `a` bytes (att_align_nominal counted from the varlena header).
+pub func rangeAlignHeld(off: int, a: int): int { return alignHeld(off, a); }
+
+# ---------------------------------------------------------------- writing the stored form
+
+func rngPushLE(edits out: list[int], v: int, n: int): void {
+    for (var i = 0; i < n; i = i + 1) { out.push((v >> (i * 8)) & 255); }
+}
+
+func padTo(edits out: list[int], a: int): void {
+    let target = alignHeld(out.length(), a);
+    while (out.length() < target) { out.push(0); }
+}
+
+## The bytes after the 4-byte varlena header of a numeric (make_result's layout).
+pub func rangeNumericPayload(n: Numeric): list[int] {
+    var out: list[int] = [];
+    if (n.sign >= 49152) {
+        rngPushLE(edits: out, n.sign, 2);
+        return out;
+    }
+    var weight = n.weight;
+    var sign = n.sign;
+    if (n.digits.length() == 0) {
+        weight = 0;
+        sign = 0;
+    }
+    if (n.dscale <= 63 and weight <= 63 and weight >= -64) {
+        var h = 32768;
+        if (sign == 16384) { h = h | 8192; }
+        h = h | (n.dscale << 7);
+        if (weight < 0) { h = h | 64; }
+        h = h | (weight & 63);
+        rngPushLE(edits: out, h, 2);
+    } else {
+        rngPushLE(edits: out, sign | (n.dscale & 16383), 2);
+        rngPushLE(edits: out, weight & 65535, 2);
+    }
+    for (d in n.digits) { rngPushLE(edits: out, d, 2); }
+    return out;
+}
+
+func pushVarlena(edits out: list[int], payload: list[int], packable: bool, align: int): void {
+    let n = payload.length();
+    if (packable and n + 1 <= 127) {
+        out.push(((n + 1) << 1) | 1);
+    } else {
+        padTo(edits: out, align);
+        rngPushLE(edits: out, (n + 4) << 2, 4);
+    }
+    for (x in payload) { out.push(x); }
+}
+
+func stringPayload(s: string): list[int] {
+    var out: list[int] = [];
+    let n = s.byteLength();
+    for (var i = 0; i < n; i = i + 1) { out.push(s.byteAt(i)); }
+    return out;
+}
+
+## datum_write: append bound value (`val` or `ref`) to the range being built in `out`.
+func writeBoundValue(info: RangeTypeInfo, edits out: list[int], val: int, ref: Datum): void {
+    if (info.typbyval) {
+        padTo(edits: out, info.typalign);
+        rngPushLE(edits: out, val, info.typlen);
+        return;
+    }
+    let kind = info.subKind;
+    if (info.typlen == -1) {
+        match ref {
+            Datum.Text(s) => { pushVarlena(edits: out, stringPayload(s), info.packable, info.typalign); }
+            Datum.Bytes(v) => {
+                var p: list[int] = [];
+                let n = v.length();
+                for (var i = 0; i < n; i = i + 1) { p.push(v[i] as int); }
+                pushVarlena(edits: out, p, info.packable, info.typalign);
+            }
+            Datum.Numeric(v) => { pushVarlena(edits: out, rangeNumericPayload(v), info.packable, info.typalign); }
+            _ => { throw unsupportedSubtype(info); }
+        }
+        return;
+    }
+    if (info.typlen == -2) {
+        match ref {
+            Datum.Text(s) => {
+                for (x in stringPayload(s)) { out.push(x); }
+                out.push(0);
+                return;
+            }
+            _ => { throw unsupportedSubtype(info); }
+        }
+    }
+    padTo(edits: out, info.typalign);
+    match ref {
+        Datum.Text(s) => {
+            let p = stringPayload(s);
+            for (var i = 0; i < info.typlen; i = i + 1) {
+                if (i < p.length()) { out.push(p[i]); } else { out.push(0); }
+            }
+        }
+        Datum.Bytes(v) => {
+            for (var i = 0; i < info.typlen; i = i + 1) {
+                if (i < v.length()) { out.push(v[i] as int); } else { out.push(0); }
+            }
+        }
+        Datum.Interval(v) => {
+            rngPushLE(edits: out, v.time, 8);
+            rngPushLE(edits: out, v.day, 4);
+            rngPushLE(edits: out, v.month, 4);
+        }
+        Datum.TimeTz(v) => {
+            rngPushLE(edits: out, v.time, 8);
+            rngPushLE(edits: out, v.zone, 4);
+        }
+        _ => { throw unsupportedSubtype(info); }
+    }
+}
+
+# ---------------------------------------------------------------- comparing bound values
+
+## The subtype's btree comparison of two bound values (FunctionCall2Coll(&rng_cmp_proc_finfo, rng_collation,
+## a, b)), as a signed int.
+pub func rangeCmpValues(info: RangeTypeInfo, aw: int, ar: Datum, bw: int, br: Datum): int {
+    if (info.fastCmp) {
+        if (aw < bw) { return -1; }
+        if (aw > bw) { return 1; }
+        return 0;
+    }
+    var fc = info.cmpFc;
+    if (info.typbyval) {
+        setArg(edits: fc, 0, aw);
+        setArg(edits: fc, 1, bw);
+    } else {
+        setArgRef(edits: fc, 0, ar);
+        setArgRef(edits: fc, 1, br);
+    }
+    let r = FunctionCallInvoke(edits: fc);
+    if (fc.isnull) {
+        throw fmgrInternalError("function " + info.cmpProc.to_string() + " returned NULL", "fmgr.c", 1167,
+            "FunctionCall2Coll");
+    }
+    let w = r & M32;
+    if (w >= 2147483648) { return w - 4294967296; }
+    return w;
+}
+
+## range_cmp_bounds: compare two bounds (any mix of upper and lower).
+pub func range_cmp_bounds(info: RangeTypeInfo, b1: RangeBound, b2: RangeBound): int {
+    if (b1.infinite and b2.infinite) {
+        if (b1.lower == b2.lower) { return 0; }
+        if (b1.lower) { return -1; }
+        return 1;
+    } else if (b1.infinite) {
+        if (b1.lower) { return -1; }
+        return 1;
+    } else if (b2.infinite) {
+        if (b2.lower) { return 1; }
+        return -1;
+    }
+    let result = rangeCmpValues(info, b1.val, b1.ref, b2.val, b2.ref);
+    if (result == 0) {
+        if (not b1.inclusive and not b2.inclusive) {
+            if (b1.lower == b2.lower) { return 0; }
+            if (b1.lower) { return 1; }
+            return -1;
+        } else if (not b1.inclusive) {
+            if (b1.lower) { return 1; }
+            return -1;
+        } else if (not b2.inclusive) {
+            if (b2.lower) { return -1; }
+            return 1;
+        }
+        return 0;
+    }
+    return result;
+}
+
+## range_cmp_bound_values: compare the values held by two bounds, ignoring inclusivity.
+pub func range_cmp_bound_values(info: RangeTypeInfo, b1: RangeBound, b2: RangeBound): int {
+    if (b1.infinite and b2.infinite) {
+        if (b1.lower == b2.lower) { return 0; }
+        if (b1.lower) { return -1; }
+        return 1;
+    } else if (b1.infinite) {
+        if (b1.lower) { return -1; }
+        return 1;
+    } else if (b2.infinite) {
+        if (b2.lower) { return 1; }
+        return -1;
+    }
+    return rangeCmpValues(info, b1.val, b1.ref, b2.val, b2.ref);
+}
+
+## range_compare: the sort order of ranges (empty ones first, then by lower bound, then by upper bound).
+pub func range_compare(info: RangeTypeInfo, r1: bytes, r2: bytes): int {
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty and p2.empty) { return 0; }
+    if (p1.empty) { return -1; }
+    if (p2.empty) { return 1; }
+    let c = range_cmp_bounds(info, p1.lower, p2.lower);
+    if (c != 0) { return c; }
+    return range_cmp_bounds(info, p1.upper, p2.upper);
+}
+
+# ---------------------------------------------------------------- building ranges
+
+## range_serialize: a range value from bounds and the empty flag, without canonicalization. On a soft error
+## (saved into `esc`) the result is empty bytes.
+pub func range_serialize(info: RangeTypeInfo, lower: RangeBound, upper: RangeBound, empty: bool,
+        esc: Option[ErrorSaveContext]): bytes {
+    var flags = 0;
+    if (empty) {
+        flags = RANGE_EMPTY;
+    } else {
+        let cmp = range_cmp_bound_values(info, lower, upper);
+        if (cmp > 0) {
+            rngSoftError(esc, rngError(ERRCODE_DATA_EXCEPTION,
+                "range lower bound must be less than or equal to range upper bound", 2012, "range_serialize"));
+            return bytesFromInts([]);
+        }
+        if (cmp == 0 and not (lower.inclusive and upper.inclusive)) {
+            flags = RANGE_EMPTY;
+        } else {
+            if (lower.infinite) {
+                flags = flags | RANGE_LB_INF;
+            } else if (lower.inclusive) {
+                flags = flags | RANGE_LB_INC;
+            }
+            if (upper.infinite) {
+                flags = flags | RANGE_UB_INF;
+            } else if (upper.inclusive) {
+                flags = flags | RANGE_UB_INC;
+            }
+        }
+    }
+    var out: list[int] = [];
+    rngPushLE(edits: out, info.type_id, 4);
+    if (RANGE_HAS_LBOUND(flags)) { writeBoundValue(info, edits: out, lower.val, lower.ref); }
+    if (RANGE_HAS_UBOUND(flags)) { writeBoundValue(info, edits: out, upper.val, upper.ref); }
+    out.push(flags);
+    return bytesFromInts(out);
+}
+
+## make_range: serialize and canonicalize. On a soft error (saved into `esc`) the result is empty bytes.
+pub func make_range(info: RangeTypeInfo, lower: RangeBound, upper: RangeBound, empty: bool,
+        esc: Option[ErrorSaveContext]): bytes {
+    let range = range_serialize(info, lower, upper, empty, esc);
+    if (range.length() == 0) { return range; }
+    if (info.canonicalProc != InvalidOid and not RangeIsEmpty(range)) {
+        var fc = InitFunctionCallInfoData(info.canonicalFinfo, 1, InvalidOid, esc, None);
+        setArgRef(edits: fc, 0, Datum.Bytes(range));
+        FunctionCallInvoke(edits: fc);
+        if (SOFT_ERROR_OCCURRED(esc)) { return bytesFromInts([]); }
+        if (fc.isnull) {
+            throw rngInternal("function " + info.canonicalProc.to_string() + " returned NULL", 2240, "make_range");
+        }
+        match fc.result {
+            Datum.Bytes(b) => { return b; }
+            _ => { throw rngInternal("canonical function returned no range", 0, "make_range"); }
+        }
+    }
+    return range;
+}
+
+## make_range with no error context (errors are thrown).
+pub func makeRangeHard(info: RangeTypeInfo, lower: RangeBound, upper: RangeBound, empty: bool): bytes {
+    return make_range(info, lower, upper, empty, None);
+}
+
+## make_empty_range.
+pub func make_empty_range(info: RangeTypeInfo): bytes {
+    let lower = RangeBound(val = 0, ref = noRef(), infinite = false, inclusive = false, lower = true);
+    let upper = RangeBound(val = 0, ref = noRef(), infinite = false, inclusive = false, lower = false);
+    return make_range(info, lower, upper, true, None);
+}
+
+# ---------------------------------------------------------------- fmgr helpers
+
+## The range value of argument i (PG_GETARG_RANGE_P).
+pub func argRange(fc: FunctionCallInfo, i: int): bytes {
+    match fc.argref[i] {
+        Datum.Bytes(b) => { return b; }
+        _ => { throw fmgrInternalError("argument " + i.to_string() + " is not a range", "rangetypes.loup", 0, "argRange"); }
+    }
+}
+
+## PG_RETURN_RANGE_P.
+pub func returnRange(edits fc: FunctionCallInfo, r: bytes): int {
+    safe { fc.setResult(Datum.Bytes(r)); }
+    return 0;
+}
+
+## PG_RETURN_NULL.
+func rngReturnNull(edits fc: FunctionCallInfo): int {
+    safe { fc.setNull(); }
+    return 0;
+}
+
+## A bound value as a function result (PG_RETURN_DATUM of a subtype value).
+func returnBoundValue(edits fc: FunctionCallInfo, info: RangeTypeInfo, b: RangeBound): int {
+    if (info.typbyval) { return b.val; }
+    safe { fc.setResult(b.ref); }
+    return 0;
+}
+
+## The element argument i as a bound value (word or Datum).
+func argElemWord(fc: FunctionCallInfo, info: RangeTypeInfo, i: int): int {
+    if (info.typbyval) { return fc.args[i]; }
+    return 0;
+}
+
+func argElemRef(fc: FunctionCallInfo, info: RangeTypeInfo, i: int): Datum {
+    if (info.typbyval) { return noRef(); }
+    return fc.argref[i];
+}
+
+func checkSameType(r1: bytes, r2: bytes, line: int, routine: string): void {
+    if (RangeTypeGetOid(r1) != RangeTypeGetOid(r2)) { throw rngInternal("range types do not match", line, routine); }
+}
+
+## get_fn_expr_rettype(fcinfo->flinfo): the range type a constructor returns.
+func fnRetType(fc: FunctionCallInfo): int { return fc.flinfo.fn_rettype; }
+
+# ---------------------------------------------------------------- I/O
+
+func rngIsSpace(c: int): bool { return c == 32 or (c >= 9 and c <= 13); }
+
+func rangeMalformed(input: string, detail: string, line: int, routine: string): ErrorData {
+    return ErrorData(severity = "ERROR", sqlstate = ERRCODE_INVALID_TEXT_REPRESENTATION,
+        message = "malformed range literal: \"" + input + "\"", detail = detail, file = "rangetypes.c", line = line,
+        routine = routine);
+}
+
+# The outcome of range_parse: ok false after a soft error.
+struct ParsedRange {
+    pub let ok: bool;
+    pub let flags: int;
+    pub let lbound: string;
+    pub let ubound: string;
+}
+
+# The outcome of range_parse_bound: the scan position after the bound (-1 after a soft error).
+struct ParsedBound {
+    pub let next: int;
+    pub let infinite: bool;
+    pub let text: string;
+}
+
+func failedParse(): ParsedRange { return ParsedRange(ok = false, flags = 0, lbound = "", ubound = ""); }
+
+## range_parse_bound: one bound string, de-quoted, from position `p0` of `b`.
+func range_parse_bound(input: string, b: list[int], p0: int, esc: Option[ErrorSaveContext]): ParsedBound {
+    let n = b.length();
+    var p = p0;
+    if (p < n and (b[p] == 44 or b[p] == 41 or b[p] == 93)) {
+        return ParsedBound(next = p, infinite = true, text = "");
+    }
+    if (p >= n) {
+        # *ptr == '\0': not a terminator, so the scan below starts and finds the end of input
+    }
+    var buf: list[int] = [];
+    var inquote = false;
+    while (inquote or not (p < n and (b[p] == 44 or b[p] == 41 or b[p] == 93))) {
+        if (p >= n) {
+            rngSoftError(esc, rangeMalformed(input, "Unexpected end of input.", 2717, "range_parse_bound"));
+            return ParsedBound(next = -1, infinite = false, text = "");
+        }
+        let ch = b[p];
+        p = p + 1;
+        if (ch == 92) {
+            if (p >= n) {
+                rngSoftError(esc, rangeMalformed(input, "Unexpected end of input.", 2725, "range_parse_bound"));
+                return ParsedBound(next = -1, infinite = false, text = "");
+            }
+            buf.push(b[p]);
+            p = p + 1;
+        } else if (ch == 34) {
+            if (not inquote) {
+                inquote = true;
+            } else if (p < n and b[p] == 34) {
+                buf.push(b[p]);
+                p = p + 1;
+            } else {
+                inquote = false;
+            }
+        } else {
+            buf.push(ch);
+        }
+    }
+    return ParsedBound(next = p, infinite = false, text = bytesFromInts(buf).toString());
+}
+
+## range_parse: the flags and bound strings of a range literal.
+func range_parse(input: string, esc: Option[ErrorSaveContext]): ParsedRange {
+    var b: list[int] = [];
+    let len = input.byteLength();
+    for (var i = 0; i < len; i = i + 1) {
+        let c = input.byteAt(i);
+        if (c == 0) { break; }
+        b.push(c);
+    }
+    let n = b.length();
+    var p = 0;
+    var flags = 0;
+    while (p < n and rngIsSpace(b[p])) { p = p + 1; }
+    # pg_strncasecmp(ptr, "empty", 5)
+    var isEmpty = p + 5 <= n;
+    let word = [101, 109, 112, 116, 121];
+    if (isEmpty) {
+        for (var k = 0; k < 5; k = k + 1) {
+            var c = b[p + k];
+            if (c >= 65 and c <= 90) { c = c + 32; }
+            if (c != word[k]) { isEmpty = false; }
+        }
+    }
+    if (isEmpty) {
+        p = p + 5;
+        while (p < n and rngIsSpace(b[p])) { p = p + 1; }
+        if (p < n) {
+            rngSoftError(esc, rangeMalformed(input, "Junk after \"empty\" key word.", 2607, "range_parse"));
+            return failedParse();
+        }
+        return ParsedRange(ok = true, flags = RANGE_EMPTY, lbound = "", ubound = "");
+    }
+    if (p < n and b[p] == 91) {
+        flags = flags | RANGE_LB_INC;
+        p = p + 1;
+    } else if (p < n and b[p] == 40) {
+        p = p + 1;
+    } else {
+        rngSoftError(esc, rangeMalformed(input, "Missing left parenthesis or bracket.", 2624, "range_parse"));
+        return failedParse();
+    }
+    let lb = range_parse_bound(input, b, p, esc);
+    if (lb.next < 0) { return failedParse(); }
+    p = lb.next;
+    if (lb.infinite) { flags = flags | RANGE_LB_INF; }
+    if (p < n and b[p] == 44) {
+        p = p + 1;
+    } else {
+        rngSoftError(esc, rangeMalformed(input, "Missing comma after lower bound.", 2639, "range_parse"));
+        return failedParse();
+    }
+    let ub = range_parse_bound(input, b, p, esc);
+    if (ub.next < 0) { return failedParse(); }
+    p = ub.next;
+    if (ub.infinite) { flags = flags | RANGE_UB_INF; }
+    if (p < n and b[p] == 93) {
+        flags = flags | RANGE_UB_INC;
+        p = p + 1;
+    } else if (p < n and b[p] == 41) {
+        p = p + 1;
+    } else {
+        rngSoftError(esc, rangeMalformed(input, "Too many commas.", 2659, "range_parse"));
+        return failedParse();
+    }
+    while (p < n and rngIsSpace(b[p])) { p = p + 1; }
+    if (p < n) {
+        rngSoftError(esc, rangeMalformed(input, "Junk after right parenthesis or bracket.", 2670, "range_parse"));
+        return failedParse();
+    }
+    return ParsedRange(ok = true, flags = flags, lbound = lb.text, ubound = ub.text);
+}
+
+## range_bound_escape: quote a bound value as needed.
+pub func range_bound_escape(value: string, edits out: list[int]): void {
+    let n = value.byteLength();
+    var nq = n == 0;
+    for (var i = 0; i < n and not nq; i = i + 1) {
+        let ch = value.byteAt(i);
+        if (ch == 34 or ch == 92 or ch == 40 or ch == 41 or ch == 91 or ch == 93 or ch == 44 or rngIsSpace(ch)) {
+            nq = true;
+        }
+    }
+    if (nq) { out.push(34); }
+    for (var i = 0; i < n; i = i + 1) {
+        let ch = value.byteAt(i);
+        if (ch == 34 or ch == 92) { out.push(ch); }
+        out.push(ch);
+    }
+    if (nq) { out.push(34); }
+}
+
+## range_deparse: the text form of a range from its flags and its bounds' output.
+pub func range_deparse(flags: int, lbound: string, ubound: string, edits out: list[int]): void {
+    if ((flags & RANGE_EMPTY) != 0) {
+        for (c in [101, 109, 112, 116, 121]) { out.push(c); }
+        return;
+    }
+    if ((flags & RANGE_LB_INC) != 0) { out.push(91); } else { out.push(40); }
+    if (RANGE_HAS_LBOUND(flags)) { range_bound_escape(lbound, edits: out); }
+    out.push(44);
+    if (RANGE_HAS_UBOUND(flags)) { range_bound_escape(ubound, edits: out); }
+    if ((flags & RANGE_UB_INC) != 0) { out.push(93); } else { out.push(41); }
+}
+
+## The subtype's I/O function of kind `which` ("input", "output", "receive", "send") and its typioparam
+## (get_range_io_data).
+pub func rangeSubtypeIO(info: RangeTypeInfo, which: string): FmgrInfo {
+    let st = typeRow(info.subtype);
+    var proc = st.typinput;
+    if (which == "output") { proc = st.typoutput; }
+    if (which == "receive") { proc = st.typreceive; }
+    if (which == "send") { proc = st.typsend; }
+    if (proc == InvalidOid) {
+        if (which == "receive") {
+            throw PgError(rngError(ERRCODE_UNDEFINED_FUNCTION, "no binary input function available for type "
+                + format_type_be(info.subtype), 357, "get_range_io_data"));
+        }
+        throw PgError(rngError(ERRCODE_UNDEFINED_FUNCTION, "no binary output function available for type "
+            + format_type_be(info.subtype), 362, "get_range_io_data"));
+    }
+    return fmgrLookup(proc);
+}
+
+## getTypeIOParam of the subtype.
+pub func subtypeIOParam(info: RangeTypeInfo): int {
+    let st = typeRow(info.subtype);
+    if (st.typelem != InvalidOid) { return st.typelem; }
+    return st.oid;
+}
+
+## Call input function `f` on `s` (InputFunctionCallSafe) into a bound value; false after a soft error.
+func inputBound(f: FmgrInfo, s: string, typioparam: int, typmod: int, esc: Option[ErrorSaveContext],
+        edits words: list[int], edits refs: list[Datum], slot: int): bool {
+    var fc = InitFunctionCallInfoData(f, 3, InvalidOid, esc, None);
+    setArgRef(edits: fc, 0, Datum.Text(s));
+    setArg(edits: fc, 1, typioparam);
+    setArg(edits: fc, 2, typmod);
+    let w = FunctionCallInvoke(edits: fc);
+    if (SOFT_ERROR_OCCURRED(esc)) { return false; }
+    if (fc.isnull) {
+        throw fmgrInternalError("input function " + f.fn_oid.to_string() + " returned NULL", "fmgr.c", 1624,
+            "InputFunctionCallSafe");
+    }
+    words[slot] = w;
+    refs[slot] = fc.result;
+    return true;
+}
+
+## Call output function `f` on a bound value.
+func outputBound(f: FmgrInfo, info: RangeTypeInfo, b: RangeBound): string {
+    var fc = InitFunctionCallInfoData(f, 1, InvalidOid, None, None);
+    if (info.typbyval) { setArg(edits: fc, 0, b.val); } else { setArgRef(edits: fc, 0, b.ref); }
+    FunctionCallInvoke(edits: fc);
+    match fc.result {
+        Datum.Text(s) => { return s; }
+        _ => { throw fmgrInternalError("output function " + f.fn_oid.to_string() + " returned no cstring", "fmgr.c", 0,
+            "OutputFunctionCall"); }
+    }
+}
+
+## range_in(cstring, oid, int4)
+pub func range_in(edits fc: FunctionCallInfo): int {
+    var input = "";
+    match fc.argref[0] {
+        Datum.Text(s) => { input = s; }
+        _ => {}
+    }
+    let rngtypoid = fc.args[1];
+    let typmod = fc.args[2];
+    let esc = fc.escontext;
+    let info = range_get_typcache(rngtypoid);
+    let inF = rangeSubtypeIO(info, "input");
+    let ioparam = subtypeIOParam(info);
+    let parsed = range_parse(input, esc);
+    if (not parsed.ok) { return rngReturnNull(edits: fc); }
+    let flags = parsed.flags;
+    var words: list[int] = [0, 0];
+    var refs: list[Datum] = [noRef(), noRef()];
+    if (RANGE_HAS_LBOUND(flags)) {
+        if (not inputBound(inF, parsed.lbound, ioparam, typmod, esc, edits: words, edits: refs, 0)) {
+            return rngReturnNull(edits: fc);
+        }
+    }
+    if (RANGE_HAS_UBOUND(flags)) {
+        if (not inputBound(inF, parsed.ubound, ioparam, typmod, esc, edits: words, edits: refs, 1)) {
+            return rngReturnNull(edits: fc);
+        }
+    }
+    let lower = RangeBound(val = words[0], ref = refs[0], infinite = (flags & RANGE_LB_INF) != 0,
+        inclusive = (flags & RANGE_LB_INC) != 0, lower = true);
+    let upper = RangeBound(val = words[1], ref = refs[1], infinite = (flags & RANGE_UB_INF) != 0,
+        inclusive = (flags & RANGE_UB_INC) != 0, lower = false);
+    let r = make_range(info, lower, upper, (flags & RANGE_EMPTY) != 0, esc);
+    if (r.length() == 0) { return rngReturnNull(edits: fc); }
+    return returnRange(edits: fc, r);
+}
+
+## The text form of range `r` (range_out's work).
+pub func rangeOutText(info: RangeTypeInfo, r: bytes): string {
+    let outF = rangeSubtypeIO(info, "output");
+    let p = range_deserialize(info, r);
+    let flags = p.flags;
+    var ls = "";
+    var us = "";
+    if (RANGE_HAS_LBOUND(flags)) { ls = outputBound(outF, info, p.lower); }
+    if (RANGE_HAS_UBOUND(flags)) { us = outputBound(outF, info, p.upper); }
+    var out: list[int] = [];
+    range_deparse(flags, ls, us, edits: out);
+    return bytesFromInts(out).toString();
+}
+
+## range_out(anyrange)
+pub func range_out(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    safe { fc.setResult(Datum.Text(rangeOutText(info, r))); }
+    return 0;
+}
+
+## The binary form of a bound value: the subtype's send function's bytes.
+func sendBound(f: FmgrInfo, info: RangeTypeInfo, b: RangeBound): bytes {
+    var fc = InitFunctionCallInfoData(f, 1, InvalidOid, None, None);
+    if (info.typbyval) { setArg(edits: fc, 0, b.val); } else { setArgRef(edits: fc, 0, b.ref); }
+    FunctionCallInvoke(edits: fc);
+    match fc.result {
+        Datum.Bytes(v) => { return v; }
+        _ => { throw fmgrInternalError("send function " + f.fn_oid.to_string() + " returned no bytea", "fmgr.c", 0,
+            "SendFunctionCall"); }
+    }
+}
+
+## The binary form of range `r` (range_send's work): the flags byte, then each bound present as an int32 length
+## and the subtype send function's bytes.
+pub func rangeSendBytes(info: RangeTypeInfo, r: bytes, edits out: list[int]): void {
+    let p = range_deserialize(info, r);
+    let flags = p.flags;
+    out.push(flags);
+    if (RANGE_HAS_LBOUND(flags) or RANGE_HAS_UBOUND(flags)) {
+        let sendF = rangeSubtypeIO(info, "send");
+        if (RANGE_HAS_LBOUND(flags)) { appendLengthPrefixed(edits: out, sendBound(sendF, info, p.lower)); }
+        if (RANGE_HAS_UBOUND(flags)) { appendLengthPrefixed(edits: out, sendBound(sendF, info, p.upper)); }
+    }
+}
+
+func appendLengthPrefixed(edits out: list[int], v: bytes): void {
+    let n = v.length();
+    out.push((n >> 24) & 255);
+    out.push((n >> 16) & 255);
+    out.push((n >> 8) & 255);
+    out.push(n & 255);
+    for (var i = 0; i < n; i = i + 1) { out.push(v[i] as int); }
+}
+
+## range_send(anyrange): bytea
+pub func range_send(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    var out: list[int] = [];
+    rangeSendBytes(info, r, edits: out);
+    safe { fc.setResult(Datum.Bytes(bytesFromInts(out))); }
+    return 0;
+}
+
+## The bytes of a message being received (a StringInfo: the data and the read position).
+pub class RecvBuf {
+    pub let data: bytes;
+    pub var cursor: int;
+
+    pub func constructor(data: bytes) {
+        self.data = data;
+        self.cursor = 0;
+    }
+
+    pub modifier func advance(n: int): void { self.cursor = self.cursor + n; }
+}
+
+pub func recvError(msg: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, msg, "pqformat.c", line, routine));
+}
+
+## pq_getmsgbyte.
+pub func recvByte(edits buf: RecvBuf): int {
+    if (buf.cursor >= buf.data.length()) { throw recvError("no data left in message", 401, "pq_getmsgbyte"); }
+    let v = buf.data[buf.cursor] as int;
+    safe { buf.advance(1); }
+    return v;
+}
+
+## pq_getmsgint(buf, 4) as an unsigned value.
+pub func recvInt32(edits buf: RecvBuf): int {
+    if (buf.cursor + 4 > buf.data.length()) { throw recvError("insufficient data left in message", 530, "pq_copymsgbytes"); }
+    let d = buf.data;
+    let c = buf.cursor;
+    let v = ((d[c] as int) << 24) | ((d[c + 1] as int) << 16) | ((d[c + 2] as int) << 8) | (d[c + 3] as int);
+    safe { buf.advance(4); }
+    return v;
+}
+
+## pq_getmsgbytes.
+pub func recvBytes(edits buf: RecvBuf, n: int): bytes {
+    if (n < 0 or buf.cursor + n > buf.data.length()) {
+        throw recvError("insufficient data left in message", 512, "pq_getmsgbytes");
+    }
+    let v = bytesFromInts(sliceInts(buf.data, buf.cursor, buf.cursor + n));
+    safe { buf.advance(n); }
+    return v;
+}
+
+## ReceiveFunctionCall of the subtype's receive function on `data` into slot `slot`.
+func receiveBound(f: FmgrInfo, data: bytes, typioparam: int, typmod: int, edits words: list[int],
+        edits refs: list[Datum], slot: int): void {
+    var fc = InitFunctionCallInfoData(f, 3, InvalidOid, None, None);
+    setArgRef(edits: fc, 0, Datum.Bytes(data));
+    setArg(edits: fc, 1, typioparam);
+    setArg(edits: fc, 2, typmod);
+    let w = FunctionCallInvoke(edits: fc);
+    words[slot] = w;
+    refs[slot] = fc.result;
+}
+
+## range_recv's work on a message buffer.
+pub func rangeRecv(info: RangeTypeInfo, edits buf: RecvBuf, typmod: int): bytes {
+    var flags = recvByte(edits: buf);
+    flags = flags & (RANGE_EMPTY | RANGE_LB_INC | RANGE_LB_INF | RANGE_UB_INC | RANGE_UB_INF);
+    var words: list[int] = [0, 0];
+    var refs: list[Datum] = [noRef(), noRef()];
+    if (RANGE_HAS_LBOUND(flags) or RANGE_HAS_UBOUND(flags)) {
+        let recvF = rangeSubtypeIO(info, "receive");
+        let ioparam = subtypeIOParam(info);
+        if (RANGE_HAS_LBOUND(flags)) {
+            let len = recvInt32(edits: buf);
+            let data = recvBytes(edits: buf, len);
+            receiveBound(recvF, data, ioparam, typmod, edits: words, edits: refs, 0);
+        }
+        if (RANGE_HAS_UBOUND(flags)) {
+            let len = recvInt32(edits: buf);
+            let data = recvBytes(edits: buf, len);
+            receiveBound(recvF, data, ioparam, typmod, edits: words, edits: refs, 1);
+        }
+    }
+    let lower = RangeBound(val = words[0], ref = refs[0], infinite = (flags & RANGE_LB_INF) != 0,
+        inclusive = (flags & RANGE_LB_INC) != 0, lower = true);
+    let upper = RangeBound(val = words[1], ref = refs[1], infinite = (flags & RANGE_UB_INF) != 0,
+        inclusive = (flags & RANGE_UB_INC) != 0, lower = false);
+    return make_range(info, lower, upper, (flags & RANGE_EMPTY) != 0, None);
+}
+
+## range_recv(internal, oid, int4): the message is a bytea argument (the StringInfo's data).
+pub func range_recv(edits fc: FunctionCallInfo): int {
+    let info = range_get_typcache(fc.args[1]);
+    var buf = RecvBuf(argRange(fc, 0));
+    let r = rangeRecv(info, edits: buf, fc.args[2]);
+    if (buf.cursor != buf.data.length()) {
+        throw recvError("invalid message format", 637, "pq_getmsgend");
+    }
+    return returnRange(edits: fc, r);
+}
+
+# ---------------------------------------------------------------- constructors
+
+## range_constructor2(subtype, subtype): '[)' bounds, a NULL bound is infinite (not strict).
+pub func range_constructor2(edits fc: FunctionCallInfo): int {
+    let info = range_get_typcache(fnRetType(fc));
+    let lower = RangeBound(val = argElemWord(fc, info, 0), ref = argElemRef(fc, info, 0), infinite = fc.argnull[0],
+        inclusive = true, lower = true);
+    let upper = RangeBound(val = argElemWord(fc, info, 1), ref = argElemRef(fc, info, 1), infinite = fc.argnull[1],
+        inclusive = false, lower = false);
+    return returnRange(edits: fc, make_range(info, lower, upper, false, None));
+}
+
+func invalidFlags(line: int): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_SYNTAX_ERROR, message = "invalid range bound flags",
+        hint = "Valid values are \"[]\", \"[)\", \"(]\", and \"()\".", file = "rangetypes.c", line = line,
+        routine = "range_parse_flags"));
+}
+
+## range_parse_flags: the flags of a '[)'-style flags string.
+pub func range_parse_flags(s: string): int {
+    if (s.byteLength() != 2 or s.byteAt(0) == 0 or s.byteAt(1) == 0) { throw invalidFlags(2511); }
+    var flags = 0;
+    let c0 = s.byteAt(0);
+    if (c0 == 91) {
+        flags = flags | RANGE_LB_INC;
+    } else if (c0 != 40) {
+        throw invalidFlags(2524);
+    }
+    let c1 = s.byteAt(1);
+    if (c1 == 93) {
+        flags = flags | RANGE_UB_INC;
+    } else if (c1 != 41) {
+        throw invalidFlags(2538);
+    }
+    return flags;
+}
+
+## range_constructor3(subtype, subtype, text): bounds from the flags string.
+pub func range_constructor3(edits fc: FunctionCallInfo): int {
+    let info = range_get_typcache(fnRetType(fc));
+    if (fc.argnull[2]) {
+        throw PgError(rngError(ERRCODE_DATA_EXCEPTION, "range constructor flags argument must not be null", 428,
+            "range_constructor3"));
+    }
+    var fs = "";
+    match fc.argref[2] {
+        Datum.Text(s) => { fs = s; }
+        _ => {}
+    }
+    let flags = range_parse_flags(fs);
+    let lower = RangeBound(val = argElemWord(fc, info, 0), ref = argElemRef(fc, info, 0), infinite = fc.argnull[0],
+        inclusive = (flags & RANGE_LB_INC) != 0, lower = true);
+    let upper = RangeBound(val = argElemWord(fc, info, 1), ref = argElemRef(fc, info, 1), infinite = fc.argnull[1],
+        inclusive = (flags & RANGE_UB_INC) != 0, lower = false);
+    return returnRange(edits: fc, make_range(info, lower, upper, false, None));
+}
+
+# ---------------------------------------------------------------- range -> subtype, range -> bool
+
+## range_lower(anyrange): NULL when empty or infinite.
+pub func range_lower(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    let p = range_deserialize(info, r);
+    if (p.empty or p.lower.infinite) { return rngReturnNull(edits: fc); }
+    return returnBoundValue(edits: fc, info, p.lower);
+}
+
+## range_upper(anyrange): NULL when empty or infinite.
+pub func range_upper(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    let p = range_deserialize(info, r);
+    if (p.empty or p.upper.infinite) { return rngReturnNull(edits: fc); }
+    return returnBoundValue(edits: fc, info, p.upper);
+}
+
+pub func range_empty(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum((range_get_flags(argRange(fc, 0)) & RANGE_EMPTY) != 0);
+}
+
+pub func range_lower_inc(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum((range_get_flags(argRange(fc, 0)) & RANGE_LB_INC) != 0);
+}
+
+pub func range_upper_inc(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum((range_get_flags(argRange(fc, 0)) & RANGE_UB_INC) != 0);
+}
+
+pub func range_lower_inf(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum((range_get_flags(argRange(fc, 0)) & RANGE_LB_INF) != 0);
+}
+
+pub func range_upper_inf(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum((range_get_flags(argRange(fc, 0)) & RANGE_UB_INF) != 0);
+}
+
+# ---------------------------------------------------------------- range, element -> bool
+
+## range_contains_elem_internal: does range `r` contain element `val` / `ref`?
+pub func range_contains_elem_internal(info: RangeTypeInfo, r: bytes, val: int, ref: Datum): bool {
+    if (info.typbyval) {
+        # by-value subtype: the words, without taking the range apart into bound objects
+        var w: list[int] = [0, 0, 0];
+        boundWords(info, r, edits: w);
+        let flags = w[0];
+        if ((flags & RANGE_EMPTY) != 0) { return false; }
+        if ((flags & RANGE_LB_INF) == 0) {
+            let cmp = rangeCmpValues(info, w[1], ref, val, ref);
+            if (cmp > 0) { return false; }
+            if (cmp == 0 and (flags & RANGE_LB_INC) == 0) { return false; }
+        }
+        if ((flags & RANGE_UB_INF) == 0) {
+            let cmp = rangeCmpValues(info, w[2], ref, val, ref);
+            if (cmp < 0) { return false; }
+            if (cmp == 0 and (flags & RANGE_UB_INC) == 0) { return false; }
+        }
+        return true;
+    }
+    let p = range_deserialize(info, r);
+    if (p.empty) { return false; }
+    if (not p.lower.infinite) {
+        let cmp = rangeCmpValues(info, p.lower.val, p.lower.ref, val, ref);
+        if (cmp > 0) { return false; }
+        if (cmp == 0 and not p.lower.inclusive) { return false; }
+    }
+    if (not p.upper.infinite) {
+        let cmp = rangeCmpValues(info, p.upper.val, p.upper.ref, val, ref);
+        if (cmp < 0) { return false; }
+        if (cmp == 0 and not p.upper.inclusive) { return false; }
+    }
+    return true;
+}
+
+## range_contains_elem(anyrange, anyelement)
+pub func range_contains_elem(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    return BoolGetDatum(range_contains_elem_internal(info, r, argElemWord(fc, info, 1), argElemRef(fc, info, 1)));
+}
+
+## elem_contained_by_range(anyelement, anyrange)
+pub func elem_contained_by_range(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 1);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    return BoolGetDatum(range_contains_elem_internal(info, r, argElemWord(fc, info, 0), argElemRef(fc, info, 0)));
+}
+
+# ---------------------------------------------------------------- range, range -> bool
+
+## range_eq_internal.
+pub func range_eq_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 592, "range_eq_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty and p2.empty) { return true; }
+    if (p1.empty != p2.empty) { return false; }
+    if (range_cmp_bounds(info, p1.lower, p2.lower) != 0) { return false; }
+    if (range_cmp_bounds(info, p1.upper, p2.upper) != 0) { return false; }
+    return true;
+}
+
+func infoOf(fc: FunctionCallInfo): RangeTypeInfo { return range_get_typcache(RangeTypeGetOid(argRange(fc, 0))); }
+
+pub func range_eq(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_eq_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+pub func range_ne(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(not range_eq_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+## range_contains_internal: does r1 contain r2?
+pub func range_contains_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 2854, "range_contains_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p2.empty) { return true; }
+    if (p1.empty) { return false; }
+    if (range_cmp_bounds(info, p1.lower, p2.lower) > 0) { return false; }
+    if (range_cmp_bounds(info, p1.upper, p2.upper) < 0) { return false; }
+    return true;
+}
+
+pub func range_contained_by_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    return range_contains_internal(info, r2, r1);
+}
+
+pub func range_contains(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_contains_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+pub func range_contained_by(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_contained_by_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+## range_before_internal: is r1 strictly left of r2?
+pub func range_before_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 683, "range_before_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty or p2.empty) { return false; }
+    return range_cmp_bounds(info, p1.upper, p2.lower) < 0;
+}
+
+pub func range_before(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_before_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+## range_after_internal: is r1 strictly right of r2?
+pub func range_after_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 721, "range_after_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty or p2.empty) { return false; }
+    return range_cmp_bounds(info, p1.lower, p2.upper) > 0;
+}
+
+pub func range_after(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_after_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+## bounds_adjacent: are upper bound A and lower bound B adjacent?
+pub func bounds_adjacent(info: RangeTypeInfo, boundA: RangeBound, boundB: RangeBound): bool {
+    let cmp = range_cmp_bound_values(info, boundA, boundB);
+    if (cmp < 0) {
+        if (info.canonicalProc == InvalidOid) { return false; }
+        let a = boundWith(boundA, not boundA.inclusive, true);
+        let b = boundWith(boundB, not boundB.inclusive, false);
+        let r = make_range(info, a, b, false, None);
+        return RangeIsEmpty(r);
+    } else if (cmp == 0) {
+        return boundA.inclusive != boundB.inclusive;
+    }
+    return false;
+}
+
+## range_adjacent_internal.
+pub func range_adjacent_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 817, "range_adjacent_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty or p2.empty) { return false; }
+    return bounds_adjacent(info, p1.upper, p2.lower) or bounds_adjacent(info, p2.upper, p1.lower);
+}
+
+pub func range_adjacent(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_adjacent_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+## range_overlaps_internal.
+pub func range_overlaps_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 860, "range_overlaps_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    return partsOverlap(info, p1, p2);
+}
+
+## The test of range_overlaps_internal on ranges already taken apart.
+pub func partsOverlap(info: RangeTypeInfo, p1: RangeParts, p2: RangeParts): bool {
+    if (p1.empty or p2.empty) { return false; }
+    if (range_cmp_bounds(info, p1.lower, p2.lower) >= 0 and range_cmp_bounds(info, p1.lower, p2.upper) <= 0) {
+        return true;
+    }
+    if (range_cmp_bounds(info, p2.lower, p1.lower) >= 0 and range_cmp_bounds(info, p2.lower, p1.upper) <= 0) {
+        return true;
+    }
+    return false;
+}
+
+pub func range_overlaps(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_overlaps_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+## range_overleft_internal: does r1 not extend to the right of r2?
+pub func range_overleft_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 906, "range_overleft_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty or p2.empty) { return false; }
+    return range_cmp_bounds(info, p1.upper, p2.upper) <= 0;
+}
+
+pub func range_overleft(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_overleft_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+## range_overright_internal: does r1 not extend to the left of r2?
+pub func range_overright_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bool {
+    checkSameType(r1, r2, 947, "range_overright_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty or p2.empty) { return false; }
+    return range_cmp_bounds(info, p1.lower, p2.lower) >= 0;
+}
+
+pub func range_overright(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(range_overright_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1)));
+}
+
+# ---------------------------------------------------------------- range, range -> range
+
+## range_minus_internal: r1 - r2 (an error when the result would not be contiguous).
+pub func range_minus_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bytes {
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty or p2.empty) { return r1; }
+    let cmp_l1l2 = range_cmp_bounds(info, p1.lower, p2.lower);
+    let cmp_l1u2 = range_cmp_bounds(info, p1.lower, p2.upper);
+    let cmp_u1l2 = range_cmp_bounds(info, p1.upper, p2.lower);
+    let cmp_u1u2 = range_cmp_bounds(info, p1.upper, p2.upper);
+    if (cmp_l1l2 < 0 and cmp_u1u2 > 0) {
+        throw PgError(rngError(ERRCODE_DATA_EXCEPTION, "result of range difference would not be contiguous", 1027,
+            "range_minus_internal"));
+    }
+    if (cmp_l1u2 > 0 or cmp_u1l2 < 0) { return r1; }
+    if (cmp_l1l2 >= 0 and cmp_u1u2 <= 0) { return make_empty_range(info); }
+    if (cmp_l1l2 <= 0 and cmp_u1l2 >= 0 and cmp_u1u2 <= 0) {
+        let l2 = boundWith(p2.lower, not p2.lower.inclusive, false);
+        return make_range(info, p1.lower, l2, false, None);
+    }
+    if (cmp_l1l2 >= 0 and cmp_u1u2 >= 0 and cmp_l1u2 <= 0) {
+        let u2 = boundWith(p2.upper, not p2.upper.inclusive, true);
+        return make_range(info, u2, p1.upper, false, None);
+    }
+    throw rngInternal("unexpected case in range_minus", 1051, "range_minus_internal");
+}
+
+pub func range_minus(edits fc: FunctionCallInfo): int {
+    let r1 = argRange(fc, 0);
+    let r2 = argRange(fc, 1);
+    checkSameType(r1, r2, 989, "range_minus");
+    let info = range_get_typcache(RangeTypeGetOid(r1));
+    return returnRange(edits: fc, range_minus_internal(info, r1, r2));
+}
+
+## range_union_internal: the union of r1 and r2; with `strict`, an error when they neither overlap nor touch.
+pub func range_union_internal(info: RangeTypeInfo, r1: bytes, r2: bytes, strict: bool): bytes {
+    checkSameType(r1, r2, 1074, "range_union_internal");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty) { return r2; }
+    if (p2.empty) { return r1; }
+    if (strict and not range_overlaps_internal(info, r1, r2) and not range_adjacent_internal(info, r1, r2)) {
+        throw PgError(rngError(ERRCODE_DATA_EXCEPTION, "result of range union would not be contiguous", 1088,
+            "range_union_internal"));
+    }
+    var lower = p2.lower;
+    if (range_cmp_bounds(info, p1.lower, p2.lower) < 0) { lower = p1.lower; }
+    var upper = p2.upper;
+    if (range_cmp_bounds(info, p1.upper, p2.upper) > 0) { upper = p1.upper; }
+    return make_range(info, lower, upper, false, None);
+}
+
+pub func range_union(edits fc: FunctionCallInfo): int {
+    return returnRange(edits: fc, range_union_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1), true));
+}
+
+pub func range_merge(edits fc: FunctionCallInfo): int {
+    return returnRange(edits: fc, range_union_internal(infoOf(fc), argRange(fc, 0), argRange(fc, 1), false));
+}
+
+## range_intersect_internal.
+pub func range_intersect_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): bytes {
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty or p2.empty or not range_overlaps_internal(info, r1, r2)) { return make_empty_range(info); }
+    var lower = p2.lower;
+    if (range_cmp_bounds(info, p1.lower, p2.lower) >= 0) { lower = p1.lower; }
+    var upper = p2.upper;
+    if (range_cmp_bounds(info, p1.upper, p2.upper) <= 0) { upper = p1.upper; }
+    return make_range(info, lower, upper, false, None);
+}
+
+pub func range_intersect(edits fc: FunctionCallInfo): int {
+    let r1 = argRange(fc, 0);
+    let r2 = argRange(fc, 1);
+    checkSameType(r1, r2, 1143, "range_intersect");
+    let info = range_get_typcache(RangeTypeGetOid(r1));
+    return returnRange(edits: fc, range_intersect_internal(info, r1, r2));
+}
+
+## range_split_internal: when r2 cuts r1 in two non-empty pieces, those pieces (in order); else an empty list.
+pub func range_split_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): list[bytes] {
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    var out: list[bytes] = [];
+    if (range_cmp_bounds(info, p1.lower, p2.lower) < 0 and range_cmp_bounds(info, p1.upper, p2.upper) > 0) {
+        let l2 = boundWith(p2.lower, not p2.lower.inclusive, false);
+        let u2 = boundWith(p2.upper, not p2.upper.inclusive, true);
+        out.push(make_range(info, p1.lower, l2, false, None));
+        out.push(make_range(info, u2, p1.upper, false, None));
+    }
+    return out;
+}
+
+## range_minus_multi_internal: r1 - r2 as zero, one or two non-empty ranges, in order.
+pub func range_minus_multi_internal(info: RangeTypeInfo, r1: bytes, r2: bytes): list[bytes] {
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    var out: list[bytes] = [];
+    if (p1.empty) { return out; }
+    if (p2.empty) {
+        out.push(r1);
+        return out;
+    }
+    let cmp_l1l2 = range_cmp_bounds(info, p1.lower, p2.lower);
+    let cmp_l1u2 = range_cmp_bounds(info, p1.lower, p2.upper);
+    let cmp_u1l2 = range_cmp_bounds(info, p1.upper, p2.lower);
+    let cmp_u1u2 = range_cmp_bounds(info, p1.upper, p2.upper);
+    if (cmp_l1l2 < 0 and cmp_u1u2 > 0) {
+        let l2 = boundWith(p2.lower, not p2.lower.inclusive, false);
+        out.push(make_range(info, p1.lower, l2, false, None));
+        let u2 = boundWith(p2.upper, not p2.upper.inclusive, true);
+        out.push(make_range(info, u2, p1.upper, false, None));
+    } else if (cmp_l1u2 > 0 or cmp_u1l2 < 0) {
+        out.push(r1);
+    } else if (cmp_l1l2 >= 0 and cmp_u1u2 <= 0) {
+        # nothing left
+    } else if (cmp_l1l2 <= 0 and cmp_u1l2 >= 0 and cmp_u1u2 <= 0) {
+        let l2 = boundWith(p2.lower, not p2.lower.inclusive, false);
+        out.push(make_range(info, p1.lower, l2, false, None));
+    } else if (cmp_l1l2 >= 0 and cmp_u1u2 >= 0 and cmp_l1u2 <= 0) {
+        let u2 = boundWith(p2.upper, not p2.upper.inclusive, true);
+        out.push(make_range(info, u2, p1.upper, false, None));
+    } else {
+        throw rngInternal("unexpected case in range_minus_multi", 1386, "range_minus_multi_internal");
+    }
+    return out;
+}
+
+## range_minus_multi(anyrange, anyrange): SETOF anyrange (value per call; the results are kept in the
+## FuncCallContext's stateRef).
+pub func range_minus_multi(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        var ctx = SRF_FIRSTCALL_INIT(edits: fc);
+        let r1 = argRange(fc, 0);
+        let r2 = argRange(fc, 1);
+        checkSameType(r1, r2, 1262, "range_minus_multi");
+        let info = range_get_typcache(RangeTypeGetOid(r1));
+        let rs = range_minus_multi_internal(info, r1, r2);
+        var refs: list[Datum] = [];
+        for (r in rs) { refs.push(Datum.Bytes(r)); }
+        safe {
+            ctx.setStateRef(refs);
+            ctx.setMaxCalls(refs.length());
+        }
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    if (funcctx.call_cntr < funcctx.max_calls) {
+        let ret = funcctx.stateRef[funcctx.call_cntr];
+        return SRF_RETURN_NEXT_REF(edits: fc, edits: funcctx, ret);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+# ---------------------------------------------------------------- aggregates
+
+## range_intersect_agg_transfn(anyrange, anyrange) (strict).
+pub func range_intersect_agg_transfn(edits fc: FunctionCallInfo): int {
+    let rngtypoid = get_fn_expr_argtype(fc.flinfo, 1);
+    if (not isRangeType(rngtypoid)) {
+        throw rngInternal("range_intersect_agg must be called with a range", 1406, "range_intersect_agg_transfn");
+    }
+    let info = range_get_typcache(rngtypoid);
+    return returnRange(edits: fc, range_intersect_internal(info, argRange(fc, 0), argRange(fc, 1)));
+}
+
+# ---------------------------------------------------------------- btree and hash support
+
+## range_cmp's comparison of two ranges of the same type.
+pub func rangeCmp(info: RangeTypeInfo, r1: bytes, r2: bytes): int {
+    checkSameType(r1, r2, 1440, "range_cmp");
+    let p1 = range_deserialize(info, r1);
+    let p2 = range_deserialize(info, r2);
+    if (p1.empty and p2.empty) { return 0; }
+    if (p1.empty) { return -1; }
+    if (p2.empty) { return 1; }
+    let c = range_cmp_bounds(info, p1.lower, p2.lower);
+    if (c != 0) { return c; }
+    return range_cmp_bounds(info, p1.upper, p2.upper);
+}
+
+pub func range_cmp(edits fc: FunctionCallInfo): int { return rangeCmp(infoOf(fc), argRange(fc, 0), argRange(fc, 1)); }
+pub func range_lt(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(rangeCmp(infoOf(fc), argRange(fc, 0), argRange(fc, 1)) < 0);
+}
+pub func range_le(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(rangeCmp(infoOf(fc), argRange(fc, 0), argRange(fc, 1)) <= 0);
+}
+pub func range_ge(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(rangeCmp(infoOf(fc), argRange(fc, 0), argRange(fc, 1)) >= 0);
+}
+pub func range_gt(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(rangeCmp(infoOf(fc), argRange(fc, 0), argRange(fc, 1)) > 0);
+}
+
+## The subtype's hash function (`extended`: the 64-bit one), with upstream's error when it has none.
+func subtypeHashFinfo(info: RangeTypeInfo, extended: bool): FmgrInfo {
+    let st = typeRow(info.subtype);
+    var proc = st.hashproc;
+    if (extended) { proc = st.hashextproc; }
+    if (proc == InvalidOid) {
+        var line = 1595;
+        if (extended) { line = 1659; }
+        var routine = "hash_range";
+        if (extended) { routine = "hash_range_extended"; }
+        throw PgError(rngError(ERRCODE_UNDEFINED_FUNCTION, "could not identify a hash function for type "
+            + format_type_be(info.subtype), line, routine));
+    }
+    return fmgrLookup(proc);
+}
+
+func callHash(info: RangeTypeInfo, f: FmgrInfo, b: RangeBound, seed: int, extended: bool): int {
+    var n = 1;
+    if (extended) { n = 2; }
+    var fc = InitFunctionCallInfoData(f, n, info.rng_collation, None, None);
+    if (info.typbyval) { setArg(edits: fc, 0, b.val); } else { setArgRef(edits: fc, 0, b.ref); }
+    if (extended) { setArg(edits: fc, 1, seed); }
+    return FunctionCallInvoke(edits: fc);
+}
+
+## hash_range's value of range `r` (an int4 word).
+pub func hashRangeValue(info: RangeTypeInfo, r: bytes): int {
+    let p = range_deserialize(info, r);
+    let flags = p.flags;
+    var lowerHash = 0;
+    var upperHash = 0;
+    if (RANGE_HAS_LBOUND(flags) or RANGE_HAS_UBOUND(flags)) {
+        let f = subtypeHashFinfo(info, false);
+        if (RANGE_HAS_LBOUND(flags)) { lowerHash = callHash(info, f, p.lower, 0, false) & M32; }
+        if (RANGE_HAS_UBOUND(flags)) { upperHash = callHash(info, f, p.upper, 0, false) & M32; }
+    } else {
+        subtypeHashFinfo(info, false);
+    }
+    var result = hash_bytes_uint32(flags);
+    result = result ^ lowerHash;
+    result = ((result << 1) & M32) | (result >> 31);
+    result = result ^ upperHash;
+    return u32ToInt32(result);
+}
+
+pub func hash_range(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    return hashRangeValue(range_get_typcache(RangeTypeGetOid(r)), r);
+}
+
+## ROTATE_HIGH_AND_LOW_32BITS of a uint64 held as int64 bits.
+pub func rngRotateHighAndLow32(v: int): int {
+    let lo = v & M32;
+    let hi = (v >> 32) & M32;
+    let lo2 = ((lo << 1) & M32) | (lo >> 31);
+    let hi2 = ((hi << 1) & M32) | (hi >> 31);
+    var h = hi2;
+    if (h >= 2147483648) { h = h - 4294967296; }
+    return (h << 32) | lo2;
+}
+
+## hash_range_extended's value of range `r` with `seed` (an int8 word).
+pub func hashRangeExtendedValue(info: RangeTypeInfo, r: bytes, seed: int): int {
+    let p = range_deserialize(info, r);
+    let flags = p.flags;
+    let f = subtypeHashFinfo(info, true);
+    var lowerHash = 0;
+    var upperHash = 0;
+    if (RANGE_HAS_LBOUND(flags)) { lowerHash = callHash(info, f, p.lower, seed, true); }
+    if (RANGE_HAS_UBOUND(flags)) { upperHash = callHash(info, f, p.upper, seed, true); }
+    var result = hash_uint32_extended(flags, seed);
+    result = result ^ lowerHash;
+    result = rngRotateHighAndLow32(result);
+    result = result ^ upperHash;
+    return result;
+}
+
+pub func hash_range_extended(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    return hashRangeExtendedValue(range_get_typcache(RangeTypeGetOid(r)), r, fc.args[1]);
+}
+
+# ---------------------------------------------------------------- canonical functions
+
+## The result of a canonical function: the range from `lower` and `upper` (range_serialize, soft errors into
+## the call's context).
+func returnCanonical(edits fc: FunctionCallInfo, info: RangeTypeInfo, lower: RangeBound, upper: RangeBound): int {
+    let r = range_serialize(info, lower, upper, false, fc.escontext);
+    if (r.length() == 0) { return 0; }
+    return returnRange(edits: fc, r);
+}
+
+## int4range_canonical: '[)' form.
+pub func int4range_canonical(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    let p = range_deserialize(info, r);
+    if (p.empty) { return returnRange(edits: fc, r); }
+    var lower = p.lower;
+    var upper = p.upper;
+    if (not lower.infinite and not lower.inclusive) {
+        if (lower.val == INT32_MAX) {
+            return fmgrError(edits: fc, rngError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range", 1722,
+                "int4range_canonical"));
+        }
+        lower = makeBound(lower.val + 1, lower.ref, false, true, true);
+    }
+    if (not upper.infinite and upper.inclusive) {
+        if (upper.val == INT32_MAX) {
+            return fmgrError(edits: fc, rngError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range", 1735,
+                "int4range_canonical"));
+        }
+        upper = makeBound(upper.val + 1, upper.ref, false, false, false);
+    }
+    return returnCanonical(edits: fc, info, lower, upper);
+}
+
+## int8range_canonical: '[)' form.
+pub func int8range_canonical(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    let p = range_deserialize(info, r);
+    if (p.empty) { return returnRange(edits: fc, r); }
+    var lower = p.lower;
+    var upper = p.upper;
+    if (not lower.infinite and not lower.inclusive) {
+        if (lower.val == INT64_MAX) {
+            return fmgrError(edits: fc, rngError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range", 1769,
+                "int8range_canonical"));
+        }
+        lower = makeBound(lower.val + 1, lower.ref, false, true, true);
+    }
+    if (not upper.infinite and upper.inclusive) {
+        if (upper.val == INT64_MAX) {
+            return fmgrError(edits: fc, rngError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range", 1782,
+                "int8range_canonical"));
+        }
+        upper = makeBound(upper.val + 1, upper.ref, false, false, false);
+    }
+    return returnCanonical(edits: fc, info, lower, upper);
+}
+
+## daterange_canonical: '[)' form; infinite dates are left alone.
+pub func daterange_canonical(edits fc: FunctionCallInfo): int {
+    let r = argRange(fc, 0);
+    let info = range_get_typcache(RangeTypeGetOid(r));
+    let p = range_deserialize(info, r);
+    if (p.empty) { return returnRange(edits: fc, r); }
+    var lower = p.lower;
+    var upper = p.upper;
+    if (not lower.infinite and not DATE_NOT_FINITE(lower.val) and not lower.inclusive) {
+        let bnd = lower.val + 1;
+        if (not IS_VALID_DATE(bnd)) {
+            return fmgrError(edits: fc, rngError(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE, "date out of range", 1818,
+                "daterange_canonical"));
+        }
+        lower = makeBound(bnd, lower.ref, false, true, true);
+    }
+    if (not upper.infinite and not DATE_NOT_FINITE(upper.val) and upper.inclusive) {
+        let bnd = upper.val + 1;
+        if (not IS_VALID_DATE(bnd)) {
+            return fmgrError(edits: fc, rngError(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE, "date out of range", 1833,
+                "daterange_canonical"));
+        }
+        upper = makeBound(bnd, upper.ref, false, false, false);
+    }
+    return returnCanonical(edits: fc, info, lower, upper);
+}
+
+# ---------------------------------------------------------------- subtype_diff functions
+
+pub func int4range_subdiff(v1: int, v2: int): float { return (v1 as float) - (v2 as float); }
+
+pub func int8range_subdiff(v1: int, v2: int): float { return (v1 as float) - (v2 as float); }
+
+## numrange_subdiff: saturates to +-infinity when the difference is out of numeric's range.
+pub func numrange_subdiff(v1: Numeric, v2: Numeric): float {
+    match numeric_sub(v1, v2) {
+        Ok(d) => {
+            match numeric_float8_no_overflow(d) {
+                Ok(f) => { return f; }
+                Err(e) => { throw PgError(e); }
+            }
+        }
+        Err(e) => {
+            if (numeric_lt(v1, v2)) { return -1.0 / 0.0; }
+            return 1.0 / 0.0;
+        }
+    }
+}
+
+pub func daterange_subdiff(v1: int, v2: int): float { return (v1 as float) - (v2 as float); }
+
+pub func tsrange_subdiff(v1: int, v2: int): float { return ((v1 as float) - (v2 as float)) / USECS_PER_SEC; }
+
+pub func tstzrange_subdiff(v1: int, v2: int): float { return ((v1 as float) - (v2 as float)) / USECS_PER_SEC; }
+
+## The range type's subtype_diff of two bound values (the selectivity estimators' get_position / get_distance),
+## or NaN-free 0.0 callers check `info.subdiffProc` first.
+pub func rangeSubdiff(info: RangeTypeInfo, aw: int, ar: Datum, bw: int, br: Datum): float {
+    var fc = info.subdiffFc;
+    if (info.typbyval) {
+        setArg(edits: fc, 0, aw);
+        setArg(edits: fc, 1, bw);
+    } else {
+        setArgRef(edits: fc, 0, ar);
+        setArgRef(edits: fc, 1, br);
+    }
+    return bits_to_double(FunctionCallInvoke(edits: fc));
+}

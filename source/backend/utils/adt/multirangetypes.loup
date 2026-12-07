@@ -1,0 +1,1447 @@
+@mode(host.dual)
+
+# Multirange types: I/O (text and binary), constructors, accessors, operators, set operations, range_agg /
+# range_intersect_agg support, btree and hash support. Upstream: src/backend/utils/adt/multirangetypes.c.
+#
+# Representation: a multirange value is Datum.Bytes holding upstream's MultirangeType without its 4-byte varlena
+# header: the multirange type's OID and the range count (4 bytes each, little-endian), the items (one 32-bit
+# length or offset per range after the first), one flags byte per range, then, from a position aligned to the
+# subtype's typalign, each range's bound values as the range holds them, each padded to that alignment. So a
+# stored multirange is upstream's byte for byte (see rangetypes.loup for the range layout).
+#
+# The ranges of a multirange are taken out as range values (multirange_get_range) and compared with the
+# functions of rangetypes.loup.
+#
+# range_agg's and multirange_agg's transition state (an `internal`) is a handle into this module's table of
+# states, released by the Agg node through aggstate.releaseAggInternalStateOther.
+#
+# Not here: the GiST support (multirange_gist_compress, multirange_gist_consistent).
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_CARDINALITY_VIOLATION, ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_UNDEFINED_FUNCTION,
+    ERRCODE_PROTOCOL_VIOLATION);
+from backend.utils.fmgr.datum import (Datum, ArrayType, BoolGetDatum, arrayRefs, noRef);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, ErrorSaveContext, InvalidOid,
+    InitFunctionCallInfoData, FunctionCallInvoke, setArg, setArgRef, fmgrLookup, SOFT_ERROR_OCCURRED,
+    fmgrInternalError, get_fn_expr_argtype, SRF_IS_FIRSTCALL, SRF_FIRSTCALL_INIT, SRF_PERCALL_SETUP,
+    SRF_RETURN_NEXT_REF, SRF_RETURN_DONE, FuncCallContext);
+from backend.utils.cache.typcache import (typeRow, isRangeType, isMultirangeType, multirangeRangeRow, rangeRow,
+    format_type_be);
+from backend.utils.adt.rangetypes import (RangeTypeInfo, RangeBound, RangeParts, RecvBuf, recvError, range_get_typcache,
+    range_deserialize, range_cmp_bounds, make_range, make_empty_range, RangeIsEmpty, RangeTypeGetOid,
+    range_adjacent_internal, range_union_internal, range_before_internal, range_overlaps_internal,
+    range_minus_internal, range_split_internal, range_intersect_internal, range_overleft_internal, range_compare,
+    rangeCmpValues, bounds_adjacent, rngSoftError, rangeDataEnd, rangeAlignHeld, rangeSubtypeIO, recvInt32, recvBytes,
+    RANGE_HAS_LBOUND, RANGE_HAS_UBOUND, RANGE_EMPTY, rngRotateHighAndLow32, argRange, returnRange);
+from common.hashfn import (hash_bytes_uint32, hash_uint32_extended, u32ToInt32);
+
+const M32: int = 4294967295;
+const MULTIRANGE_ITEM_OFF_BIT: int = 2147483648;
+const MULTIRANGE_ITEM_OFFSET_STRIDE: int = 4;
+
+func mrError(sqlstate: string, msg: string, line: int, routine: string): ErrorData {
+    return makeError(sqlstate, msg, "multirangetypes.c", line, routine);
+}
+
+func mrInternal(msg: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, msg, "multirangetypes.c", line, routine));
+}
+
+# ---------------------------------------------------------------- reading the stored form
+
+func mrLe32(b: bytes, off: int): int {
+    return (b[off] as int) | ((b[off + 1] as int) << 8) | ((b[off + 2] as int) << 16) | ((b[off + 3] as int) << 24);
+}
+
+func pushLE32(edits out: list[int], v: int): void {
+    out.push(v & 255);
+    out.push((v >> 8) & 255);
+    out.push((v >> 16) & 255);
+    out.push((v >> 24) & 255);
+}
+
+## MultirangeTypeGetOid.
+pub func MultirangeTypeGetOid(mr: bytes): int { return mrLe32(mr, 0); }
+
+## mr->rangeCount.
+pub func MultirangeCount(mr: bytes): int { return mrLe32(mr, 4); }
+
+## MultirangeIsEmpty.
+pub func MultirangeIsEmpty(mr: bytes): bool { return mrLe32(mr, 4) == 0; }
+
+# The held position of the flags byte of range i.
+func flagsPos(n: int, i: int): int { return 8 + 4 * (n - 1) + i; }
+
+# MultirangeGetBoundariesPtr as a held position.
+func boundariesPos(n: int, align: int): int { return rangeAlignHeld(8 + 4 * (n - 1) + n, align); }
+
+## multirange_get_bounds_offset.
+func boundsOffset(mr: bytes, i0: int): int {
+    var offset = 0;
+    var i = i0;
+    while (i > 0) {
+        let item = mrLe32(mr, 8 + 4 * (i - 1));
+        offset = offset + (item & 2147483647);
+        if ((item & MULTIRANGE_ITEM_OFF_BIT) != 0) { break; }
+        i = i - 1;
+    }
+    return offset;
+}
+
+## multirange_get_range: range i of multirange `mr`.
+pub func multirange_get_range(info: RangeTypeInfo, mr: bytes, i: int): bytes {
+    let n = mrLe32(mr, 4);
+    let offset = boundsOffset(mr, i);
+    let flags = mr[flagsPos(n, i)] as int;
+    let begin = boundariesPos(n, info.typalign) + offset;
+    let end = rangeDataEnd(info, mr, begin, flags);
+    var out: list[int] = [];
+    pushLE32(edits: out, info.type_id);
+    for (var k = begin; k < end; k = k + 1) { out.push(mr[k] as int); }
+    out.push(flags);
+    return bytesFromInts(out);
+}
+
+## multirange_get_bounds: the bounds of range i of `mr`.
+pub func multirange_get_bounds(info: RangeTypeInfo, mr: bytes, i: int): RangeParts {
+    let r = multirange_get_range(info, mr, i);
+    return range_deserialize(info, r);
+}
+
+## multirange_deserialize: the ranges of `mr`.
+pub func multirange_deserialize(info: RangeTypeInfo, mr: bytes): list[bytes] {
+    var out: list[bytes] = [];
+    let n = mrLe32(mr, 4);
+    for (var i = 0; i < n; i = i + 1) { out.push(multirange_get_range(info, mr, i)); }
+    return out;
+}
+
+# ---------------------------------------------------------------- building multiranges
+
+# Sort `rs` by range_compare (a merge sort: no closures).
+func sortRanges(info: RangeTypeInfo, rs: list[bytes]): list[bytes] {
+    let n = rs.length();
+    if (n <= 1) { return rs; }
+    var src: list[bytes] = [];
+    for (r in rs) { src.push(r); }
+    var width = 1;
+    while (width < n) {
+        var dst: list[bytes] = [];
+        var lo = 0;
+        while (lo < n) {
+            var mid = lo + width;
+            if (mid > n) { mid = n; }
+            var hi = lo + 2 * width;
+            if (hi > n) { hi = n; }
+            var a = lo;
+            var b = mid;
+            while (a < mid and b < hi) {
+                if (range_compare(info, src[b], src[a]) < 0) {
+                    dst.push(src[b]);
+                    b = b + 1;
+                } else {
+                    dst.push(src[a]);
+                    a = a + 1;
+                }
+            }
+            while (a < mid) {
+                dst.push(src[a]);
+                a = a + 1;
+            }
+            while (b < hi) {
+                dst.push(src[b]);
+                b = b + 1;
+            }
+            lo = hi;
+        }
+        src = dst;
+        width = width * 2;
+    }
+    return src;
+}
+
+## multirange_canonicalize: sort the ranges and merge those that overlap or touch; empty ones are dropped.
+func multirange_canonicalize(info: RangeTypeInfo, input: list[bytes]): list[bytes] {
+    let sorted = sortRanges(info, input);
+    var out: list[bytes] = [];
+    var have = false;
+    var last = bytesFromInts([]);
+    for (cur in sorted) {
+        if (RangeIsEmpty(cur)) { continue; }
+        if (not have) {
+            last = cur;
+            have = true;
+            continue;
+        }
+        if (range_adjacent_internal(info, last, cur)) {
+            last = range_union_internal(info, last, cur, false);
+        } else if (range_before_internal(info, last, cur)) {
+            out.push(last);
+            last = cur;
+        } else {
+            last = range_union_internal(info, last, cur, true);
+        }
+    }
+    if (have) { out.push(last); }
+    return out;
+}
+
+## make_multirange: the multirange of type `mltrngtypoid` holding `ranges` (sorted and merged).
+pub func make_multirange(mltrngtypoid: int, info: RangeTypeInfo, ranges: list[bytes]): bytes {
+    let rs = multirange_canonicalize(info, ranges);
+    return writeMultirange(mltrngtypoid, info, rs);
+}
+
+# write_multirange_data on canonical ranges.
+func writeMultirange(mltrngtypoid: int, info: RangeTypeInfo, rs: list[bytes]): bytes {
+    let n = rs.length();
+    let a = info.typalign;
+    var out: list[int] = [];
+    pushLE32(edits: out, mltrngtypoid);
+    pushLE32(edits: out, n);
+    # items: lengths, every MULTIRANGE_ITEM_OFFSET_STRIDE-th an offset
+    var pos = 0;
+    var prev = 0;
+    var lens: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) {
+        let r = rs[i];
+        let len = r.length() - 5;
+        lens.push(len);
+        if (i > 0) {
+            var item = pos;
+            if ((i % MULTIRANGE_ITEM_OFFSET_STRIDE) != 0) {
+                item = item - prev;
+            } else {
+                item = item | MULTIRANGE_ITEM_OFF_BIT;
+            }
+            pushLE32(edits: out, item);
+            prev = pos;
+        }
+        pos = pos + ((len + a - 1) / a * a);
+    }
+    for (r in rs) { out.push(r[r.length() - 1] as int); }
+    var start = 8;
+    if (n > 0) { start = boundariesPos(n, a); } else { start = rangeAlignHeld(8, a); }
+    while (out.length() < start) { out.push(0); }
+    for (var i = 0; i < n; i = i + 1) {
+        let r = rs[i];
+        let len = lens[i];
+        for (var k = 4; k < 4 + len; k = k + 1) { out.push(r[k] as int); }
+        let padded = (len + a - 1) / a * a;
+        for (var k = len; k < padded; k = k + 1) { out.push(0); }
+    }
+    return bytesFromInts(out);
+}
+
+## make_empty_multirange.
+pub func make_empty_multirange(mltrngtypoid: int, info: RangeTypeInfo): bytes {
+    let none: list[bytes] = [];
+    return writeMultirange(mltrngtypoid, info, none);
+}
+
+## multirange_get_typcache: the range type info of multirange type `mltrngtypid`.
+pub func multirange_get_typcache(mltrngtypid: int): RangeTypeInfo {
+    let rr = multirangeRangeRow(mltrngtypid);
+    return range_get_typcache(rr.rngtypid);
+}
+
+## multirange_get_union_range.
+pub func multirange_get_union_range(info: RangeTypeInfo, mr: bytes): bytes {
+    let n = mrLe32(mr, 4);
+    if (n == 0) { return make_empty_range(info); }
+    let first = multirange_get_bounds(info, mr, 0);
+    let last = multirange_get_bounds(info, mr, n - 1);
+    return make_range(info, first.lower, last.upper, false, None);
+}
+
+# ---------------------------------------------------------------- fmgr helpers
+
+func argMultirange(fc: FunctionCallInfo, i: int): bytes {
+    match fc.argref[i] {
+        Datum.Bytes(b) => { return b; }
+        _ => { throw fmgrInternalError("argument " + i.to_string() + " is not a multirange", "multirangetypes.loup", 0,
+            "argMultirange"); }
+    }
+}
+
+func returnMultirange(edits fc: FunctionCallInfo, mr: bytes): int {
+    safe { fc.setResult(Datum.Bytes(mr)); }
+    return 0;
+}
+
+func mrReturnNull(edits fc: FunctionCallInfo): int {
+    safe { fc.setNull(); }
+    return 0;
+}
+
+func mrInfoOf(mr: bytes): RangeTypeInfo { return multirange_get_typcache(MultirangeTypeGetOid(mr)); }
+
+# ---------------------------------------------------------------- I/O
+
+func mrIsSpace(c: int): bool { return c == 32 or (c >= 9 and c <= 13); }
+
+func malformedMr(input: string, detail: string, line: int): ErrorData {
+    return ErrorData(severity = "ERROR", sqlstate = ERRCODE_INVALID_TEXT_REPRESENTATION,
+        message = "malformed multirange literal: \"" + input + "\"", detail = detail, file = "multirangetypes.c",
+        line = line, routine = "multirange_in");
+}
+
+const ST_BEFORE: int = 0;
+const ST_IN: int = 1;
+const ST_IN_ESCAPED: int = 2;
+const ST_IN_QUOTED: int = 3;
+const ST_IN_QUOTED_ESCAPED: int = 4;
+const ST_AFTER: int = 5;
+const ST_FINISHED: int = 6;
+
+## The range type's input function (get_multirange_io_data's typioproc for IOFunc_input) and typioparam.
+func rangeTypeIO(info: RangeTypeInfo, which: string): FmgrInfo {
+    let rt = typeRow(info.type_id);
+    var proc = rt.typinput;
+    if (which == "output") { proc = rt.typoutput; }
+    if (which == "receive") { proc = rt.typreceive; }
+    if (which == "send") { proc = rt.typsend; }
+    if (proc == InvalidOid) {
+        if (which == "receive") {
+            throw PgError(mrError(ERRCODE_UNDEFINED_FUNCTION, "no binary input function available for type "
+                + format_type_be(info.type_id), 451, "get_multirange_io_data"));
+        }
+        throw PgError(mrError(ERRCODE_UNDEFINED_FUNCTION, "no binary output function available for type "
+            + format_type_be(info.type_id), 456, "get_multirange_io_data"));
+    }
+    return fmgrLookup(proc);
+}
+
+## multirange_in(cstring, oid, int4)
+pub func multirange_in(edits fc: FunctionCallInfo): int {
+    var input = "";
+    match fc.argref[0] {
+        Datum.Text(s) => { input = s; }
+        _ => {}
+    }
+    let mltrngtypoid = fc.args[1];
+    let typmod = fc.args[2];
+    let esc = fc.escontext;
+    let info = multirange_get_typcache(mltrngtypoid);
+    let inF = rangeTypeIO(info, "input");
+    var b: list[int] = [];
+    let len = input.byteLength();
+    for (var i = 0; i < len; i = i + 1) {
+        let c = input.byteAt(i);
+        if (c == 0) { break; }
+        b.push(c);
+    }
+    let n = b.length();
+    var p = 0;
+    while (p < n and mrIsSpace(b[p])) { p = p + 1; }
+    if (p < n and b[p] == 123) {
+        p = p + 1;
+    } else {
+        rngSoftError(esc, malformedMr(input, "Missing left brace.", 148));
+        return mrReturnNull(edits: fc);
+    }
+    var ranges: list[bytes] = [];
+    var rangesSeen = 0;
+    var state = ST_BEFORE;
+    var begin = 0;
+    while (state != ST_FINISHED) {
+        if (p >= n) {
+            rngSoftError(esc, malformedMr(input, "Unexpected end of input.", 161));
+            return mrReturnNull(edits: fc);
+        }
+        let ch = b[p];
+        if (mrIsSpace(ch)) {
+            p = p + 1;
+            continue;
+        }
+        if (state == ST_BEFORE) {
+            if (ch == 91 or ch == 40) {
+                begin = p;
+                state = ST_IN;
+            } else if (ch == 125 and rangesSeen == 0) {
+                state = ST_FINISHED;
+            } else if (startsWithEmpty(b, p)) {
+                rangesSeen = rangesSeen + 1;
+                p = p + 4;
+                state = ST_AFTER;
+            } else {
+                rngSoftError(esc, malformedMr(input, "Expected range start.", 190));
+                return mrReturnNull(edits: fc);
+            }
+        } else if (state == ST_IN) {
+            if (ch == 93 or ch == 41) {
+                var piece: list[int] = [];
+                for (var k = begin; k <= p; k = k + 1) { piece.push(b[k]); }
+                rangesSeen = rangesSeen + 1;
+                var rfc = InitFunctionCallInfoData(inF, 3, InvalidOid, esc, None);
+                setArgRef(edits: rfc, 0, Datum.Text(bytesFromInts(piece).toString()));
+                setArg(edits: rfc, 1, info.type_id);
+                setArg(edits: rfc, 2, typmod);
+                FunctionCallInvoke(edits: rfc);
+                if (SOFT_ERROR_OCCURRED(esc)) { return mrReturnNull(edits: fc); }
+                match rfc.result {
+                    Datum.Bytes(r) => {
+                        if (not RangeIsEmpty(r)) { ranges.push(r); }
+                    }
+                    _ => { throw mrInternal("range input returned no range", 0, "multirange_in"); }
+                }
+                state = ST_AFTER;
+            } else {
+                if (ch == 34) {
+                    state = ST_IN_QUOTED;
+                } else if (ch == 92) {
+                    state = ST_IN_ESCAPED;
+                }
+            }
+        } else if (state == ST_IN_ESCAPED) {
+            state = ST_IN;
+        } else if (state == ST_IN_QUOTED) {
+            if (ch == 34) {
+                if (p + 1 < n and b[p + 1] == 34) {
+                    p = p + 1;
+                } else {
+                    state = ST_IN;
+                }
+            } else if (ch == 92) {
+                state = ST_IN_QUOTED_ESCAPED;
+            }
+        } else if (state == ST_AFTER) {
+            if (ch == 44) {
+                state = ST_BEFORE;
+            } else if (ch == 125) {
+                state = ST_FINISHED;
+            } else {
+                rngSoftError(esc, malformedMr(input, "Expected comma or end of multirange.", 264));
+                return mrReturnNull(edits: fc);
+            }
+        } else if (state == ST_IN_QUOTED_ESCAPED) {
+            state = ST_IN_QUOTED;
+        }
+        p = p + 1;
+    }
+    while (p < n and mrIsSpace(b[p])) { p = p + 1; }
+    if (p < n) {
+        rngSoftError(esc, malformedMr(input, "Junk after closing right brace.", 288));
+        return mrReturnNull(edits: fc);
+    }
+    return returnMultirange(edits: fc, make_multirange(mltrngtypoid, info, ranges));
+}
+
+# pg_strncasecmp(ptr, "empty", 5) == 0
+func startsWithEmpty(b: list[int], p: int): bool {
+    if (p + 5 > b.length()) { return false; }
+    let word = [101, 109, 112, 116, 121];
+    for (var k = 0; k < 5; k = k + 1) {
+        var c = b[p + k];
+        if (c >= 65 and c <= 90) { c = c + 32; }
+        if (c != word[k]) { return false; }
+    }
+    return true;
+}
+
+## The text form of multirange `mr`.
+pub func multirangeOutText(info: RangeTypeInfo, mr: bytes): string {
+    let outF = rangeTypeIO(info, "output");
+    var out: list[int] = [123];
+    let rs = multirange_deserialize(info, mr);
+    for ((i, r) in rs.enumerate()) {
+        if (i > 0) { out.push(44); }
+        var rfc = InitFunctionCallInfoData(outF, 1, InvalidOid, None, None);
+        setArgRef(edits: rfc, 0, Datum.Bytes(r));
+        FunctionCallInvoke(edits: rfc);
+        match rfc.result {
+            Datum.Text(s) => {
+                let m = s.byteLength();
+                for (var k = 0; k < m; k = k + 1) { out.push(s.byteAt(k)); }
+            }
+            _ => { throw mrInternal("range output returned no cstring", 0, "multirange_out"); }
+        }
+    }
+    out.push(125);
+    return bytesFromInts(out).toString();
+}
+
+## multirange_out(anymultirange)
+pub func multirange_out(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let info = mrInfoOf(mr);
+    safe { fc.setResult(Datum.Text(multirangeOutText(info, mr))); }
+    return 0;
+}
+
+## multirange_recv(internal, oid, int4): the message is a bytea argument.
+pub func multirange_recv(edits fc: FunctionCallInfo): int {
+    let mltrngtypoid = fc.args[1];
+    let typmod = fc.args[2];
+    let info = multirange_get_typcache(mltrngtypoid);
+    let recvF = rangeTypeIO(info, "receive");
+    var buf = RecvBuf(argMultirange(fc, 0));
+    let count = recvInt32(edits: buf);
+    var ranges: list[bytes] = [];
+    for (var i = 0; i < count; i = i + 1) {
+        let len = recvInt32(edits: buf);
+        let data = recvBytes(edits: buf, len);
+        var rfc = InitFunctionCallInfoData(recvF, 3, InvalidOid, None, None);
+        setArgRef(edits: rfc, 0, Datum.Bytes(data));
+        setArg(edits: rfc, 1, info.type_id);
+        setArg(edits: rfc, 2, typmod);
+        FunctionCallInvoke(edits: rfc);
+        match rfc.result {
+            Datum.Bytes(r) => { ranges.push(r); }
+            _ => { throw mrInternal("range receive returned no range", 0, "multirange_recv"); }
+        }
+    }
+    if (buf.cursor != buf.data.length()) {
+        throw recvError("invalid message format", 637, "pq_getmsgend");
+    }
+    return returnMultirange(edits: fc, make_multirange(mltrngtypoid, info, ranges));
+}
+
+## multirange_send(anymultirange): bytea
+pub func multirange_send(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let info = mrInfoOf(mr);
+    let sendF = rangeTypeIO(info, "send");
+    var out: list[int] = [];
+    let n = MultirangeCount(mr);
+    pushBE32(edits: out, n);
+    for (r in multirange_deserialize(info, mr)) {
+        var rfc = InitFunctionCallInfoData(sendF, 1, InvalidOid, None, None);
+        setArgRef(edits: rfc, 0, Datum.Bytes(r));
+        FunctionCallInvoke(edits: rfc);
+        match rfc.result {
+            Datum.Bytes(v) => {
+                pushBE32(edits: out, v.length());
+                let m = v.length();
+                for (var k = 0; k < m; k = k + 1) { out.push(v[k] as int); }
+            }
+            _ => { throw mrInternal("range send returned no bytea", 0, "multirange_send"); }
+        }
+    }
+    safe { fc.setResult(Datum.Bytes(bytesFromInts(out))); }
+    return 0;
+}
+
+func pushBE32(edits out: list[int], v: int): void {
+    out.push((v >> 24) & 255);
+    out.push((v >> 16) & 255);
+    out.push((v >> 8) & 255);
+    out.push(v & 255);
+}
+
+# ---------------------------------------------------------------- constructors
+
+## multirange_constructor2(VARIADIC anyrange[])
+pub func multirange_constructor2(edits fc: FunctionCallInfo): int {
+    let mltrngtypid = fc.flinfo.fn_rettype;
+    let info = multirange_get_typcache(mltrngtypid);
+    if (fc.nargs == 0) {
+        let none: list[bytes] = [];
+        return returnMultirange(edits: fc, make_multirange(mltrngtypid, info, none));
+    }
+    if (fc.argnull[0]) { throw mrInternal("multirange values cannot contain null members", 985, "multirange_constructor2"); }
+    match fc.argref[0] {
+        Datum.Array(a) => { return returnMultirange(edits: fc, multirangeFromArray(mltrngtypid, info, a)); }
+        _ => { throw mrInternal("multirange constructor argument is not an array", 0, "multirange_constructor2"); }
+    }
+}
+
+func multirangeFromArray(mltrngtypid: int, info: RangeTypeInfo, arr: ArrayType): bytes {
+    if (arr.ndim > 1) {
+        throw PgError(mrError(ERRCODE_CARDINALITY_VIOLATION,
+            "multiranges cannot be constructed from multidimensional arrays", 992, "multirange_constructor2"));
+    }
+    if (arr.elemtype != info.type_id) {
+        throw mrInternal("type " + arr.elemtype.to_string() + " does not match constructor type", 998,
+            "multirange_constructor2");
+    }
+    var ranges: list[bytes] = [];
+    if (arr.ndim > 0) {
+        let refs = arrayRefs(arr);
+        let hasNulls = arr.nulls.length() > 0;
+        for ((i, d) in refs.enumerate()) {
+            if (hasNulls and arr.nulls[i]) {
+                throw PgError(mrError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "multirange values cannot contain null members",
+                    1018, "multirange_constructor2"));
+            }
+            match d {
+                Datum.Bytes(r) => { ranges.push(r); }
+                _ => { throw mrInternal("array element is not a range", 0, "multirange_constructor2"); }
+            }
+        }
+    }
+    return make_multirange(mltrngtypid, info, ranges);
+}
+
+## multirange_constructor1(anyrange)
+pub func multirange_constructor1(edits fc: FunctionCallInfo): int {
+    let mltrngtypid = fc.flinfo.fn_rettype;
+    let info = multirange_get_typcache(mltrngtypid);
+    if (fc.argnull[0]) { throw mrInternal("multirange values cannot contain null members", 1053, "multirange_constructor1"); }
+    let r = argRange(fc, 0);
+    let rngtypid = RangeTypeGetOid(r);
+    if (rngtypid != info.type_id) {
+        throw mrInternal("type " + rngtypid.to_string() + " does not match constructor type", 1061,
+            "multirange_constructor1");
+    }
+    let one = [r];
+    return returnMultirange(edits: fc, make_multirange(mltrngtypid, info, one));
+}
+
+## multirange_constructor0()
+pub func multirange_constructor0(edits fc: FunctionCallInfo): int {
+    if (fc.nargs != 0) {
+        throw mrInternal("niladic multirange constructor must not receive arguments", 1080, "multirange_constructor0");
+    }
+    let mltrngtypid = fc.flinfo.fn_rettype;
+    let info = multirange_get_typcache(mltrngtypid);
+    let none: list[bytes] = [];
+    return returnMultirange(edits: fc, make_multirange(mltrngtypid, info, none));
+}
+
+# ---------------------------------------------------------------- multirange, multirange -> multirange
+
+pub func multirange_union(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    if (MultirangeIsEmpty(mr1)) { return returnMultirange(edits: fc, mr2); }
+    if (MultirangeIsEmpty(mr2)) { return returnMultirange(edits: fc, mr1); }
+    let info = mrInfoOf(mr1);
+    var all = multirange_deserialize(info, mr1);
+    for (r in multirange_deserialize(info, mr2)) { all.push(r); }
+    return returnMultirange(edits: fc, make_multirange(MultirangeTypeGetOid(mr1), info, all));
+}
+
+pub func multirange_minus(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    let typoid = MultirangeTypeGetOid(mr1);
+    let info = multirange_get_typcache(typoid);
+    if (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2)) { return returnMultirange(edits: fc, mr1); }
+    let r1 = multirange_deserialize(info, mr1);
+    let r2 = multirange_deserialize(info, mr2);
+    return returnMultirange(edits: fc, multirange_minus_internal(typoid, info, r1, r2));
+}
+
+## multirange_minus_internal.
+pub func multirange_minus_internal(typoid: int, info: RangeTypeInfo, ranges1: list[bytes], ranges2: list[bytes]): bytes {
+    var out: list[bytes] = [];
+    let n2 = ranges2.length();
+    var i2 = 0;
+    for (orig in ranges1) {
+        var r1 = orig;
+        while (i2 < n2 and range_before_internal(info, ranges2[i2], r1)) { i2 = i2 + 1; }
+        while (i2 < n2) {
+            let r2 = ranges2[i2];
+            let split = range_split_internal(info, r1, r2);
+            if (split.length() == 2) {
+                out.push(split[0]);
+                r1 = split[1];
+                i2 = i2 + 1;
+            } else if (range_overlaps_internal(info, r1, r2)) {
+                r1 = range_minus_internal(info, r1, r2);
+                if (RangeIsEmpty(r1) or range_before_internal(info, r1, r2)) { break; }
+                i2 = i2 + 1;
+            } else {
+                break;
+            }
+        }
+        out.push(r1);
+    }
+    return make_multirange(typoid, info, out);
+}
+
+## multirange_minus_multi(anymultirange, anymultirange): SETOF anymultirange (zero or one row).
+pub func multirange_minus_multi(edits fc: FunctionCallInfo): int {
+    if (not SRF_IS_FIRSTCALL(fc)) {
+        let funcctx = SRF_PERCALL_SETUP(fc);
+        return SRF_RETURN_DONE(edits: fc, funcctx);
+    }
+    var ctx = SRF_FIRSTCALL_INIT(edits: fc);
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    let typoid = MultirangeTypeGetOid(mr1);
+    let info = multirange_get_typcache(typoid);
+    var mr = mr1;
+    if (not (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2))) {
+        let r1 = multirange_deserialize(info, mr1);
+        let r2 = multirange_deserialize(info, mr2);
+        mr = multirange_minus_internal(typoid, info, r1, r2);
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    if (MultirangeIsEmpty(mr)) { return SRF_RETURN_DONE(edits: fc, funcctx); }
+    return SRF_RETURN_NEXT_REF(edits: fc, edits: funcctx, Datum.Bytes(mr));
+}
+
+pub func multirange_intersect(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    let typoid = MultirangeTypeGetOid(mr1);
+    let info = multirange_get_typcache(typoid);
+    if (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2)) {
+        return returnMultirange(edits: fc, make_empty_multirange(typoid, info));
+    }
+    let r1 = multirange_deserialize(info, mr1);
+    let r2 = multirange_deserialize(info, mr2);
+    return returnMultirange(edits: fc, multirange_intersect_internal(typoid, info, r1, r2));
+}
+
+## multirange_intersect_internal.
+pub func multirange_intersect_internal(typoid: int, info: RangeTypeInfo, ranges1: list[bytes],
+        ranges2: list[bytes]): bytes {
+    var out: list[bytes] = [];
+    let n2 = ranges2.length();
+    if (ranges1.length() == 0 or n2 == 0) { return make_multirange(typoid, info, out); }
+    var i2 = 0;
+    for (r1 in ranges1) {
+        while (i2 < n2 and range_before_internal(info, ranges2[i2], r1)) { i2 = i2 + 1; }
+        while (i2 < n2) {
+            let r2 = ranges2[i2];
+            if (range_overlaps_internal(info, r1, r2)) {
+                out.push(range_intersect_internal(info, r1, r2));
+                if (range_overleft_internal(info, r2, r1)) {
+                    i2 = i2 + 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if (i2 >= n2) { break; }
+    }
+    return make_multirange(typoid, info, out);
+}
+
+# ---------------------------------------------------------------- range_agg and multirange aggregates
+
+## The state of range_agg / multirange_agg (an ArrayBuildState of ranges).
+class RangeAggState {
+    pub var ranges: list[bytes] = [];
+    pub var rngtypid: int = 0;
+    pub var live: bool = false;
+
+    pub func constructor() {}
+
+    pub modifier func start(rngtypid: int): void {
+        self.ranges = [];
+        self.rngtypid = rngtypid;
+        self.live = true;
+    }
+    pub modifier func add(r: bytes): void { self.ranges.push(r); }
+    pub modifier func release(): void {
+        self.ranges = [];
+        self.live = false;
+    }
+}
+
+# Handles are RANGE_AGG_TAG + index (array_agg's start at 4702111234474983745, aggstate's at 4703..., numeric_agg's
+# at 4704..., json's at 4705...).
+const RANGE_AGG_TAG: int = 4706111234474983745;
+const RANGE_AGG_SPAN: int = 1000000000000;
+var aggStates: list[RangeAggState] = [];
+var aggFree: list[int] = [];
+
+func newRangeAggState(rngtypid: int): int {
+    var i = 0;
+    if (aggFree.length() > 0) {
+        i = aggFree.pop();
+    } else {
+        aggStates.push(RangeAggState());
+        i = aggStates.length() - 1;
+    }
+    var s = aggStates[i];
+    safe { s.start(rngtypid); }
+    return RANGE_AGG_TAG + i;
+}
+
+func rangeAggStateOf(h: int, routine: string): RangeAggState {
+    let i = h - RANGE_AGG_TAG;
+    if (i < 0 or i >= aggStates.length() or not aggStates[i].live) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "invalid aggregate state", "multirangetypes.loup", 0, routine));
+    }
+    return aggStates[i];
+}
+
+## Whether `h` is a handle of range_agg's state table.
+pub func isRangeAggHandle(h: int): bool {
+    let i = h - RANGE_AGG_TAG;
+    return i >= 0 and i < RANGE_AGG_SPAN;
+}
+
+## Release range_agg state `h` (the Agg node is done with its group).
+pub func releaseRangeAggState(h: int): void {
+    let i = h - RANGE_AGG_TAG;
+    if (i >= 0 and i < aggStates.length() and aggStates[i].live) {
+        var s = aggStates[i];
+        safe { s.release(); }
+        aggFree.push(i);
+    }
+}
+
+## The number of live range_agg states (for tests).
+pub func liveRangeAggStates(): int {
+    var n = 0;
+    for (s in aggStates) {
+        if (s.live) { n = n + 1; }
+    }
+    return n;
+}
+
+## range_agg_transfn(internal, anyrange): not strict.
+pub func range_agg_transfn(edits fc: FunctionCallInfo): int {
+    let rngtypoid = get_fn_expr_argtype(fc.flinfo, 1);
+    if (not isRangeType(rngtypoid)) { throw mrInternal("range_agg must be called with a range", 1435, "range_agg_transfn"); }
+    var h = fc.args[0];
+    if (fc.argnull[0]) { h = newRangeAggState(rngtypoid); }
+    var s = rangeAggStateOf(h, "range_agg_transfn");
+    if (not fc.argnull[1]) {
+        let r = argRange(fc, 1);
+        safe { s.add(r); }
+    }
+    return h;
+}
+
+## range_agg_finalfn(internal, anyrange) and multirange_agg_finalfn(internal, anymultirange).
+pub func range_agg_finalfn(edits fc: FunctionCallInfo): int {
+    if (fc.argnull[0]) { return mrReturnNull(edits: fc); }
+    let s = rangeAggStateOf(fc.args[0], "range_agg_finalfn");
+    if (s.ranges.length() == 0) { return mrReturnNull(edits: fc); }
+    let info = range_get_typcache(s.rngtypid);
+    let rs = s.ranges;
+    return returnMultirange(edits: fc, make_multirange(info.multirange, info, rs));
+}
+
+## multirange_agg_transfn(internal, anymultirange): not strict.
+pub func multirange_agg_transfn(edits fc: FunctionCallInfo): int {
+    let mltrngtypoid = get_fn_expr_argtype(fc.flinfo, 1);
+    if (not isMultirangeType(mltrngtypoid)) {
+        throw mrInternal("range_agg must be called with a multirange", 1509, "multirange_agg_transfn");
+    }
+    let info = multirange_get_typcache(mltrngtypoid);
+    var h = fc.args[0];
+    if (fc.argnull[0]) { h = newRangeAggState(info.type_id); }
+    var s = rangeAggStateOf(h, "multirange_agg_transfn");
+    if (not fc.argnull[1]) {
+        let mr = argMultirange(fc, 1);
+        let rs = multirange_deserialize(info, mr);
+        if (rs.length() == 0) {
+            let e = make_empty_range(info);
+            safe { s.add(e); }
+        } else {
+            for (r in rs) { safe { s.add(r); } }
+        }
+    }
+    return h;
+}
+
+## multirange_intersect_agg_transfn(anymultirange, anymultirange): strict.
+pub func multirange_intersect_agg_transfn(edits fc: FunctionCallInfo): int {
+    let mltrngtypoid = get_fn_expr_argtype(fc.flinfo, 1);
+    if (not isMultirangeType(mltrngtypoid)) {
+        throw mrInternal("range_intersect_agg must be called with a multirange", 1566,
+            "multirange_intersect_agg_transfn");
+    }
+    let info = multirange_get_typcache(mltrngtypoid);
+    let r1 = multirange_deserialize(info, argMultirange(fc, 0));
+    let r2 = multirange_deserialize(info, argMultirange(fc, 1));
+    return returnMultirange(edits: fc, multirange_intersect_internal(mltrngtypoid, info, r1, r2));
+}
+
+# ---------------------------------------------------------------- multirange -> element, bool
+
+func returnBound(edits fc: FunctionCallInfo, info: RangeTypeInfo, b: RangeBound): int {
+    if (info.typbyval) { return b.val; }
+    safe { fc.setResult(b.ref); }
+    return 0;
+}
+
+pub func multirange_lower(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    if (MultirangeIsEmpty(mr)) { return mrReturnNull(edits: fc); }
+    let info = mrInfoOf(mr);
+    let p = multirange_get_bounds(info, mr, 0);
+    if (p.lower.infinite) { return mrReturnNull(edits: fc); }
+    return returnBound(edits: fc, info, p.lower);
+}
+
+pub func multirange_upper(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    if (MultirangeIsEmpty(mr)) { return mrReturnNull(edits: fc); }
+    let info = mrInfoOf(mr);
+    let p = multirange_get_bounds(info, mr, MultirangeCount(mr) - 1);
+    if (p.upper.infinite) { return mrReturnNull(edits: fc); }
+    return returnBound(edits: fc, info, p.upper);
+}
+
+pub func multirange_empty(edits fc: FunctionCallInfo): int {
+    return BoolGetDatum(MultirangeIsEmpty(argMultirange(fc, 0)));
+}
+
+func firstFlags(mr: bytes): int { return mr[flagsPos(MultirangeCount(mr), 0)] as int; }
+
+func lastFlags(mr: bytes): int {
+    let n = MultirangeCount(mr);
+    return mr[flagsPos(n, n - 1)] as int;
+}
+
+pub func multirange_lower_inc(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    if (MultirangeIsEmpty(mr)) { return BoolGetDatum(false); }
+    return BoolGetDatum((firstFlags(mr) & 2) != 0);
+}
+
+pub func multirange_upper_inc(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    if (MultirangeIsEmpty(mr)) { return BoolGetDatum(false); }
+    return BoolGetDatum((lastFlags(mr) & 4) != 0);
+}
+
+pub func multirange_lower_inf(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    if (MultirangeIsEmpty(mr)) { return BoolGetDatum(false); }
+    return BoolGetDatum((firstFlags(mr) & 8) != 0);
+}
+
+pub func multirange_upper_inf(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    if (MultirangeIsEmpty(mr)) { return BoolGetDatum(false); }
+    return BoolGetDatum((lastFlags(mr) & 16) != 0);
+}
+
+# ---------------------------------------------------------------- multirange, element -> bool
+
+## multirange_contains_elem_internal (binary search over the ranges).
+pub func multirange_contains_elem_internal(info: RangeTypeInfo, mr: bytes, val: int, ref: Datum): bool {
+    if (MultirangeIsEmpty(mr)) { return false; }
+    var l = 0;
+    var u = MultirangeCount(mr);
+    while (l < u) {
+        let idx = (l + u) / 2;
+        let p = multirange_get_bounds(info, mr, idx);
+        var cmpres = 0;
+        if (not p.lower.infinite) {
+            let c = rangeCmpValues(info, p.lower.val, p.lower.ref, val, ref);
+            if (c > 0 or (c == 0 and not p.lower.inclusive)) { cmpres = -1; }
+        }
+        if (cmpres == 0 and not p.upper.infinite) {
+            let c = rangeCmpValues(info, p.upper.val, p.upper.ref, val, ref);
+            if (c < 0 or (c == 0 and not p.upper.inclusive)) { cmpres = 1; }
+        }
+        if (cmpres < 0) {
+            u = idx;
+        } else if (cmpres > 0) {
+            l = idx + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+func mrElemWord(fc: FunctionCallInfo, info: RangeTypeInfo, i: int): int {
+    if (info.typbyval) { return fc.args[i]; }
+    return 0;
+}
+
+func elemRef(fc: FunctionCallInfo, info: RangeTypeInfo, i: int): Datum {
+    if (info.typbyval) { return noRef(); }
+    return fc.argref[i];
+}
+
+pub func multirange_contains_elem(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let info = mrInfoOf(mr);
+    return BoolGetDatum(multirange_contains_elem_internal(info, mr, mrElemWord(fc, info, 1), elemRef(fc, info, 1)));
+}
+
+pub func elem_contained_by_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    let info = mrInfoOf(mr);
+    return BoolGetDatum(multirange_contains_elem_internal(info, mr, mrElemWord(fc, info, 0), elemRef(fc, info, 0)));
+}
+
+# ---------------------------------------------------------------- multirange, range -> bool
+
+func boundsContain(info: RangeTypeInfo, l1: RangeBound, u1: RangeBound, l2: RangeBound, u2: RangeBound): bool {
+    return range_cmp_bounds(info, l1, l2) <= 0 and range_cmp_bounds(info, u1, u2) >= 0;
+}
+
+func boundsOverlap(info: RangeTypeInfo, l1: RangeBound, u1: RangeBound, l2: RangeBound, u2: RangeBound): bool {
+    if (range_cmp_bounds(info, l1, l2) >= 0 and range_cmp_bounds(info, l1, u2) <= 0) { return true; }
+    if (range_cmp_bounds(info, l2, l1) >= 0 and range_cmp_bounds(info, l2, u1) <= 0) { return true; }
+    return false;
+}
+
+# The binary search of multirange_bsearch_match for a key range (`contains`: containment, else overlap).
+func bsearchRange(info: RangeTypeInfo, mr: bytes, key: RangeParts, contains: bool): bool {
+    var l = 0;
+    var u = MultirangeCount(mr);
+    while (l < u) {
+        let idx = (l + u) / 2;
+        let p = multirange_get_bounds(info, mr, idx);
+        if (range_cmp_bounds(info, key.upper, p.lower) < 0) {
+            u = idx;
+        } else if (range_cmp_bounds(info, key.lower, p.upper) > 0) {
+            l = idx + 1;
+        } else {
+            if (contains) { return boundsContain(info, p.lower, p.upper, key.lower, key.upper); }
+            return true;
+        }
+    }
+    return false;
+}
+
+## multirange_contains_range_internal.
+pub func multirange_contains_range_internal(info: RangeTypeInfo, mr: bytes, r: bytes): bool {
+    if (RangeIsEmpty(r)) { return true; }
+    if (MultirangeIsEmpty(mr)) { return false; }
+    let key = range_deserialize(info, r);
+    return bsearchRange(info, mr, key, true);
+}
+
+## range_contains_multirange_internal.
+pub func range_contains_multirange_internal(info: RangeTypeInfo, r: bytes, mr: bytes): bool {
+    if (MultirangeIsEmpty(mr)) { return true; }
+    if (RangeIsEmpty(r)) { return false; }
+    let p1 = range_deserialize(info, r);
+    let first = multirange_get_bounds(info, mr, 0);
+    let last = multirange_get_bounds(info, mr, MultirangeCount(mr) - 1);
+    return boundsContain(info, p1.lower, p1.upper, first.lower, last.upper);
+}
+
+pub func multirange_contains_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    return BoolGetDatum(multirange_contains_range_internal(mrInfoOf(mr), mr, argRange(fc, 1)));
+}
+
+pub func range_contains_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(range_contains_multirange_internal(mrInfoOf(mr), argRange(fc, 0), mr));
+}
+
+pub func range_contained_by_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(multirange_contains_range_internal(mrInfoOf(mr), mr, argRange(fc, 0)));
+}
+
+pub func multirange_contained_by_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    return BoolGetDatum(range_contains_multirange_internal(mrInfoOf(mr), argRange(fc, 1), mr));
+}
+
+# ---------------------------------------------------------------- multirange, multirange -> bool
+
+## multirange_eq_internal.
+pub func multirange_eq_internal(info: RangeTypeInfo, mr1: bytes, mr2: bytes): bool {
+    if (MultirangeTypeGetOid(mr1) != MultirangeTypeGetOid(mr2)) {
+        throw mrInternal("multirange types do not match", 1962, "multirange_eq_internal");
+    }
+    let n = MultirangeCount(mr1);
+    if (n != MultirangeCount(mr2)) { return false; }
+    for (var i = 0; i < n; i = i + 1) {
+        let p1 = multirange_get_bounds(info, mr1, i);
+        let p2 = multirange_get_bounds(info, mr2, i);
+        if (range_cmp_bounds(info, p1.lower, p2.lower) != 0 or range_cmp_bounds(info, p1.upper, p2.upper) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub func multirange_eq(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    return BoolGetDatum(multirange_eq_internal(mrInfoOf(mr1), mr1, argMultirange(fc, 1)));
+}
+
+pub func multirange_ne(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    return BoolGetDatum(not multirange_eq_internal(mrInfoOf(mr1), mr1, argMultirange(fc, 1)));
+}
+
+## range_overlaps_multirange_internal.
+pub func range_overlaps_multirange_internal(info: RangeTypeInfo, r: bytes, mr: bytes): bool {
+    if (RangeIsEmpty(r) or MultirangeIsEmpty(mr)) { return false; }
+    let key = range_deserialize(info, r);
+    return bsearchRange(info, mr, key, false);
+}
+
+pub func range_overlaps_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(range_overlaps_multirange_internal(mrInfoOf(mr), argRange(fc, 0), mr));
+}
+
+pub func multirange_overlaps_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    return BoolGetDatum(range_overlaps_multirange_internal(mrInfoOf(mr), argRange(fc, 1), mr));
+}
+
+## multirange_overlaps_multirange_internal.
+pub func multirange_overlaps_multirange_internal(info: RangeTypeInfo, mr1: bytes, mr2: bytes): bool {
+    if (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2)) { return false; }
+    let n1 = MultirangeCount(mr1);
+    let n2 = MultirangeCount(mr2);
+    var i1 = 0;
+    var p1 = multirange_get_bounds(info, mr1, 0);
+    for (var i2 = 0; i2 < n2; i2 = i2 + 1) {
+        let p2 = multirange_get_bounds(info, mr2, i2);
+        while (range_cmp_bounds(info, p1.upper, p2.lower) < 0) {
+            i1 = i1 + 1;
+            if (i1 >= n1) { return false; }
+            p1 = multirange_get_bounds(info, mr1, i1);
+        }
+        if (boundsOverlap(info, p1.lower, p1.upper, p2.lower, p2.upper)) { return true; }
+    }
+    return false;
+}
+
+pub func multirange_overlaps_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    return BoolGetDatum(multirange_overlaps_multirange_internal(mrInfoOf(mr1), mr1, argMultirange(fc, 1)));
+}
+
+## range_overleft_multirange_internal.
+pub func range_overleft_multirange_internal(info: RangeTypeInfo, r: bytes, mr: bytes): bool {
+    if (RangeIsEmpty(r) or MultirangeIsEmpty(mr)) { return false; }
+    let p1 = range_deserialize(info, r);
+    let p2 = multirange_get_bounds(info, mr, MultirangeCount(mr) - 1);
+    return range_cmp_bounds(info, p1.upper, p2.upper) <= 0;
+}
+
+pub func range_overleft_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(range_overleft_multirange_internal(mrInfoOf(mr), argRange(fc, 0), mr));
+}
+
+pub func multirange_overleft_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let r = argRange(fc, 1);
+    if (MultirangeIsEmpty(mr) or RangeIsEmpty(r)) { return BoolGetDatum(false); }
+    let info = mrInfoOf(mr);
+    let p1 = multirange_get_bounds(info, mr, MultirangeCount(mr) - 1);
+    let p2 = range_deserialize(info, r);
+    return BoolGetDatum(range_cmp_bounds(info, p1.upper, p2.upper) <= 0);
+}
+
+pub func multirange_overleft_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    if (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2)) { return BoolGetDatum(false); }
+    let info = mrInfoOf(mr1);
+    let p1 = multirange_get_bounds(info, mr1, MultirangeCount(mr1) - 1);
+    let p2 = multirange_get_bounds(info, mr2, MultirangeCount(mr2) - 1);
+    return BoolGetDatum(range_cmp_bounds(info, p1.upper, p2.upper) <= 0);
+}
+
+## range_overright_multirange_internal.
+pub func range_overright_multirange_internal(info: RangeTypeInfo, r: bytes, mr: bytes): bool {
+    if (RangeIsEmpty(r) or MultirangeIsEmpty(mr)) { return false; }
+    let p1 = range_deserialize(info, r);
+    let p2 = multirange_get_bounds(info, mr, 0);
+    return range_cmp_bounds(info, p1.lower, p2.lower) >= 0;
+}
+
+pub func range_overright_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(range_overright_multirange_internal(mrInfoOf(mr), argRange(fc, 0), mr));
+}
+
+pub func multirange_overright_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let r = argRange(fc, 1);
+    if (MultirangeIsEmpty(mr) or RangeIsEmpty(r)) { return BoolGetDatum(false); }
+    let info = mrInfoOf(mr);
+    let p1 = multirange_get_bounds(info, mr, 0);
+    let p2 = range_deserialize(info, r);
+    return BoolGetDatum(range_cmp_bounds(info, p1.lower, p2.lower) >= 0);
+}
+
+pub func multirange_overright_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    if (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2)) { return BoolGetDatum(false); }
+    let info = mrInfoOf(mr1);
+    let p1 = multirange_get_bounds(info, mr1, 0);
+    let p2 = multirange_get_bounds(info, mr2, 0);
+    return BoolGetDatum(range_cmp_bounds(info, p1.lower, p2.lower) >= 0);
+}
+
+## multirange_contains_multirange_internal: does mr1 contain every range of mr2?
+pub func multirange_contains_multirange_internal(info: RangeTypeInfo, mr1: bytes, mr2: bytes): bool {
+    let n1 = MultirangeCount(mr1);
+    let n2 = MultirangeCount(mr2);
+    if (n2 == 0) { return true; }
+    if (n1 == 0) { return false; }
+    var i1 = 0;
+    var p1 = multirange_get_bounds(info, mr1, 0);
+    for (var i2 = 0; i2 < n2; i2 = i2 + 1) {
+        let p2 = multirange_get_bounds(info, mr2, i2);
+        while (range_cmp_bounds(info, p1.upper, p2.lower) < 0) {
+            i1 = i1 + 1;
+            if (i1 >= n1) { return false; }
+            p1 = multirange_get_bounds(info, mr1, i1);
+        }
+        if (not boundsContain(info, p1.lower, p1.upper, p2.lower, p2.upper)) { return false; }
+    }
+    return true;
+}
+
+pub func multirange_contains_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    return BoolGetDatum(multirange_contains_multirange_internal(mrInfoOf(mr1), mr1, argMultirange(fc, 1)));
+}
+
+pub func multirange_contained_by_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    return BoolGetDatum(multirange_contains_multirange_internal(mrInfoOf(mr1), argMultirange(fc, 1), mr1));
+}
+
+## range_before_multirange_internal.
+pub func range_before_multirange_internal(info: RangeTypeInfo, r: bytes, mr: bytes): bool {
+    if (RangeIsEmpty(r) or MultirangeIsEmpty(mr)) { return false; }
+    let p1 = range_deserialize(info, r);
+    let p2 = multirange_get_bounds(info, mr, 0);
+    return range_cmp_bounds(info, p1.upper, p2.lower) < 0;
+}
+
+## multirange_before_multirange_internal.
+pub func multirange_before_multirange_internal(info: RangeTypeInfo, mr1: bytes, mr2: bytes): bool {
+    if (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2)) { return false; }
+    let p1 = multirange_get_bounds(info, mr1, MultirangeCount(mr1) - 1);
+    let p2 = multirange_get_bounds(info, mr2, 0);
+    return range_cmp_bounds(info, p1.upper, p2.lower) < 0;
+}
+
+## range_after_multirange_internal.
+pub func range_after_multirange_internal(info: RangeTypeInfo, r: bytes, mr: bytes): bool {
+    if (RangeIsEmpty(r) or MultirangeIsEmpty(mr)) { return false; }
+    let p1 = range_deserialize(info, r);
+    let p2 = multirange_get_bounds(info, mr, MultirangeCount(mr) - 1);
+    return range_cmp_bounds(info, p1.lower, p2.upper) > 0;
+}
+
+pub func range_before_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(range_before_multirange_internal(mrInfoOf(mr), argRange(fc, 0), mr));
+}
+
+pub func multirange_before_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    return BoolGetDatum(range_after_multirange_internal(mrInfoOf(mr), argRange(fc, 1), mr));
+}
+
+pub func multirange_before_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    return BoolGetDatum(multirange_before_multirange_internal(mrInfoOf(mr1), mr1, argMultirange(fc, 1)));
+}
+
+pub func range_after_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(range_after_multirange_internal(mrInfoOf(mr), argRange(fc, 0), mr));
+}
+
+pub func multirange_after_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    return BoolGetDatum(range_before_multirange_internal(mrInfoOf(mr), argRange(fc, 1), mr));
+}
+
+pub func multirange_after_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    return BoolGetDatum(multirange_before_multirange_internal(mrInfoOf(mr1), argMultirange(fc, 1), mr1));
+}
+
+## range_adjacent_multirange_internal.
+pub func range_adjacent_multirange_internal(info: RangeTypeInfo, r: bytes, mr: bytes): bool {
+    if (RangeIsEmpty(r) or MultirangeIsEmpty(mr)) { return false; }
+    let p1 = range_deserialize(info, r);
+    let n = MultirangeCount(mr);
+    var p2 = multirange_get_bounds(info, mr, 0);
+    if (bounds_adjacent(info, p1.upper, p2.lower)) { return true; }
+    if (n > 1) { p2 = multirange_get_bounds(info, mr, n - 1); }
+    return bounds_adjacent(info, p2.upper, p1.lower);
+}
+
+pub func range_adjacent_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 1);
+    return BoolGetDatum(range_adjacent_multirange_internal(mrInfoOf(mr), argRange(fc, 0), mr));
+}
+
+pub func multirange_adjacent_range(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let r = argRange(fc, 1);
+    if (RangeIsEmpty(r) or MultirangeIsEmpty(mr)) { return BoolGetDatum(false); }
+    return BoolGetDatum(range_adjacent_multirange_internal(mrInfoOf(mr), r, mr));
+}
+
+pub func multirange_adjacent_multirange(edits fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    if (MultirangeIsEmpty(mr1) or MultirangeIsEmpty(mr2)) { return BoolGetDatum(false); }
+    let info = mrInfoOf(mr1);
+    let n1 = MultirangeCount(mr1);
+    let n2 = MultirangeCount(mr2);
+    var p1 = multirange_get_bounds(info, mr1, n1 - 1);
+    var p2 = multirange_get_bounds(info, mr2, 0);
+    if (bounds_adjacent(info, p1.upper, p2.lower)) { return BoolGetDatum(true); }
+    if (n1 > 1) { p1 = multirange_get_bounds(info, mr1, 0); }
+    if (n2 > 1) { p2 = multirange_get_bounds(info, mr2, n2 - 1); }
+    return BoolGetDatum(bounds_adjacent(info, p2.upper, p1.lower));
+}
+
+# ---------------------------------------------------------------- btree and hash support
+
+## multirange_cmp's comparison.
+pub func multirangeCmp(info: RangeTypeInfo, mr1: bytes, mr2: bytes): int {
+    if (MultirangeTypeGetOid(mr1) != MultirangeTypeGetOid(mr2)) {
+        throw mrInternal("multirange types do not match", 2671, "multirange_cmp");
+    }
+    let n1 = MultirangeCount(mr1);
+    let n2 = MultirangeCount(mr2);
+    var n = n1;
+    if (n2 > n) { n = n2; }
+    for (var i = 0; i < n; i = i + 1) {
+        if (i >= n1) { return -1; }
+        if (i >= n2) { return 1; }
+        let p1 = multirange_get_bounds(info, mr1, i);
+        let p2 = multirange_get_bounds(info, mr2, i);
+        var c = range_cmp_bounds(info, p1.lower, p2.lower);
+        if (c == 0) { c = range_cmp_bounds(info, p1.upper, p2.upper); }
+        if (c != 0) { return c; }
+    }
+    return 0;
+}
+
+func mrCmpArgs(fc: FunctionCallInfo): int {
+    let mr1 = argMultirange(fc, 0);
+    let mr2 = argMultirange(fc, 1);
+    if (MultirangeTypeGetOid(mr1) != MultirangeTypeGetOid(mr2)) {
+        throw mrInternal("multirange types do not match", 2671, "multirange_cmp");
+    }
+    return multirangeCmp(mrInfoOf(mr1), mr1, mr2);
+}
+
+pub func multirange_cmp(edits fc: FunctionCallInfo): int { return mrCmpArgs(fc); }
+pub func multirange_lt(edits fc: FunctionCallInfo): int { return BoolGetDatum(mrCmpArgs(fc) < 0); }
+pub func multirange_le(edits fc: FunctionCallInfo): int { return BoolGetDatum(mrCmpArgs(fc) <= 0); }
+pub func multirange_ge(edits fc: FunctionCallInfo): int { return BoolGetDatum(mrCmpArgs(fc) >= 0); }
+pub func multirange_gt(edits fc: FunctionCallInfo): int { return BoolGetDatum(mrCmpArgs(fc) > 0); }
+
+## range_merge(anymultirange): the smallest range holding every range of the multirange.
+pub func range_merge_from_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let info = mrInfoOf(mr);
+    let n = MultirangeCount(mr);
+    if (n == 0) { return returnRange(edits: fc, make_empty_range(info)); }
+    if (n == 1) { return returnRange(edits: fc, multirange_get_range(info, mr, 0)); }
+    let first = multirange_get_bounds(info, mr, 0);
+    let last = multirange_get_bounds(info, mr, n - 1);
+    return returnRange(edits: fc, make_range(info, first.lower, last.upper, false, None));
+}
+
+## unnest(anymultirange): SETOF anyrange.
+pub func multirange_unnest(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        var ctx = SRF_FIRSTCALL_INIT(edits: fc);
+        let mr = argMultirange(fc, 0);
+        let info = mrInfoOf(mr);
+        var refs: list[Datum] = [];
+        for (r in multirange_deserialize(info, mr)) { refs.push(Datum.Bytes(r)); }
+        safe {
+            ctx.setStateRef(refs);
+            ctx.setMaxCalls(refs.length());
+        }
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    if (funcctx.call_cntr < funcctx.max_calls) {
+        let ret = funcctx.stateRef[funcctx.call_cntr];
+        return SRF_RETURN_NEXT_REF(edits: fc, edits: funcctx, ret);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+func subtypeHash(info: RangeTypeInfo, extended: bool): FmgrInfo {
+    let st = typeRow(info.subtype);
+    var proc = st.hashproc;
+    var line = 2886;
+    var routine = "hash_multirange";
+    if (extended) {
+        proc = st.hashextproc;
+        line = 2958;
+        routine = "hash_multirange_extended";
+    }
+    if (proc == InvalidOid) {
+        throw PgError(mrError(ERRCODE_UNDEFINED_FUNCTION, "could not identify a hash function for type "
+            + format_type_be(info.subtype), line, routine));
+    }
+    return fmgrLookup(proc);
+}
+
+func hashBound(info: RangeTypeInfo, f: FmgrInfo, b: RangeBound, seed: int, extended: bool): int {
+    var n = 1;
+    if (extended) { n = 2; }
+    var hfc = InitFunctionCallInfoData(f, n, info.rng_collation, None, None);
+    if (info.typbyval) { setArg(edits: hfc, 0, b.val); } else { setArgRef(edits: hfc, 0, b.ref); }
+    if (extended) { setArg(edits: hfc, 1, seed); }
+    return FunctionCallInvoke(edits: hfc);
+}
+
+pub func hash_multirange(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let info = mrInfoOf(mr);
+    let f = subtypeHash(info, false);
+    let n = MultirangeCount(mr);
+    var result = 1;
+    for (var i = 0; i < n; i = i + 1) {
+        let p = multirange_get_bounds(info, mr, i);
+        let flags = p.flags;
+        var lh = 0;
+        var uh = 0;
+        if (RANGE_HAS_LBOUND(flags)) { lh = hashBound(info, f, p.lower, 0, false) & M32; }
+        if (RANGE_HAS_UBOUND(flags)) { uh = hashBound(info, f, p.upper, 0, false) & M32; }
+        var rh = hash_bytes_uint32(flags);
+        rh = rh ^ lh;
+        rh = ((rh << 1) & M32) | (rh >> 31);
+        rh = rh ^ uh;
+        result = (((result << 5) & M32) - result + rh) & M32;
+    }
+    return u32ToInt32(result);
+}
+
+pub func hash_multirange_extended(edits fc: FunctionCallInfo): int {
+    let mr = argMultirange(fc, 0);
+    let seed = fc.args[1];
+    let info = mrInfoOf(mr);
+    let f = subtypeHash(info, true);
+    let n = MultirangeCount(mr);
+    var result = 1;
+    for (var i = 0; i < n; i = i + 1) {
+        let p = multirange_get_bounds(info, mr, i);
+        let flags = p.flags;
+        var lh = 0;
+        var uh = 0;
+        if (RANGE_HAS_LBOUND(flags)) { lh = hashBound(info, f, p.lower, seed, true); }
+        if (RANGE_HAS_UBOUND(flags)) { uh = hashBound(info, f, p.upper, seed, true); }
+        var rh = hash_uint32_extended(flags, seed);
+        rh = rh ^ lh;
+        rh = rngRotateHighAndLow32(rh);
+        rh = rh ^ uh;
+        result = mulAdd31(result, rh);
+    }
+    return result;
+}
+
+# (result << 5) - result + rh in uint64 arithmetic, on int64 bit patterns (wrapping, without overflow traps).
+func mulAdd31(result: int, rh: int): int {
+    # 31 * result + rh, computed on 32-bit halves
+    let rlo = result & M32;
+    let rhi = (result >> 32) & M32;
+    let hlo = rh & M32;
+    let hhi = (rh >> 32) & M32;
+    let lo = rlo * 31 + hlo;
+    let hi = (rhi * 31 + hhi + (lo >> 32)) & M32;
+    let l = lo & M32;
+    var h = hi;
+    if (h >= 2147483648) { h = h - 4294967296; }
+    return (h << 32) | l;
+}
