@@ -26,8 +26,10 @@ plus the runners themselves. Data format (UTF-8, tab-separated, \\t \\n \\\\ esc
 
 Cases whose result depends on the current time are left out ('now', 'today', ..., time zone inputs of time
 with time zone that need today's date), and so are functions returning numeric (extract(); numeric is a later
-merge), to_char/to_date/to_timestamp(text, text) (E09.9), the binary send/recv functions, random(), aggregates'
-support functions, range constructors and the pg_stat_* accessors.
+merge), to_char (E09.9), the binary send/recv functions, random(), aggregates' support functions, range
+constructors and the pg_stat_* accessors. to_timestamp(text, text) and to_date(text, text) (formatting.c's from-char
+half, E09.16) are the area "fromchar": every call of the regression tests, the jsonpath .datetime() templates of
+jsonb_jsonpath.sql, and edge cases. `--areas fromchar` regenerates only that area's files, leaving the others.
 """
 import argparse
 import getpass
@@ -811,6 +813,156 @@ def corpus(ref, areas):
              ["timestamptz", "timestamptz", "interval", "text"], [a, b, st, z])
 
 
+# ---------------------------------------------------------------- to_timestamp / to_date (area "fromchar")
+
+FROMCHAR_FILES = ["horology", "timestamptz", "text", "polymorphism", "plpgsql"]
+# jsonpath_exec.c's templates for .datetime() without an argument
+JSONPATH_DEFAULT_TEMPLATES = ["yyyy-mm-dd", "HH24:MI:SS.USTZ", "HH24:MI:SSTZ", "HH24:MI:SS.US", "HH24:MI:SS",
+                              "yyyy-mm-dd HH24:MI:SS.USTZ", "yyyy-mm-dd HH24:MI:SSTZ", 'yyyy-mm-dd"T"HH24:MI:SS.USTZ',
+                              'yyyy-mm-dd"T"HH24:MI:SSTZ', "yyyy-mm-dd HH24:MI:SS.US", "yyyy-mm-dd HH24:MI:SS",
+                              'yyyy-mm-dd"T"HH24:MI:SS.US', 'yyyy-mm-dd"T"HH24:MI:SS']
+
+
+def fromchar_pairs():
+    """(input, format) pairs: the regression tests' calls, the jsonpath templates with their values, edges."""
+    out = []
+    seen = set()
+
+    def add(a, f):
+        if (a, f) not in seen:
+            seen.add((a, f))
+            out.append((a, f))
+
+    call = re.compile(r"to_(?:timestamp|date)\(\s*" + LIT_RE + r"\s*,\s*" + LIT_RE + r"\s*\)", re.I)
+    for name in FROMCHAR_FILES:
+        text = strip_comments(open(os.path.join(REGRESS_SQL, name + ".sql"), encoding="utf-8").read())
+        for m in call.finditer(text):
+            add(m.group(1).replace("''", "'"), m.group(2).replace("''", "'"))
+    jtext = open(os.path.join(REGRESS_SQL, "jsonb_jsonpath.sql"), encoding="utf-8").read()
+    values = set()
+    pat = re.compile(r"""'"((?:[^"'\\]|\\.)*)"',\s*'[^']*?datetime\("((?:[^"\\]|\\.)*)"\)""")
+    for m in pat.finditer(jtext):
+        v = m.group(1).replace('\\"', '"')
+        t = m.group(2).replace('\\"', '"')
+        add(v, t)
+        values.add(v)
+    for m in re.finditer(r"""'"([0-9][^"']*)"'""", jtext):
+        values.add(m.group(1))
+    for v in sorted(values):
+        for t in JSONPATH_DEFAULT_TEMPLATES:
+            add(v, t)
+    for a, f in FROMCHAR_EDGES:
+        add(a, f)
+    return out
+
+
+FROMCHAR_EDGES = [
+    # every keyword, upper / lower / mixed spellings
+    ("2001-02-03 04:05:06.789012", "YYYY-MM-DD HH24:MI:SS.US"), ("2001-02-03 04:05:06.789", "yyyy-mm-dd hh24:mi:ss.ms"),
+    ("2001-02-03 04:05:06.7", "YYYY-MM-DD HH24:MI:SS.MS"), ("2001-02-03 04:05:06.78", "YYYY-MM-DD HH24:MI:SS.MS"),
+    ("2001-02-03 04:05:06.1", "YYYY-MM-DD HH24:MI:SS.FF1"), ("2001-02-03 04:05:06.12", "YYYY-MM-DD HH24:MI:SS.FF2"),
+    ("2001-02-03 04:05:06.123", "YYYY-MM-DD HH24:MI:SS.FF3"), ("2001-02-03 04:05:06.1234", "YYYY-MM-DD HH24:MI:SS.FF4"),
+    ("2001-02-03 04:05:06.12345", "YYYY-MM-DD HH24:MI:SS.FF5"),
+    ("2001-02-03 04:05:06.123456", "YYYY-MM-DD HH24:MI:SS.FF6"),
+    ("2001-02-03 04:05:06.1234567", "YYYY-MM-DD HH24:MI:SS.FF6"), ("2001-02-03 04:05:06.1", "YYYY-MM-DD HH24:MI:SS.ff6"),
+    ("2001-02-03 04:05:06.123456", "YYYY-MM-DD HH24:MI:SS.FF3"), ("12:30:01 AM 2001-01-01", "HH12:MI:SS AM YYYY-MM-DD"),
+    ("12:30:01 PM 2001-01-01", "HH12:MI:SS PM YYYY-MM-DD"), ("12:30:01 a.m. 2001-01-01", "HH12:MI:SS A.M. YYYY-MM-DD"),
+    ("12:30:01 p.m. 2001-01-01", "HH12:MI:SS p.m. YYYY-MM-DD"), ("1:30 pm 2001-01-01", "HH:MI am YYYY-MM-DD"),
+    ("0:30 pm 2001-01-01", "HH:MI am YYYY-MM-DD"), ("13:30 2001-01-01", "HH12:MI YYYY-MM-DD"),
+    ("24:00 2001-01-01", "HH24:MI YYYY-MM-DD"), ("23:60 2001-01-01", "HH24:MI YYYY-MM-DD"),
+    ("23:59:60 2001-01-01", "HH24:MI:SS YYYY-MM-DD"), ("86399 2001-01-01", "SSSSS YYYY-MM-DD"),
+    ("3601 2001-01-01", "SSSS YYYY-MM-DD"), ("86400 2001-01-01", "SSSS YYYY-MM-DD"),
+    ("2001 AD", "YYYY AD"), ("2001 BC", "YYYY BC"), ("2001 b.c.", "YYYY B.C."), ("2001 a.d.", "YYYY a.d."),
+    ("2001 bc", "YYYY ad"), ("2001 xx", "YYYY AD"), ("0 BC", "YYYY BC"), ("-1", "YYYY"), ("0", "YYYY"),
+    ("01 21", "YY CC"), ("00 21", "YY CC"), ("01 21 BC", "YY CC BC"), ("00 21 BC", "YY CC BC"), ("21", "CC"),
+    ("21 BC", "CC BC"), ("0", "CC"), ("1 2001", "CC YYYY"), ("99", "YY"), ("69", "YY"), ("70", "YY"),
+    ("100", "YYY"), ("519", "YYY"), ("520", "YYY"), ("999", "YYY"), ("1000", "YYY"), ("5", "Y"), ("2", "I"),
+    ("12", "IY"), ("123", "IYY"), ("2012", "IYYY"), ("2012 15 3", "IYYY IW ID"), ("2012 15", "IYYY IW"),
+    ("2012 105", "IYYY IDDD"), ("2012 15 3", "YYYY IW ID"), ("2012 15 3", "IYYY WW ID"), ("2012 8", "IYYY ID"),
+    ("2012 0", "IYYY ID"), ("2012 7", "IYYY ID"), ("2012 53 7", "IYYY IW ID"), ("2012 32", "YYYY WW"),
+    ("2012 3 2", "YYYY MM W"), ("2012 3 2 4", "YYYY MM W D"), ("2012 100", "YYYY DDD"), ("2012 0", "YYYY DDD"),
+    ("100", "DDD"), ("2012 3 100", "YYYY MM DDD"), ("2012 1 15 100", "YYYY MM DD DDD"),
+    ("2451545", "J"), ("0", "J"), ("1", "J"), ("-1", "J"), ("5373484", "J"), ("2147483647", "J"),
+    ("2001 1", "YYYY Q"), ("2001 5 3", "YYYY Q MM"), ("2001 x", "YYYY Q"),
+    ("2001 VIII", "YYYY RM"), ("2001 viii", "YYYY rm"), ("2001 IX", "YYYY RM"), ("2001 XII", "YYYY RM"),
+    ("2001 xi", "YYYY RM"), ("2001 I", "YYYY RM"), ("2001 Q", "YYYY RM"),
+    ("2001 January", "YYYY Month"), ("2001 JANUARY", "YYYY MONTH"), ("2001 january", "YYYY month"),
+    ("2001 jan", "YYYY Mon"), ("2001 JAN", "YYYY MON"), ("2001 sept", "YYYY mon"), ("2001 Sep", "YYYY Month"),
+    ("2001 May", "YYYY TMMonth"), ("2001 may", "YYYY TMMon"), ("2001 Mayo", "YYYY TMMonth"),
+    ("2001 7 Monday", "YYYY MM Day"), ("2001 7 mon", "YYYY MM dy"), ("2001 7 TUESDAY", "YYYY MM DAY"),
+    ("2001 7 friday", "YYYY MM TMDay"), ("2001 7 fri", "YYYY MM TMDy"), ("2001 7 xyz", "YYYY MM Dy"),
+    ("2001 1 7", "YYYY MM D"), ("2001 1 8", "YYYY MM D"),
+    ("1,234", "Y,YYY"), ("1,2345", "Y,YYY"), ("1,23", "Y,YYY"), ("12,345", "Y,YYY"), ("-1,234", "Y,YYY"),
+    ("1234", "Y,YYY"), (" 1, 234", "Y,YYY"), ("2147483,647", "Y,YYY"), ("2147484,000", "Y,YYY"),
+    ("99999999999,123", "Y,YYY"), ("1,234th", "Y,YYYth"),
+    # zones
+    ("2001-01-01 12:00 +05", "YYYY-MM-DD HH24:MI TZH"), ("2001-01-01 12:00 -05", "YYYY-MM-DD HH24:MI TZH"),
+    ("2001-01-01 12:00 05", "YYYY-MM-DD HH24:MI TZH"), ("2001-01-01 12:00-05", "YYYY-MM-DD HH24:MITZH"),
+    ("2001-01-01 12:00 -05", "YYYY-MM-DD HH24:MI  TZH"), ("2001-01-01 12:00 +05:30", "YYYY-MM-DD HH24:MI TZH:TZM"),
+    ("2001-01-01 12:00 +0530", "YYYY-MM-DD HH24:MI TZHTZM"), ("2001-01-01 12:00 30", "YYYY-MM-DD HH24:MI TZM"),
+    ("2001-01-01 12:00 +16", "YYYY-MM-DD HH24:MI TZH"), ("2001-01-01 12:00 +15:60", "YYYY-MM-DD HH24:MI TZH:TZM"),
+    ("2001-01-01 12:00 +15:59", "YYYY-MM-DD HH24:MI TZH:TZM"), ("2001-01-01 12:00 +05:30", "YYYY-MM-DD HH24:MI OF"),
+    ("2001-01-01 12:00 -05", "YYYY-MM-DD HH24:MI OF"), ("2001-01-01 12:00 5", "YYYY-MM-DD HH24:MI OF"),
+    ("2001-01-01 12:00 PST", "YYYY-MM-DD HH24:MI TZ"), ("2001-07-01 12:00 PDT", "YYYY-MM-DD HH24:MI TZ"),
+    ("2001-07-01 12:00 pdt", "YYYY-MM-DD HH24:MI tz"), ("2001-07-01 12:00 MSK", "YYYY-MM-DD HH24:MI TZ"),
+    ("2001-07-01 12:00 UTC", "YYYY-MM-DD HH24:MI TZ"), ("2001-07-01 12:00 Z", "YYYY-MM-DD HH24:MI TZ"),
+    ("2001-07-01 12:00 ESTX", "YYYY-MM-DD HH24:MI TZ"), ("2001-07-01 12:00 +03", "YYYY-MM-DD HH24:MI TZ"),
+    ("2001-07-01 12:00 -03:30", "YYYY-MM-DD HH24:MI TZ"), ("2001-07-01 12:00 xyz", "YYYY-MM-DD HH24:MI TZ"),
+    ("2001-07-01 12:00 PST +03", "YYYY-MM-DD HH24:MI TZ TZH"),
+    ("2001-07-01 12:00 +03 PST", "YYYY-MM-DD HH24:MI TZH TZ"),
+    ("2011-03-27 02:30 MSK", "YYYY-MM-DD HH24:MI TZ"), ("1990-06-01 12:00 MSK", "YYYY-MM-DD HH24:MI TZ"),
+    ("2001-07-01 12:00 LMT", "YYYY-MM-DD HH24:MI TZ"), ("2001-07-01 12:00", "YYYY-MM-DD HH24:MI TZ"),
+    # FX, spaces, separators, literals
+    ("2001  01 01", "FXYYYY MM DD"), ("2001 01 01", "FXYYYY MM DD"), ("2001-01-01", "FXYYYY MM DD"),
+    ("2001-01 01", "FXYYYY-MM-DD"), ("  2001-01-01", "FXYYYY-MM-DD"), ("2001/01/01", "YYYY-MM-DD"),
+    ("2001 01 01", "YYYY-MM-DD"), ("20010101", "YYYY-MM-DD"), ("2001--01--01", "YYYY-MM-DD"),
+    ("2001--01--01", "YYYY--MM--DD"), ("2001-01-01", "YYYY  MM  DD"), ("2001x01x01", "YYYYxMMxDD"),
+    ("2001x01x01", 'YYYY"x"MM"x"DD'), ("2001xyz01", 'YYYY"xyz"MM'), ("2001 abc 01", 'YYYY "abc" MM'),
+    ("2001é01", "YYYYéMM"), ("2001é01", 'YYYY"é"MM'), ("2001-01-01", "YYYY\\-MM-DD"),
+    ('2001"01', 'YYYY\\"MM'), ("2001-01-01T10", 'YYYY-MM-DD"T"HH24'), ("2001-01-01 10", 'FXYYYY-MM-DD"T"HH24'),
+    ("1 2 3", "FMDD FMMM FMYYYY"), ("01st 02nd 2003rd", "DDth MMth YYYYth"), ("1ST 2ND 2003", "DDTH MMTH YYYY"),
+    ("2001 1", "YYYYMM"), ("200101", "YYYYMM"), ("20011", "YYYYMM"), ("2001-1-1", "YYYY-MM-DD"),
+    ("2001-123-1", "YYYY-MM-DD"), ("2001-1x-1", "YYYY-MM-DD"), ("2001-x-1", "YYYY-MM-DD"),
+    ("2001-1", "YYYY-MMDD"), ("2001-01-", "YYYY-MM-DD"), ("2001", "YYYY-MM-DD"), ("", "YYYY"), ("2001", ""),
+    ("   ", "YYYY"), ("x", "YYYY"), ("2001 01 01 extra", "YYYY MM DD"), ("12345", "MM"),
+    ("2001-02-30", "YYYY-MM-DD"), ("2001-13-01", "YYYY-MM-DD"), ("2001-00-01", "YYYY-MM-DD"),
+    ("2001-01-00", "YYYY-MM-DD"), ("2001-01-01 1 2", "YYYY-MM-DD MM DD"), ("2001-01-01 01", "YYYY-MM-DD MM"),
+    ("2001 15", "YYYY HH"), ("2001 0", "YYYY HH12"), ("2001 12", "YYYY HH12"),
+    ("1 AM PM", "HH AM PM"), ("1 AM AM", "HH AM AM"), ("1 AM", "HH AM"),
+    ("4714-11-24 BC", "YYYY-MM-DD BC"), ("4714-11-23 BC", "YYYY-MM-DD BC"), ("5874897-12-31", "YYYY-MM-DD"),
+    ("5874898-01-01", "YYYY-MM-DD"), ("294276-12-31 23:59:59", "YYYY-MM-DD HH24:MI:SS"),
+    ("294277-01-01", "YYYY-MM-DD"), ("2147483647", "YYYY"), ("-2147483648", "YYYY"), ("2147483648", "YYYY"),
+    ("2147483647", "CC"), ("-2147483647", "CC"), ("2147483647 01", "CC YY"), ("-21474836 01", "CC YY"),
+    ("2147483647", "WW"), ("2147483647", "W"), ("2147483647 1", "YYYY DDD"), ("2147483647", "MS"),
+    ("999", "MS"), ("1000", "FMMS"), ("2147483647", "FMUS"), ("1234567", "FMUS"), ("2147483647", "SSSS"),
+    ("-1", "SSSS"), ("-1", "HH24"), ("-1", "MI"), ("+5", "MI"), (" 5", "MI"), ("  5", "FXMI"),
+    ("123456789012345678901234567890", "FMYYYY"), ("2001 1 1", "YYYY FMMM FMDD"),
+    ("2001-1-1", "FXYYYY-FMMM-FMDD"), ("2001-01-01 12:00:00 +00", "YYYY-MM-DD HH24:MI:SS OF"),
+    ("97 2 16", "YY MM DD"), ("1997 2 16", "YY MM DD"), ("2001 1 IX", "YYYY MM RM"),
+    ("2001 1 2001", "YYYY MM YYYY"), ("2001 1 2002", "YYYY MM YYYY"), ("2001 5 1", "YYYY IW MM"),
+    ("2001 1 5", "YYYY ID DD"), ("10 2001", "MM SPYYYY"), ("2001 10", "YYYY MMSP"), ("2001", "FMFMYYYY"),
+    ("2001", "TMYYYY"), ("2001-01-01", 'YYYY-MM-DD"'), ("2001-01-01", '"YYYY-MM-DD'),
+    ("2001 % 01", "YYYY % MM"), ("2001 \t 01", "YYYY MM"), ("2001\t01", "YYYY MM"),
+]
+
+
+def corpus_fromchar(ref, areas):
+    def case(settings, prosrc, a, f):
+        r = ref.run(SETTINGS_NAMED[settings] if isinstance(settings, str) else settings, prosrc, ["text", "text"],
+                    [a, f])
+        if r is not None:
+            areas.setdefault("fromchar", []).append(r)
+
+    pairs = fromchar_pairs()
+    for a, f in pairs:
+        for s in ("reg", "iso_utc"):
+            case(s, "to_timestamp", a, f)
+            case(s, "to_date", a, f)
+    for a, f in pairs[::7]:
+        for s in ("german_moscow", "pg_dmy_lh", "iso_kath"):
+            case(s, "to_timestamp", a, f)
+
+
 def edge_inputs():
     """Hand-written input literals beyond the regression tests'."""
     out = []
@@ -1136,6 +1288,8 @@ def main():
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--light-max", type=int, default=LIGHT_MAX,
                     help="cases per area for the interpreted runners (default %(default)s); the rest are native-only")
+    ap.add_argument("--areas", help="comma-separated areas to regenerate (e.g. fromchar); the other areas' files "
+                    "are left as they are")
     ap.add_argument("--runners-only", action="store_true",
                     help="with --emit: rewrite the runners for the data files already in DIR/data (no server needed)")
     opts = ap.parse_args()
@@ -1148,7 +1302,13 @@ def main():
         return 0
     ref = Ref(Conn(opts.host, opts.port, opts.user, opts.database))
     areas = {}
-    corpus(ref, areas)
+    only = set(opts.areas.split(",")) if opts.areas else None
+    if only is None or only - {"fromchar"}:
+        corpus(ref, areas)
+    if only is None or "fromchar" in only:
+        corpus_fromchar(ref, areas)
+    if only is not None:
+        areas = {k: v for k, v in areas.items() if k in only}
     total = sum(len(v) for v in areas.values())
     print("{} cases in {} areas, {} settings".format(total, len(areas), len(ref.settings)), file=sys.stderr)
     if not opts.quiet:
@@ -1158,11 +1318,15 @@ def main():
     if opts.emit:
         datadir = os.path.join(opts.emit, "data")
         os.makedirs(datadir, exist_ok=True)
+        def mine(area):
+            return only is None or area in only
         for old in os.listdir(datadir):
-            if old.startswith("datetime_") and old.endswith(".txt"):
+            m = re.fullmatch(r"datetime_(?:heavy_)?(\w+)\.txt", old)
+            if m and mine(m.group(1)):
                 os.remove(os.path.join(datadir, old))
         for old in os.listdir(opts.emit):
-            if old.startswith("generated_datetime_") and old.endswith("_test.lpscr"):
+            m = re.fullmatch(r"generated_datetime_(\w+)_test\.lpscr", old)
+            if m and mine(m.group(1)):
                 os.remove(os.path.join(opts.emit, old))
         for area, rows in sorted(areas.items()):
             light, heavy = split_light(rows, opts.light_max)
