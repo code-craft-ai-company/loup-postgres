@@ -10,7 +10,12 @@
   other areas: optimizer 120, adt 31, executor 13, parser 6, fmgr 4, ...), ErrorData schema/table/column/datatype/
   constraint fields, xid/cid functions (fmgr 1,284/3,149). tables.cases: left only planner (inlining, RTE_SUBQUERY
   in INSERT ... SELECT) and executor (IndexScan) gaps.
-  Running: planner 2 (+ helper: inlining, LIKE/regex index quals, table functions); jsonpath/SQL-JSON (jsonpath
+  Planner 2 merged (e98d207): sublinks, outer joins, set ops, CTEs, LATERAL, PHVs, grouping sets, inlining, LIKE/regex
+  index quals, table functions; 13,098/15,328 regress plans identical natively. Remaining plan gaps: 1,208 records
+  need unimplemented fmgr functions; parallel_safe (SPI cursorOptions) 198; Sort/Unique startup cost 146; utility
+  statements 43; eager aggregation 31. Parameterized nested-loop plans are fenced with notYet (native stack overflow
+  in libOS release: status/loup-asks/native-release-recursion-param-nestloop.md).
+  Running: jsonpath/SQL-JSON (jsonpath
   1,354/1,362 natively but 17-40x slower than upstream; sqljson 362/463; to_timestamp/to_date 4,936/4,936).
 - Committed on main. The server runs table-free SQL end to end (parse → analyze → plan → execute) over the wire,
   byte-identical to the reference on tests/compat/wire/{select-basics (1,633), types-session (23), syntax-errors (21)}.cases
