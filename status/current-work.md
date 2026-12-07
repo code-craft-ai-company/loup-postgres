@@ -39,11 +39,15 @@
   heap tables, CREATE/DROP INDEX, maintenance + HOT, VACUUM of indexes, plancat. create_index 3,809 -> 3,300,
   btree_index 742 -> 670. Open: PRIMARY KEY/UNIQUE constraints, expression/partial indexes, MIN/MAX via index,
   predtest on x = ANY(array), REINDEX.
-  NATIVE-ONLY BUG (2026-12-07): lookupTypeCacheOperators returns a nonzero eq_opr for types with no btree/hash
-  opclass (json, point, ...) natively (interpreted: 0). ANALYZE on such a column fails "cache lookup failed for
-  function 0"; DISTINCT gives "could not implement DISTINCT". Absent in main's 18:05 binary (before the test_setup,
-  ranges and geometry merges). Probe: scratch/lead/probe. Pre-existing: GROUP BY / UNION on json give planner
-  errors instead of upstream's "could not identify an equality operator".
+  2026-12-07 on main 75dce27 (native build 21 min, peak 10.4 GB): wire corpora select-basics, types-session,
+  planner (53/53), json, syntax-errors, jsonpath identical; tables differs only on EXPLAIN and pg_get_expr; indexes
+  only on known index gaps. tools/test.sh 196/196.
+  Fixed: VALUES(n.*) over a zero-column table panicked the server (select.sql), which made every later regress
+  test fail; native miscompile in lookupTypeCacheOperators (ANALYZE / DISTINCT on json, point) worked around with
+  nested ifs (status/loup-asks/native-and-guard-clobbers-var.md, not filed yet).
+  pg_regress: the full schedule was stopped by Claude Code for low memory (the server alone passes 12 GB in the
+  opr_sanity group: the Result-payload leak fixed in Loup 1.36.2). Not restarted; last complete run (without
+  opr_sanity, before the panic fix) 3/242. Link-AI monitor off since a memory stop; restart only when asked.
   Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
