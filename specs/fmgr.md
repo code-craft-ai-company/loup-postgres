@@ -84,8 +84,11 @@ entry (3149, as upstream's fmgr_builtins) whose prosrc has a Loup function with 
 one adapter `fmgr_<prosrc>(edits fc: FunctionCallInfo): int` that reads the lanes, calls the function, and
 stores the result; `Result` errors go through `fmgrError` (soft for input functions, hard otherwise), an
 `Option` result of None sets NULL, an `Option[int]` / `Option[Numeric]` parameter receives a possibly-NULL
-argument of a non-strict function (`argOptWord`, `argOptNumeric`; int8_sum), a `collid` parameter receives `fc.fncollation`, and a trailing
-`list[Option[string]]` receives the VARIADIC "any" arguments converted by their types' output functions.
+argument of a non-strict function (`argOptWord`, `argOptNumeric`; int8_sum), a `collid` parameter receives `fc.fncollation`, a trailing
+`list[Option[string]]` receives the VARIADIC "any" arguments converted by their types' output functions, and a
+`buf: bytes` parameter for an SQL `internal` argument receives a binary receive function's message (upstream's
+StringInfo) as `Datum.Bytes` (geo_ops.loup's `*_recv`; the caller checks that the whole message was read). The
+geometric types are `Datum.Bytes` holding upstream's struct without the varlena header (geo_decls.loup).
 A function already written as `(edits fc: FunctionCallInfo): int` is used as it is. `fmgrtab.loup` holds the
 rows (foid, nargs, strict, retset, prosrc, VARIADIC "any"), `fmgr_last_builtin_oid`, and the bootstrap pg_type
 I/O rows; `fmgroids.loup` the `F_*` constants, named as upstream's (`--verify-fmgroids` compares them with the
