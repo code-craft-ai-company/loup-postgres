@@ -1,0 +1,485 @@
+@mode(host.dual)
+
+# Evaluating the SQL/JSON expression steps (roadmap E09.16). Upstream: src/backend/executor/execExprInterp.c
+# (ExecEvalJsonConstructor, ExecEvalJsonIsPredicate, ExecEvalJsonExprPath, ExecGetJsonValueItemString,
+# ExecEvalJsonCoercion, ExecEvalJsonCoercionFinish) and json_validate / json_get_first_token
+# (src/backend/utils/adt/json.c, jsonfuncs.c). The step encoding is in execExpr.loup.
+#
+# Upstream's JsonExprState lives in the ExprState here: its flags and registers in an `ints` block (JSEB_*), its
+# ErrorSaveContext in a register (word: error_occurred, ref: the saved message as Datum.Text).
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_NO_SQL_JSON_ITEM, ERRCODE_DATATYPE_MISMATCH,
+    ERRCODE_DUPLICATE_JSON_OBJECT_KEY_VALUE, ERRCODE_INTERNAL_ERROR);
+from backend.utils.fmgr.datum import (Datum, noRef, datumText, datumBytes);
+from backend.utils.fmgr.fmgrapi import (ErrorSaveContext, InputFunctionCallSafe);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.utils.adt.datetime_settings import (DateTimeSettings, sessionDateTimeSettings);
+from backend.utils.adt.json import (JsonArgs, jsonBuildObjectWorker, jsonBuildArrayWorker, jsonbBuildObjectWorker,
+    jsonbBuildArrayWorker, datumToJson, datumToJsonb, listText);
+from backend.utils.adt.jsonb import (jsonbFromString, jsonParseError, JsonbToCString);
+from backend.utils.adt.jsonb_util import (JsonbInState, jsonbBuildResult, JsonContainerIsObject, JsonContainerIsArray,
+    JsonContainerIsScalar);
+from backend.utils.adt.jsonfuncs_populate import (PopulateResult, json_populate_type_jsonb);
+from backend.utils.adt.jsonpath_exec import (JsonPathVariable, JsonPathOutcome, JsonPathScalar, JsonPathExists,
+    JsonPathQuery, JsonPathValue, jsonPathScalarToJsonb, jsonPathScalarString);
+from common.jsonapi import (JsonLexContext, json_lex, pg_parse_json, JSON_SUCCESS, JSON_STACK_DEPTH,
+    JSON_TOKEN_INVALID, JSON_TOKEN_OBJECT_START, JSON_TOKEN_ARRAY_START, JSON_TOKEN_STRING, JSON_TOKEN_NUMBER,
+    JSON_TOKEN_TRUE, JSON_TOKEN_FALSE, JSON_TOKEN_NULL, tapeType, tapeAux, tapeNext, tapeLength, tapeStringValue);
+from backend.nodes.generated.node_enums import (JSCTOR_JSON_OBJECT, JSCTOR_JSON_ARRAY, JSCTOR_JSON_SCALAR,
+    JSCTOR_JSON_PARSE, JS_TYPE_ANY, JS_TYPE_OBJECT, JS_TYPE_ARRAY, JS_TYPE_SCALAR, JSON_EXISTS_OP, JSON_QUERY_OP,
+    JSON_VALUE_OP, JSON_BEHAVIOR_ERROR);
+from backend.executor.execnodes import (ExprState, execError);
+from backend.executor.execExpr import (JSEB_FORMATTED, JSEB_PATHSPEC, JSEB_ERROR, JSEB_EMPTY, JSEB_ESCONTEXT,
+    JSEB_JUMP_COERCION, JSEB_JUMP_EMPTY, JSEB_JUMP_ERROR, JSEB_JUMP_END, JSEB_FLAGS, JSEB_RETTYPE, JSEB_RETTYPMOD,
+    JSEB_WRAPPER, JSEB_ON_ERROR, JSEB_ON_EMPTY, JSEB_COLNAME, JSEB_INPUT_FC, JSEB_NARGS, JSEB_ARGS, JSEB_OP);
+
+const TEXTOID: int = 25;
+const JSONOID: int = 114;
+const JSONBOID: int = 3802;
+
+func maxStackDepth(): int {
+    match runningFmgrSession() {
+        Some(r) => { return r.max_stack_depth; }
+        None => { return 2048; }
+    }
+}
+
+# ---------------------------------------------------------------- json text checks
+
+## json_get_first_token(json, false).
+pub func json_get_first_token(js: string): int {
+    var lex = JsonLexContext(js, false, false);
+    let r = json_lex(edits: lex);
+    if (r == JSON_SUCCESS) { return lex.tokenType; }
+    return JSON_TOKEN_INVALID;
+}
+
+## Whether the object entries of the tape value at `i` (and every object inside it) have uniqueKeysFlag keys.
+func tapeKeysUnique(lex: JsonLexContext, i: int): bool {
+    let t = tapeType(lex, i);
+    if (t == JSON_TOKEN_OBJECT_START) {
+        let endIdx = tapeAux(lex, i);
+        var keys: list[string] = [];
+        var j = i + 1;
+        while (j < endIdx) {
+            let key = tapeStringValue(lex, j);
+            for (k in keys) {
+                if (k == key) { return false; }
+            }
+            keys.push(key);
+            j = j + 1;
+            if (not tapeKeysUnique(lex, j)) { return false; }
+            j = tapeNext(lex, j);
+        }
+        return true;
+    }
+    if (t == JSON_TOKEN_ARRAY_START) {
+        let endIdx = tapeAux(lex, i);
+        var j = i + 1;
+        while (j < endIdx) {
+            if (not tapeKeysUnique(lex, j)) { return false; }
+            j = tapeNext(lex, j);
+        }
+    }
+    return true;
+}
+
+## json_validate(json, check_unique_keys, throw_error).
+pub func json_validate(js: string, checkUniqueKeys: bool, throwError: bool): bool {
+    var lex = JsonLexContext(js, checkUniqueKeys, checkUniqueKeys);
+    safe { lex.maxStackBytes = maxStackDepth() * 1024; }
+    let r = pg_parse_json(edits: lex);
+    if (r != JSON_SUCCESS) {
+        if (throwError or r == JSON_STACK_DEPTH) { throw PgError(jsonParseError(r, lex)); }
+        return false;
+    }
+    if (checkUniqueKeys and tapeLength(lex) > 0 and not tapeKeysUnique(lex, 0)) {
+        if (throwError) {
+            throw PgError(makeError(ERRCODE_DUPLICATE_JSON_OBJECT_KEY_VALUE, "duplicate JSON object key value",
+                "json.c", 1859, "json_validate"));
+        }
+        return false;
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- JSON_CONSTRUCTOR / IS_JSON
+
+## ExecEvalJsonConstructor.
+pub safe func evalJsonConstructor(edits st: ExprState, pc: int): void {
+    let r = st.sres[pc];
+    let b = st.sa[pc];
+    let ctype = st.ints[b];
+    let flags = st.ints[b + 1];
+    let nargs = st.ints[b + 2];
+    let absentOnNull = (flags & 1) != 0;
+    let uniqueKeysFlag = (flags & 2) != 0;
+    let isJsonb = (flags & 4) != 0;
+    var args = JsonArgs();
+    var cats: list[int] = [];
+    for (var i = 0; i < nargs; i = i + 1) {
+        let reg = st.ints[b + 3 + 4 * i];
+        let typid = st.ints[b + 4 + 4 * i];
+        let k = st.ints[b + 5 + 4 * i];
+        cats.push(st.ints[b + 6 + 4 * i]);
+        if (reg < 0) {
+            args.add(typid, st.cnulls[k], st.cwords[k], st.crefs[k]);
+        } else {
+            args.add(typid, st.regnull[reg], st.regs[reg], st.regref[reg]);
+        }
+    }
+    let dts = sessionDateTimeSettings();
+    st.regs[r] = 0;
+    st.regnull[r] = false;
+    if (ctype == JSCTOR_JSON_ARRAY) {
+        if (isJsonb) {
+            st.regref[r] = Datum.Bytes(jsonbBuildArrayWorker(args, absentOnNull, dts, maxStackDepth()));
+        } else {
+            st.regref[r] = Datum.Text(jsonBuildArrayWorker(args, absentOnNull, dts));
+        }
+    } else if (ctype == JSCTOR_JSON_OBJECT) {
+        if (isJsonb) {
+            st.regref[r] = Datum.Bytes(jsonbBuildObjectWorker(args, absentOnNull, uniqueKeysFlag, dts, maxStackDepth()));
+        } else {
+            st.regref[r] = Datum.Text(jsonBuildObjectWorker(args, absentOnNull, uniqueKeysFlag, dts));
+        }
+    } else if (ctype == JSCTOR_JSON_SCALAR) {
+        if (args.nulls[0]) {
+            st.regnull[r] = true;
+            st.regref[r] = noRef();
+        } else if (isJsonb) {
+            var js = JsonbInState();
+            datumToJsonb(edits: js, cats[0], args.types[0], false, args.words[0], args.refs[0], false, dts,
+                maxStackDepth());
+            st.regref[r] = Datum.Bytes(jsonbBuildResult(js));
+        } else {
+            var out: list[int] = [];
+            datumToJson(edits: out, cats[0], args.types[0], false, args.words[0], args.refs[0], false, dts);
+            st.regref[r] = Datum.Text(listText(out));
+        }
+    } else if (ctype == JSCTOR_JSON_PARSE) {
+        if (args.nulls[0]) {
+            st.regnull[r] = true;
+            st.regref[r] = noRef();
+        } else {
+            let txt = datumText(args.refs[0]);
+            if (isJsonb) {
+                match jsonbFromString(txt, maxStackDepth(), true) {
+                    Ok(jb) => { st.regref[r] = Datum.Bytes(jb); }
+                    Err(e) => { throw PgError(e); }
+                }
+            } else {
+                json_validate(txt, true, true);
+                st.regref[r] = args.refs[0];
+            }
+        }
+    } else {
+        throw execError("invalid JsonConstructorExpr type " + ctype.to_string(), "execExprInterp.c", 4801,
+            "ExecEvalJsonConstructor");
+    }
+}
+
+## ExecEvalJsonIsPredicate: the value in the step's register becomes the boolean result.
+pub safe func evalIsJson(edits st: ExprState, pc: int): void {
+    let r = st.sres[pc];
+    let exprtype = st.sa[pc];
+    let itemType = st.sb[pc];
+    let uniqueKeys = st.sc[pc] != 0;
+    if (st.regnull[r]) {
+        st.regs[r] = 0;
+        st.regnull[r] = false;
+        return;
+    }
+    var res = false;
+    if (exprtype == TEXTOID or exprtype == JSONOID) {
+        let js = datumText(st.regref[r]);
+        if (itemType == JS_TYPE_ANY) {
+            res = true;
+        } else {
+            let tok = json_get_first_token(js);
+            if (tok == JSON_TOKEN_OBJECT_START) {
+                res = itemType == JS_TYPE_OBJECT;
+            } else if (tok == JSON_TOKEN_ARRAY_START) {
+                res = itemType == JS_TYPE_ARRAY;
+            } else if (tok == JSON_TOKEN_STRING or tok == JSON_TOKEN_NUMBER or tok == JSON_TOKEN_TRUE
+                    or tok == JSON_TOKEN_FALSE or tok == JSON_TOKEN_NULL) {
+                res = itemType == JS_TYPE_SCALAR;
+            }
+        }
+        if (res and (uniqueKeys or exprtype == TEXTOID)) { res = json_validate(js, uniqueKeys, false); }
+    } else if (exprtype == JSONBOID) {
+        if (itemType == JS_TYPE_ANY) {
+            res = true;
+        } else {
+            let jb = datumBytes(st.regref[r]);
+            if (itemType == JS_TYPE_OBJECT) {
+                res = JsonContainerIsObject(jb, 0);
+            } else if (itemType == JS_TYPE_ARRAY) {
+                res = JsonContainerIsArray(jb, 0) and not JsonContainerIsScalar(jb, 0);
+            } else if (itemType == JS_TYPE_SCALAR) {
+                res = JsonContainerIsArray(jb, 0) and JsonContainerIsScalar(jb, 0);
+            }
+        }
+    }
+    st.regnull[r] = false;
+    st.regref[r] = noRef();
+    if (res) { st.regs[r] = 1; } else { st.regs[r] = 0; }
+}
+
+# ---------------------------------------------------------------- JsonExpr
+
+func setFlag(edits st: ExprState, reg: int, v: bool): void {
+    st.regnull[reg] = false;
+    if (v) { st.regs[reg] = 1; } else { st.regs[reg] = 0; }
+}
+
+## The soft-error state of a JsonExpr: reset (escontext.error_occurred = false).
+func resetEscontext(edits st: ExprState, b: int): void {
+    let e = st.ints[b + JSEB_ESCONTEXT];
+    st.regs[e] = 0;
+    st.regnull[e] = false;
+    st.regref[e] = noRef();
+}
+
+## Record a soft error caught in `c` in the JsonExpr's escontext register.
+func saveEscontext(edits st: ExprState, b: int, c: ErrorSaveContext): void {
+    if (not c.error_occurred) { return; }
+    let e = st.ints[b + JSEB_ESCONTEXT];
+    st.regs[e] = 1;
+    match c.error_data {
+        Some(d) => { st.regref[e] = Datum.Text(d.message); }
+        None => { st.regref[e] = Datum.Text(""); }
+    }
+}
+
+func softErrorOccurred(st: ExprState, b: int): bool { return st.regs[st.ints[b + JSEB_ESCONTEXT]] != 0; }
+
+func setNull(edits st: ExprState, r: int): void {
+    st.regs[r] = 0;
+    st.regnull[r] = true;
+    st.regref[r] = noRef();
+}
+
+## ExecEvalJsonExprPath: returns the step to run next.
+pub safe func evalJsonExprPath(edits st: ExprState, pc: int): int {
+    let r = st.sres[pc];
+    let b = st.sa[pc];
+    let op = st.ints[b + JSEB_OP];
+    let throwError = st.ints[b + JSEB_ON_ERROR] == JSON_BEHAVIOR_ERROR;
+    let jumpEvalCoercion = st.ints[b + JSEB_JUMP_COERCION];
+    let flags = st.ints[b + JSEB_FLAGS];
+    let useJsonCoercion = (flags & 1) != 0;
+    let useIoCoercion = (flags & 2) != 0;
+    let rettype = st.ints[b + JSEB_RETTYPE];
+    let fmtReg = st.ints[b + JSEB_FORMATTED];
+    let pathReg = st.ints[b + JSEB_PATHSPEC];
+    setFlag(edits: st, st.ints[b + JSEB_ERROR], false);
+    setFlag(edits: st, st.ints[b + JSEB_EMPTY], false);
+    resetEscontext(edits: st, b);
+
+    if (st.regnull[fmtReg] or st.regnull[pathReg]) {
+        setNull(edits: st, r);
+        if (jumpEvalCoercion >= 0) { return jumpEvalCoercion; }
+        return st.ints[b + JSEB_JUMP_END];
+    }
+    let item = datumBytes(st.regref[fmtReg]);
+    let path = datumBytes(st.regref[pathReg]);
+    var vars: list[JsonPathVariable] = [];
+    let nargs = st.ints[b + JSEB_NARGS];
+    for (var i = 0; i < nargs; i = i + 1) {
+        let base = b + JSEB_ARGS + 4 * i;
+        let reg = st.ints[base];
+        let name = datumText(st.crefs[st.ints[base + 3]]);
+        vars.push(JsonPathVariable(name, st.ints[base + 1], st.ints[base + 2], st.regs[reg], st.regref[reg],
+            st.regnull[reg]));
+    }
+    var colname = "";
+    let colk = st.ints[b + JSEB_COLNAME];
+    if (colk >= 0) { colname = datumText(st.crefs[colk]); }
+    var outcome = JsonPathOutcome();
+    var valString: string? = None;
+
+    if (op == JSON_EXISTS_OP) {
+        let exists = JsonPathExists(item, path, throwError, vars, edits: outcome);
+        if (not outcome.error) {
+            st.regnull[r] = false;
+            if (exists) { st.regs[r] = 1; } else { st.regs[r] = 0; }
+            st.regref[r] = noRef();
+        }
+    } else if (op == JSON_QUERY_OP) {
+        match JsonPathQuery(item, path, st.ints[b + JSEB_WRAPPER], throwError, vars, colname, edits: outcome) {
+            Some(jb) => {
+                st.regs[r] = 0;
+                st.regnull[r] = false;
+                st.regref[r] = Datum.Bytes(jb);
+            }
+            None => { setNull(edits: st, r); }
+        }
+    } else if (op == JSON_VALUE_OP) {
+        match JsonPathValue(item, path, throwError, vars, colname, edits: outcome) {
+            None => { setNull(edits: st, r); }
+            Some(v) => {
+                if (not outcome.error and not outcome.empty) {
+                    if (rettype == JSONOID or rettype == JSONBOID) {
+                        valString = Some(JsonbToCString(jsonPathScalarToJsonb(v), 0));
+                        st.regnull[r] = false;
+                    } else if (useJsonCoercion) {
+                        st.regs[r] = 0;
+                        st.regnull[r] = false;
+                        st.regref[r] = Datum.Bytes(jsonPathScalarToJsonb(v));
+                    } else {
+                        valString = jsonPathScalarString(v);
+                        match valString {
+                            Some(s) => {
+                                st.regnull[r] = false;
+                                if (not useIoCoercion) {
+                                    st.regs[r] = 0;
+                                    st.regref[r] = Datum.Text(s);
+                                }
+                            }
+                            None => { setNull(edits: st, r); }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        throw execError("unrecognized SQL/JSON expression op " + op.to_string(), "execExprInterp.c", 5033,
+            "ExecEvalJsonExprPath");
+    }
+    var error = outcome.error;
+    let empty = outcome.empty;
+
+    # Coerce the result value to the RETURNING type by calling its input function.
+    if (not st.regnull[r] and useIoCoercion) {
+        let k = st.ints[b + JSEB_INPUT_FC];
+        var str = "";
+        match valString {
+            Some(s) => { str = s; }
+            None => {}
+        }
+        if (throwError) {
+            let res = InputFunctionCallSafe(st.fcs[k].flinfo, Some(str), st.fcs[k].args[1], st.fcs[k].args[2], None);
+            st.regs[r] = res.result.word;
+            st.regref[r] = res.result.value;
+            st.regnull[r] = res.result.isnull;
+        } else {
+            let c = ErrorSaveContext(true);
+            let res = InputFunctionCallSafe(st.fcs[k].flinfo, Some(str), st.fcs[k].args[1], st.fcs[k].args[2],
+                Some(c));
+            st.regs[r] = res.result.word;
+            st.regref[r] = res.result.value;
+            st.regnull[r] = res.result.isnull;
+            if (c.error_occurred) {
+                saveEscontext(edits: st, b, c);
+                error = true;
+            }
+        }
+    }
+
+    if (empty) {
+        setNull(edits: st, r);
+        let onEmpty = st.ints[b + JSEB_ON_EMPTY];
+        if (onEmpty >= 0) {
+            if (onEmpty != JSON_BEHAVIOR_ERROR) {
+                setFlag(edits: st, st.ints[b + JSEB_EMPTY], true);
+                resetEscontext(edits: st, b);
+                if (st.ints[b + JSEB_JUMP_EMPTY] >= 0) { return st.ints[b + JSEB_JUMP_EMPTY]; }
+                return st.ints[b + JSEB_JUMP_END];
+            }
+        } else if (not throwError) {
+            setFlag(edits: st, st.ints[b + JSEB_ERROR], true);
+            resetEscontext(edits: st, b);
+            if (st.ints[b + JSEB_JUMP_ERROR] >= 0) { return st.ints[b + JSEB_JUMP_ERROR]; }
+            return st.ints[b + JSEB_JUMP_END];
+        }
+        if (colk >= 0) {
+            throw PgError(makeError(ERRCODE_NO_SQL_JSON_ITEM,
+                "no SQL/JSON item found for specified path of column \"" + colname + "\"", "execExprInterp.c",
+                5101, "ExecEvalJsonExprPath"));
+        }
+        throw PgError(makeError(ERRCODE_NO_SQL_JSON_ITEM, "no SQL/JSON item found for specified path",
+            "execExprInterp.c", 5106, "ExecEvalJsonExprPath"));
+    }
+    if (error) {
+        setNull(edits: st, r);
+        setFlag(edits: st, st.ints[b + JSEB_ERROR], true);
+        resetEscontext(edits: st, b);
+        if (st.ints[b + JSEB_JUMP_ERROR] >= 0) { return st.ints[b + JSEB_JUMP_ERROR]; }
+        return st.ints[b + JSEB_JUMP_END];
+    }
+    if (jumpEvalCoercion >= 0) { return jumpEvalCoercion; }
+    return st.ints[b + JSEB_JUMP_END];
+}
+
+## ExecEvalJsonCoercion.
+pub safe func evalJsonCoercion(edits st: ExprState, pc: int): void {
+    let r = st.sres[pc];
+    let targettype = st.sa[pc];
+    let targettypmod = st.sb[pc];
+    let flags = st.sc[pc];
+    let b = st.sd[pc];
+    let omitQuotes = (flags & 1) != 0;
+    let existsCoerce = (flags & 2) != 0;
+    let existsCastToInt = (flags & 4) != 0;
+    let soft = (flags & 8) != 0;
+    if (soft and softErrorOccurred(st, b)) {
+        setNull(edits: st, r);
+        return;
+    }
+    var js = bytesFromInts([]);
+    let isnull = st.regnull[r];
+    if (existsCoerce) {
+        if (existsCastToInt) { return; }
+        var lit = "false";
+        if (not isnull and st.regs[r] != 0) { lit = "true"; }
+        match jsonbFromString(lit, 2048, false) {
+            Ok(jb) => { js = jb; }
+            Err(e) => { throw PgError(e); }
+        }
+    } else if (not isnull) {
+        js = datumBytes(st.regref[r]);
+    }
+    var out = PopulateResult();
+    if (soft) {
+        let c = ErrorSaveContext(true);
+        json_populate_type_jsonb(js, isnull, targettype, targettypmod, omitQuotes, Some(c),
+            edits: out);
+        saveEscontext(edits: st, b, c);
+    } else {
+        json_populate_type_jsonb(js, isnull, targettype, targettypmod, omitQuotes, None,
+            edits: out);
+    }
+    st.regs[r] = out.word;
+    st.regref[r] = out.ref;
+    st.regnull[r] = out.isnull;
+}
+
+func behaviorName(btype: int): string {
+    let names = ["NULL", "ERROR", "EMPTY", "TRUE", "FALSE", "UNKNOWN", "EMPTY ARRAY", "EMPTY OBJECT", "DEFAULT"];
+    return names[btype];
+}
+
+## ExecEvalJsonCoercionFinish.
+pub safe func evalJsonCoercionFinish(edits st: ExprState, pc: int): void {
+    let r = st.sres[pc];
+    let b = st.sa[pc];
+    if (not softErrorOccurred(st, b)) { return; }
+    let msg = datumText(st.regref[st.ints[b + JSEB_ESCONTEXT]]);
+    if (st.regs[st.ints[b + JSEB_ERROR]] != 0) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_DATATYPE_MISMATCH,
+            message = "could not coerce ON ERROR expression (" + behaviorName(st.ints[b + JSEB_ON_ERROR])
+                + ") to the RETURNING type", detail = msg, file = "execExprInterp.c", line = 5319,
+            routine = "ExecEvalJsonCoercionFinish"));
+    }
+    if (st.regs[st.ints[b + JSEB_EMPTY]] != 0) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_DATATYPE_MISMATCH,
+            message = "could not coerce ON EMPTY expression (" + behaviorName(st.ints[b + JSEB_ON_EMPTY])
+                + ") to the RETURNING type", detail = msg, file = "execExprInterp.c", line = 5327,
+            routine = "ExecEvalJsonCoercionFinish"));
+    }
+    setNull(edits: st, r);
+    setFlag(edits: st, st.ints[b + JSEB_ERROR], true);
+    resetEscontext(edits: st, b);
+}
