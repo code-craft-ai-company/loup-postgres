@@ -25,7 +25,10 @@
   CREATE TYPE) so later tests lack its tables; missing builtins 1,574 (range_constructor2 353, multirange_in 116,
   pg_input_is_valid 97, range_in 71, extract_date 70, box_in 69, macaddr8/cidr_in 56, numeric_to_char/number 46).
   Wave 7 running: test_setup DDL agent; range/multirange types agent.
-  Running: jsonpath/SQL-JSON (jsonpath
+  E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
+  executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
+  diff_analyze 30,672/31,999 identical. Native checker builds in diff_syntax now take the build lock (61ca3bc).
+  Earlier: jsonpath/SQL-JSON (jsonpath
   1,354/1,362 natively but 17-40x slower than upstream; sqljson 362/463; to_timestamp/to_date 4,936/4,936).
 - Committed on main. The server runs table-free SQL end to end (parse → analyze → plan → execute) over the wire,
   byte-identical to the reference on tests/compat/wire/{select-basics (1,633), types-session (23), syntax-errors (21)}.cases
