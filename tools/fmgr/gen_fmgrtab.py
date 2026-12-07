@@ -68,6 +68,8 @@ FAMILIES = [
     ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs"]),
     # jsonpath (E09.16)
     ("jsonpath", ["jsonpath", "jsonpath_exec"]),
+    # range and multirange types
+    ("range", ["rangetypes", "multirangetypes", "misc"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
@@ -187,6 +189,7 @@ class TypeInfo:
         self.output = proc_oid_by_name.get(row["typoutput"], 0)
         self.receive = proc_oid_by_name.get(row.get("typreceive", "-"), 0)
         self.send = proc_oid_by_name.get(row.get("typsend", "-"), 0)
+        self.storage = row.get("typstorage") or "p"
         self.elem = 0
 
 
@@ -266,6 +269,10 @@ def type_cache(procs, types):
         if t.elem_name != "0" and t.typlen == -1:
             # a true array type: the polymorphic anyarray opclass (array_ops)
             return exact("anyarray")
+        if t.typtype == "r":
+            return exact("anyrange")
+        if t.typtype == "m":
+            return exact("anymultirange")
         found = [x for x in (exact(n) for n in binary.get(t.name, [])) if x is not None]
         if len(found) > 1:
             # GetDefaultOpClass: of several binary-coercible candidates, the preferred type's
@@ -547,6 +554,7 @@ def emit_family(family, modules, adapters, natives):
 
 
 def emit_fmgrtab(procs, types, families_present):
+    typoid = {t.name: t.oid for t in types}
     out = []
     w = out.append
     w("@mode(host.dual)")
@@ -569,6 +577,8 @@ def emit_fmgrtab(procs, types, families_present):
     w("    pub let funcName: string;")
     w("    ## VARIADIC \"any\" (provariadic = any): the call site sets up its arguments' output functions.")
     w("    pub let variadicAny: bool = false;")
+    w("    ## prorettype (what get_fn_expr_rettype answers for a call of a non-polymorphic function).")
+    w("    pub let rettype: int = 0;")
     w("}")
     w("")
     rows = sorted((p for p in procs if p.lang == "internal" and p.kind != "a"), key=lambda p: p.oid)
@@ -579,6 +589,9 @@ def emit_fmgrtab(procs, types, families_present):
     for k, p in enumerate(rows):
         sep = "," if k < len(rows) - 1 else ""
         va = ", variadicAny = true" if p.variadic == "any" else ""
+        rt = typoid.get(p.rettype, 0)
+        if rt:
+            va += ", rettype = {}".format(rt)
         w('        FmgrBuiltinRow(foid = {}, nargs = {}, strict = {}, retset = {}, funcName = "{}"{}){}'.format(
             p.oid, p.nargs, "true" if p.strict else "false", "true" if p.retset else "false", p.prosrc, va, sep))
     w("    ];")
@@ -625,6 +638,9 @@ def emit_fmgrtypes(types):
     w("    pub let eqproc: int = 0;")
     w("    pub let hashproc: int = 0;")
     w("    pub let hashextproc: int = 0;")
+    w("    pub let typstorage: string = \"p\";")
+    w("    pub let typreceive: int = 0;")
+    w("    pub let typsend: int = 0;")
     w("}")
     w("")
     w("pub func fmgrTypeRows(): list[FmgrTypeRow] {")
@@ -634,12 +650,71 @@ def emit_fmgrtypes(types):
         sep = "," if k < len(ts) - 1 else ""
         w('        FmgrTypeRow(oid = {}, typname = "{}", typlen = {}, typbyval = {}, typtype = "{}", typelem = {}, '
           'typinput = {}, typoutput = {}, typalign = "{}", typdelim = "{}", typarray = {}, cmpproc = {}, '
-          'eqproc = {}, hashproc = {}, hashextproc = {}){}'.format(
+          'eqproc = {}, hashproc = {}, hashextproc = {}, typstorage = "{}", typreceive = {}, typsend = {}){}'.format(
               t.oid, t.name, t.typlen, "true" if t.byval else "false", t.typtype, t.elem, t.input, t.output,
-              t.align, t.delim, t.array, t.cmpproc, t.eqproc, t.hashproc, t.hashextproc, sep))
+              t.align, t.delim, t.array, t.cmpproc, t.eqproc, t.hashproc, t.hashextproc, t.storage, t.receive,
+              t.send, sep))
+    w("    ];")
+    w("}")
+    w("")
+    w("## One pg_range.dat row (the built-in range types), with what lookup_type_cache(TYPECACHE_RANGE_INFO) derives")
+    w("## from it: `cmpproc` the subtype opclass's comparison function (BTORDER_PROC).")
+    w("pub struct FmgrRangeRow {")
+    for f in ("rngtypid", "rngsubtype", "rngmultitypid", "rngcollation", "cmpproc",
+              "rngconstruct2", "rngconstruct3", "rngmltconstruct0", "rngmltconstruct1", "rngmltconstruct2",
+              "rngcanonical", "rngsubdiff"):
+        w("    pub let {}: int;".format(f))
+    w("}")
+    w("")
+    w("pub func fmgrRangeRows(): list[FmgrRangeRow] {")
+    w("    return [")
+    rr = range_rows(types)
+    for k, r in enumerate(rr):
+        sep = "," if k < len(rr) - 1 else ""
+        w("        FmgrRangeRow(" + ", ".join("{} = {}".format(a, b) for a, b in r) + ")" + sep)
     w("    ];")
     w("}")
     return "\n".join(out) + "\n"
+
+
+def range_rows(types):
+    """pg_range.dat with the OIDs resolved, and the subtype opclass's family and comparison function."""
+    typoid = {t.name: t.oid for t in types}
+    procs = load_catalog("pg_proc")
+    procs_by_name = {}
+    for r in procs:
+        procs_by_name.setdefault(r["proname"], []).append(r)
+
+    def proc(ref):
+        if ref in ("-", "0", None):
+            return 0
+        m = re.fullmatch(r"(\w+)\((.*)\)", ref)
+        if m is None:
+            return int(procs_by_name[ref][0]["oid"])
+        args = [a.strip() for a in m.group(2).split(",") if a.strip()]
+        for r in procs_by_name[m.group(1)]:
+            if cm.perl_split_ws(r.get("proargtypes", "")) == args:
+                return int(r["oid"])
+        raise KeyError(ref)
+    opclasses = load_catalog("pg_opclass")
+    amprocs = load_catalog("pg_amproc")
+    out = []
+    for r in load_catalog("pg_range"):
+        method, name = r["rngsubopc"].split("/")
+        oc = [o for o in opclasses if o["opcmethod"] == method and o["opcname"] == name][0]
+        sub = r["rngsubtype"]
+        cmp = [a for a in amprocs if a["amprocfamily"] == oc["opcfamily"] and a["amproclefttype"] == sub
+               and a["amprocrighttype"] == sub and a["amprocnum"] == "1"][0]
+        coll = r.get("rngcollation") or "0"
+        out.append([("rngtypid", typoid[r["rngtypid"]]), ("rngsubtype", typoid[sub]),
+                    ("rngmultitypid", typoid[r["rngmultitypid"]]), ("rngcollation", int(coll) if coll.isdigit() else 0),
+                    ("cmpproc", proc(cmp["amproc"])),
+                    ("rngconstruct2", proc(r["rngconstruct2"])), ("rngconstruct3", proc(r["rngconstruct3"])),
+                    ("rngmltconstruct0", proc(r["rngmltconstruct0"])),
+                    ("rngmltconstruct1", proc(r["rngmltconstruct1"])),
+                    ("rngmltconstruct2", proc(r["rngmltconstruct2"])),
+                    ("rngcanonical", proc(r.get("rngcanonical", "-"))), ("rngsubdiff", proc(r.get("rngsubdiff", "-")))])
+    return out
 
 
 def fmgroid_names(procs):
