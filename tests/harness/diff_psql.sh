@@ -13,7 +13,7 @@ if [ ! -f "$data/PG_VERSION" ]; then
     "$R/initdb" -D "$data" --no-locale -E UTF8 -A trust >/dev/null
     printf "listen_addresses='127.0.0.1'\nport=%s\nunix_socket_directories=''\n" "$refport" >> "$data/postgresql.conf"
 fi
-"$R/pg_ctl" -D "$data" -l "$work/ref.log" -w start >/dev/null
+"$R/pg_ctl" -D "$data" -o "-p $refport" -l "$work/ref.log" -w start >/dev/null
 tests/harness/loup_server.sh start "$loupport" >/dev/null
 trap 'tests/harness/loup_server.sh stop "$loupport" >/dev/null; "$R/pg_ctl" -D "$data" -w stop >/dev/null' EXIT
 run() {
