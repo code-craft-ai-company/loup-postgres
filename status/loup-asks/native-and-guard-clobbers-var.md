@@ -1,0 +1,52 @@
+# Native: a local changes value though no assignment to it runs (`if (x == 0 and y != 0) { x = f(); }`)
+
+Found 2026-12-07 on Loup Lite 1.36.1, `loup build --runtime libos`. Interpreted (`loup run` / `loup test`)
+is correct.
+
+## Symptom
+
+`lookupTypeCacheOperators` (source/backend/parser/parse_oper.loup) for a type with no default btree or hash
+opclass (json 114, point 600) returns `eq_opr` = a large garbage value (24164313, 159181624, 28025440 ...,
+different per build, looks like a heap address) instead of 0. Server-visible: `ANALYZE` on a json/point column
+fails "cache lookup failed for function 0", and `SELECT DISTINCT` on them says "could not implement DISTINCT"
+instead of "could not identify an equality operator".
+
+The relevant code (both opfamilies are 0, so neither branch runs):
+
+```
+var eq_opr = InvalidOid;              # imported const, 0
+if (btree_opf != InvalidOid) {
+    eq_opr = get_opfamily_member(cache, btree_opf, ...);
+}
+if (eq_opr == InvalidOid and hash_opf != InvalidOid) {
+    eq_opr = get_opfamily_member(cache, hash_opf, ...);
+}
+# eq_opr is garbage here natively
+```
+
+Instrumented (prints after each step, native): `[btree_opf 0 hash_opf 0][init 0][after eq lookups 28025440]`,
+with no print from inside either branch.
+
+## What changes it
+
+- `var eq_opr: int = 0` instead of `= InvalidOid`: still garbage.
+- Reading a copy of eq_opr in the later `hash_opf != InvalidOid and (eq_opr == InvalidOid or ...)` test: still
+  garbage.
+- Nested ifs (`if (eq_opr == InvalidOid) { if (hash_opf != InvalidOid) { ... } }`): correct.
+- Dropping the hash fallback: correct.
+- Whole-program sensitive: the instrumented copy was wrong in one build and right in the next after two more
+  copies of the function were added to the module. The server's own copy did not change between main's
+  binary of 2026-12-06 18:05 (correct) and later ones (wrong); other modules grew (enums, ranges, geometric
+  types).
+
+## Repro
+
+/mnt/data/myron/scratch/loup-postgresql/lead/probe2: `source/` is a snapshot of the tree with probeV0..V5
+copies of the function appended to backend/parser/parse_oper.loup; `main.loup` prints each variant for json,
+point and int4. `LOUPPATH=$PWD/source loup build --runtime libos -o probe && ./probe` (about 9 min, 8 GB);
+`loup run main.loup` for the interpreted answers (all 0 for 114 / 600, 96 for 23). Not yet reduced to a small
+program (not tried).
+
+## Workaround in the tree
+
+parse_oper.loup uses the nested form. Other `if (x == c and ...) { x = ... }` sites may be affected.
