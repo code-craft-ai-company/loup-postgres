@@ -141,6 +141,11 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
   updates the index's pg_class row; it does not delete pages that become empty.
 - **Scans**: IndexScan, IndexOnlyScan (visibility map first, heap tuple only when the page is not
   all-visible), and bitmap scans whose bitmaps are exact TID lists (no lossy pages, so no recheck).
+- **The catalog indexes** (the `DECLARE_*_INDEX` ones) are catcache keys, not stored pages: their pg_class
+  rows carry `relpages` 0 and `reltuples` -1 where upstream, which really builds them in initdb, reports the
+  pages it wrote. `indisprimary` of a `DECLARE_UNIQUE_INDEX_PKEY` index is true, as initdb's
+  `ALTER TABLE ... ADD PRIMARY KEY USING INDEX ...` leaves it; the matching pg_constraint row is missing
+  until table constraints exist.
 - Not here: expressions, partial indexes, CONCURRENTLY, REINDEX, the other access methods, and the
   PRIMARY KEY / UNIQUE table constraints (those need pg_constraint).
 
