@@ -2,6 +2,7 @@
 # Start or stop a private Loup server for testing; it is tracked by its pid file only (never pgrep/pkill).
 #   tests/harness/loup_server.sh start [PORT] [extra postgres args...]   (default port 54333)
 #   tests/harness/loup_server.sh stop  [PORT]
+# LOUP_POSTGRES_BIN overrides the binary (default build/postgres).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 # LOUPPATH lets the server find the share directory (time zone files) from a checkout: port/sharedir.loup
@@ -13,7 +14,7 @@ case "$cmd" in
   start)
     shift; shift || true
     [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null && { echo "already running (pid $(cat "$pidfile"))"; exit 0; }
-    ./build/postgres -p "$port" -c TimeZone=America/Los_Angeles "$@" > "$log" 2>&1 &
+    "${LOUP_POSTGRES_BIN:-./build/postgres}" -p "$port" -c TimeZone=America/Los_Angeles "$@" > "$log" 2>&1 &
     echo $! > "$pidfile"
     for _ in $(seq 1 50); do grep -q "ready to accept connections" "$log" 2>/dev/null && { echo "started pid $(cat "$pidfile") on 127.0.0.1:$port (log $log)"; exit 0; }; sleep 0.1; done
     echo "server did not become ready; log:" >&2; cat "$log" >&2; exit 1 ;;
