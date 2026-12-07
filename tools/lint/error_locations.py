@@ -99,7 +99,7 @@ class CFile:
             if self.report_macros else None
 
     def _name_before(self, brace_line):
-        for j in range(brace_line - 1, max(0, brace_line - 25), -1):
+        for j in range(brace_line - 1, max(0, brace_line - 60), -1):
             text = self.lines[j - 1]
             if text.startswith("}") or text.startswith("#"):
                 return None
