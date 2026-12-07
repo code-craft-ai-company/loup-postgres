@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Unit tests.  tools/test.sh           all files, 4 at a time
 #              tools/test.sh --quick   skip the large reference-derived files (generated_*, roundtrip_*, bki)
-#              tools/test.sh <file|dir>...   just those
+#              tools/test.sh <file|dir>...   just those (the full and --quick runs also run tools/lint/error_locations.py --check)
 # JOBS=<n> overrides the parallelism (each run takes ~100-300 MB).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
 ulimit -c 0
 jobs="${JOBS:-4}"
+# Whole-suite runs also check error LOCATIONs against upstream (no finding beyond tools/lint/error_locations.baseline).
+if [ $# -eq 0 ] || [ "${1:-}" = "--quick" ]; then
+    python3 -I tools/lint/error_locations.py --check || { echo "error_locations lint failed (see above)" >&2; exit 1; }
+fi
 if [ "${1:-}" = "--quick" ]; then
     mapfile -t files < <(find tests/unit -name '*_test.lpscr' ! -name 'generated_*' ! -name 'roundtrip_*' ! -name 'bki_test.lpscr' | sort)
     exec loup test --strict --jobs "$jobs" "${files[@]}"

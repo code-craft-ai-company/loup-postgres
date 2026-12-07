@@ -3,7 +3,7 @@
 ## Decisions (maintainer, 2026-12-05)
 
 1. **Target release: PostgreSQL 19.0.** Its source tree, tests and expected outputs are the spec.
-2. **Toolchain: Loup Lite 1.36.0**, installed from `code-craft-ai-company/loup-releases`.
+2. **Toolchain: Loup Lite 1.36.1** (from 1.36.0 on 2026-12-06), installed from `code-craft-ai-company/loup-releases`.
 3. **Test driver: the upstream `pg_regress` + `psql`** (and `isolationtester`), built from the
    PostgreSQL 19.0 source, run unchanged against the Loup server over the wire protocol.
    Loup versions of the client tools come later and must pass the same suites.

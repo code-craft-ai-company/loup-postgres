@@ -15,13 +15,14 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   `source/backend/parser`. Read the upstream file in `third_party/postgresql-19.0/` for the
   behaviour to match.
 - Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
-  match upstream byte for byte. Improvements follow the classes in `specs/postgresql-improvements.md`.
-- Toolchain: Loup Lite 1.36.0 in `~/.loup` (installed with `--no-modify-path`); run `. tools/env.sh` first in every shell.
-  `loup-bootstrap init <name>` shows the 1.36.0 `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
+  match upstream byte for byte. An error's `file`/`line` (LOCATION under VERBOSITY=verbose) is the line where
+  `ereport(` / `elog(` starts in `third_party/postgresql-19.0`, not the line of its `errmsg(`. Improvements follow the classes in `specs/postgresql-improvements.md`.
+- Toolchain: Loup Lite 1.36.1 in `~/.loup` (a symlink to `~/.loup-1.36.1/…`; 1.36.0 kept in `~/.loup-1.36.0`; user switched 2026-12-06: better perf and memory); run `. tools/env.sh` first in every shell.
+  `loup-bootstrap init <name>` shows the `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
   (skips the large reference-derived files, ~30 s).
-- Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.0 route that lowers both net.tcp and
+- Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.x route that lowers both net.tcp and
   runtime.entropy()). Run it: `build/postgres -p 54333`; it listens on 127.0.0.1 only (no Unix sockets in Loup yet). Modules import by path under `source/` (`from common.pg_version import (...)`);
-  `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.0 facts learned the hard way: `for (x in xs)` needs parentheses; lists use
+  `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.x facts learned the hard way (found on 1.36.0; recheck when an ask is answered): `for (x in xs)` needs parentheses; lists use
   `.length()`; `s.substring(start, end)`; native `args()` EXCLUDES the program name and `executablePath()` is symlink-resolved
   (upstream's argv[0] progname is not available). `func`, `borrow` and `from` are keywords (not usable as names). On the libOS lane `bytesFromInts(self.field)`
   aliases the field's list (use-after-free when the object dies): copy into a fresh local list first. Natively, passing a
@@ -30,8 +31,7 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   `int` arithmetic is checked (overflow throws): decide SQL overflow first (`source/common/int.loup`). `bnot INT64_MIN`
   throws under `loup run` (write `-1 - x`); calling a fn-typed struct field on a value bound from `opt!` does not lower
   natively (read the field into a local first). Natively a downcast whose object you keep must initialise a `let`/`var`
-  (`r = x! as T;` or `Some(x! as T)` stored is freed with its source → use-after-free); the node class `String` leaks
-  when released through `Node?`. Natively a value taken with `x!` (alone or as `x! as T`) that is stored anywhere must be
+  (`r = x! as T;` or `Some(x! as T)` stored is freed with its source → use-after-free). Natively a value taken with `x!` (alone or as `x! as T`) that is stored anywhere must be
   bound to a `let` WITH ITS TYPE WRITTEN (`let c: T = x!;`, `let s: Sub = x! as Sub;`) or read with `match`:
   `Some(x!)`, `let c = x!; o.f = Some(c)` and `let s = x! as Sub` are stored without a retain and freed while still
   referenced; never assign a cast to an existing variable (`v = p as T;`): bind a typed `let` first
@@ -59,7 +59,7 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Link-AI: this project's lead bot is `loup-postgres:lead` (the `linkai` skill; workspace paired at this folder).
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
-## Native leaks (libOS lane, Loup 1.36.0)
+## Native leaks (libOS lane, found on Loup 1.36.0)
 
 The server runs for a long time, and these patterns make native code grow on every call. Check with
 `tools/leakcheck.sh` (tests/README.md); the repros are in `status/loup-asks/`.
@@ -75,7 +75,11 @@ The server runs for a long time, and these patterns make native code grow on eve
   new list.
 - No two top-level functions with the same name in different modules; callers can stop freeing what they
   pass or get back. Give them distinct names (`tools/leakcheck/dupfuncs.py` lists the existing ones).
-- No function declared to return the node class `String` (`makeString` returns `Node`).
+- No Loup class may take a Loup built-in type name (`Result`, `Option`, `String`, `List`, ...): it shadows the
+  built-in or miscompiles/leaks natively. Node classes named otherwise than their C struct: `NodeList` (List),
+  `ResultPlan` (the Result plan node), `StringValue` (the String value node); the table and a generator check
+  that refuses new clashes are in `tools/nodes/node_model.py` (user decision 2026-12-06). Tags, node-dump labels
+  and EXPLAIN keep upstream's names.
 - Natively, the server never frees the payload (a string or a struct) of a `Result` or of fmgr's `Datum`.
   One function anywhere in the program is enough to turn that off for every value of the type, for example
   one whose payload is a `not` or a string `!=` (`Ok(a != b)`), or one that keeps an extracted payload

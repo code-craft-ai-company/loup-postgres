@@ -1,0 +1,341 @@
+@mode(host.dual)
+
+# Join removal: LEFT joins to a relation that is provably distinct on the join keys and none of whose columns
+# are used above the join are removed from the join tree, and semi joins whose inner side is unique for the
+# join become inner joins; either way query_planner starts over. Self-join elimination is not ported (no
+# query_planner call yet).
+# Upstream: src/backend/optimizer/plan/analyzejoins.c (remove_useless_outer_joins, join_is_removable,
+# remove_join_from_jointree, remove_rels_from_query_tree, reduce_unique_semijoins, reduce_semijoin_in_jointree),
+# src/backend/optimizer/prep/prepjointree.c (get_relids_in_jointree) and src/backend/rewrite/rewriteManip.c
+# (ChangeVarNodes with INVALID_VAR, adjust_relid_set).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells);
+from backend.nodes.bitmapset import (bms_make_singleton, bms_add_member, bms_is_member, bms_overlap, bms_equal,
+    bms_copy, bms_members);
+from backend.nodes.nodeFuncs import (TreeWalker, expression_tree_walker, query_tree_walker);
+from backend.nodes.generated.nodetags import (T_RangeTblRef, T_FromExpr, T_JoinExpr, T_Var, T_PlaceHolderVar,
+    T_Query, T_CurrentOfExpr, T_AppendRelInfo);
+from backend.nodes.generated.primnodes import (Var, RangeTblRef, FromExpr, JoinExpr, CurrentOfExpr);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry);
+from backend.nodes.generated.pathnodes import (PlaceHolderVar, SpecialJoinInfo, RelOptInfo, RestrictInfo,
+    PlaceHolderInfo, AppendRelInfo);
+from backend.nodes.generated.node_enums import (JOIN_INNER, JOIN_LEFT, JOIN_SEMI, RTE_SUBQUERY);
+from backend.optimizer.util.optnodes import (planError, notYet, bms_union, bms_is_subset, bms_del_member,
+    bms_is_empty, nodeList);
+from backend.optimizer.util.plancore import (PRoot);
+from backend.optimizer.util.relnode import (find_base_rel);
+from backend.optimizer.util.restrictinfo import (RINFO_IS_PUSHED_DOWN);
+from backend.optimizer.util.vars import (pull_varnos);
+from backend.optimizer.path.joinpath import (clause_sides_match_join);
+from backend.optimizer.path.equivclass import (generate_join_implied_equalities);
+from backend.optimizer.plan.analyzejoins_unique import (rel_supports_distinctness, rel_is_distinct_for,
+    innerrel_is_unique);
+
+const INVALID_VAR: int = -5;
+
+func bmsSingleton(b: Bitmapset?): int {
+    var out = -1;
+    var n = 0;
+    match (b) {
+        Some(x) => {
+            for (m in bms_members(Some(x))) {
+                out = m;
+                n = n + 1;
+            }
+        }
+        None => { }
+    }
+    if (n != 1) { return -1; }
+    return out;
+}
+
+# ---------------------------------------------------------------- remove_useless_outer_joins
+
+## remove_useless_outer_joins(root): true if a join was removed (query_planner then starts over).
+pub safe func remove_useless_outer_joins(root: PRoot): bool {
+    var removed_relids: Bitmapset? = None;
+    var parse = root.q;
+    for (e in listCells(root.join_info_list)) {
+        let sjinfo: SpecialJoinInfo = e! as SpecialJoinInfo;
+        if (not join_is_removable(root, sjinfo)) { continue; }
+        let innerrelid = bmsSingleton(sjinfo.syn_righthand);
+        var nremoved = JoinCounter();
+        parse.jointree = remove_join_from_jointree(parse.jointree, sjinfo.ojrelid, nremoved);
+        if (nremoved.n != 1) {
+            throw planError("failed to find join " + sjinfo.ojrelid.to_string() + " in jointree", "analyzejoins.c",
+                144, "remove_useless_outer_joins");
+        }
+        removed_relids = Some(bms_add_member(removed_relids, innerrelid));
+        removed_relids = Some(bms_add_member(removed_relids, sjinfo.ojrelid));
+        var rte: RangeTblEntry = root.rtes[innerrelid]!;
+        if (rte.rtekind == RTE_SUBQUERY) { rte.subquery = None; }
+        rte.tablesample = None;
+        rte.securityQuals = None;
+    }
+    if (bms_is_empty(removed_relids)) { return false; }
+    remove_rels_from_query_tree(root, removed_relids);
+    return true;
+}
+
+## join_is_removable(root, sjinfo).
+safe func join_is_removable(root: PRoot, sjinfo: SpecialJoinInfo): bool {
+    if (sjinfo.jointype != JOIN_LEFT) { return false; }
+    let innerrelid = bmsSingleton(sjinfo.syn_righthand);
+    if (innerrelid < 0) { return false; }
+    if (innerrelid == root.q.resultRelation) { return false; }
+    let innerrel = find_base_rel(root, innerrelid);
+    if (not rel_supports_distinctness(root, innerrel)) { return false; }
+    let inputrelids = bms_union(sjinfo.min_lefthand, sjinfo.min_righthand);
+    let joinrelids = Some(bms_add_member(bms_copy(inputrelids), sjinfo.ojrelid));
+    match (root.attrNeeded.get(innerrelid)) {
+        Some(needed) => {
+            var attroff = needed.length() - 1;
+            while (attroff >= 0) {
+                if (not bms_is_subset(needed[attroff], inputrelids)) { return false; }
+                attroff = attroff - 1;
+            }
+        }
+        None => { }
+    }
+    for (l in listCells(root.placeholder_list)) {
+        let phinfo: PlaceHolderInfo = l! as PlaceHolderInfo;
+        if (bms_overlap(phinfo.ph_lateral, innerrel.relids)) { return false; }
+        if (not bms_overlap(phinfo.ph_eval_at, innerrel.relids)) { continue; }
+        if (bms_is_subset(phinfo.ph_needed, inputrelids)) { continue; }
+        if (not bms_is_member(sjinfo.ojrelid, phinfo.ph_eval_at)) { return false; }
+        if (not bms_overlap(sjinfo.min_lefthand, phinfo.ph_eval_at)) { return false; }
+        let phv: PlaceHolderVar = phinfo.ph_var! as PlaceHolderVar;
+        if (bms_overlap(pull_varnos(Some(root), phv.phexpr), innerrel.relids)) { return false; }
+    }
+    var clause_list: list[RestrictInfo] = [];
+    for (l in listCells(innerrel.joininfo)) {
+        let ri: RestrictInfo = l! as RestrictInfo;
+        if (ri.is_clone) { continue; }
+        if (RINFO_IS_PUSHED_DOWN(ri, joinrelids)) { continue; }
+        if (not ri.can_join or ri.mergeopfamilies == None) { continue; }
+        if (not clause_sides_match_join(ri, sjinfo.min_lefthand, innerrel.relids)) { continue; }
+        clause_list.push(ri);
+    }
+    return rel_is_distinct_for(root, innerrel, clause_list);
+}
+
+class JoinCounter {
+    pub var n: int = 0;
+
+    pub func constructor() { }
+}
+
+## remove_join_from_jointree(jtnode, ojrelid, &nremoved).
+safe func remove_join_from_jointree(jtnode: Node?, ojrelid: int, nremoved: JoinCounter): Node? {
+    if (jtnode == None) { return None; }
+    let node: Node = jtnode!;
+    if (node.tag == T_RangeTblRef) { return jtnode; }
+    if (node.tag == T_FromExpr) {
+        var f: FromExpr = node as FromExpr;
+        var items: list[Node?] = [];
+        for (l in listCells(f.fromlist)) { items.push(remove_join_from_jointree(l, ojrelid, nremoved)); }
+        f.fromlist = nodeList(items);
+        return jtnode;
+    }
+    if (node.tag == T_JoinExpr) {
+        var j: JoinExpr = node as JoinExpr;
+        if (j.rtindex == ojrelid) {
+            var c = nremoved;
+            c.n = c.n + 1;
+            return j.larg;
+        }
+        j.larg = remove_join_from_jointree(j.larg, ojrelid, nremoved);
+        j.rarg = remove_join_from_jointree(j.rarg, ojrelid, nremoved);
+        return jtnode;
+    }
+    throw planError("unrecognized jointree node type: " + node.tag.to_string(), "analyzejoins.c", 411,
+        "remove_join_from_jointree");
+}
+
+## remove_rels_from_query_tree(root, removed_relids).
+safe func remove_rels_from_query_tree(root: PRoot, removed_relids: Bitmapset?): void {
+    match (removed_relids) {
+        Some(b) => {
+            for (relid in bms_members(Some(b))) {
+                ChangeVarNodesToInvalid(root.q, relid);
+                var w = ChangeVarWalker(relid);
+                let tl: Node? = root.processed_tlist;
+                w.visit(tl);
+                if (root.append_rel_list != None) {
+                    let al: Node? = root.append_rel_list;
+                    w.visit(al);
+                }
+            }
+        }
+        None => { }
+    }
+}
+
+# ---------------------------------------------------------------- ChangeVarNodes(node, rt_index, INVALID_VAR, 0)
+
+func adjust_relid_set(relids: Bitmapset?, oldrelid: int): Bitmapset? {
+    if (oldrelid >= 0 and bms_is_member(oldrelid, relids)) {
+        return bms_del_member(bms_copy(relids), oldrelid);
+    }
+    return relids;
+}
+
+class ChangeVarWalker : TreeWalker {
+    pub let rt_index: int;
+    pub var sublevels_up: int = 0;
+
+    pub func constructor(rt_index: int) {
+        super();
+        self.rt_index = rt_index;
+    }
+
+    override pub modifier func visit(n: Node?): bool {
+        if (n == None) { return false; }
+        let node: Node = n!;
+        let t = node.tag;
+        if (t == T_Var) {
+            var v: Var = node as Var;
+            if (v.varlevelsup == self.sublevels_up) {
+                if (v.varno == self.rt_index) {
+                    throw planError("removed relation is still referenced", "rewriteManip.c", 0,
+                        "ChangeVarNodes_walker");
+                }
+                safe { v.varnullingrels = adjust_relid_set(v.varnullingrels, self.rt_index); }
+            }
+            return false;
+        }
+        if (t == T_CurrentOfExpr) {
+            let c: CurrentOfExpr = node as CurrentOfExpr;
+            if (self.sublevels_up == 0 and c.cvarno == self.rt_index) {
+                throw planError("removed relation is still referenced", "rewriteManip.c", 0, "ChangeVarNodes_walker");
+            }
+            return false;
+        }
+        if (t == T_RangeTblRef) {
+            let r: RangeTblRef = node as RangeTblRef;
+            if (self.sublevels_up == 0 and r.rtindex == self.rt_index) {
+                throw planError("removed relation is still referenced", "rewriteManip.c", 0, "ChangeVarNodes_walker");
+            }
+            return false;
+        }
+        if (t == T_PlaceHolderVar) {
+            var phv: PlaceHolderVar = node as PlaceHolderVar;
+            if (phv.phlevelsup == self.sublevels_up) {
+                safe {
+                    phv.phrels = adjust_relid_set(phv.phrels, self.rt_index);
+                    phv.phnullingrels = adjust_relid_set(phv.phnullingrels, self.rt_index);
+                }
+            }
+        }
+        if (t == T_Query) {
+            self.sublevels_up = self.sublevels_up + 1;
+            var res = false;
+            safe { res = query_tree_walker(node as Query, edits: self, 0); }
+            self.sublevels_up = self.sublevels_up - 1;
+            return res;
+        }
+        var res = false;
+        safe { res = expression_tree_walker(n, edits: self); }
+        return res;
+    }
+}
+
+## ChangeVarNodes((Node *) query, relid, INVALID_VAR, 0).
+safe func ChangeVarNodesToInvalid(q: Query, relid: int): void {
+    if (q.resultRelation == relid or q.mergeTargetRelation == relid) {
+        throw planError("removed relation is the result relation", "rewriteManip.c", 0, "ChangeVarNodes");
+    }
+    var w = ChangeVarWalker(relid);
+    query_tree_walker(q, edits: w, 0);
+}
+
+# ---------------------------------------------------------------- reduce_unique_semijoins
+
+## reduce_unique_semijoins(root): true if a semi join became an inner join (query_planner then starts over).
+pub safe func reduce_unique_semijoins(root: PRoot): bool {
+    var changed = false;
+    for (e in listCells(root.join_info_list)) {
+        let sjinfo: SpecialJoinInfo = e! as SpecialJoinInfo;
+        if (sjinfo.jointype != JOIN_SEMI) { continue; }
+        let innerrelid = bmsSingleton(sjinfo.syn_righthand);
+        if (innerrelid < 0) { continue; }
+        let innerrel = find_base_rel(root, innerrelid);
+        if (not rel_supports_distinctness(root, innerrel)) { continue; }
+        let joinrelids = bms_union(sjinfo.min_lefthand, sjinfo.min_righthand);
+        var restrictlist: list[RestrictInfo] = [];
+        for (x in generate_join_implied_equalities(root, joinrelids, sjinfo.min_lefthand, innerrel, None)) {
+            restrictlist.push(x);
+        }
+        for (x in listCells(innerrel.joininfo)) {
+            let ri: RestrictInfo = x! as RestrictInfo;
+            restrictlist.push(ri);
+        }
+        if (not innerrel_is_unique(root, joinrelids, sjinfo.min_lefthand, innerrel, JOIN_SEMI, restrictlist, true)) {
+            continue;
+        }
+        if (not reduce_semijoin_in_jointree(root.q.jointree, sjinfo.syn_righthand)) {
+            throw planError("failed to find semijoin in jointree", "analyzejoins.c", 531, "reduce_unique_semijoins");
+        }
+        changed = true;
+    }
+    return changed;
+}
+
+safe func reduce_semijoin_in_jointree(jtnode: Node?, syn_righthand: Bitmapset?): bool {
+    if (jtnode == None) { return false; }
+    let node: Node = jtnode!;
+    if (node.tag == T_RangeTblRef) { return false; }
+    if (node.tag == T_FromExpr) {
+        let f: FromExpr = node as FromExpr;
+        for (l in listCells(f.fromlist)) {
+            if (reduce_semijoin_in_jointree(l, syn_righthand)) { return true; }
+        }
+        return false;
+    }
+    if (node.tag == T_JoinExpr) {
+        var j: JoinExpr = node as JoinExpr;
+        if (j.jointype == JOIN_SEMI and bms_equal(get_relids_in_jointree(j.rarg, true, false), syn_righthand)) {
+            j.jointype = JOIN_INNER;
+            return true;
+        }
+        if (reduce_semijoin_in_jointree(j.larg, syn_righthand)) { return true; }
+        if (reduce_semijoin_in_jointree(j.rarg, syn_righthand)) { return true; }
+        return false;
+    }
+    throw planError("unrecognized jointree node type: " + node.tag.to_string(), "analyzejoins.c", 583,
+        "reduce_semijoin_in_jointree");
+}
+
+## get_relids_in_jointree(jtnode, include_outer_joins, include_inner_joins).
+pub func get_relids_in_jointree(jtnode: Node?, include_outer_joins: bool, include_inner_joins: bool): Bitmapset? {
+    var result: Bitmapset? = None;
+    if (jtnode == None) { return result; }
+    let node: Node = jtnode!;
+    if (node.tag == T_RangeTblRef) {
+        let r: RangeTblRef = node as RangeTblRef;
+        return Some(bms_make_singleton(r.rtindex));
+    }
+    if (node.tag == T_FromExpr) {
+        let f: FromExpr = node as FromExpr;
+        for (l in listCells(f.fromlist)) {
+            result = bms_union(result, get_relids_in_jointree(l, include_outer_joins, include_inner_joins));
+        }
+        return result;
+    }
+    if (node.tag == T_JoinExpr) {
+        let j: JoinExpr = node as JoinExpr;
+        result = get_relids_in_jointree(j.larg, include_outer_joins, include_inner_joins);
+        result = bms_union(result, get_relids_in_jointree(j.rarg, include_outer_joins, include_inner_joins));
+        if (j.rtindex != 0) {
+            if (j.jointype == JOIN_INNER) {
+                if (include_inner_joins) { result = Some(bms_add_member(result, j.rtindex)); }
+            } else if (include_outer_joins) {
+                result = Some(bms_add_member(result, j.rtindex));
+            }
+        }
+        return result;
+    }
+    throw planError("unrecognized node type: " + node.tag.to_string(), "prepjointree.c", 4824,
+        "get_relids_in_jointree");
+}

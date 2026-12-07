@@ -97,14 +97,7 @@ def read_expected(suite):
 
 def check(args):
     cases = read_expected(args.suite)
-    try:
-        conn = dj.Conn(args.port, args.user, args.db)
-    except RuntimeError as e:
-        # A bootstrapped server without initdb's "postgres" database: template1 is always there.
-        if "3D000" not in str(e):
-            raise
-        args.db = "template1"
-        conn = dj.Conn(args.port, args.user, args.db)
+    conn = dj.Conn(args.port, args.user, args.db)
     same = diff = crashed = 0
     shown = 0
     for stmt, want in cases:

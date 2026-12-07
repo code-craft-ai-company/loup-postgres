@@ -34,6 +34,8 @@ sys.path.insert(0, HERE)
 from gramreader import read_grammar, rule_text  # noqa: E402
 import cactions  # noqa: E402
 from action_overrides import OVERRIDES  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "nodes"))
+from node_model import loup_class  # noqa: E402  (C node struct name -> Loup class name)
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
 SRC = os.path.join(ROOT, "source")
@@ -221,8 +223,8 @@ def ctype_of(model, ctype):
             return CT("cell")
         if base in ("Node", "void"):
             return CT("node", "Node")
-        if base in model.classes:
-            return CT("node", base)
+        if loup_class(base) in model.classes:
+            return CT("node", loup_class(base))
         if base == "Expr":
             return CT("node", "Node")
     raise TransError("unsupported C type %s%s" % (base, "*" * depth))
@@ -239,7 +241,7 @@ def field_ct(model, f):
         if c.startswith("union ValUnion"):
             return CT("node", "ValUnion")
         m = re.match(r"(?:const\s+)?(?:struct\s+)?(\w+)\s*\*", c)
-        s = m.group(1) if m else "Node"
+        s = loup_class(m.group(1)) if m else "Node"
         if s not in model.classes:
             s = "Node"
         return CT("node", s)
@@ -344,7 +346,7 @@ FUNCS = {
     "list_truncate": ("list_truncate", ["list", "int"], "list", None, SUPPORT),
     "list_copy_tail": ("list_copy_tail", ["list", "int"], "list", None, SUPPORT),
     # value.c
-    "makeString": ("makeString", ["strnn"], "obj", "String", VALUE),
+    "makeString": ("makeString", ["strnn"], "obj", "StringValue", VALUE),
     "makeInteger": ("makeInteger", ["int"], "obj", "Integer", VALUE),
     "makeFloat": ("makeFloat", ["strnn"], "obj", "Float", VALUE),
     "makeBoolean": ("makeBoolean", ["bool"], "obj", "Boolean", VALUE),
@@ -719,7 +721,7 @@ class Action:
             raise TransError("field %s of a %s" % (name, base.rep))
         s = base.struct or "Node"
         if s == "ValUnion":
-            m = {"ival": "Integer", "fval": "Float", "boolval": "Boolean", "sval": "String", "bsval": "BitString",
+            m = {"ival": "Integer", "fval": "Float", "boolval": "Boolean", "sval": "StringValue", "bsval": "BitString",
                  "node": "Node"}
             if name not in m:
                 raise TransError("ValUnion member " + name)
@@ -817,7 +819,7 @@ class Action:
     def call(self, e):
         _, name, args, line = e
         if name == "makeNode" or name == "palloc_object" or name == "palloc0_object":
-            s = args[0][1]
+            s = loup_class(args[0][1])
             self.struct_class(s)
             return V("%s()" % s, "obj", s, True)
         if name in ("castNode", "linitial_node", "lsecond_node", "llast_node", "lfirst_node", "list_nth_node"):
@@ -830,7 +832,7 @@ class Action:
                 v = self.call(("call", name[:-5], args[1:], line))
             if s == "List":
                 return self.cast(("List", 1), v)
-            return self.cast((s, 1), v)
+            return self.cast((s, 1), v)   # cast() maps the C name through ctype_of
         if name == "lfirst":
             return self.ex(args[0])
         if name == "IsA":

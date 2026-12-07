@@ -17,7 +17,7 @@ one ask per file, repro text inline (scratch paths shortened to `<scratch>/`). C
 | native-let-list-field-copies.md | ak_7GA8T1S1WGRQ |
 | native-bytes-copied-on-store.md | ak_MCXVG1NF1B6W |
 | native-same-name-function-leak.md | ak_8KC61J0MYENR |
-| native-class-named-list.md | ak_4GWYC2RGTBJN |
+| native-class-named-list.md | ak_4GWYC2RGTBJN (accepted: loup#2585, for 1.36.2) |
 | native-result-return-allocates.md | ak_8ZPE8Z490XHZ |
 | native-per-call-object-costs.md | ak_V7Z2B4TZ4HTE |
 | native-struct-arg-copies-list.md | ak_0ZB8WZDARHPE |
@@ -33,7 +33,7 @@ one ask per file, repro text inline (scratch paths shortened to `<scratch>/`). C
 | module-let-imported-const.md | ak_APXXD3S0HP7Y |
 | nan-constant-folding.md | ak_NXZB7DKXDVD1 |
 | nan-operand-propagation.md | pending: Link-AI allows 25 open asks per project; file when earlier asks are decided |
-| native-class-named-string-leak.md | pending: Link-AI allows 25 open asks per project; file when earlier asks are decided |
+| native-class-named-string-leak.md | sent as a reply in ak_4GWYC2RGTBJN's thread (msg_HB4FX2N4BTAQ, 2026-12-06), with a request for a compile error on built-in type names; no separate ask |
 | native-closure-capture-leak.md | pending: Link-AI allows 25 open asks per project; file when earlier asks are decided |
 | native-downcast-call-result-leak.md | pending: Link-AI allows 25 open asks per project; file when earlier asks are decided |
 | native-for-over-call-result-field-leak.md | pending: Link-AI allows 25 open asks per project; file when earlier asks are decided |

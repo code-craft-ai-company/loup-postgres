@@ -1,7 +1,7 @@
 # Source this file: `. tools/env.sh`
-# Puts the project's pinned Loup toolchain (Loup Lite 1.36.0, installed in ~/.loup with
+# Puts the project's pinned Loup toolchain (Loup Lite 1.36.1, installed in ~/.loup with
 # --no-modify-path so it never shadows another `loup` on this machine) first on PATH.
-LOUP_PG_LOUP_VERSION="1.36.0"
+LOUP_PG_LOUP_VERSION="1.36.1"
 LOUP_HOME="${LOUP_HOME:-$HOME/.loup}"
 export PATH="$LOUP_HOME/bin:$PATH"
 if ! loup --version 2>/dev/null | grep -q "^loup ${LOUP_PG_LOUP_VERSION} "; then
