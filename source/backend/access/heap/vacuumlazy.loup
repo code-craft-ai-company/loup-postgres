@@ -7,14 +7,16 @@
 # lazy_truncate_heap, count_nondeletable_pages), src/backend/commands/vacuum.c (vacuum_get_cutoffs,
 # vac_estimate_reltuples), src/backend/catalog/storage.c (RelationTruncate).
 #
-# No index access method exists yet (E04.8), so a table has no indexes to vacuum: dead tuples are set LP_UNUSED
-# at once (HEAP_PAGE_PRUNE_MARK_UNUSED_NOW), as upstream does for a table without indexes. (A TOAST table's
-# index has no storage either.) Not here: eager scanning of all-visible pages (only when relfrozenxid is older
-# than vacuum_freeze_min_age), MultiXact cutoffs, the wraparound failsafe, VERBOSE's report, cost delays.
+# A table without indexes has its dead tuples set LP_UNUSED while pruning (HEAP_PAGE_PRUNE_MARK_UNUSED_NOW).
+# With indexes, the dead line pointers are collected, every index loses the entries that point at them
+# (btbulkdelete), and the line pointers are then set unused (lazy_vacuum_heap_rel) -- unless few enough pages
+# hold them that upstream bypasses the index pass (BYPASS_THRESHOLD_PAGES). Not here: eager scanning of
+# all-visible pages (only when relfrozenxid is older than vacuum_freeze_min_age), MultiXact cutoffs, the
+# wraparound failsafe, VERBOSE's report, cost delays.
 
 from backend.storage.page.bufpage import (PageData, PageIsNew, PageIsEmpty, PageIsAllVisible, PageSetAllVisible,
-    PageSetPruneXidRaw, PageGetHeapFreeSpace, PageGetMaxOffsetNumber, ItemIdIsUsed, BLCKSZ,
-    SizeOfPageHeaderData);
+    PageSetPruneXidRaw, PageGetHeapFreeSpace, PageGetMaxOffsetNumber, ItemIdIsUsed, ItemIdIsDead, ItemIdSetUnused,
+    PageRepairFragmentation, PageClearFull, BLCKSZ, SizeOfPageHeaderData);
 from backend.storage.buffer.bufmgr import (BufRel, ReadBuffer, ReleaseBuffer, BufferGetPage, MarkBufferDirty,
     RecordPageWithFreeSpace, GetRecordedFreeSpace, FreeSpaceMapVacuum, DropRelationBuffers);
 from backend.storage.smgr.smgr import (smgr, MAIN_FORKNUM);
@@ -30,6 +32,10 @@ from backend.catalog.heap import (classTuple, catalogTuples, IndexRelationId);
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_relpages, Anum_pg_class_reltuples,
     Anum_pg_class_relfrozenxid);
 from backend.commands.vacuum_relstats import (vac_update_relstats);
+from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexInfo, RelationGetIndexList);
+from backend.utils.cache.relcache import (RelationIdGetRelation);
+from backend.access.index.indexam import (indexEntryDesc);
+from backend.access.nbtree.nbtree import (btbulkdelete);
 
 pub const SKIP_PAGES_THRESHOLD: int = 32;
 pub const REL_TRUNCATE_MINIMUM: int = 1000;
@@ -64,6 +70,9 @@ class LVRelState {
     pub var currentBlock: int = -1;
     pub var oldestXmin: int = 0;
     pub var freezeLimit: int = 0;
+    ## The heap TIDs of the dead line pointers found (dead_items), and how many pages hold them.
+    pub var deadItems: list[int] = [];
+    pub var lpdeadItemPages: int = 0;
 
     pub func constructor() { }
 }
@@ -212,6 +221,8 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
     let oldRelPages = ct.getInt(Anum_pg_class_relpages);
     let oldRelTuples = ct.getFloat(Anum_pg_class_reltuples);
     let relfrozenxid = ct.getInt(Anum_pg_class_relfrozenxid);
+    let indexoids = RelationGetIndexList(cache, rel.relid);
+    let hasindex = indexoids.length() > 0;
     var v = LVRelState();
     getCutoffs(rel, relfrozenxid, params, edits: v);
     v.relPages = rel.br.nblocks;
@@ -231,14 +242,32 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
             ReleaseBuffer(buf);
             continue;
         }
-        let r = heap_page_prune_and_freeze_vacuum(rel, buf, v.oldestXmin, v.freezeLimit, true, v.newRelfrozenXid);
+        let r = heap_page_prune_and_freeze_vacuum(rel, buf, v.oldestXmin, v.freezeLimit, not hasindex,
+            v.newRelfrozenXid);
         v.newRelfrozenXid = r.newRelfrozenXid;
         v.liveTuples = v.liveTuples + (r.liveTuples as float);
         v.recentlyDeadTuples = v.recentlyDeadTuples + (r.recentlyDeadTuples as float);
         if (r.hastup) { v.nonemptyPages = blk + 1; }
+        if (hasindex and r.lpdeadItems > 0) {
+            # the page's dead line pointers, for the index pass
+            let dp = BufferGetPage(buf);
+            let maxoff = PageGetMaxOffsetNumber(dp);
+            for (var off = 1; off <= maxoff; off = off + 1) {
+                if (ItemIdIsDead(dp, off)) { v.deadItems.push(blk * 65536 + off); }
+            }
+            v.lpdeadItemPages = v.lpdeadItemPages + 1;
+        }
         let freespace = PageGetHeapFreeSpace(BufferGetPage(buf));
         ReleaseBuffer(buf);
         RecordPageWithFreeSpace(rel.br, blk, freespace);
+    }
+    # lazy_vacuum: the index entries that point at the dead line pointers, then the line pointers themselves
+    if (hasindex and v.deadItems.length() > 0) {
+        let threshold = v.relPages * BYPASS_THRESHOLD_PERCENT / 100;
+        if (v.lpdeadItemPages >= threshold) {
+            vacuumIndexes(cache, rel, indexoids, v.deadItems, newLiveTuplesOf(oldRelPages, oldRelTuples, v));
+            vacuumHeapRel(rel, v.deadItems);
+        }
     }
     let newLiveTuples = vac_estimate_reltuples(oldRelPages, oldRelTuples, v.relPages, v.scannedPages,
         v.scannedNewPages, v.liveTuples);
@@ -260,10 +289,59 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
     var allFrozen = counts[1];
     if (allVisible > v.relPages) { allVisible = v.relPages; }
     if (allFrozen > allVisible) { allFrozen = allVisible; }
-    var hasindex = false;
-    for (t in catalogTuples(cache, IndexRelationId)) {
-        if (t.getOid(2) == rel.relid) { hasindex = true; }
-    }
     vac_update_relstats(cache, rel.relid, v.relPages, newLiveTuples, allVisible, allFrozen, hasindex, frozenxid, 0,
         false);
+}
+
+pub const BYPASS_THRESHOLD_PERCENT: int = 2;
+
+## The tuple count the index pass reports as the table's (vac_estimate_reltuples with what is scanned so far).
+safe func newLiveTuplesOf(oldRelPages: int, oldRelTuples: float, v: LVRelState): float {
+    return vac_estimate_reltuples(oldRelPages, oldRelTuples, v.relPages, v.scannedPages, v.scannedNewPages,
+        v.liveTuples);
+}
+
+## lazy_vacuum_all_indexes: every index loses the entries pointing at `dead`, and its pg_class statistics are
+## updated with what the pass counted (btvacuumcleanup's num_pages / num_index_tuples).
+safe func vacuumIndexes(cache: SysCache, rel: Relation, indexoids: list[int], dead: list[int],
+        heapTuples: float): void {
+    for (oid in indexoids) {
+        let info = RelationGetIndexInfo(cache, oid);
+        let index = RelationIdGetRelation(cache, oid);
+        let itupDesc = indexEntryDesc(cache, info);
+        let stats = btbulkdelete(info, itupDesc, rel, index, dead);
+        var tuples = stats.numIndexTuples;
+        if (tuples > heapTuples) { tuples = heapTuples; }
+        vac_update_relstats(cache, oid, stats.numPages, tuples, 0, 0, false, 0, 0, false);
+    }
+}
+
+## lazy_vacuum_heap_rel: the dead line pointers of each page become unused.
+safe func vacuumHeapRel(rel: Relation, dead: list[int]): void {
+    var blk = -1;
+    var buf = 0;
+    var offs: list[int] = [];
+    for (tid in dead) {
+        let b = tid / 65536;
+        if (b != blk) {
+            if (blk >= 0) { vacuumHeapPage(rel, buf, blk, offs); }
+            blk = b;
+            buf = ReadBuffer(rel.br, blk);
+            offs = [];
+        }
+        offs.push(tid % 65536);
+    }
+    if (blk >= 0) { vacuumHeapPage(rel, buf, blk, offs); }
+}
+
+## lazy_vacuum_heap_page.
+safe func vacuumHeapPage(rel: Relation, buf: int, blk: int, offs: list[int]): void {
+    var p = BufferGetPage(buf);
+    for (off in offs) { ItemIdSetUnused(edits: p, off); }
+    PageRepairFragmentation(edits: p);
+    PageClearFull(edits: p);
+    MarkBufferDirty(buf);
+    let freespace = PageGetHeapFreeSpace(p);
+    ReleaseBuffer(buf);
+    RecordPageWithFreeSpace(rel.br, blk, freespace);
 }

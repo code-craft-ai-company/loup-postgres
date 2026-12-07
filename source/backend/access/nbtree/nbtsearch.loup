@@ -1,0 +1,536 @@
+@mode(host.dual)
+
+# Searching a btree: the descent to a leaf (with the stack of parents an insertion needs), the binary searches
+# of a page, and index scans over heap relations (_bt_first's descent to the scan's start, then page at a time
+# in the scan's direction, every entry of a page tested against the scan keys as the page is read).
+# Upstream: src/backend/access/nbtree/nbtsearch.c (_bt_search, _bt_moveright, _bt_binsrch, _bt_binsrch_insert,
+# _bt_binsrch_posting, _bt_first, _bt_next, _bt_steppage, _bt_readnextpage, _bt_walk_left, _bt_get_endpoint,
+# _bt_endpoint), nbtreadpage.c (_bt_readpage, _bt_saveitem, _bt_setuppostingitems), nbtree.c (btgettuple,
+# btgetbitmap, btmarkpos, btrestrpos).
+#
+# The scan's start is found from its first-column keys (nbtutils.loup's bt_startBound): the descent compares the
+# boundary with column 1 of the pivots, as _bt_first's insertion key of one attribute does; keys on later
+# columns, row comparisons and array keys filter the entries read (upstream also uses them to position the
+# scan and to skip ahead; the entries returned, and their order, are the same).
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageGetFreeSpace, ItemIdGetOffset,
+    ItemIdIsDead);
+from backend.storage.buffer.bufmgr import (BufferGetPage, BufferGetBlockNumber, ReleaseBuffer, InvalidBuffer);
+from backend.access.nbtree.nbtpage import (BTRel, BTScanInsert, P_NONE, P_HIKEY, P_ISLEAF, P_RIGHTMOST,
+    P_IGNORE, P_FIRSTDATAKEY, btNext, btPrev, btLevel, BTreeTupleGetNAtts, BTreeTupleGetHeapTID,
+    BTreeTupleIsPosting, BTreeTupleGetNPosting, BTreeTupleGetPostingN, BTreeTupleGetDownLink, CopyIndexTuple,
+    index_deform_into, readTid, btError);
+from backend.access.nbtree.nbtutils import (ScanBound, bt_startBound, bt_checkkeys, bt_keysSatisfiable,
+    bt_indexCompare);
+from backend.access.common.scankey import (ScanKey);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.access.index.genam import (IndexScanDesc);
+from backend.access.heap.heapam import (HeapSlotDeformer, heap_hot_fetch);
+from backend.utils.time.snapmgr import (Snapshot);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+
+## The path of a descent (BTStackData): per level above the leaf, the page and the downlink's offset; the last
+## entry is the leaf's parent.
+pub class BTStack {
+    pub var blks: list[int] = [];
+    pub var offs: list[int] = [];
+
+    pub func constructor() { }
+
+    pub func depth(): int { return self.blks.length(); }
+}
+
+## _bt_moveright: from `buf`, right while the key is past the page's high key (`cmpval`: 0 for nextkey).
+safe func moveRight(edits bt: BTRel, key: BTScanInsert, buf0: int): int {
+    var buf = buf0;
+    var cmpval = 1;
+    if (key.nextkey) { cmpval = 0; }
+    while (true) {
+        let p = BufferGetPage(buf);
+        if (P_RIGHTMOST(p)) { break; }
+        if (P_IGNORE(p) or bt.compare(key, p, P_HIKEY) >= cmpval) {
+            let next = btNext(p);
+            bt.relbuf(buf);
+            buf = bt.getbuf(next);
+            continue;
+        }
+        break;
+    }
+    return buf;
+}
+
+## _bt_binsrch.
+pub safe func _bt_binsrch(edits bt: BTRel, key: BTScanInsert, p: PageData): int {
+    var low = P_FIRSTDATAKEY(p);
+    var high = PageGetMaxOffsetNumber(p);
+    if (high < low) { return low; }
+    high = high + 1;
+    var cmpval = 1;
+    if (key.nextkey) { cmpval = 0; }
+    while (high > low) {
+        let mid = low + (high - low) / 2;
+        if (bt.compare(key, p, mid) >= cmpval) { low = mid + 1; } else { high = mid; }
+    }
+    if (P_ISLEAF(p)) {
+        if (key.backward) { return low - 1; }
+        return low;
+    }
+    return low - 1;
+}
+
+## _bt_search: descend to the leaf page the key belongs on; returns the pinned leaf buffer (InvalidBuffer for
+## an empty index unless `forWrite`, which makes the root) and fills `stack`.
+pub safe func _bt_search(edits bt: BTRel, key: BTScanInsert, forWrite: bool, edits stack: BTStack): int {
+    var buf = bt.getroot(forWrite);
+    if (buf == InvalidBuffer) { return buf; }
+    while (true) {
+        buf = moveRight(edits: bt, key, buf);
+        let p = BufferGetPage(buf);
+        if (P_ISLEAF(p)) { break; }
+        let offnum = _bt_binsrch(edits: bt, key, p);
+        let child = BTreeTupleGetDownLink(p, ItemIdGetOffset(p, offnum));
+        stack.blks.push(BufferGetBlockNumber(buf));
+        stack.offs.push(offnum);
+        bt.relbuf(buf);
+        buf = bt.getbuf(child);
+    }
+    return buf;
+}
+
+## The state of one insertion (BTInsertStateData).
+pub class BTInsertState {
+    pub var itup: PageData;
+    pub var itemsz: int;
+    pub var key: BTScanInsert;
+    pub var buf: int = 0;
+    pub var boundsValid: bool = false;
+    pub var low: int = 0;
+    pub var stricthigh: int = 0;
+    pub var postingoff: int = 0;
+
+    pub func constructor(itup: PageData, itemsz: int, key: BTScanInsert) {
+        self.itup = itup;
+        self.itemsz = itemsz;
+        self.key = key;
+    }
+}
+
+## _bt_binsrch_insert: where the new tuple goes on the leaf page (and, through the bounds, where equal keys
+## end, for the unique check).
+pub safe func _bt_binsrch_insert(edits bt: BTRel, edits st: BTInsertState): int {
+    let p = BufferGetPage(st.buf);
+    var low = 0;
+    var high = 0;
+    if (not st.boundsValid) {
+        low = P_FIRSTDATAKEY(p);
+        high = PageGetMaxOffsetNumber(p);
+    } else {
+        low = st.low;
+        high = st.stricthigh;
+    }
+    if (high < low) {
+        st.low = 0;
+        st.stricthigh = 0;
+        st.boundsValid = false;
+        return low;
+    }
+    if (not st.boundsValid) { high = high + 1; }
+    var stricthigh = high;
+    let key = st.key;
+    while (high > low) {
+        let mid = low + (high - low) / 2;
+        let result = bt.compare(key, p, mid);
+        if (result >= 1) {
+            low = mid + 1;
+        } else {
+            high = mid;
+            if (result != 0) { stricthigh = high; }
+        }
+        if (result == 0 and key.scantid >= 0) {
+            st.postingoff = binsrchPosting(key, p, mid);
+        }
+    }
+    st.low = low;
+    st.stricthigh = stricthigh;
+    st.boundsValid = true;
+    return low;
+}
+
+## _bt_binsrch_posting: the position of the key's heap TID in the posting list at `offnum` (0 when the item
+## is not a posting list, -1 when it is LP_DEAD).
+safe func binsrchPosting(key: BTScanInsert, p: PageData, offnum: int): int {
+    let o = ItemIdGetOffset(p, offnum);
+    if (not BTreeTupleIsPosting(p, o)) { return 0; }
+    if (ItemIdIsDead(p, offnum)) { return -1; }
+    var low = 0;
+    var high = BTreeTupleGetNPosting(p, o);
+    while (high > low) {
+        let mid = low + (high - low) / 2;
+        let t = BTreeTupleGetPostingN(p, o, mid);
+        if (key.scantid > t) {
+            low = mid + 1;
+        } else if (key.scantid < t) {
+            high = mid;
+        } else {
+            return mid;
+        }
+    }
+    return low;
+}
+
+# ---------------------------------------------------------------- index scans
+
+## _bt_get_endpoint: the leftmost (or rightmost) page at `level`, pinned; InvalidBuffer for an empty index.
+pub safe func _bt_get_endpoint(edits bt: BTRel, level: int, rightmost: bool): int {
+    var buf = bt.getroot(false);
+    if (buf == InvalidBuffer) { return buf; }
+    while (true) {
+        var p = BufferGetPage(buf);
+        while (P_IGNORE(p) or (rightmost and not P_RIGHTMOST(p))) {
+            let next = btNext(p);
+            if (next == P_NONE) { throw btError("fell off the end of index \"" + bt.index.relname + "\"", "_bt_get_endpoint"); }
+            bt.relbuf(buf);
+            buf = bt.getbuf(next);
+            p = BufferGetPage(buf);
+        }
+        if (btLevel(p) == level) { break; }
+        var offnum = P_FIRSTDATAKEY(p);
+        if (rightmost) { offnum = PageGetMaxOffsetNumber(p); }
+        let child = BTreeTupleGetDownLink(p, ItemIdGetOffset(p, offnum));
+        bt.relbuf(buf);
+        buf = bt.getbuf(child);
+    }
+    return buf;
+}
+
+## The position of a btree scan (BTScanPosData): the entries of the page read last that pass the keys.
+class BTScanPos {
+    pub var tids: list[int] = [];
+    ## Per entry, its index tuple in `tuples`.
+    pub var tupNo: list[int] = [];
+    pub var tuples: list[PageData] = [];
+    pub var itemIndex: int = 0;
+    pub var currPage: int = 0;
+    pub var nextPage: int = 0;
+    pub var prevPage: int = 0;
+    pub var moreLeft: bool = false;
+    pub var moreRight: bool = false;
+    pub var valid: bool = false;
+
+    pub func constructor() { }
+}
+
+safe func copyPos(s: BTScanPos): BTScanPos {
+    var c = BTScanPos();
+    c.tids = s.tids;
+    c.tupNo = s.tupNo;
+    c.tuples = s.tuples;
+    c.itemIndex = s.itemIndex;
+    c.currPage = s.currPage;
+    c.nextPage = s.nextPage;
+    c.prevPage = s.prevPage;
+    c.moreLeft = s.moreLeft;
+    c.moreRight = s.moreRight;
+    c.valid = s.valid;
+    return c;
+}
+
+## A scan of a btree index of a heap relation.
+pub class BTScanDesc : IndexScanDesc {
+    var bt: BTRel;
+    let snapshot: Snapshot;
+    let heapDeformer: HeapSlotDeformer;
+    var pos: BTScanPos;
+    var markPos: BTScanPos;
+    var hasMark: bool = false;
+    var started: bool = false;
+    var done: bool = false;
+    var shownTup: int = -1;
+    var stop: list[bool] = [false];
+
+    pub func constructor(info: IndexRelInfo, itupDesc: TupleDesc, bt: BTRel, snapshot: Snapshot,
+            heapDeformer: HeapSlotDeformer) {
+        super(info, itupDesc);
+        self.bt = bt;
+        self.snapshot = snapshot;
+        self.heapDeformer = heapDeformer;
+        self.pos = BTScanPos();
+        self.markPos = BTScanPos();
+    }
+
+    override pub safe modifier func rescan(keys: list[ScanKey], forward: bool): void {
+        self.keys = keys;
+        self.forward = forward;
+        self.tid = -1;
+        self.started = false;
+        self.done = false;
+        self.pos = BTScanPos();
+        self.shownTup = -1;
+    }
+
+    ## _bt_readpage: the entries of the page in `buf` from `offnum` on in the scan direction that pass the
+    ## keys; sets stop when no later page can have more.
+    safe modifier func readPage(buf: int, offnum0: int): bool {
+        let p = BufferGetPage(buf);
+        var np = BTScanPos();
+        np.currPage = BufferGetBlockNumber(buf);
+        np.nextPage = btNext(p);
+        np.prevPage = btPrev(p);
+        np.valid = true;
+        let minoff = P_FIRSTDATAKEY(p);
+        let maxoff = PageGetMaxOffsetNumber(p);
+        var stop = self.stop;
+        stop[0] = false;
+        var it = self.itup;
+        let natts = self.bt.natts;
+        let desc = self.bt.desc;
+        let forward = self.forward;
+        var offnum = offnum0;
+        if (forward) {
+            if (offnum < minoff) { offnum = minoff; }
+            while (offnum <= maxoff) {
+                if (not ItemIdIsDead(p, offnum)) {
+                    let o = ItemIdGetOffset(p, offnum);
+                    index_deform_into(desc, p, o, edits: it, natts);
+                    if (bt_checkkeys(self.keys, it, true, edits: stop)) { saveItems(edits: np, p, o, true); }
+                    if (stop[0]) { break; }
+                }
+                offnum = offnum + 1;
+            }
+        } else {
+            if (offnum > maxoff) { offnum = maxoff; }
+            while (offnum >= minoff) {
+                if (not ItemIdIsDead(p, offnum)) {
+                    let o = ItemIdGetOffset(p, offnum);
+                    index_deform_into(desc, p, o, edits: it, natts);
+                    if (bt_checkkeys(self.keys, it, false, edits: stop)) { saveItems(edits: np, p, o, false); }
+                    if (stop[0]) { break; }
+                }
+                offnum = offnum - 1;
+            }
+        }
+        np.moreRight = forward and not stop[0] and np.nextPage != P_NONE;
+        np.moreLeft = not forward and not stop[0] and np.prevPage != P_NONE;
+        np.itemIndex = 0;
+        self.pos = np;
+        self.shownTup = -1;
+        return np.tids.length() > 0;
+    }
+
+    ## _bt_first: descend to where the scan starts and read that page (and the next ones until an entry
+    ## passes the keys).
+    safe modifier func first(): bool {
+        if (not bt_keysSatisfiable(self.keys)) { return false; }
+        let b = bt_startBound(self.keys, self.forward);
+        var buf = InvalidBuffer;
+        var offnum = 0;
+        if (b.none) {
+            buf = _bt_get_endpoint(edits: self.bt, 0, not self.forward);
+            if (buf == InvalidBuffer) { return false; }
+            let p = BufferGetPage(buf);
+            if (self.forward) { offnum = P_FIRSTDATAKEY(p); } else { offnum = PageGetMaxOffsetNumber(p); }
+        } else {
+            let nextkey = b.strict == self.forward;
+            let backward = not self.forward;
+            buf = self.bt.getroot(false);
+            if (buf == InvalidBuffer) { return false; }
+            while (true) {
+                buf = self.boundMoveRight(b, nextkey, backward, buf);
+                let p = BufferGetPage(buf);
+                let off = self.boundBinsrch(b, nextkey, backward, p);
+                if (P_ISLEAF(p)) {
+                    offnum = off;
+                    break;
+                }
+                let child = BTreeTupleGetDownLink(p, ItemIdGetOffset(p, off));
+                self.bt.relbuf(buf);
+                buf = self.bt.getbuf(child);
+            }
+        }
+        let found = self.readPage(buf, offnum);
+        self.bt.relbuf(buf);
+        if (found) { return true; }
+        return self.stepPage();
+    }
+
+    ## _bt_compare for the scan's boundary: an insertion key of one attribute (the first column).
+    safe modifier func boundCompare(b: ScanBound, nextkey: bool, backward: bool, p: PageData, offnum: int): int {
+        if (not P_ISLEAF(p) and offnum == P_FIRSTDATAKEY(p)) { return 1; }
+        let o = ItemIdGetOffset(p, offnum);
+        let ntupatts = BTreeTupleGetNAtts(p, o, self.bt.natts);
+        if (ntupatts < 1) { return 1; }
+        var bt = self.bt;
+        bt.deformA(p, o, 1);
+        let w = bt.wa;
+        let c = bt_indexCompare(b.key, w.isnull[0], w.values[0], w.refs[0], b.argNull, b.argWord, b.argRef);
+        if (c != 0) { return 0 - c; }
+        if (not backward and ntupatts == 1 and BTreeTupleGetHeapTID(p, o) < 0) { return 1; }
+        return 0;
+    }
+
+    safe modifier func boundMoveRight(b: ScanBound, nextkey: bool, backward: bool, buf0: int): int {
+        var buf = buf0;
+        var cmpval = 1;
+        if (nextkey) { cmpval = 0; }
+        while (true) {
+            let p = BufferGetPage(buf);
+            if (P_RIGHTMOST(p)) { break; }
+            if (P_IGNORE(p) or self.boundCompare(b, nextkey, backward, p, P_HIKEY) >= cmpval) {
+                let next = btNext(p);
+                self.bt.relbuf(buf);
+                buf = self.bt.getbuf(next);
+                continue;
+            }
+            break;
+        }
+        return buf;
+    }
+
+    safe modifier func boundBinsrch(b: ScanBound, nextkey: bool, backward: bool, p: PageData): int {
+        var low = P_FIRSTDATAKEY(p);
+        var high = PageGetMaxOffsetNumber(p);
+        if (high < low) {
+            if (P_ISLEAF(p) and backward) { return low - 1; }
+            return low;
+        }
+        high = high + 1;
+        var cmpval = 1;
+        if (nextkey) { cmpval = 0; }
+        while (high > low) {
+            let mid = low + (high - low) / 2;
+            if (self.boundCompare(b, nextkey, backward, p, mid) >= cmpval) { low = mid + 1; } else { high = mid; }
+        }
+        if (P_ISLEAF(p)) {
+            if (backward) { return low - 1; }
+            return low;
+        }
+        return low - 1;
+    }
+
+    ## _bt_steppage / _bt_readnextpage: read pages in the scan direction until one has entries that pass.
+    safe modifier func stepPage(): bool {
+        while (true) {
+            let cur = self.pos;
+            if (self.forward) {
+                if (not cur.moreRight) { return false; }
+                let buf = self.bt.getbuf(cur.nextPage);
+                let p = BufferGetPage(buf);
+                if (P_IGNORE(p)) {
+                    var skip = BTScanPos();
+                    skip.nextPage = btNext(p);
+                    skip.moreRight = skip.nextPage != P_NONE;
+                    self.pos = skip;
+                    self.bt.relbuf(buf);
+                    continue;
+                }
+                let found = self.readPage(buf, P_FIRSTDATAKEY(p));
+                self.bt.relbuf(buf);
+                if (found) { return true; }
+            } else {
+                if (not cur.moreLeft) { return false; }
+                # _bt_walk_left: the left sibling may have split since this page was read
+                var buf = self.bt.getbuf(cur.prevPage);
+                var p = BufferGetPage(buf);
+                while (btNext(p) != cur.currPage and btNext(p) != P_NONE) {
+                    let next = btNext(p);
+                    self.bt.relbuf(buf);
+                    buf = self.bt.getbuf(next);
+                    p = BufferGetPage(buf);
+                }
+                let found = self.readPage(buf, PageGetMaxOffsetNumber(p));
+                self.bt.relbuf(buf);
+                if (found) { return true; }
+            }
+        }
+        return false;
+    }
+
+    override pub safe modifier func getNextTid(): bool {
+        if (self.done) { return false; }
+        if (not self.started) {
+            self.started = true;
+            if (not self.first()) {
+                self.done = true;
+                self.tid = -1;
+                return false;
+            }
+        } else {
+            var cur = self.pos;
+            cur.itemIndex = cur.itemIndex + 1;
+            if (cur.itemIndex >= cur.tids.length()) {
+                if (not self.stepPage()) {
+                    self.done = true;
+                    self.tid = -1;
+                    return false;
+                }
+            }
+        }
+        let cur = self.pos;
+        let i = cur.itemIndex;
+        self.tid = cur.tids[i];
+        let tn = cur.tupNo[i];
+        if (tn != self.shownTup) {
+            var it = self.itup;
+            index_deform_into(self.bt.desc, cur.tuples[tn], 0, edits: it, self.bt.natts);
+            it.storeVirtual();
+            self.shownTup = tn;
+        }
+        return true;
+    }
+
+    override pub safe modifier func fetchHeap(edits slot: TupleTableSlot): bool {
+        return heap_hot_fetch(self.bt.heap, self.tid / 65536, self.tid % 65536, self.snapshot, self.heapDeformer,
+            edits: slot) != 0;
+    }
+
+    ## btmarkpos.
+    override pub safe modifier func markPosition(): void {
+        self.markPos = copyPos(self.pos);
+        self.hasMark = self.started and not self.done;
+    }
+
+    ## btrestrpos.
+    override pub safe modifier func restorePosition(): void {
+        if (not self.hasMark) {
+            self.done = self.started;
+            self.tid = -1;
+            return;
+        }
+        self.pos = copyPos(self.markPos);
+        self.done = false;
+        self.started = true;
+        self.shownTup = -1;
+        let cur = self.pos;
+        let i = cur.itemIndex;
+        self.tid = cur.tids[i];
+        var it = self.itup;
+        index_deform_into(self.bt.desc, cur.tuples[cur.tupNo[i]], 0, edits: it, self.bt.natts);
+        it.storeVirtual();
+        self.shownTup = cur.tupNo[i];
+    }
+}
+
+## _bt_saveitem / _bt_setuppostingitems: the TIDs of the index tuple at `o` (in the scan direction).
+safe func saveItems(edits pos: BTScanPos, p: PageData, o: int, forward: bool): void {
+    let tn = pos.tuples.length();
+    pos.tuples.push(CopyIndexTuple(p, o));
+    if (not BTreeTupleIsPosting(p, o)) {
+        pos.tids.push(readTid(p, o));
+        pos.tupNo.push(tn);
+        return;
+    }
+    let n = BTreeTupleGetNPosting(p, o);
+    if (forward) {
+        for (var i = 0; i < n; i = i + 1) {
+            pos.tids.push(BTreeTupleGetPostingN(p, o, i));
+            pos.tupNo.push(tn);
+        }
+    } else {
+        var i = n - 1;
+        while (i >= 0) {
+            pos.tids.push(BTreeTupleGetPostingN(p, o, i));
+            pos.tupNo.push(tn);
+            i = i - 1;
+        }
+    }
+}

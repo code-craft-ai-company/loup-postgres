@@ -1,0 +1,668 @@
+@mode(host.dual)
+
+# The btree's pages and tuples as upstream lays them out: the metapage, the page special space
+# (BTPageOpaqueData), index tuples (IndexTupleData, with the pivot, posting list and heap TID conventions of
+# nbtree.h), forming and deforming index tuples, and the per-operation state of one index (BTRel: the index and
+# heap relations, the comparison of index columns, buffer access, page allocation, the root).
+# Upstream: src/include/access/nbtree.h, src/include/access/itup.h, src/backend/access/common/indextuple.c
+# (index_form_tuple, index_deform_tuple, index_truncate_tuple, CopyIndexTuple), src/backend/access/nbtree/
+# nbtpage.c (_bt_initmetapage, _bt_getroot, _bt_getbuf, _bt_allocbuf, _bt_relbuf, _bt_pageinit,
+# _bt_getrootheight), nbtutils.c (_bt_mkscankey, _bt_keep_natts_fast, _bt_truncate, _bt_allequalimage).
+#
+# A TID is one word, block * 65536 + offset number (ItemPointer order is word order); -1 stands for "no TID"
+# (a NULL ItemPointer). An index tuple outside a page is a PageData holding its bytes from offset 0.
+# There are no concurrent writers within a statement here, so buffer locks are not taken and a split
+# completes (parent downlink included) before anything else reads the index: no page is ever left with
+# BTP_INCOMPLETE_SPLIT, and no page is deleted (VACUUM leaves empty pages in place).
+
+from backend.storage.page.bufpage import (PageData, newPageData, PageInit, PageGetMaxOffsetNumber, PageGetLower,
+    PageSetLower, ItemIdGetOffset, ItemIdGetLength, MAXALIGN, TYPEALIGN, getU8, getU16, getU32, getI32, getI64,
+    setU8, setU16, setU32, setI64, copyBytes, BLCKSZ);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty, ExtendBufferedRelBy, InvalidBuffer);
+from backend.access.common.heaptuple import (HeapDesc, heap_form_tuple, fetchByval, varSizeAny, varHdrSize,
+    refFromBytes, T_BITS, T_HOFF, T_INFOMASK, HEAP_HASVARWIDTH);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+
+pub const BTREE_METAPAGE: int = 0;
+pub const BTREE_MAGIC: int = 340322;
+pub const BTREE_VERSION: int = 4;
+pub const BTREE_NOVAC_VERSION: int = 3;
+pub const P_NONE: int = 0;
+pub const P_HIKEY: int = 1;
+pub const P_FIRSTKEY: int = 2;
+
+pub const BTP_LEAF: int = 1;
+pub const BTP_ROOT: int = 2;
+pub const BTP_DELETED: int = 4;
+pub const BTP_META: int = 8;
+pub const BTP_HALF_DEAD: int = 16;
+pub const BTP_SPLIT_END: int = 32;
+pub const BTP_HAS_GARBAGE: int = 64;
+pub const BTP_INCOMPLETE_SPLIT: int = 128;
+
+pub const BTREE_NONLEAF_FILLFACTOR: int = 70;
+pub const BTREE_SINGLEVAL_FILLFACTOR: int = 96;
+## BTMaxItemSize for 8 kB pages.
+pub const BTMaxItemSize: int = 2704;
+pub const SizeOfBTPageOpaque: int = 16;
+pub const SizeOfIndexTupleData: int = 8;
+pub const SizeOfItemPointerData: int = 6;
+
+pub const INDEX_SIZE_MASK: int = 8191;
+pub const INDEX_ALT_TID_MASK: int = 8192;
+pub const INDEX_VAR_MASK: int = 16384;
+pub const INDEX_NULL_MASK: int = 32768;
+pub const BT_OFFSET_MASK: int = 4095;
+pub const BT_PIVOT_HEAP_TID_ATTR: int = 4096;
+pub const BT_IS_POSTING: int = 8192;
+
+## The special space of a btree page.
+const OPAQUE: int = 8176;
+## BTMetaPageData follows the page header.
+const META: int = 24;
+
+pub func btError(message: string, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "nbtpage.c", 0, routine));
+}
+
+# ---------------------------------------------------------------- the page special space
+
+pub func btPrev(p: PageData): int { return getU32(p, OPAQUE); }
+pub func btNext(p: PageData): int { return getU32(p, OPAQUE + 4); }
+pub func btLevel(p: PageData): int { return getU32(p, OPAQUE + 8); }
+pub func btFlags(p: PageData): int { return getU16(p, OPAQUE + 12); }
+pub func btCycleId(p: PageData): int { return getU16(p, OPAQUE + 14); }
+pub func btSetPrev(edits p: PageData, v: int): void { setU32(edits: p, OPAQUE, v); }
+pub func btSetNext(edits p: PageData, v: int): void { setU32(edits: p, OPAQUE + 4, v); }
+pub func btSetLevel(edits p: PageData, v: int): void { setU32(edits: p, OPAQUE + 8, v); }
+pub func btSetFlags(edits p: PageData, v: int): void { setU16(edits: p, OPAQUE + 12, v); }
+pub func btSetCycleId(edits p: PageData, v: int): void { setU16(edits: p, OPAQUE + 14, v); }
+
+pub func P_ISLEAF(p: PageData): bool { return (btFlags(p) & BTP_LEAF) != 0; }
+pub func P_ISROOT(p: PageData): bool { return (btFlags(p) & BTP_ROOT) != 0; }
+pub func P_RIGHTMOST(p: PageData): bool { return btNext(p) == P_NONE; }
+pub func P_LEFTMOST(p: PageData): bool { return btPrev(p) == P_NONE; }
+pub func P_IGNORE(p: PageData): bool { return (btFlags(p) & (BTP_DELETED | BTP_HALF_DEAD)) != 0; }
+pub func P_HAS_GARBAGE(p: PageData): bool { return (btFlags(p) & BTP_HAS_GARBAGE) != 0; }
+## P_FIRSTDATAKEY: the high key occupies offset 1 except on the rightmost page.
+pub func P_FIRSTDATAKEY(p: PageData): int {
+    if (btNext(p) == P_NONE) { return P_HIKEY; }
+    return P_FIRSTKEY;
+}
+
+## _bt_pageinit.
+pub func _bt_pageinit(edits p: PageData): void { PageInit(edits: p, SizeOfBTPageOpaque); }
+
+## The byte offset of item `offnum` (PageGetItem).
+pub func itemOff(p: PageData, offnum: int): int { return ItemIdGetOffset(p, offnum); }
+
+# ---------------------------------------------------------------- the metapage
+
+## _bt_initmetapage.
+pub func _bt_initmetapage(edits p: PageData, rootbknum: int, level: int, allequalimage: bool): void {
+    _bt_pageinit(edits: p);
+    setU32(edits: p, META, BTREE_MAGIC);
+    setU32(edits: p, META + 4, BTREE_VERSION);
+    setU32(edits: p, META + 8, rootbknum);
+    setU32(edits: p, META + 12, level);
+    setU32(edits: p, META + 16, rootbknum);
+    setU32(edits: p, META + 20, level);
+    setU32(edits: p, META + 24, 0);
+    # btm_last_cleanup_num_heap_tuples = -1.0
+    setI64(edits: p, META + 32, 0 - 4616189618054758400);
+    if (allequalimage) { setU8(edits: p, META + 40, 1); } else { setU8(edits: p, META + 40, 0); }
+    btSetFlags(edits: p, BTP_META);
+    PageSetLower(edits: p, META + 48);
+}
+
+pub func metaRoot(p: PageData): int { return getU32(p, META + 8); }
+pub func metaLevel(p: PageData): int { return getU32(p, META + 12); }
+pub func metaFastRoot(p: PageData): int { return getU32(p, META + 16); }
+pub func metaFastLevel(p: PageData): int { return getU32(p, META + 20); }
+pub func metaDelPages(p: PageData): int { return getU32(p, META + 24); }
+pub func metaAllEqualImage(p: PageData): bool { return getU8(p, META + 40) != 0; }
+pub func metaSetRoot(edits p: PageData, root: int, level: int): void {
+    setU32(edits: p, META + 8, root);
+    setU32(edits: p, META + 12, level);
+    setU32(edits: p, META + 16, root);
+    setU32(edits: p, META + 20, level);
+}
+pub func metaSetDelPages(edits p: PageData, n: int): void { setU32(edits: p, META + 24, n); }
+pub func metaSetCleanupTuples(edits p: PageData, bits: int): void { setI64(edits: p, META + 32, bits); }
+
+# ---------------------------------------------------------------- index tuples (itup.h, nbtree.h)
+
+pub func itInfo(p: PageData, o: int): int { return getU16(p, o + 6); }
+pub func itSize(p: PageData, o: int): int { return getU16(p, o + 6) & INDEX_SIZE_MASK; }
+pub func itSetInfo(edits p: PageData, o: int, v: int): void { setU16(edits: p, o + 6, v); }
+pub func itSetSize(edits p: PageData, o: int, n: int): void {
+    setU16(edits: p, o + 6, (getU16(p, o + 6) & bnot INDEX_SIZE_MASK) | n);
+}
+## ItemPointerGetBlockNumberNoCheck / OffsetNumberNoCheck of t_tid.
+pub func itBlock(p: PageData, o: int): int { return (getU16(p, o) << 16) | getU16(p, o + 2); }
+pub func itOffset(p: PageData, o: int): int { return getU16(p, o + 4); }
+pub func itSetBlock(edits p: PageData, o: int, b: int): void {
+    setU16(edits: p, o, (b >> 16) & 65535);
+    setU16(edits: p, o + 2, b & 65535);
+}
+pub func itSetOffset(edits p: PageData, o: int, v: int): void { setU16(edits: p, o + 4, v); }
+
+## The ItemPointer at byte `off` as a TID word.
+pub func readTid(p: PageData, off: int): int {
+    return ((getU16(p, off) << 16) | getU16(p, off + 2)) * 65536 + getU16(p, off + 4);
+}
+pub func writeTid(edits p: PageData, off: int, tid: int): void {
+    let b = tid / 65536;
+    setU16(edits: p, off, (b >> 16) & 65535);
+    setU16(edits: p, off + 2, b & 65535);
+    setU16(edits: p, off + 4, tid % 65536);
+}
+
+pub func itAltTid(p: PageData, o: int): bool { return (getU16(p, o + 6) & INDEX_ALT_TID_MASK) != 0; }
+pub func BTreeTupleIsPivot(p: PageData, o: int): bool {
+    return itAltTid(p, o) and (itOffset(p, o) & BT_IS_POSTING) == 0;
+}
+pub func BTreeTupleIsPosting(p: PageData, o: int): bool {
+    return itAltTid(p, o) and (itOffset(p, o) & BT_IS_POSTING) != 0;
+}
+pub func BTreeTupleGetNPosting(p: PageData, o: int): int { return itOffset(p, o) & BT_OFFSET_MASK; }
+pub func BTreeTupleGetPostingOffset(p: PageData, o: int): int { return itBlock(p, o); }
+pub func BTreeTupleGetPostingN(p: PageData, o: int, n: int): int {
+    return readTid(p, o + itBlock(p, o) + n * SizeOfItemPointerData);
+}
+## BTreeTupleGetNAtts.
+pub func BTreeTupleGetNAtts(p: PageData, o: int, natts: int): int {
+    if (BTreeTupleIsPivot(p, o)) { return itOffset(p, o) & BT_OFFSET_MASK; }
+    return natts;
+}
+## BTreeTupleSetNAtts.
+pub func BTreeTupleSetNAtts(edits p: PageData, o: int, nkeyatts: int, heaptid: bool): void {
+    itSetInfo(edits: p, o, itInfo(p, o) | INDEX_ALT_TID_MASK);
+    var v = nkeyatts;
+    if (heaptid) { v = v | BT_PIVOT_HEAP_TID_ATTR; }
+    itSetOffset(edits: p, o, v);
+}
+## BTreeTupleSetPosting.
+pub func BTreeTupleSetPosting(edits p: PageData, o: int, nhtids: int, postingoffset: int): void {
+    itSetInfo(edits: p, o, itInfo(p, o) | INDEX_ALT_TID_MASK);
+    itSetOffset(edits: p, o, nhtids | BT_IS_POSTING);
+    itSetBlock(edits: p, o, postingoffset);
+}
+## BTreeTupleGetHeapTID (-1 for a pivot without one).
+pub func BTreeTupleGetHeapTID(p: PageData, o: int): int {
+    if (BTreeTupleIsPivot(p, o)) {
+        if ((itOffset(p, o) & BT_PIVOT_HEAP_TID_ATTR) != 0) {
+            return readTid(p, o + itSize(p, o) - SizeOfItemPointerData);
+        }
+        return -1;
+    }
+    if (BTreeTupleIsPosting(p, o)) { return BTreeTupleGetPostingN(p, o, 0); }
+    return readTid(p, o);
+}
+## BTreeTupleGetMaxHeapTID.
+pub func BTreeTupleGetMaxHeapTID(p: PageData, o: int): int {
+    if (BTreeTupleIsPosting(p, o)) { return BTreeTupleGetPostingN(p, o, BTreeTupleGetNPosting(p, o) - 1); }
+    return readTid(p, o);
+}
+pub func BTreeTupleGetDownLink(p: PageData, o: int): int { return itBlock(p, o); }
+pub func BTreeTupleSetDownLink(edits p: PageData, o: int, blk: int): void { itSetBlock(edits: p, o, blk); }
+
+## The data offset of an index tuple (IndexInfoFindDataOffset).
+pub func itDataOff(p: PageData, o: int): int {
+    if ((getU16(p, o + 6) & INDEX_NULL_MASK) == 0) { return 8; }
+    return 16;
+}
+
+## CopyIndexTuple: the item at `o` as a tuple of its own.
+pub safe func CopyIndexTuple(p: PageData, o: int): PageData {
+    let n = itSize(p, o);
+    var t = PageData((n + 7) >> 3);
+    copyBytes(edits: t, 0, p, o, n);
+    return t;
+}
+
+## A tuple of `n` bytes, zeroed, size set.
+pub safe func newIndexTuple(n: int): PageData {
+    var t = PageData((n + 7) >> 3);
+    setU16(edits: t, 6, n);
+    return t;
+}
+
+## The first `natts` attributes of `desc`.
+safe func truncatedDesc(desc: HeapDesc, natts: int): HeapDesc {
+    if (natts >= desc.natts) { return desc; }
+    var d = HeapDesc();
+    for (var i = 0; i < natts; i = i + 1) {
+        d.attname.push(desc.attname[i]);
+        d.typid.push(desc.typid[i]);
+        d.typmod.push(desc.typmod[i]);
+        d.attlen.push(desc.attlen[i]);
+        d.alignby.push(desc.alignby[i]);
+        d.attbyval.push(desc.attbyval[i]);
+        d.packable.push(desc.packable[i]);
+        d.kind.push(desc.kind[i]);
+        d.attnotnull.push(desc.attnotnull[i]);
+        d.attisdropped.push(desc.attisdropped[i]);
+        d.attcollation.push(desc.attcollation[i]);
+        d.natts = d.natts + 1;
+    }
+    return d;
+}
+
+## index_form_tuple of the first `natts` attributes of `desc` (the lanes hold at least that many); the
+## heap TID is `tid` (-1: none). The data is laid out as heap_fill_tuple lays out a heap tuple's, so the heap
+## tuple former does the work and its data part is moved behind the index tuple header.
+pub safe func index_form_tuple(desc: HeapDesc, natts: int, values: list[int], refs: list[Datum],
+        isnull: list[bool], tid: int): PageData {
+    let d = truncatedDesc(desc, natts);
+    var hasnull = false;
+    for (var i = 0; i < natts; i = i + 1) { if (isnull[i]) { hasnull = true; } }
+    let ht = heap_form_tuple(d, values, refs, isnull);
+    let hb = ht.buf;
+    let hoff = getU8(hb, T_HOFF);
+    let dataLen = ht.len - hoff;
+    var dataOff = 8;
+    if (hasnull) { dataOff = 16; }
+    let size = MAXALIGN(dataOff + dataLen);
+    if (size > INDEX_SIZE_MASK) {
+        throw PgError(makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "index row requires " + size.to_string() +
+            " bytes, maximum size is " + INDEX_SIZE_MASK.to_string(), "indextuple.c", 0, "index_form_tuple"));
+    }
+    var t = PageData((size + 7) >> 3);
+    copyBytes(edits: t, dataOff, hb, hoff, dataLen);
+    var info = size;
+    if (hasnull) {
+        info = info | INDEX_NULL_MASK;
+        let nb = (natts + 7) >> 3;
+        for (var i = 0; i < nb; i = i + 1) { setU8(edits: t, 8 + i, getU8(hb, T_BITS + i)); }
+    }
+    if ((getU16(hb, T_INFOMASK) & HEAP_HASVARWIDTH) != 0) { info = info | INDEX_VAR_MASK; }
+    setU16(edits: t, 6, info);
+    if (tid >= 0) { writeTid(edits: t, 0, tid); }
+    return t;
+}
+
+## index_deform_tuple: attributes [0, natts) of the index tuple at `o` into the slot's lanes (a pivot tuple's
+## truncated attributes come out NULL).
+pub safe func index_deform_into(desc: HeapDesc, p: PageData, o: int, edits slot: TupleTableSlot, natts: int): void {
+    let info = getU16(p, o + 6);
+    let hasnulls = (info & INDEX_NULL_MASK) != 0;
+    var tp = o + 8;
+    if (hasnulls) { tp = o + 16; }
+    var tupNatts = desc.natts;
+    if ((info & INDEX_ALT_TID_MASK) != 0 and (getU16(p, o + 4) & BT_IS_POSTING) == 0) {
+        tupNatts = getU16(p, o + 4) & BT_OFFSET_MASK;
+    }
+    var off = 0;
+    for (var attnum = 0; attnum < natts; attnum = attnum + 1) {
+        if (attnum >= tupNatts or (hasnulls and (getU8(p, o + 8 + (attnum >> 3)) & (1 << (attnum & 7))) == 0)) {
+            slot.values[attnum] = 0;
+            slot.isnull[attnum] = true;
+            continue;
+        }
+        slot.isnull[attnum] = false;
+        let attlen = desc.attlen[attnum];
+        if (desc.attbyval[attnum]) {
+            off = TYPEALIGN(desc.alignby[attnum], off);
+            slot.values[attnum] = fetchByval(p, tp + off, attlen, desc.kind[attnum]);
+            off = off + attlen;
+        } else if (attlen == -1) {
+            if (getU8(p, tp + off) == 0) { off = TYPEALIGN(desc.alignby[attnum], off); }
+            let sz = varSizeAny(p, tp + off);
+            let hdr = varHdrSize(p, tp + off);
+            slot.values[attnum] = 0;
+            slot.refs[attnum] = refFromBytes(p, tp + off, sz, hdr, desc.kind[attnum], desc.typid[attnum], -1,
+                desc.typmod[attnum]);
+            off = off + sz;
+        } else if (attlen == -2) {
+            var sz = 0;
+            while (getU8(p, tp + off + sz) != 0) { sz = sz + 1; }
+            sz = sz + 1;
+            slot.values[attnum] = 0;
+            slot.refs[attnum] = refFromBytes(p, tp + off, sz, 0, desc.kind[attnum], desc.typid[attnum], -2,
+                desc.typmod[attnum]);
+            off = off + sz;
+        } else {
+            off = TYPEALIGN(desc.alignby[attnum], off);
+            slot.values[attnum] = 0;
+            slot.refs[attnum] = refFromBytes(p, tp + off, attlen, 0, desc.kind[attnum], desc.typid[attnum], attlen,
+                desc.typmod[attnum]);
+            off = off + attlen;
+        }
+    }
+}
+
+## The bytes of attribute `attnum` (0-based) of the index tuple at `o`: [start, length], or [-1, 0] when it is
+## NULL (datum_image_eq compares these).
+pub func indexAttBytes(desc: HeapDesc, p: PageData, o: int, attnum: int): list[int] {
+    let info = getU16(p, o + 6);
+    let hasnulls = (info & INDEX_NULL_MASK) != 0;
+    var tp = o + 8;
+    if (hasnulls) { tp = o + 16; }
+    var off = 0;
+    for (var a = 0; a <= attnum; a = a + 1) {
+        if (hasnulls and (getU8(p, o + 8 + (a >> 3)) & (1 << (a & 7))) == 0) {
+            if (a == attnum) { return [-1, 0]; }
+            continue;
+        }
+        let attlen = desc.attlen[a];
+        var sz = attlen;
+        if (attlen == -1) {
+            if (getU8(p, tp + off) == 0) { off = TYPEALIGN(desc.alignby[a], off); }
+            sz = varSizeAny(p, tp + off);
+        } else if (attlen == -2) {
+            sz = 0;
+            while (getU8(p, tp + off + sz) != 0) { sz = sz + 1; }
+            sz = sz + 1;
+        } else {
+            off = TYPEALIGN(desc.alignby[a], off);
+        }
+        if (a == attnum) { return [tp + off, sz]; }
+        off = off + sz;
+    }
+    return [-1, 0];
+}
+
+## datum_image_eq of two stored values (by their bytes; a short and a long varlena header holding the same
+## data are equal, as upstream compares VARDATA_ANY).
+pub func imageEq(p1: PageData, b1: list[int], p2: PageData, b2: list[int], attlen: int): bool {
+    var s1 = b1[0];
+    var n1 = b1[1];
+    var s2 = b2[0];
+    var n2 = b2[1];
+    if (attlen == -1) {
+        let h1 = varHdrSize(p1, s1);
+        let h2 = varHdrSize(p2, s2);
+        s1 = s1 + h1;
+        n1 = n1 - h1;
+        s2 = s2 + h2;
+        n2 = n2 - h2;
+    }
+    if (n1 != n2) { return false; }
+    for (var i = 0; i < n1; i = i + 1) {
+        if (getU8(p1, s1 + i) != getU8(p2, s2 + i)) { return false; }
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- insertion scan keys
+
+## An insertion scan key (BTScanInsertData): the key columns of a tuple (or a scan's boundary) and its heap TID.
+pub class BTScanInsert {
+    pub var values: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var isnull: list[bool] = [];
+    pub var keysz: int = 0;
+    ## The heap TID tiebreaker, -1 when not set.
+    pub var scantid: int = -1;
+    pub var nextkey: bool = false;
+    pub var backward: bool = false;
+    pub var anynullkeys: bool = false;
+    pub var allequalimage: bool = false;
+
+    pub func constructor() { }
+}
+
+# ---------------------------------------------------------------- one index's operation state
+
+## The index being worked on: its relation, its heap's, the catalog information and scratch slots for the
+## comparisons.
+pub class BTRel {
+    pub let index: Relation;
+    pub let heap: Relation;
+    pub let info: IndexRelInfo;
+    pub let desc: HeapDesc;
+    pub let natts: int;
+    pub let nkeyatts: int;
+    ## Scratch slots holding a deformed page tuple (`wa`, `wb`).
+    pub var wa: TupleTableSlot;
+    pub var wb: TupleTableSlot;
+    pub let itupDesc: TupleDesc;
+
+    pub func constructor(index: Relation, heap: Relation, info: IndexRelInfo, itupDesc: TupleDesc) {
+        self.index = index;
+        self.heap = heap;
+        self.info = info;
+        self.desc = index.desc;
+        self.natts = info.natts;
+        self.nkeyatts = info.nkeyatts;
+        self.itupDesc = itupDesc;
+        self.wa = TupleTableSlot(itupDesc);
+        self.wb = TupleTableSlot(itupDesc);
+    }
+
+    ## _bt_getbuf (no lock is taken; see the header).
+    pub safe func getbuf(blk: int): int { return ReadBuffer(self.index.br, blk); }
+
+    ## _bt_relbuf.
+    pub safe func relbuf(buf: int): void { ReleaseBuffer(buf); }
+
+    ## _bt_allocbuf: a new page at the end of the index (no page is ever recycled), initialized.
+    pub safe func allocbuf(): int {
+        let bufs = ExtendBufferedRelBy(self.index.br, 1);
+        let b = bufs[0];
+        var p = BufferGetPage(b);
+        _bt_pageinit(edits: p);
+        return b;
+    }
+
+    ## The order of two values of key column `i` in the index (ASC/DESC, NULLS FIRST/LAST applied).
+    pub safe func compareCol(i: int, aNull: bool, aW: int, aR: Datum, bNull: bool, bW: int, bR: Datum): int {
+        let info = self.info;
+        if (aNull) {
+            if (bNull) { return 0; }
+            if (info.nullsFirst[i]) { return -1; }
+            return 1;
+        }
+        if (bNull) {
+            if (info.nullsFirst[i]) { return 1; }
+            return -1;
+        }
+        var c = 0;
+        if (info.cmpWord[i]) {
+            if (aW > bW) { c = 1; } else if (aW < bW) { c = -1; }
+        } else {
+            var fc = info.cmpFcs[i];
+            if (info.byval[i]) {
+                setArg(edits: fc, 0, aW);
+                setArg(edits: fc, 1, bW);
+            } else {
+                setArgRef(edits: fc, 0, aR);
+                setArgRef(edits: fc, 1, bR);
+            }
+            let r = FunctionCallInvoke(edits: fc) & 4294967295;
+            if (r >= 2147483648) { c = -1; } else if (r > 0) { c = 1; }
+        }
+        if (info.isDesc[i]) { return 0 - c; }
+        return c;
+    }
+
+    ## Deform the first `n` attributes of the tuple at (p, o) into `wa`.
+    pub safe modifier func deformA(p: PageData, o: int, n: int): void {
+        var s = self.wa;
+        index_deform_into(self.desc, p, o, edits: s, n);
+    }
+
+    pub safe modifier func deformB(p: PageData, o: int, n: int): void {
+        var s = self.wb;
+        index_deform_into(self.desc, p, o, edits: s, n);
+    }
+
+    ## _bt_compare: the scan key against the item at `offnum` of page `p` (<0: key before the item).
+    pub safe modifier func compare(key: BTScanInsert, p: PageData, offnum: int): int {
+        if (not P_ISLEAF(p) and offnum == P_FIRSTDATAKEY(p)) { return 1; }
+        let o = ItemIdGetOffset(p, offnum);
+        let ntupatts = BTreeTupleGetNAtts(p, o, self.natts);
+        var ncmpkey = key.keysz;
+        if (ntupatts < ncmpkey) { ncmpkey = ntupatts; }
+        if (ncmpkey > 0) {
+            self.deformA(p, o, ncmpkey);
+            let w = self.wa;
+            for (var i = 0; i < ncmpkey; i = i + 1) {
+                let r = self.compareCol(i, key.isnull[i], key.values[i], key.refs[i], w.isnull[i], w.values[i],
+                    w.refs[i]);
+                if (r != 0) { return r; }
+            }
+        }
+        if (key.keysz > ntupatts) { return 1; }
+        let heapTid = BTreeTupleGetHeapTID(p, o);
+        if (key.scantid < 0) {
+            if (not key.backward and key.keysz == ntupatts and heapTid < 0) { return 1; }
+            return 0;
+        }
+        if (heapTid < 0) { return 1; }
+        if (key.scantid < heapTid) { return -1; }
+        if (key.scantid == heapTid) { return 0; }
+        if (not BTreeTupleIsPosting(p, o)) { return 1; }
+        if (key.scantid > BTreeTupleGetMaxHeapTID(p, o)) { return 1; }
+        return 0;
+    }
+
+    ## _bt_keep_natts_fast: how many leading key attributes of the two tuples are equal (by image), plus one.
+    pub safe func keepNattsFast(p1: PageData, o1: int, p2: PageData, o2: int): int {
+        var keepnatts = 1;
+        for (var a = 0; a < self.nkeyatts; a = a + 1) {
+            let b1 = indexAttBytes(self.desc, p1, o1, a);
+            let b2 = indexAttBytes(self.desc, p2, o2, a);
+            let n1 = b1[0] < 0;
+            let n2 = b2[0] < 0;
+            if (n1 != n2) { break; }
+            if (not n1 and not imageEq(p1, b1, p2, b2, self.desc.attlen[a])) { break; }
+            keepnatts = keepnatts + 1;
+        }
+        return keepnatts;
+    }
+
+    ## _bt_keep_natts: as keepNattsFast, but comparing with the opclass comparison functions.
+    pub safe modifier func keepNatts(p1: PageData, o1: int, p2: PageData, o2: int): int {
+        self.deformA(p1, o1, self.nkeyatts);
+        self.deformB(p2, o2, self.nkeyatts);
+        let a = self.wa;
+        let b = self.wb;
+        var keepnatts = 1;
+        for (var i = 0; i < self.nkeyatts; i = i + 1) {
+            if (a.isnull[i] != b.isnull[i]) { break; }
+            if (not a.isnull[i] and self.compareCol(i, false, a.values[i], a.refs[i], false, b.values[i], b.refs[i]) != 0) {
+                break;
+            }
+            keepnatts = keepnatts + 1;
+        }
+        return keepnatts;
+    }
+
+    ## index_truncate_tuple: the tuple at (p, o) with only its first `leavenatts` attributes.
+    pub safe modifier func truncateTuple(p: PageData, o: int, leavenatts: int): PageData {
+        if (leavenatts >= self.natts) { return CopyIndexTuple(p, o); }
+        self.deformA(p, o, leavenatts);
+        let w = self.wa;
+        var t = index_form_tuple(self.desc, leavenatts, w.values, w.refs, w.isnull, -1);
+        # the truncated tuple keeps the original's t_tid and the other t_info bits
+        copyBytes(edits: t, 0, p, o, 6);
+        return t;
+    }
+
+    ## _bt_truncate: the new high key for a split between `lastleft` and `firstright` (leaf level): the
+    ## shortest prefix of firstright's key attributes that tells the two apart, with a heap TID when all of
+    ## them are equal.
+    pub safe modifier func truncate(lp: PageData, lo: int, rp: PageData, ro: int): PageData {
+        let keepnatts = self.keepNatts(lp, lo, rp, ro);
+        var leave = keepnatts;
+        if (leave > self.nkeyatts) { leave = self.nkeyatts; }
+        var pivot = self.truncateTuple(rp, ro, leave);
+        if (BTreeTupleIsPosting(pivot, 0)) {
+            # a posting list tuple's TIDs go: the size is that of its key part
+            let keysize = MAXALIGN(BTreeTupleGetPostingOffset(rp, ro));
+            if (leave >= self.natts) {
+                let t = newIndexTuple(keysize);
+                var tt = t;
+                copyBytes(edits: tt, 0, pivot, 0, keysize);
+                itSetSize(edits: tt, 0, keysize);
+                pivot = tt;
+            } else {
+                itSetSize(edits: pivot, 0, keysize);
+            }
+        }
+        if (keepnatts <= self.nkeyatts) {
+            BTreeTupleSetNAtts(edits: pivot, 0, keepnatts, false);
+            return pivot;
+        }
+        let oldsize = MAXALIGN(itSize(pivot, 0));
+        let newsize = oldsize + MAXALIGN(SizeOfItemPointerData);
+        var tidpivot = newIndexTuple(newsize);
+        copyBytes(edits: tidpivot, 0, pivot, 0, oldsize);
+        itSetSize(edits: tidpivot, 0, newsize);
+        BTreeTupleSetNAtts(edits: tidpivot, 0, self.nkeyatts, true);
+        writeTid(edits: tidpivot, newsize - SizeOfItemPointerData, BTreeTupleGetMaxHeapTID(lp, lo));
+        return tidpivot;
+    }
+
+    ## _bt_mkscankey for a tuple to insert: its key columns and heap TID.
+    pub safe modifier func mkscankey(t: PageData): BTScanInsert {
+        var key = BTScanInsert();
+        self.deformA(t, 0, self.nkeyatts);
+        let w = self.wa;
+        for (var i = 0; i < self.nkeyatts; i = i + 1) {
+            key.values.push(w.values[i]);
+            key.refs.push(w.refs[i]);
+            key.isnull.push(w.isnull[i]);
+            if (w.isnull[i] and not self.info.nullsNotDistinct) { key.anynullkeys = true; }
+        }
+        key.keysz = self.nkeyatts;
+        key.scantid = BTreeTupleGetHeapTID(t, 0);
+        return key;
+    }
+
+    ## The metapage's root (P_NONE when the index is empty) and its level.
+    pub safe func rootInfo(): list[int] {
+        let mb = self.getbuf(BTREE_METAPAGE);
+        let mp = BufferGetPage(mb);
+        let out = [metaFastRoot(mp), metaFastLevel(mp)];
+        self.relbuf(mb);
+        return out;
+    }
+
+    ## _bt_getroot: the root page's buffer; for an empty index, InvalidBuffer, or (`forWrite`) a new root leaf.
+    pub safe func getroot(forWrite: bool): int {
+        let mb = self.getbuf(BTREE_METAPAGE);
+        var mp = BufferGetPage(mb);
+        let root = metaFastRoot(mp);
+        if (root != P_NONE) {
+            self.relbuf(mb);
+            return self.getbuf(root);
+        }
+        if (not forWrite) {
+            self.relbuf(mb);
+            return InvalidBuffer;
+        }
+        let rb = self.allocbuf();
+        var rp = BufferGetPage(rb);
+        btSetPrev(edits: rp, P_NONE);
+        btSetNext(edits: rp, P_NONE);
+        btSetFlags(edits: rp, BTP_LEAF | BTP_ROOT);
+        btSetLevel(edits: rp, 0);
+        btSetCycleId(edits: rp, 0);
+        metaSetRoot(edits: mp, BufferGetBlockNumber(rb), 0);
+        MarkBufferDirty(rb);
+        MarkBufferDirty(mb);
+        self.relbuf(mb);
+        return rb;
+    }
+}
+
+## _bt_getrootheight of an index's storage: the level of its root (0 when empty or a single leaf).
+pub safe func btRootHeight(index: Relation): int {
+    if (index.br.nblocks == 0) { return 0; }
+    let mb = ReadBuffer(index.br, BTREE_METAPAGE);
+    let mp = BufferGetPage(mb);
+    var level = 0;
+    if (metaFastRoot(mp) != P_NONE) { level = metaFastLevel(mp); }
+    ReleaseBuffer(mb);
+    return level;
+}

@@ -1,0 +1,621 @@
+@mode(host.dual)
+
+# Inserting into a btree: the unique check, the choice of the leaf page and offset (deduplicating a full page
+# first), the insertion, page splits and the insertion of the new downlink into the parent (a new root when the
+# root splits).
+# Upstream: src/backend/access/nbtree/nbtinsert.c (_bt_doinsert, _bt_check_unique, _bt_findinsertloc,
+# _bt_stepright, _bt_insertonpg, _bt_split, _bt_insert_parent, _bt_getstackbuf, _bt_newlevel, _bt_pgaddtup,
+# _bt_delete_or_dedup_one_page), nbtutils.c (_bt_check_third_page), genam.c (BuildIndexValueDescription).
+#
+# Not here: the fastpath to the rightmost leaf (it finds the same page as a descent), simple and bottom-up
+# deletion of dead index tuples (no index tuple is marked LP_DEAD yet), and waiting for a concurrent inserter of
+# the same key (an error instead: no statement can block yet).
+
+from backend.storage.page.bufpage import (PageData, newPageData, PageGetMaxOffsetNumber, PageGetFreeSpace,
+    PageAddItemExtended, ItemIdGetOffset, ItemIdGetLength, ItemIdIsDead, InvalidOffsetNumber, MAXALIGN,
+    pageCopy, pageCopyInto, copyBytes, setU16);
+from backend.storage.buffer.bufmgr import (BufferGetPage, BufferGetBlockNumber, MarkBufferDirty, InvalidBuffer);
+from backend.access.nbtree.nbtpage import (BTRel, BTScanInsert, BTREE_METAPAGE, P_NONE, P_HIKEY, P_FIRSTKEY,
+    P_ISLEAF, P_ISROOT, P_RIGHTMOST, P_LEFTMOST, P_IGNORE, P_FIRSTDATAKEY, btPrev, btNext, btLevel, btFlags,
+    btCycleId, btSetPrev, btSetNext, btSetLevel, btSetFlags, btSetCycleId, BTP_ROOT, BTP_SPLIT_END,
+    BTP_HAS_GARBAGE, BTP_INCOMPLETE_SPLIT, BTreeTupleIsPosting, BTreeTupleGetNPosting, BTreeTupleGetPostingN,
+    BTreeTupleGetHeapTID, BTreeTupleGetDownLink, BTreeTupleSetDownLink, BTreeTupleSetNAtts, CopyIndexTuple,
+    newIndexTuple, itSize, readTid, metaSetRoot, metaAllEqualImage, _bt_pageinit, BTMaxItemSize, BTREE_VERSION,
+    SizeOfIndexTupleData, btError);
+from backend.access.nbtree.nbtsearch import (BTStack, BTInsertState, _bt_search, _bt_binsrch_insert);
+from backend.access.nbtree.nbtsplitloc import (_bt_findsplitloc);
+from backend.access.nbtree.nbtdedup import (_bt_dedup_pass, _bt_swap_posting);
+from backend.access.heap.heapam import (heap_hot_search_check);
+from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_DIRTY, SNAPSHOT_SELF);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (errtableconstraint);
+from backend.utils.cache.lsyscache import (get_typbyval);
+from backend.utils.adt.ruleutils import (quote_identifier);
+from backend.utils.fmgr.fmgr import (fmgr_info, getTypeOutputInfo);
+from backend.utils.fmgr.fmgrapi import (OutputFunctionCall, OutputFunctionCallDatum);
+from backend.utils.fmgr.datum import (Datum);
+from backend.executor.execnodes import (TupleTableSlot);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.errcodes import (ERRCODE_UNIQUE_VIOLATION, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INDEX_CORRUPTED);
+
+pub const UNIQUE_CHECK_NO: int = 0;
+pub const UNIQUE_CHECK_YES: int = 1;
+pub const UNIQUE_CHECK_PARTIAL: int = 2;
+pub const UNIQUE_CHECK_EXISTING: int = 3;
+
+## BuildIndexValueDescription: "(k1, k2)=(v1, v2)" of the key columns in `vals` (the opclass input types'
+## output functions; NULL as "null").
+pub safe func BuildIndexValueDescription(cache: SysCache, bt: BTRel, vals: TupleTableSlot): string {
+    var cols = "";
+    var values = "";
+    let hd = bt.heap.desc;
+    for (var i = 0; i < bt.nkeyatts; i = i + 1) {
+        if (i > 0) {
+            cols = cols + ", ";
+            values = values + ", ";
+        }
+        let a = bt.info.indkey[i];
+        cols = cols + quote_identifier(hd.attname[a - 1]);
+        if (vals.isnull[i]) {
+            values = values + "null";
+            continue;
+        }
+        let typid = bt.info.opcintype[i];
+        let fi = fmgr_info(getTypeOutputInfo(typid).procOid);
+        if (get_typbyval(cache, typid)) {
+            values = values + OutputFunctionCall(fi, vals.values[i]);
+        } else {
+            values = values + OutputFunctionCallDatum(fi, vals.refs[i]);
+        }
+    }
+    return "(" + cols + ")=(" + values + ")";
+}
+
+## The unique violation error of `itup` in index `bt`.
+safe func uniqueViolation(cache: SysCache, edits bt: BTRel, itup: PageData): PgError {
+    bt.deformA(itup, 0, bt.nkeyatts);
+    let desc = BuildIndexValueDescription(cache, bt, bt.wa);
+    let name = bt.index.relname;
+    let e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_UNIQUE_VIOLATION,
+        message = "duplicate key value violates unique constraint \"" + name + "\"",
+        detail = "Key " + desc + " already exists.", file = "nbtinsert.c", line = 669, routine = "_bt_check_unique");
+    return PgError(errtableconstraint(e, cache, bt.heap, name));
+}
+
+## _bt_check_unique: is there a live (or in-progress) tuple with the new tuple's key? Raises the unique violation
+## (UNIQUE_CHECK_YES), or returns false (UNIQUE_CHECK_PARTIAL); true when the key is unique.
+safe func checkUnique(cache: SysCache, edits bt: BTRel, edits st: BTInsertState, checkUniqueMode: int): bool {
+    let itup = st.itup;
+    let key = st.key;
+    var dirty = Snapshot(SNAPSHOT_DIRTY);
+    var page = BufferGetPage(st.buf);
+    var maxoff = PageGetMaxOffsetNumber(page);
+    var offset = _bt_binsrch_insert(edits: bt, edits: st);
+    var nbuf = InvalidBuffer;
+    var found = false;
+    var inposting = false;
+    var curposti = 0;
+    var curo = 0;
+    while (true) {
+        if (offset <= maxoff) {
+            if (nbuf == InvalidBuffer and offset == st.stricthigh) { break; }
+            if (inposting or not ItemIdIsDead(page, offset)) {
+                if (not inposting) {
+                    if (bt.compare(key, page, offset) != 0) { break; }
+                    curo = ItemIdGetOffset(page, offset);
+                }
+                var htid = 0;
+                if (not BTreeTupleIsPosting(page, curo)) {
+                    htid = readTid(page, curo);
+                } else if (not inposting) {
+                    inposting = true;
+                    curposti = 0;
+                    htid = BTreeTupleGetPostingN(page, curo, 0);
+                } else {
+                    htid = BTreeTupleGetPostingN(page, curo, curposti);
+                }
+                if (checkUniqueMode == UNIQUE_CHECK_EXISTING and htid == readTid(itup, 0)) {
+                    found = true;
+                } else if (heap_hot_search_check(bt.heap, htid, dirty)) {
+                    if (checkUniqueMode == UNIQUE_CHECK_PARTIAL) {
+                        if (nbuf != InvalidBuffer) { bt.relbuf(nbuf); }
+                        return false;
+                    }
+                    if (dirty.dirtyXmin != 0 or dirty.dirtyXmax != 0) {
+                        if (nbuf != InvalidBuffer) { bt.relbuf(nbuf); }
+                        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                            message = "a row with the same key is being inserted or deleted by another open transaction (waiting for it is not supported yet)",
+                            file = "nbtinsert.c", line = 0, routine = "_bt_check_unique"));
+                    }
+                    # the new tuple itself may be dead already (deleted by the same command)
+                    let self_ = Snapshot(SNAPSHOT_SELF);
+                    if (heap_hot_search_check(bt.heap, readTid(itup, 0), self_)) {
+                        if (nbuf != InvalidBuffer) { bt.relbuf(nbuf); }
+                        bt.relbuf(st.buf);
+                        st.buf = InvalidBuffer;
+                        throw uniqueViolation(cache, edits: bt, itup);
+                    }
+                    break;
+                }
+            }
+        }
+        if (inposting and curposti < BTreeTupleGetNPosting(page, curo) - 1) {
+            curposti = curposti + 1;
+            continue;
+        } else if (offset < maxoff) {
+            curposti = 0;
+            inposting = false;
+            offset = offset + 1;
+        } else {
+            if (P_RIGHTMOST(page)) { break; }
+            if (bt.compare(key, page, P_HIKEY) != 0) { break; }
+            while (true) {
+                let nblkno = btNext(page);
+                if (nbuf != InvalidBuffer) { bt.relbuf(nbuf); }
+                nbuf = bt.getbuf(nblkno);
+                page = BufferGetPage(nbuf);
+                if (not P_IGNORE(page)) { break; }
+                if (P_RIGHTMOST(page)) {
+                    throw btError("fell off the end of index \"" + bt.index.relname + "\"", "_bt_check_unique");
+                }
+            }
+            curposti = 0;
+            inposting = false;
+            maxoff = PageGetMaxOffsetNumber(page);
+            offset = P_FIRSTDATAKEY(page);
+        }
+    }
+    if (checkUniqueMode == UNIQUE_CHECK_EXISTING and not found) {
+        throw PgError(errtableconstraint(ErrorData(severity = "ERROR", sqlstate = "XX000",
+            message = "failed to re-find tuple within index \"" + bt.index.relname + "\"",
+            hint = "This may be because of a non-immutable index expression.", file = "nbtinsert.c", line = 774,
+            routine = "_bt_check_unique"), cache, bt.heap, bt.index.relname));
+    }
+    if (nbuf != InvalidBuffer) { bt.relbuf(nbuf); }
+    return true;
+}
+
+## _bt_check_third_page: the error for a tuple too large for a leaf page.
+safe func checkThirdPage(cache: SysCache, bt: BTRel, page: PageData, itup: PageData): void {
+    let itemsz = MAXALIGN(itSize(itup, 0));
+    if (itemsz <= BTMaxItemSize) { return; }
+    if (not P_ISLEAF(page)) {
+        throw btError("cannot insert oversized tuple of size " + itemsz.to_string() + " on internal page of index \""
+            + bt.index.relname + "\"", "_bt_check_third_page");
+    }
+    let tid = BTreeTupleGetHeapTID(itup, 0);
+    let e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+        message = "index row size " + itemsz.to_string() + " exceeds btree version " + BTREE_VERSION.to_string() +
+            " maximum " + BTMaxItemSize.to_string() + " for index \"" + bt.index.relname + "\"",
+        detail = "Index row references tuple (" + (tid / 65536).to_string() + "," + (tid % 65536).to_string() +
+            ") in relation \"" + bt.heap.relname + "\".",
+        hint = "Values larger than 1/3 of a buffer page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing.",
+        file = "nbtutils.c", line = 1147, routine = "_bt_check_third_page");
+    throw PgError(errtableconstraint(e, cache, bt.heap, bt.index.relname));
+}
+
+## _bt_stepright.
+safe func stepRight(edits bt: BTRel, edits st: BTInsertState): void {
+    var page = BufferGetPage(st.buf);
+    var rblkno = btNext(page);
+    var rbuf = InvalidBuffer;
+    while (true) {
+        if (rbuf != InvalidBuffer) { bt.relbuf(rbuf); }
+        rbuf = bt.getbuf(rblkno);
+        page = BufferGetPage(rbuf);
+        if (not P_IGNORE(page)) { break; }
+        if (P_RIGHTMOST(page)) {
+            throw btError("fell off the end of index \"" + bt.index.relname + "\"", "_bt_stepright");
+        }
+        rblkno = btNext(page);
+    }
+    bt.relbuf(st.buf);
+    st.buf = rbuf;
+    st.boundsValid = false;
+}
+
+## _bt_findinsertloc: the leaf page (st.buf may move right) and offset for the new tuple.
+safe func findInsertLoc(cache: SysCache, edits bt: BTRel, edits st: BTInsertState, checkingunique: bool,
+        indexUnchanged: bool): int {
+    var page = BufferGetPage(st.buf);
+    if (st.itemsz > BTMaxItemSize) { checkThirdPage(cache, bt, page, st.itup); }
+    var uniquedup = indexUnchanged;
+    if (checkingunique) {
+        if (st.low < st.stricthigh) { uniquedup = true; }
+        while (true) {
+            if (st.boundsValid and st.low <= st.stricthigh and st.stricthigh <= PageGetMaxOffsetNumber(page)) { break; }
+            if (P_RIGHTMOST(page) or bt.compare(st.key, page, P_HIKEY) <= 0) { break; }
+            stepRight(edits: bt, edits: st);
+            page = BufferGetPage(st.buf);
+            uniquedup = true;
+        }
+    }
+    if (PageGetFreeSpace(page) < st.itemsz) {
+        # _bt_delete_or_dedup_one_page: no item is LP_DEAD here, so only deduplication can make room
+        if (not (checkingunique and not uniquedup)) {
+            st.boundsValid = false;
+            if (bt.info.deduplicate and st.key.allequalimage) {
+                _bt_dedup_pass(edits: bt, st.buf, st.itup, st.itemsz, indexUnchanged or uniquedup);
+            }
+        }
+    }
+    var newitemoff = _bt_binsrch_insert(edits: bt, edits: st);
+    if (st.postingoff == -1) {
+        st.postingoff = 0;
+        newitemoff = _bt_binsrch_insert(edits: bt, edits: st);
+    }
+    return newitemoff;
+}
+
+## _bt_pgaddtup: add a tuple to a page being built by a split (as the "minus infinity" first item of an internal
+## page when `newfirstdataitem`, its key truncated away).
+safe func pgaddtup(edits page: PageData, itemsize: int, t: PageData, to: int, off: int, newfirstdataitem: bool): bool {
+    if (newfirstdataitem) {
+        var trunc = newIndexTuple(SizeOfIndexTupleData);
+        copyBytes(edits: trunc, 0, t, to, 6);
+        setU16(edits: trunc, 6, SizeOfIndexTupleData);
+        BTreeTupleSetNAtts(edits: trunc, 0, 0, false);
+        return PageAddItemExtended(edits: page, trunc, 0, SizeOfIndexTupleData, off, 0) != InvalidOffsetNumber;
+    }
+    return PageAddItemExtended(edits: page, t, to, itemsize, off, 0) != InvalidOffsetNumber;
+}
+
+## _bt_split: split the page in `buf` for the new item; returns the new right sibling's buffer (pinned). The
+## left half replaces the original page. `nposting` replaces the posting list at newitemoff - 1 when
+## postingoff != 0.
+safe func split(edits bt: BTRel, buf: int, cbuf: int, newitemoff: int, newitemsz: int, newitem: PageData,
+        nposting: PageData, postingoff: int): int {
+    var origpage = BufferGetPage(buf);
+    let isleaf = P_ISLEAF(origpage);
+    let isrightmost = P_RIGHTMOST(origpage);
+    let maxoff = PageGetMaxOffsetNumber(origpage);
+    let origpagenumber = BufferGetBlockNumber(buf);
+    let r = _bt_findsplitloc(bt, origpage, newitemoff, newitemsz, newitem);
+    let firstrightoff = r[0];
+    let newitemonleft = r[1] == 1;
+    var leftpage = newPageData();
+    _bt_pageinit(edits: leftpage);
+    let oflags = btFlags(origpage);
+    btSetFlags(edits: leftpage, (oflags & (65535 - BTP_ROOT - BTP_SPLIT_END - BTP_HAS_GARBAGE)) | BTP_INCOMPLETE_SPLIT);
+    btSetPrev(edits: leftpage, btPrev(origpage));
+    btSetLevel(edits: leftpage, btLevel(origpage));
+    var origpagepostingoff = InvalidOffsetNumber;
+    if (postingoff != 0) { origpagepostingoff = newitemoff - 1; }
+    # the first item of the right page: [page, offset]
+    var frp = origpage;
+    var fro = 0;
+    var fritemsz = 0;
+    if (not newitemonleft and newitemoff == firstrightoff) {
+        frp = newitem;
+        fro = 0;
+        fritemsz = newitemsz;
+    } else {
+        fro = ItemIdGetOffset(origpage, firstrightoff);
+        fritemsz = ItemIdGetLength(origpage, firstrightoff);
+        if (firstrightoff == origpagepostingoff) {
+            frp = nposting;
+            fro = 0;
+        }
+    }
+    var hikey = frp;
+    var hko = fro;
+    var itemsz = fritemsz;
+    if (isleaf) {
+        var llp = origpage;
+        var llo = 0;
+        if (newitemonleft and newitemoff == firstrightoff) {
+            llp = newitem;
+        } else {
+            let lastleftoff = firstrightoff - 1;
+            llo = ItemIdGetOffset(origpage, lastleftoff);
+            if (lastleftoff == origpagepostingoff) {
+                llp = nposting;
+                llo = 0;
+            }
+        }
+        hikey = bt.truncate(llp, llo, frp, fro);
+        hko = 0;
+        itemsz = itSize(hikey, 0);
+    }
+    if (PageAddItemExtended(edits: leftpage, hikey, hko, itemsz, P_HIKEY, 0) == InvalidOffsetNumber) {
+        throw btError("failed to add high key to the left sibling while splitting block " +
+            origpagenumber.to_string() + " of index \"" + bt.index.relname + "\"", "_bt_split");
+    }
+    var afterleftoff = P_HIKEY + 1;
+    let rbuf = bt.allocbuf();
+    var rightpage = pageCopy(BufferGetPage(rbuf));
+    let rightpagenumber = BufferGetBlockNumber(rbuf);
+    btSetNext(edits: leftpage, rightpagenumber);
+    btSetCycleId(edits: leftpage, 0);
+    btSetFlags(edits: rightpage, oflags & (65535 - BTP_ROOT - BTP_SPLIT_END - BTP_HAS_GARBAGE));
+    btSetPrev(edits: rightpage, origpagenumber);
+    btSetNext(edits: rightpage, btNext(origpage));
+    btSetLevel(edits: rightpage, btLevel(origpage));
+    btSetCycleId(edits: rightpage, 0);
+    var afterrightoff = P_HIKEY;
+    if (not isrightmost) {
+        let ho = ItemIdGetOffset(origpage, P_HIKEY);
+        if (PageAddItemExtended(edits: rightpage, origpage, ho, ItemIdGetLength(origpage, P_HIKEY), afterrightoff, 0)
+                == InvalidOffsetNumber) {
+            throw btError("failed to add high key to the right sibling while splitting block " +
+                origpagenumber.to_string() + " of index \"" + bt.index.relname + "\"", "_bt_split");
+        }
+        afterrightoff = afterrightoff + 1;
+    }
+    var minusinfoff = InvalidOffsetNumber;
+    if (not isleaf) { minusinfoff = afterrightoff; }
+    var i = P_FIRSTDATAKEY(origpage);
+    while (i <= maxoff) {
+        let isz = ItemIdGetLength(origpage, i);
+        var dp = origpage;
+        var dpo = ItemIdGetOffset(origpage, i);
+        if (i == origpagepostingoff) {
+            dp = nposting;
+            dpo = 0;
+        } else if (i == newitemoff) {
+            if (newitemonleft) {
+                if (not pgaddtup(edits: leftpage, newitemsz, newitem, 0, afterleftoff, false)) {
+                    throw btError("failed to add new item to the left sibling while splitting block " +
+                        origpagenumber.to_string() + " of index \"" + bt.index.relname + "\"", "_bt_split");
+                }
+                afterleftoff = afterleftoff + 1;
+            } else {
+                if (not pgaddtup(edits: rightpage, newitemsz, newitem, 0, afterrightoff, afterrightoff == minusinfoff)) {
+                    throw btError("failed to add new item to the right sibling while splitting block " +
+                        origpagenumber.to_string() + " of index \"" + bt.index.relname + "\"", "_bt_split");
+                }
+                afterrightoff = afterrightoff + 1;
+            }
+        }
+        if (i < firstrightoff) {
+            if (not pgaddtup(edits: leftpage, isz, dp, dpo, afterleftoff, false)) {
+                throw btError("failed to add old item to the left sibling while splitting block " +
+                    origpagenumber.to_string() + " of index \"" + bt.index.relname + "\"", "_bt_split");
+            }
+            afterleftoff = afterleftoff + 1;
+        } else {
+            if (not pgaddtup(edits: rightpage, isz, dp, dpo, afterrightoff, afterrightoff == minusinfoff)) {
+                throw btError("failed to add old item to the right sibling while splitting block " +
+                    origpagenumber.to_string() + " of index \"" + bt.index.relname + "\"", "_bt_split");
+            }
+            afterrightoff = afterrightoff + 1;
+        }
+        i = i + 1;
+    }
+    if (i <= newitemoff) {
+        if (not pgaddtup(edits: rightpage, newitemsz, newitem, 0, afterrightoff, afterrightoff == minusinfoff)) {
+            throw btError("failed to add new item to the right sibling while splitting block " +
+                origpagenumber.to_string() + " of index \"" + bt.index.relname + "\"", "_bt_split");
+        }
+        afterrightoff = afterrightoff + 1;
+    }
+    var sbuf = InvalidBuffer;
+    if (not isrightmost) {
+        sbuf = bt.getbuf(btNext(origpage));
+        let spage = BufferGetPage(sbuf);
+        if (btPrev(spage) != origpagenumber) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INDEX_CORRUPTED,
+                message = "right sibling's left-link doesn't match: block " + btNext(origpage).to_string() +
+                    " links to " + btPrev(spage).to_string() + " instead of expected " + origpagenumber.to_string() +
+                    " in index \"" + bt.index.relname + "\"", file = "nbtinsert.c", line = 0, routine = "_bt_split"));
+        }
+        if (btCycleId(spage) != btCycleId(rightpage)) {
+            btSetFlags(edits: rightpage, btFlags(rightpage) | BTP_SPLIT_END);
+        }
+    }
+    pageCopyInto(edits: origpage, leftpage);
+    var rp = BufferGetPage(rbuf);
+    pageCopyInto(edits: rp, rightpage);
+    MarkBufferDirty(buf);
+    MarkBufferDirty(rbuf);
+    if (not isrightmost) {
+        var spage = BufferGetPage(sbuf);
+        btSetPrev(edits: spage, rightpagenumber);
+        MarkBufferDirty(sbuf);
+        bt.relbuf(sbuf);
+    }
+    if (not isleaf) {
+        var cpage = BufferGetPage(cbuf);
+        btSetFlags(edits: cpage, btFlags(cpage) & (65535 - BTP_INCOMPLETE_SPLIT));
+        MarkBufferDirty(cbuf);
+        bt.relbuf(cbuf);
+    }
+    return rbuf;
+}
+
+## _bt_getstackbuf: the parent page holding the downlink to `child` (it may have moved right); updates the
+## stack entry.
+safe func getStackBuf(edits bt: BTRel, edits stack: BTStack, level: int, child: int): int {
+    var blkno = stack.blks[level];
+    var start = stack.offs[level];
+    while (true) {
+        let buf = bt.getbuf(blkno);
+        let page = BufferGetPage(buf);
+        if (not P_IGNORE(page)) {
+            let minoff = P_FIRSTDATAKEY(page);
+            let maxoff = PageGetMaxOffsetNumber(page);
+            if (start < minoff) { start = minoff; }
+            if (start > maxoff) { start = maxoff + 1; }
+            for (var offnum = start; offnum <= maxoff; offnum = offnum + 1) {
+                if (BTreeTupleGetDownLink(page, ItemIdGetOffset(page, offnum)) == child) {
+                    stack.blks[level] = blkno;
+                    stack.offs[level] = offnum;
+                    return buf;
+                }
+            }
+            var offnum = start - 1;
+            while (offnum >= minoff) {
+                if (BTreeTupleGetDownLink(page, ItemIdGetOffset(page, offnum)) == child) {
+                    stack.blks[level] = blkno;
+                    stack.offs[level] = offnum;
+                    return buf;
+                }
+                offnum = offnum - 1;
+            }
+        }
+        if (P_RIGHTMOST(page)) {
+            bt.relbuf(buf);
+            return InvalidBuffer;
+        }
+        blkno = btNext(page);
+        start = InvalidOffsetNumber;
+        bt.relbuf(buf);
+    }
+    return InvalidBuffer;
+}
+
+## _bt_newlevel: a new root above the two halves of the split root.
+safe func newLevel(edits bt: BTRel, lbuf: int, rbuf: int): int {
+    let lbkno = BufferGetBlockNumber(lbuf);
+    let rbkno = BufferGetBlockNumber(rbuf);
+    var lpage = BufferGetPage(lbuf);
+    let rootbuf = bt.allocbuf();
+    var rootpage = BufferGetPage(rootbuf);
+    let rootblknum = BufferGetBlockNumber(rootbuf);
+    let metabuf = bt.getbuf(BTREE_METAPAGE);
+    var metapg = BufferGetPage(metabuf);
+    var leftItem = newIndexTuple(SizeOfIndexTupleData);
+    BTreeTupleSetDownLink(edits: leftItem, 0, lbkno);
+    BTreeTupleSetNAtts(edits: leftItem, 0, 0, false);
+    let ho = ItemIdGetOffset(lpage, P_HIKEY);
+    let rightItemSz = ItemIdGetLength(lpage, P_HIKEY);
+    var rightItem = CopyIndexTuple(lpage, ho);
+    BTreeTupleSetDownLink(edits: rightItem, 0, rbkno);
+    btSetPrev(edits: rootpage, P_NONE);
+    btSetNext(edits: rootpage, P_NONE);
+    btSetFlags(edits: rootpage, BTP_ROOT);
+    let level = btLevel(lpage) + 1;
+    btSetLevel(edits: rootpage, level);
+    btSetCycleId(edits: rootpage, 0);
+    metaSetRoot(edits: metapg, rootblknum, level);
+    if (PageAddItemExtended(edits: rootpage, leftItem, 0, SizeOfIndexTupleData, P_HIKEY, 0) == InvalidOffsetNumber) {
+        throw btError("failed to add leftkey to new root page while splitting block " + lbkno.to_string() +
+            " of index \"" + bt.index.relname + "\"", "_bt_newlevel");
+    }
+    if (PageAddItemExtended(edits: rootpage, rightItem, 0, rightItemSz, P_FIRSTKEY, 0) == InvalidOffsetNumber) {
+        throw btError("failed to add rightkey to new root page while splitting block " + lbkno.to_string() +
+            " of index \"" + bt.index.relname + "\"", "_bt_newlevel");
+    }
+    btSetFlags(edits: lpage, btFlags(lpage) & (65535 - BTP_INCOMPLETE_SPLIT));
+    MarkBufferDirty(lbuf);
+    MarkBufferDirty(rootbuf);
+    MarkBufferDirty(metabuf);
+    bt.relbuf(metabuf);
+    return rootbuf;
+}
+
+## _bt_insert_parent: the downlink to the new right half goes into the parent (`level` indexes the stack: the
+## parent of the page in `buf`; -1 when it was the root).
+safe func insertParent(cache: SysCache, edits bt: BTRel, buf: int, rbuf: int, edits stack: BTStack, level: int,
+        isroot: bool, isonly: bool): void {
+    if (isroot) {
+        let rootbuf = newLevel(edits: bt, buf, rbuf);
+        bt.relbuf(rootbuf);
+        bt.relbuf(rbuf);
+        bt.relbuf(buf);
+        return;
+    }
+    let bknum = BufferGetBlockNumber(buf);
+    let rbknum = BufferGetBlockNumber(rbuf);
+    if (level < 0) {
+        throw btError("failed to re-find parent key in index \"" + bt.index.relname + "\" for split pages " +
+            bknum.to_string() + "/" + rbknum.to_string(), "_bt_insert_parent");
+    }
+    let page = BufferGetPage(buf);
+    var newItem = CopyIndexTuple(page, ItemIdGetOffset(page, P_HIKEY));
+    BTreeTupleSetDownLink(edits: newItem, 0, rbknum);
+    let pbuf = getStackBuf(edits: bt, edits: stack, level, bknum);
+    bt.relbuf(rbuf);
+    if (pbuf == InvalidBuffer) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INDEX_CORRUPTED,
+            message = "failed to re-find parent key in index \"" + bt.index.relname + "\" for split pages " +
+                bknum.to_string() + "/" + rbknum.to_string(), file = "nbtinsert.c", line = 0,
+            routine = "_bt_insert_parent"));
+    }
+    let nokey = BTScanInsert();
+    insertOnPage(cache, edits: bt, nokey, pbuf, buf, edits: stack, level - 1, newItem, MAXALIGN(itSize(newItem, 0)),
+        stack.offs[level] + 1, 0, isonly);
+}
+
+## _bt_insertonpg: put the tuple on the page at `newitemoff` (splitting the page when it does not fit). `cbuf`
+## is the left child whose split this downlink completes (internal pages).
+safe func insertOnPage(cache: SysCache, edits bt: BTRel, key: BTScanInsert, buf: int, cbuf: int, edits stack: BTStack,
+        level: int, itup0: PageData, itemsz: int, newitemoff0: int, postingoff: int, splitOnlyPage: bool): void {
+    var page = BufferGetPage(buf);
+    let isleaf = P_ISLEAF(page);
+    let isroot = P_ISROOT(page);
+    let isonly = P_LEFTMOST(page) and P_RIGHTMOST(page);
+    var itup = itup0;
+    var newitemoff = newitemoff0;
+    var nposting = PageData(0);
+    var opostingOff = 0;
+    if (postingoff != 0) {
+        opostingOff = ItemIdGetOffset(page, newitemoff);
+        if (not BTreeTupleIsPosting(page, opostingOff) or ItemIdIsDead(page, newitemoff)) {
+            let tid = readTid(itup0, 0);
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INDEX_CORRUPTED,
+                message = "table tid from new index tuple (" + (tid / 65536).to_string() + "," +
+                    (tid % 65536).to_string() + ") overlaps with invalid duplicate tuple at offset " +
+                    newitemoff.to_string() + " of block " + BufferGetBlockNumber(buf).to_string() + " in index \"" +
+                    bt.index.relname + "\"", file = "nbtinsert.c", line = 0, routine = "_bt_insertonpg"));
+        }
+        itup = CopyIndexTuple(itup0, 0);
+        nposting = _bt_swap_posting(edits: itup, page, opostingOff, postingoff);
+        newitemoff = newitemoff + 1;
+    }
+    if (PageGetFreeSpace(page) < itemsz) {
+        let rbuf = split(edits: bt, buf, cbuf, newitemoff, itemsz, itup, nposting, postingoff);
+        insertParent(cache, edits: bt, buf, rbuf, edits: stack, level, isroot, isonly);
+        return;
+    }
+    if (postingoff != 0) { copyBytes(edits: page, opostingOff, nposting, 0, MAXALIGN(itSize(nposting, 0))); }
+    if (PageAddItemExtended(edits: page, itup, 0, itemsz, newitemoff, 0) == InvalidOffsetNumber) {
+        throw btError("failed to add new item to block " + BufferGetBlockNumber(buf).to_string() + " in index \"" +
+            bt.index.relname + "\"", "_bt_insertonpg");
+    }
+    MarkBufferDirty(buf);
+    if (not isleaf) {
+        var cpage = BufferGetPage(cbuf);
+        btSetFlags(edits: cpage, btFlags(cpage) & (65535 - BTP_INCOMPLETE_SPLIT));
+        MarkBufferDirty(cbuf);
+        bt.relbuf(cbuf);
+    }
+    bt.relbuf(buf);
+}
+
+## _bt_doinsert: insert the index tuple `itup` (its heap TID set); for a unique index, check the key first.
+## Returns false only for a UNIQUE_CHECK_PARTIAL check that found a possible duplicate.
+pub safe func _bt_doinsert(cache: SysCache, edits bt: BTRel, itup: PageData, checkUniqueMode: int,
+        indexUnchanged: bool): bool {
+    var key = bt.mkscankey(itup);
+    let mb = bt.getbuf(BTREE_METAPAGE);
+    key.allequalimage = metaAllEqualImage(BufferGetPage(mb));
+    bt.relbuf(mb);
+    var checkingunique = checkUniqueMode != UNIQUE_CHECK_NO;
+    var isUnique = false;
+    let heaptid = key.scantid;
+    if (checkingunique) {
+        if (not key.anynullkeys) {
+            key.scantid = -1;
+        } else {
+            checkingunique = false;
+            isUnique = true;
+        }
+    }
+    var st = BTInsertState(itup, MAXALIGN(itSize(itup, 0)), key);
+    var stack = BTStack();
+    st.buf = _bt_search(edits: bt, key, true, edits: stack);
+    if (checkingunique) {
+        isUnique = checkUnique(cache, edits: bt, edits: st, checkUniqueMode);
+        key.scantid = heaptid;
+    }
+    if (checkUniqueMode != UNIQUE_CHECK_EXISTING) {
+        let newitemoff = findInsertLoc(cache, edits: bt, edits: st, checkingunique, indexUnchanged);
+        insertOnPage(cache, edits: bt, key, st.buf, InvalidBuffer, edits: stack, stack.depth() - 1, st.itup,
+            st.itemsz, newitemoff, st.postingoff, false);
+    } else {
+        bt.relbuf(st.buf);
+    }
+    return isUnique;
+}
