@@ -1,0 +1,269 @@
+@mode(host.dual)
+
+# Lazy VACUUM of a heap relation: one pass over the pages that prunes, freezes when required, sets the
+# visibility map, records free space, truncates empty pages at the end and updates pg_class.
+# Upstream: src/backend/access/heap/vacuumlazy.c (heap_vacuum_rel, lazy_scan_heap, heap_vac_scan_next_block,
+# find_next_unskippable_block, lazy_scan_new_or_empty, lazy_scan_prune, should_attempt_truncation,
+# lazy_truncate_heap, count_nondeletable_pages), src/backend/commands/vacuum.c (vacuum_get_cutoffs,
+# vac_estimate_reltuples), src/backend/catalog/storage.c (RelationTruncate).
+#
+# No index access method exists yet (E04.8), so a table has no indexes to vacuum: dead tuples are set LP_UNUSED
+# at once (HEAP_PAGE_PRUNE_MARK_UNUSED_NOW), as upstream does for a table without indexes. (A TOAST table's
+# index has no storage either.) Not here: eager scanning of all-visible pages (only when relfrozenxid is older
+# than vacuum_freeze_min_age), MultiXact cutoffs, the wraparound failsafe, VERBOSE's report, cost delays.
+
+from backend.storage.page.bufpage import (PageData, PageIsNew, PageIsEmpty, PageIsAllVisible, PageSetAllVisible,
+    PageSetPruneXidRaw, PageGetHeapFreeSpace, PageGetMaxOffsetNumber, ItemIdIsUsed, BLCKSZ,
+    SizeOfPageHeaderData);
+from backend.storage.buffer.bufmgr import (BufRel, ReadBuffer, ReleaseBuffer, BufferGetPage, MarkBufferDirty,
+    RecordPageWithFreeSpace, GetRecordedFreeSpace, FreeSpaceMapVacuum, DropRelationBuffers);
+from backend.storage.smgr.smgr import (smgr, MAIN_FORKNUM);
+from backend.access.heap.visibilitymap import (visibilitymap_get_status, visibilitymap_set, visibilitymap_count,
+    visibilitymap_truncate, VISIBILITYMAP_ALL_VISIBLE, VISIBILITYMAP_ALL_FROZEN);
+from backend.access.heap.pruneheap import (heap_page_prune_and_freeze_vacuum, VacPruneResult);
+from backend.access.transam.transam import (TransactionIdIsNormal, TransactionIdPrecedes,
+    TransactionIdPrecedesOrEquals, FirstNormalTransactionId);
+from backend.utils.time.snapmgr import (OldestNonRemovableXid);
+from backend.utils.cache.relcache import (Relation, RelationForgetTargetBlocks);
+from backend.utils.cache.syscache import (SysCache);
+from backend.catalog.heap import (classTuple, catalogTuples, IndexRelationId);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relpages, Anum_pg_class_reltuples,
+    Anum_pg_class_relfrozenxid);
+from backend.commands.vacuum_relstats import (vac_update_relstats);
+
+pub const SKIP_PAGES_THRESHOLD: int = 32;
+pub const REL_TRUNCATE_MINIMUM: int = 1000;
+pub const REL_TRUNCATE_FRACTION: int = 16;
+
+## The VACUUM options a heap vacuum reads (VacuumParams).
+pub class LazyVacuumParams {
+    ## vacuum_freeze_min_age and vacuum_freeze_table_age (0 for VACUUM FREEZE).
+    pub var freezeMinAge: int = 50000000;
+    pub var freezeTableAge: int = 150000000;
+    ## autovacuum_freeze_max_age (bounds the effective ages).
+    pub var freezeMaxAge: int = 200000000;
+    pub var disablePageSkipping: bool = false;
+    pub var truncate: bool = true;
+
+    pub func constructor() { }
+}
+
+## LVRelState: what one VACUUM of one relation tracks.
+class LVRelState {
+    pub var relPages: int = 0;
+    pub var scannedPages: int = 0;
+    pub var scannedNewPages: int = 0;
+    pub var nonemptyPages: int = 0;
+    pub var liveTuples: float = 0.0;
+    pub var recentlyDeadTuples: float = 0.0;
+    pub var newRelfrozenXid: int = 0;
+    pub var skippedallvis: bool = false;
+    pub var aggressive: bool = false;
+    pub var skipwithvm: bool = true;
+    pub var nextUnskippableBlock: int = -1;
+    pub var currentBlock: int = -1;
+    pub var oldestXmin: int = 0;
+    pub var freezeLimit: int = 0;
+
+    pub func constructor() { }
+}
+
+## vacuum_get_cutoffs for the XID side: OldestXmin, FreezeLimit, and whether the VACUUM is aggressive.
+safe func getCutoffs(rel: Relation, relfrozenxid: int, params: LazyVacuumParams, edits v: LVRelState): void {
+    let oldestXmin = OldestNonRemovableXid(rel.dbOid, rel.isTemp());
+    v.oldestXmin = oldestXmin;
+    var freezeMinAge = params.freezeMinAge;
+    if (freezeMinAge < 0 or freezeMinAge > params.freezeMaxAge / 2) { freezeMinAge = params.freezeMaxAge / 2; }
+    var freezeLimit = (oldestXmin - freezeMinAge) & 4294967295;
+    if (not TransactionIdIsNormal(freezeLimit)) { freezeLimit = FirstNormalTransactionId; }
+    v.freezeLimit = freezeLimit;
+    var freezeTableAge = params.freezeTableAge;
+    let maxTableAge = params.freezeMaxAge * 95 / 100;
+    if (freezeTableAge < 0 or freezeTableAge > maxTableAge) { freezeTableAge = maxTableAge; }
+    var aggressiveCutoff = (oldestXmin - freezeTableAge) & 4294967295;
+    if (not TransactionIdIsNormal(aggressiveCutoff)) { aggressiveCutoff = FirstNormalTransactionId; }
+    v.aggressive = TransactionIdPrecedesOrEquals(relfrozenxid, aggressiveCutoff);
+}
+
+## find_next_unskippable_block (no eager scanning): sets nextUnskippableBlock; true when it skipped over an
+## all-visible page that is not all-frozen.
+func findNextUnskippable(rel: Relation, edits v: LVRelState): bool {
+    var blk = v.nextUnskippableBlock + 1;
+    var skipsallvis = false;
+    while (true) {
+        let bits = visibilitymap_get_status(rel.br, blk);
+        if ((bits & VISIBILITYMAP_ALL_VISIBLE) == 0) { break; }
+        if (blk == v.relPages - 1) { break; }
+        if (not v.skipwithvm) { break; }
+        if ((bits & VISIBILITYMAP_ALL_FROZEN) == 0) {
+            if (v.aggressive) { break; }
+            skipsallvis = true;
+        }
+        blk = blk + 1;
+    }
+    v.nextUnskippableBlock = blk;
+    return skipsallvis;
+}
+
+## heap_vac_scan_next_block: the next block to scan, -1 at the end.
+func nextBlock(rel: Relation, edits v: LVRelState): int {
+    var next = v.currentBlock + 1;
+    if (next >= v.relPages) { return -1; }
+    if (next > v.nextUnskippableBlock or v.nextUnskippableBlock < 0) {
+        let skipsallvis = findNextUnskippable(rel, edits: v);
+        if (v.nextUnskippableBlock - next >= SKIP_PAGES_THRESHOLD) {
+            next = v.nextUnskippableBlock;
+            if (skipsallvis) { v.skippedallvis = true; }
+        }
+    }
+    v.currentBlock = next;
+    return next;
+}
+
+## lazy_scan_new_or_empty: true when the page is new or empty (and fully handled here).
+safe func scanNewOrEmpty(rel: Relation, buf: int, blk: int, edits v: LVRelState): bool {
+    var page = BufferGetPage(buf);
+    if (PageIsNew(page)) {
+        v.scannedNewPages = v.scannedNewPages + 1;
+        if (GetRecordedFreeSpace(rel.br, blk) == 0) {
+            RecordPageWithFreeSpace(rel.br, blk, BLCKSZ - SizeOfPageHeaderData);
+        }
+        return true;
+    }
+    if (PageIsEmpty(page)) {
+        if (not PageIsAllVisible(page)) {
+            MarkBufferDirty(buf);
+            PageSetAllVisible(edits: page);
+            PageSetPruneXidRaw(edits: page, 0);
+            visibilitymap_set(rel.br, blk, VISIBILITYMAP_ALL_VISIBLE | VISIBILITYMAP_ALL_FROZEN);
+        }
+        RecordPageWithFreeSpace(rel.br, blk, PageGetHeapFreeSpace(page));
+        return true;
+    }
+    return false;
+}
+
+## vac_estimate_reltuples.
+pub func vac_estimate_reltuples(oldRelPages: int, oldRelTuples: float, totalPages: int, scannedPages: int,
+        scannedNewPages: int, scannedTuples: float): float {
+    if (scannedPages >= totalPages) { return scannedTuples; }
+    let sampledPages = scannedPages - scannedNewPages;
+    let sampleablePages = totalPages - scannedNewPages;
+    if (oldRelTuples < 0.0 or oldRelPages == 0) {
+        if (sampledPages <= 1 or (sampledPages as float) < (sampleablePages as float) * 0.02) { return -1.0; }
+        return floorOf((scannedTuples / (sampledPages as float)) * (sampleablePages as float) + 0.5);
+    }
+    if (oldRelPages == totalPages and (sampledPages <= 1 or (sampledPages as float) < (sampleablePages as float) * 0.02)) {
+        return oldRelTuples;
+    }
+    let oldDensity = oldRelTuples / (oldRelPages as float);
+    let unscanned = (sampleablePages as float) - (sampledPages as float);
+    return floorOf(oldDensity * unscanned + scannedTuples + 0.5);
+}
+
+func floorOf(x: float): float {
+    let i = x as int;
+    var f = i as float;
+    if (f > x) { f = f - 1.0; }
+    return f;
+}
+
+## count_nondeletable_pages: the number of leading pages to keep (the last page with any used line pointer).
+safe func countNondeletablePages(rel: Relation, v: LVRelState): int {
+    var blk = v.relPages;
+    while (blk > v.nonemptyPages) {
+        blk = blk - 1;
+        let buf = ReadBuffer(rel.br, blk);
+        let page = BufferGetPage(buf);
+        if (PageIsNew(page) or PageIsEmpty(page)) {
+            ReleaseBuffer(buf);
+            continue;
+        }
+        var hastup = false;
+        let maxoff = PageGetMaxOffsetNumber(page);
+        for (var off = 1; off <= maxoff; off = off + 1) {
+            if (ItemIdIsUsed(page, off)) {
+                hastup = true;
+                break;
+            }
+        }
+        ReleaseBuffer(buf);
+        if (hastup) { return blk + 1; }
+    }
+    return v.nonemptyPages;
+}
+
+## RelationTruncate for the main fork: the storage, the buffers, the free space map and the visibility map.
+pub safe func RelationTruncateMain(rel: Relation, nblocks: int): void {
+    let br = rel.br;
+    let old = br.nblocks;
+    for (var blk = nblocks; blk < old; blk = blk + 1) { RecordPageWithFreeSpace(br, blk, 0); }
+    FreeSpaceMapVacuum(br);
+    visibilitymap_truncate(br, nblocks);
+    DropRelationBuffers(br, nblocks);
+    var s = smgr();
+    s.truncate(br.key, MAIN_FORKNUM, nblocks);
+    RelationForgetTargetBlocks(rel);
+}
+
+## heap_vacuum_rel.
+pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuumParams): void {
+    let ct = classTuple(cache, rel.relid);
+    let oldRelPages = ct.getInt(Anum_pg_class_relpages);
+    let oldRelTuples = ct.getFloat(Anum_pg_class_reltuples);
+    let relfrozenxid = ct.getInt(Anum_pg_class_relfrozenxid);
+    var v = LVRelState();
+    getCutoffs(rel, relfrozenxid, params, edits: v);
+    v.relPages = rel.br.nblocks;
+    let origRelPages = v.relPages;
+    v.newRelfrozenXid = v.oldestXmin;
+    if (params.disablePageSkipping) {
+        v.aggressive = true;
+        v.skipwithvm = false;
+    }
+    # lazy_scan_heap
+    while (true) {
+        let blk = nextBlock(rel, edits: v);
+        if (blk < 0) { break; }
+        v.scannedPages = v.scannedPages + 1;
+        let buf = ReadBuffer(rel.br, blk);
+        if (scanNewOrEmpty(rel, buf, blk, edits: v)) {
+            ReleaseBuffer(buf);
+            continue;
+        }
+        let r = heap_page_prune_and_freeze_vacuum(rel, buf, v.oldestXmin, v.freezeLimit, true, v.newRelfrozenXid);
+        v.newRelfrozenXid = r.newRelfrozenXid;
+        v.liveTuples = v.liveTuples + (r.liveTuples as float);
+        v.recentlyDeadTuples = v.recentlyDeadTuples + (r.recentlyDeadTuples as float);
+        if (r.hastup) { v.nonemptyPages = blk + 1; }
+        let freespace = PageGetHeapFreeSpace(BufferGetPage(buf));
+        ReleaseBuffer(buf);
+        RecordPageWithFreeSpace(rel.br, blk, freespace);
+    }
+    let newLiveTuples = vac_estimate_reltuples(oldRelPages, oldRelTuples, v.relPages, v.scannedPages,
+        v.scannedNewPages, v.liveTuples);
+    if (v.relPages > 0) { FreeSpaceMapVacuum(rel.br); }
+    # should_attempt_truncation / lazy_truncate_heap
+    let possiblyFreeable = v.relPages - v.nonemptyPages;
+    if (params.truncate and possiblyFreeable > 0
+            and (possiblyFreeable >= REL_TRUNCATE_MINIMUM or possiblyFreeable >= v.relPages / REL_TRUNCATE_FRACTION)) {
+        let newRelPages = countNondeletablePages(rel, v);
+        if (newRelPages < origRelPages) {
+            RelationTruncateMain(rel, newRelPages);
+            v.relPages = newRelPages;
+        }
+    }
+    var frozenxid = v.newRelfrozenXid;
+    if (v.skippedallvis) { frozenxid = 0; }
+    let counts = visibilitymap_count(rel.br);
+    var allVisible = counts[0];
+    var allFrozen = counts[1];
+    if (allVisible > v.relPages) { allVisible = v.relPages; }
+    if (allFrozen > allVisible) { allFrozen = allVisible; }
+    var hasindex = false;
+    for (t in catalogTuples(cache, IndexRelationId)) {
+        if (t.getOid(2) == rel.relid) { hasindex = true; }
+    }
+    vac_update_relstats(cache, rel.relid, v.relPages, newLiveTuples, allVisible, allFrozen, hasindex, frozenxid, 0,
+        false);
+}
