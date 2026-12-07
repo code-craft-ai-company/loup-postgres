@@ -1,0 +1,481 @@
+@mode(host.dual)
+
+# Subquery scans: plan a subquery in FROM on its own (after pushing down the quals that are safe to push) and
+# build SubqueryScan paths over its paths.
+# Upstream: src/backend/optimizer/path/allpaths.c (set_subquery_pathlist, subquery_is_pushdown_safe,
+# recurse_pushdown_safe, check_output_expressions, compare_tlist_datatypes, targetIsInAllPartitionLists,
+# qual_is_pushdown_safe, subquery_push_qual, recurse_push_qual, remove_unused_subquery_outputs),
+# costsize.c (set_subquery_size_estimates) and rewriteManip.c (ReplaceVarsFromTargetList, for the Vars of a
+# pushed-down qual). Window run conditions (check_and_push_window_quals) give up with notYet.
+
+from backend.optimizer.util.pathnode_append import (AppendPathInput, create_append_path);
+from backend.optimizer.util.pathnode import (set_cheapest);
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length, listInts);
+from backend.nodes.bitmapset import (bms_is_member, bms_num_members);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.generated.nodetags import (T_Var, T_RangeTblRef, T_SetOperationStmt, T_Const);
+from backend.nodes.generated.primnodes import (Var, TargetEntry, RangeTblRef, FromExpr, Const, Alias);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, SetOperationStmt, WindowClause);
+from backend.nodes.generated.pathnodes import (RelOptInfo, RestrictInfo, PathTarget, Path);
+from backend.nodes.generated.node_enums import (SETOP_EXCEPT, UPPERREL_FINAL);
+from backend.optimizer.util.optnodes import (notYet, planError, nodeList, exprType, exprTypmod, exprCollation,
+    expression_returns_set, ExprMutator, expression_tree_mutator);
+from backend.optimizer.util.plancore import (PRoot, choose_plan_name, pathCells, asTarget, targetExprs);
+from backend.optimizer.util.relnode import (fetch_upper_rel, find_base_rel);
+from backend.optimizer.util.pathnode import (add_path, create_subqueryscan_path, is_dummy_rel);
+from backend.optimizer.util.tlist import (make_tlist_from_pathtarget);
+from backend.optimizer.util.clauses import (contain_subplans, contain_volatile_functions, contain_leaked_vars);
+from backend.optimizer.util.vars import (pull_var_clause, pull_varattnos, PVC_INCLUDE_PLACEHOLDERS);
+from backend.optimizer.util.constfold import (makeNullConst);
+from backend.optimizer.path.pathkeys import (convert_subquery_pathkeys);
+from backend.optimizer.path.costsize import (set_baserel_size_estimates);
+from backend.optimizer.plan.grouping import (flatten_group_exprs, pushdown_has_grouping_conflict);
+from backend.optimizer.prep.prepqual import (make_and_qual);
+from backend.parser.parse_clause import (targetIsInSortList);
+
+const UNSAFE_HAS_VOLATILE_FUNC: int = 1;
+const UNSAFE_HAS_SET_FUNC: int = 2;
+const UNSAFE_NOTIN_DISTINCTON_CLAUSE: int = 4;
+const UNSAFE_NOTIN_PARTITIONBY_CLAUSE: int = 8;
+const UNSAFE_TYPE_MISMATCH: int = 16;
+
+const PUSHDOWN_UNSAFE: int = 0;
+const PUSHDOWN_SAFE: int = 1;
+const PUSHDOWN_WINDOWCLAUSE_RUNCOND: int = 2;
+
+const FIRST_LOW_INVALID_HEAP_ATTRIBUTE_NUMBER: int = -7;
+
+## pushdown_safety_info.
+class SafetyInfo {
+    pub var unsafeFlags: list[int] = [];
+    pub var unsafeVolatile: bool = false;
+    pub var unsafeLeaky: bool = false;
+    pub func constructor() { }
+}
+
+func rtOf(q: Query, rti: int): RangeTblEntry {
+    let n: Node = listCells(q.rtable)[rti - 1]!;
+    let rte: RangeTblEntry = n as RangeTblEntry;
+    return rte;
+}
+
+## limit_needed(parse) (planner.c).
+func subquery_limit_needed(parse: Query): bool {
+    match (parse.limitCount) {
+        Some(n) => {
+            if (n.tag != T_Const) { return true; }
+            let c: Const = n as Const;
+            if (not c.constisnull) { return true; }
+        }
+        None => { }
+    }
+    match (parse.limitOffset) {
+        Some(n) => {
+            if (n.tag != T_Const) { return true; }
+            let c: Const = n as Const;
+            if (not c.constisnull) {
+                for (b in c.constvalue) { if (b != 0) { return true; } }
+            }
+        }
+        None => { }
+    }
+    return false;
+}
+
+## set_rel_consider_parallel's RTE_SUBQUERY test: false when the subquery has a LIMIT / OFFSET.
+pub func subquery_consider_parallel(rte: RangeTblEntry): bool {
+    let sq: Query = rte.subquery! as Query;
+    return not subquery_limit_needed(sq);
+}
+
+## subquery_is_pushdown_safe(subquery, topquery, safetyInfo).
+safe func subquery_is_pushdown_safe(root: PRoot, subquery: Query, topquery: Query, safetyInfo: SafetyInfo): bool {
+    var si = safetyInfo;
+    if (subquery.limitOffset != None or subquery.limitCount != None) { return false; }
+    if (subquery.groupClause != None and subquery.groupingSets != None) { return false; }
+    if (subquery.distinctClause != None or subquery.hasWindowFuncs or subquery.hasTargetSRFs) {
+        si.unsafeVolatile = true;
+    }
+    if (subquery.setOperations == None) { check_output_expressions(root, subquery, si); }
+    if (subquery == topquery) {
+        if (subquery.setOperations != None) {
+            if (not recurse_pushdown_safe(root, subquery.setOperations, topquery, si)) { return false; }
+        }
+    } else {
+        if (subquery.setOperations != None) { return false; }
+        let tn: Node = topquery.setOperations!;
+        let topop: SetOperationStmt = tn as SetOperationStmt;
+        compare_tlist_datatypes(subquery.targetList, topop.colTypes, si);
+    }
+    return true;
+}
+
+## recurse_pushdown_safe(setOp, topquery, safetyInfo).
+safe func recurse_pushdown_safe(root: PRoot, setOp: Node?, topquery: Query, safetyInfo: SafetyInfo): bool {
+    let n: Node = setOp!;
+    if (n.tag == T_RangeTblRef) {
+        let rtr: RangeTblRef = n as RangeTblRef;
+        let rte = rtOf(topquery, rtr.rtindex);
+        let sq: Query = rte.subquery! as Query;
+        return subquery_is_pushdown_safe(root, sq, topquery, safetyInfo);
+    }
+    if (n.tag == T_SetOperationStmt) {
+        let op: SetOperationStmt = n as SetOperationStmt;
+        if (op.op == SETOP_EXCEPT) { return false; }
+        if (not recurse_pushdown_safe(root, op.larg, topquery, safetyInfo)) { return false; }
+        if (not recurse_pushdown_safe(root, op.rarg, topquery, safetyInfo)) { return false; }
+        return true;
+    }
+    throw planError("unrecognized node type: " + n.tag.to_string(), "allpaths.c", 4239, "recurse_pushdown_safe");
+}
+
+## targetIsInAllPartitionLists(tle, query).
+func targetIsInAllPartitionLists(tle: TargetEntry, query: Query): bool {
+    for (e in listCells(query.windowClause)) {
+        let wc: WindowClause = e! as WindowClause;
+        if (not targetIsInSortList(tle, 0, wc.partitionClause)) { return false; }
+    }
+    return true;
+}
+
+## check_output_expressions(subquery, safetyInfo).
+safe func check_output_expressions(root: PRoot, subquery: Query, safetyInfo: SafetyInfo): void {
+    var si = safetyInfo;
+    var tl = subquery.targetList;
+    if (subquery.hasGroupRTE) {
+        let sroot = PRoot(root.env, subquery, root.g);
+        let tn: Node? = match (tl) { Some(l) => { let x: Node = l; Some(x) } None => { None } };
+        let f = flatten_group_exprs(sroot, tn);
+        match (f) {
+            Some(x) => {
+                let xl: NodeList = x as NodeList;
+                tl = Some(xl);
+            }
+            None => { tl = None; }
+        }
+    }
+    for (e in listCells(tl)) {
+        let tle: TargetEntry = e! as TargetEntry;
+        if (tle.resjunk) { continue; }
+        let r = tle.resno;
+        if (subquery.hasTargetSRFs and (si.unsafeFlags[r] & UNSAFE_HAS_SET_FUNC) == 0
+            and expression_returns_set(tle.expr)) {
+            si.unsafeFlags[r] = si.unsafeFlags[r] | UNSAFE_HAS_SET_FUNC;
+            continue;
+        }
+        if ((si.unsafeFlags[r] & UNSAFE_HAS_VOLATILE_FUNC) == 0 and contain_volatile_functions(root.env, tle.expr)) {
+            si.unsafeFlags[r] = si.unsafeFlags[r] | UNSAFE_HAS_VOLATILE_FUNC;
+            continue;
+        }
+        if (subquery.hasDistinctOn and (si.unsafeFlags[r] & UNSAFE_NOTIN_DISTINCTON_CLAUSE) == 0
+            and not targetIsInSortList(tle, 0, subquery.distinctClause)) {
+            si.unsafeFlags[r] = si.unsafeFlags[r] | UNSAFE_NOTIN_DISTINCTON_CLAUSE;
+            continue;
+        }
+        if (subquery.hasWindowFuncs and (si.unsafeFlags[r] & UNSAFE_NOTIN_PARTITIONBY_CLAUSE) == 0
+            and not targetIsInAllPartitionLists(tle, subquery)) {
+            si.unsafeFlags[r] = si.unsafeFlags[r] | UNSAFE_NOTIN_PARTITIONBY_CLAUSE;
+            continue;
+        }
+    }
+}
+
+## compare_tlist_datatypes(tlist, colTypes, safetyInfo).
+safe func compare_tlist_datatypes(tlist: NodeList?, colTypes: NodeList?, safetyInfo: SafetyInfo): void {
+    var si = safetyInfo;
+    let types = listInts(colTypes);
+    var k = 0;
+    for (e in listCells(tlist)) {
+        let tle: TargetEntry = e! as TargetEntry;
+        if (tle.resjunk) { continue; }
+        if (k >= types.length()) {
+            throw planError("wrong number of tlist entries", "allpaths.c", 4395, "compare_tlist_datatypes");
+        }
+        if (exprType(tle.expr) != types[k]) {
+            si.unsafeFlags[tle.resno] = si.unsafeFlags[tle.resno] | UNSAFE_TYPE_MISMATCH;
+        }
+        k = k + 1;
+    }
+    if (k != types.length()) {
+        throw planError("wrong number of tlist entries", "allpaths.c", 4401, "compare_tlist_datatypes");
+    }
+}
+
+func setop_has_grouping(setop: Node?): bool {
+    if (setop == None) { return false; }
+    let n: Node = setop!;
+    if (n.tag != T_SetOperationStmt) { return false; }
+    let op: SetOperationStmt = n as SetOperationStmt;
+    if (op.groupClauses != None) { return true; }
+    return setop_has_grouping(op.larg) or setop_has_grouping(op.rarg);
+}
+
+## qual_is_pushdown_safe(subquery, rti, rinfo, safetyInfo).
+safe func qual_is_pushdown_safe(root: PRoot, subquery: Query, rti: int, rinfo: RestrictInfo,
+    safetyInfo: SafetyInfo): int {
+    var safe_ = PUSHDOWN_SAFE;
+    let qual = rinfo.clause;
+    if (contain_subplans(qual)) { return PUSHDOWN_UNSAFE; }
+    if (safetyInfo.unsafeVolatile) {
+        let rn: Node = rinfo;
+        if (contain_volatile_functions(root.env, Some(rn))) { return PUSHDOWN_UNSAFE; }
+    }
+    if (safetyInfo.unsafeLeaky and contain_leaked_vars(root.env, qual)) { return PUSHDOWN_UNSAFE; }
+    for (e in pull_var_clause(qual, PVC_INCLUDE_PLACEHOLDERS)) {
+        let n: Node = e!;
+        if (n.tag != T_Var) {
+            safe_ = PUSHDOWN_UNSAFE;
+            break;
+        }
+        let v: Var = n as Var;
+        if (v.varno != rti or v.varattno == 0) {
+            safe_ = PUSHDOWN_UNSAFE;
+            break;
+        }
+        let f = safetyInfo.unsafeFlags[v.varattno];
+        if (f != 0) {
+            if ((f & (UNSAFE_HAS_VOLATILE_FUNC | UNSAFE_HAS_SET_FUNC | UNSAFE_NOTIN_DISTINCTON_CLAUSE
+                | UNSAFE_TYPE_MISMATCH)) != 0) {
+                safe_ = PUSHDOWN_UNSAFE;
+                break;
+            }
+            safe_ = PUSHDOWN_WINDOWCLAUSE_RUNCOND;
+        }
+    }
+    if (safe_ == PUSHDOWN_SAFE and (subquery.hasWindowFuncs or subquery.distinctClause != None
+        or (subquery.setOperations != None and setop_has_grouping(subquery.setOperations)))) {
+        if (pushdown_has_grouping_conflict(root, qual, subquery)) { safe_ = PUSHDOWN_UNSAFE; }
+    }
+    return safe_;
+}
+
+## ReplaceVarsFromTargetList(qual, rti, 0, rte, targetList, ..., REPLACEVARS_REPORT_ERROR, ...) for a
+## pushed-down qual: its Vars of the subquery RTE become copies of the subquery's output expressions.
+class PushedQualVars : ExprMutator {
+    pub let rti: int;
+    pub let tlist: list[Node?];
+
+    pub func constructor(rti: int, tlist: list[Node?]) {
+        super();
+        self.rti = rti;
+        self.tlist = tlist;
+    }
+
+    override pub modifier func mutate(n: Node?): Node? {
+        if (n == None) { return None; }
+        let node: Node = n!;
+        if (node.tag == T_Var) {
+            let v: Var = node as Var;
+            if (v.varno == self.rti and v.varlevelsup == 0) {
+                if (v.varnullingrels != None) { throw notYet("pushing down a qual on nullable subquery outputs"); }
+                for (e in self.tlist) {
+                    let tle: TargetEntry = e! as TargetEntry;
+                    if (tle.resno == v.varattno and not tle.resjunk) { return copyObject(tle.expr); }
+                }
+                throw planError("could not find replacement targetlist entry for attno " + v.varattno.to_string(),
+                    "rewriteManip.c", 1903, "ReplaceVarFromTargetList");
+            }
+            return n;
+        }
+        var me = self;
+        safe { return expression_tree_mutator(n, edits: me); }
+    }
+}
+
+## subquery_push_qual(subquery, rte, rti, qual).
+safe func subquery_push_qual(subquery: Query, rti: int, qual: Node?): void {
+    var sq = subquery;
+    if (subquery.setOperations != None) {
+        recurse_push_qual(subquery.setOperations, subquery, rti, qual);
+        return;
+    }
+    var m = PushedQualVars(rti, listCells(subquery.targetList));
+    let q2 = m.mutate(qual);
+    if (subquery.hasAggs or subquery.groupClause != None or subquery.groupingSets != None
+        or subquery.havingQual != None) {
+        sq.havingQual = make_and_qual(subquery.havingQual, q2);
+    } else {
+        let jn: Node = subquery.jointree!;
+        var jt: FromExpr = jn as FromExpr;
+        jt.quals = make_and_qual(jt.quals, q2);
+    }
+}
+
+## recurse_push_qual(setOp, topquery, rte, rti, qual).
+safe func recurse_push_qual(setOp: Node?, topquery: Query, rti: int, qual: Node?): void {
+    let n: Node = setOp!;
+    if (n.tag == T_RangeTblRef) {
+        let rtr: RangeTblRef = n as RangeTblRef;
+        let rte = rtOf(topquery, rtr.rtindex);
+        let sq: Query = rte.subquery! as Query;
+        subquery_push_qual(sq, rti, qual);
+    } else if (n.tag == T_SetOperationStmt) {
+        let op: SetOperationStmt = n as SetOperationStmt;
+        recurse_push_qual(op.larg, topquery, rti, qual);
+        recurse_push_qual(op.rarg, topquery, rti, qual);
+    } else {
+        throw planError("unrecognized node type: " + n.tag.to_string(), "allpaths.c", 4803, "recurse_push_qual");
+    }
+}
+
+## remove_unused_subquery_outputs(subquery, rel, extra_used_attrs).
+safe func remove_unused_subquery_outputs(root: PRoot, subquery: Query, rel: RelOptInfo,
+    extra_used_attrs: Bitmapset?): void {
+    if (subquery.setOperations != None) { return; }
+    if (subquery.distinctClause != None and not subquery.hasDistinctOn) { return; }
+    var attrs_used = extra_used_attrs;
+    let tgt: PathTarget = rel.reltarget! as PathTarget;
+    let en: Node? = match (tgt.exprs) { Some(l) => { let x: Node = l; Some(x) } None => { None } };
+    attrs_used = pull_varattnos(en, rel.relid, attrs_used);
+    for (e in listCells(rel.baserestrictinfo)) {
+        let rinfo: RestrictInfo = e! as RestrictInfo;
+        attrs_used = pull_varattnos(rinfo.clause, rel.relid, attrs_used);
+    }
+    if (bms_is_member(0 - FIRST_LOW_INVALID_HEAP_ATTRIBUTE_NUMBER, attrs_used)) { return; }
+    for (e in listCells(subquery.targetList)) {
+        let tle: TargetEntry = e! as TargetEntry;
+        let texpr = tle.expr;
+        if (tle.ressortgroupref != 0 or tle.resjunk) { continue; }
+        if (bms_is_member(tle.resno - FIRST_LOW_INVALID_HEAP_ATTRIBUTE_NUMBER, attrs_used)) { continue; }
+        if (subquery.hasTargetSRFs and expression_returns_set(texpr)) { continue; }
+        if (contain_volatile_functions(root.env, texpr)) { continue; }
+        let nc = makeNullConst(root.env.cache, exprType(texpr), exprTypmod(texpr), exprCollation(texpr));
+        var t = tle;
+        let ncn: Node = nc;
+        t.expr = Some(ncn);
+    }
+}
+
+## set_subquery_size_estimates(root, rel) (costsize.c).
+pub safe func set_subquery_size_estimates(root: PRoot, rel: RelOptInfo): void {
+    var r = rel;
+    let sr: PRoot = rel.subroot! as PRoot;
+    let sub_final_rel = fetch_upper_rel(sr, UPPERREL_FINAL, None);
+    let cheapest: Path = sub_final_rel.cheapest_total_path! as Path;
+    r.tuples = cheapest.rows;
+    var widths: list[int] = rel.attr_widths ?? [];
+    for (e in listCells(sr.q.targetList)) {
+        let te: TargetEntry = e! as TargetEntry;
+        if (te.resjunk) { continue; }
+        if (te.resno < rel.min_attr or te.resno > rel.max_attr) { continue; }
+        var item_width = 0;
+        let texpr: Node = te.expr!;
+        if (texpr.tag == T_Var and sr.q.setOperations == None) {
+            let v: Var = texpr as Var;
+            let subrel = find_base_rel(sr, v.varno);
+            item_width = subrel.attr_widths![v.varattno - subrel.min_attr];
+        }
+        widths[te.resno - rel.min_attr] = item_width;
+    }
+    r.attr_widths = Some(widths);
+    set_baserel_size_estimates(root, rel);
+}
+
+## set_subquery_pathlist(root, rel, rti, rte).
+pub safe func set_subquery_pathlist(root: PRoot, rel: RelOptInfo, rti: int, rte: RangeTblEntry): void {
+    var r = rel;
+    var rt = root;
+    let parse = root.q;
+    let c = copyObject(rte.subquery);
+    let subquery: Query = c! as Query;
+    let required_outer = rel.lateral_relids;
+    var si = SafetyInfo();
+    var k = 0;
+    while (k <= list_length(subquery.targetList)) {
+        si.unsafeFlags.push(0);
+        k = k + 1;
+    }
+    si.unsafeLeaky = rte.security_barrier;
+    var run_cond_attrs: Bitmapset? = None;
+    if (rel.baserestrictinfo != None and subquery_is_pushdown_safe(root, subquery, subquery, si)) {
+        var upper: list[Node?] = [];
+        for (e in listCells(rel.baserestrictinfo)) {
+            let rinfo: RestrictInfo = e! as RestrictInfo;
+            if (rinfo.pseudoconstant) {
+                upper.push(e);
+                continue;
+            }
+            let s = qual_is_pushdown_safe(root, subquery, rti, rinfo, si);
+            if (s == PUSHDOWN_SAFE) {
+                subquery_push_qual(subquery, rti, rinfo.clause);
+            } else if (s == PUSHDOWN_WINDOWCLAUSE_RUNCOND) {
+                if (subquery.hasWindowFuncs) { throw notYet("window run conditions (check_and_push_window_quals)"); }
+                upper.push(e);
+            } else {
+                upper.push(e);
+            }
+        }
+        r.baserestrictinfo = nodeList(upper);
+    }
+    remove_unused_subquery_outputs(root, subquery, rel, run_cond_attrs);
+    var tuple_fraction = root.tuple_fraction;
+    if (parse.hasAggs or parse.groupClause != None or parse.groupingSets != None or root.hasHavingQual
+        or parse.distinctClause != None or parse.sortClause != None
+        or bms_num_members(root.all_baserels) > 1) {
+        tuple_fraction = 0.0;
+    }
+    let alias: Node = rte.eref!;
+    let plan_name = choose_plan_name(root.plannerShared, aliasName(alias), false);
+    let hooks = root.plannerShared.hooks;
+    let subroot = hooks.subquery_planner(root.g, subquery, Some(plan_name), Some(root), None, false, tuple_fraction,
+        None);
+    let srn: Node = subroot;
+    r.subroot = Some(srn);
+    r.subplan_params = nodeList(listCells(root.plan_params));
+    rt.plan_params = None;
+    let sub_final_rel = fetch_upper_rel(subroot, UPPERREL_FINAL, None);
+    if (is_dummy_rel(sub_final_rel)) {
+        set_dummy_rel_pathlist(root, rel);
+        return;
+    }
+    set_subquery_size_estimates(root, rel);
+    let tgt: PathTarget = rel.reltarget! as PathTarget;
+    let texprs = targetExprs(tgt);
+    var trivial_pathtarget = texprs.length() == list_length(subquery.targetList);
+    if (trivial_pathtarget) {
+        var i = 0;
+        for (e in texprs) {
+            let n: Node = e!;
+            if (n.tag != T_Var) {
+                trivial_pathtarget = false;
+                break;
+            }
+            let v: Var = n as Var;
+            if (v.varno != rti or v.varattno != i + 1) {
+                trivial_pathtarget = false;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    for (subpath in pathCells(sub_final_rel.pathlist)) {
+        let st: PathTarget = subpath.pathtarget! as PathTarget;
+        let pathkeys = convert_subquery_pathkeys(root, rel, subpath.pathkeys, make_tlist_from_pathtarget(st));
+        add_path(rel, create_subqueryscan_path(root, rel, subpath, trivial_pathtarget, pathkeys, required_outer));
+    }
+    if (rel.consider_parallel and required_outer == None and sub_final_rel.partial_pathlist != None) {
+        throw notYet("partial subquery scan paths");
+    }
+}
+
+func aliasName(n: Node): string {
+    let a: Alias = n as Alias;
+    return a.aliasname ?? "";
+}
+
+## set_dummy_rel_pathlist(rel).
+pub safe func set_dummy_rel_pathlist(root: PRoot, rel: RelOptInfo): void {
+    var r = rel;
+    r.rows = 0.0;
+    var tgt: PathTarget = rel.reltarget! as PathTarget;
+    tgt.width = 0;
+    r.pathlist = None;
+    r.partial_pathlist = None;
+    let input = AppendPathInput();
+    var p = create_append_path(root, rel, input, None, rel.lateral_relids, 0, false, -1.0);
+    # upstream builds it with root = NULL
+    p.limit_tuples = -1.0;
+    add_path(rel, p);
+    set_cheapest(rel);
+}
