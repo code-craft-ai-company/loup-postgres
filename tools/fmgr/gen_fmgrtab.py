@@ -58,7 +58,7 @@ FAMILIES = [
     ("datetime", ["date", "timestamp"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
-    ("reg", ["regproc", "partitionfuncs"]),
+    ("reg", ["regproc", "partitionfuncs", "enum_funcs", "acl_funcs"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
@@ -116,7 +116,9 @@ RET = {
 }
 
 # SQL types a string / int-array / text-array Loup value stands for
-STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json"}
+STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json",
+                # aclitem: its function-manager form (source/backend/utils/adt/aclitem_codec.loup)
+                "aclitem"}
 # (a plain list stands for an array only where NULL elements and dimensions cannot occur)
 # SQL types a `bytes` Loup value stands for: bytea; bit and varbit (upstream's VarBit without the varlena header:
 # the int32 bit length, little-endian, then the bits); uuid (its 16 bytes); tid (its 6 bytes);
