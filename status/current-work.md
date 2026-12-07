@@ -51,7 +51,20 @@
   diff_plan on 75dce27 (native plan runner, 14 min / 9.2 GB build): 13,599/15,328 regress plans identical (was
   13,098 at e98d207); left: 710 unimplemented fmgr functions, parallel_safe 198, Sort/Unique startup cost 146,
   utility statements 43, eager aggregation 31, time zone abbreviations MSK/VET 27, ICU collations 22.
-  Running (wave 8, 2 agents): EXPLAIN + ruleutils expression deparser (E08.10); PK/UNIQUE/NOT NULL/CHECK (E10.2).
+  Wave 8 merged, verified on main b1c2349 (198/198 unit files, native build, wire corpora: select-basics,
+  types-session, syntax-errors, planner, json, jsonpath, constraints (new, 62 cases), explain (new, 45 cases)
+  identical; tables differs only on pg_get_expr; indexes only on the known index gaps):
+  - E10.2 part (e0c6daf): CREATE TABLE PRIMARY KEY / UNIQUE (NULLS [NOT] DISTINCT, INCLUDE) / NOT NULL / CHECK, catalog
+    rows, enforcement on INSERT/UPDATE/COPY. Regress diff lines: constraints 2,671 -> 2,129, create_table 1,436 -> 1,397,
+    create_index 2,897 -> 2,875. Open: ALTER TABLE (none yet), deferred unique checks (checked per row), EXCLUDE, FK,
+    pg_get_constraintdef.
+  - E08.10 (49b2cd6): EXPLAIN all four formats, COSTS/VERBOSE/ANALYZE (TIMING/SUMMARY/BUFFERS OFF); ruleutils.loup
+    deparser (deparse_expression/get_rule_expr). explain.sql 809 -> 801 lines (blocked on plpgsql explain_filter).
+    Open: Sort Method/Memory, BUFFERS/WAL/SETTINGS/SERIALIZE, EXPLAIN EXECUTE, parallel, Heap Fetches; SELECT INTO
+    fails; multi-statement queries send per-statement output (notice order differs from upstream).
+  - Found: inserting into an indexed table costs O(index size) time AND memory per row natively (6,000 rows: 4.6 s and
+    +120 MB per 1,000 inserts; 20,000 into a PK table reached 4 GB). An agent is on it. The tcop unit files that
+    insert into indexes take ~160 s each alone (timeouts at 300 s under load).
   Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
