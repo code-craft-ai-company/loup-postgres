@@ -35,8 +35,9 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   bound to a `let` WITH ITS TYPE WRITTEN (`let c: T = x!;`, `let s: Sub = x! as Sub;`) or read with `match`:
   `Some(x!)`, `let c = x!; o.f = Some(c)` and `let s = x! as Sub` are stored without a retain and freed while still
   referenced; never assign a cast to an existing variable (`v = p as T;`): bind a typed `let` first
-  (status/loup-asks/libos-path-over-release.md). `from` and `safe` are reserved words (not usable as parameter or
-  variable names). Repros in `status/loup-asks/`. A method that writes a `var` field must be `modifier`, and calling one on anything but `self` needs `safe { }` (or a `safe func`;
+  (status/loup-asks/libos-path-over-release.md). `from`, `safe` and `unique` are reserved words (not usable as parameter or
+  variable names). Lists are values: `var xs = o.items;` is a copy, so changes to `xs` must be stored back
+  (`o.items = xs;`); forgetting it made every btree split take the leftmost split point (nbtsplitloc, fixed 1e9d2eb). Repros in `status/loup-asks/`. A method that writes a `var` field must be `modifier`, and calling one on anything but `self` needs `safe { }` (or a `safe func`;
   a parameter it mutates is `edits p` / `f(edits: x)`). A module-level `let` initialised from an IMPORTED const sees
   None (status/loup-asks/module-let-imported-const.md): build such tables lazily. Floats: never call `core.math` directly, use `source/port/libm.loup`
   (integer-exponent `pow` is inexact and huge exponents throw; the libOS lane's sin/exp/... are not glibc's);

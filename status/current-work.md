@@ -62,9 +62,18 @@
     deparser (deparse_expression/get_rule_expr). explain.sql 809 -> 801 lines (blocked on plpgsql explain_filter).
     Open: Sort Method/Memory, BUFFERS/WAL/SETTINGS/SERIALIZE, EXPLAIN EXECUTE, parallel, Heap Fetches; SELECT INTO
     fails; multi-statement queries send per-statement output (notice order differs from upstream).
-  - Found: inserting into an indexed table costs O(index size) time AND memory per row natively (6,000 rows: 4.6 s and
-    +120 MB per 1,000 inserts; 20,000 into a PK table reached 4 GB). An agent is on it. The tcop unit files that
-    insert into indexes take ~160 s each alone (timeouts at 300 s under load).
+  - Fixed (1e9d2eb, merged b09ef5e): btree page splits always took the leftmost split point (nbtsplitloc sorted a
+    copy of the split-point list: lists are values in Loup), so each rising insert split and added a page: 6,000 rows
+    gave 41,281 index pages (reference 19), O(index) time and memory per row. Now flat: 1,000 PK inserts 0.10-0.13 s,
+    RSS +0.5 MB per batch; relpages equal the reference for rising/falling/scattered/duplicate/text/2-column keys.
+    Still ~10x slower than upstream per row. Open: planner throws "parallel index scans is not supported yet" for
+    indexes over 64 pages instead of skipping the partial path (indxpath.loup:468); index scans with heap fetches
+    grow RSS ~117 bytes per fetch natively. The tcop unit files take ~160 s each (interpreted setup, not inserts).
+  - ruleutils catalog deparsers (6d34967, merged c3253bd): pg_get_expr, pg_get_constraintdef, pg_get_indexdef (pretty
+    mode), pg_describe_object (objectaddress.loup), format_type, pg_get_userbyid, pg_table_is_visible; wire tables and
+    ruleutils (24 cases) identical; fmgr 1,719/3,149. psql \d t still fails: no pg_roles view (no views at all yet);
+    \d+ needs col_description, \di+ pg_table_size; ARRAY(subquery) in a join gives "datum is Word, not Array".
+  Verified on main b09ef5e: 199/199 unit files, native build, all wire corpora identical except indexes (known gaps).
   Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
