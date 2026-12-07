@@ -5,9 +5,14 @@
 # Upstream: src/backend/access/heap/pruneheap.c (heap_page_prune_opt, heap_page_prune_and_freeze with
 # PRUNE_ON_ACCESS: prune_freeze_plan, heap_prune_chain, heap_prune_record_*, heap_page_prune_execute).
 #
-# Not here yet: freezing (only VACUUM freezes; VACUUM is E04.6) and the visibility map (the all-visible bit an
-# on-access prune of a read-only query may set in PostgreSQL 19: no visibility map fork exists yet, so the
-# page never becomes PD_ALL_VISIBLE here; specs/storage.md).
+# VACUUM's pass (heap_page_prune_and_freeze with PRUNE_VACUUM_SCAN, HEAP_PAGE_PRUNE_FREEZE | SET_VM and, with no
+# indexes, MARK_UNUSED_NOW) is heap_page_prune_and_freeze_vacuum: it also counts live and recently dead tuples,
+# plans freezing (heap_prepare_freeze_tuple), and sets PD_ALL_VISIBLE and the visibility map bits.
+# Freezing is done when it is required (an XID older than FreezeLimit, e.g. VACUUM FREEZE). Upstream also
+# freezes opportunistically when the prune emits a full-page image anyway (WAL); with no WAL here that never
+# happens, which matches upstream right after a checkpoint-free load (relallfrozen 0 in the regression
+# database). An on-access prune (heap_page_prune_opt) also sets PD_ALL_VISIBLE and the visibility map bit of a
+# page it finds all-visible, as PostgreSQL 19 does. Not here: MultiXact xmax freezing.
 
 from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageGetPruneXid, PageSetPruneXidRaw,
     PageIsFull, PageClearFull, PageGetHeapFreeSpace, ItemIdIsUsed, ItemIdIsDead, ItemIdIsRedirected,
@@ -19,7 +24,13 @@ from backend.access.common.heaptuple import (HEAP_ONLY_TUPLE, HEAP_HOT_UPDATED, 
     htInfomask2);
 from backend.access.heap.heapam_visibility import (HtsvResult, HeapTupleSatisfiesVacuumHorizon, HEAPTUPLE_DEAD,
     HEAPTUPLE_LIVE, HEAPTUPLE_RECENTLY_DEAD, HEAPTUPLE_INSERT_IN_PROGRESS, HEAPTUPLE_DELETE_IN_PROGRESS);
-from backend.access.transam.transam import (InvalidTransactionId, TransactionIdIsValid, TransactionIdPrecedes);
+from backend.access.transam.transam import (InvalidTransactionId, TransactionIdIsValid, TransactionIdPrecedes,
+    TransactionIdIsNormal, TransactionIdFollows);
+from backend.storage.page.bufpage import (PageIsAllVisible, PageSetAllVisible);
+from backend.access.common.heaptuple import (htInfomask, htSetInfomask, htSetInfomask2, htSetXmax,
+    HEAP_XMIN_COMMITTED, HEAP_XMIN_FROZEN, HEAP_XMAX_INVALID, HEAP_XMAX_BITS, HEAP_KEYS_UPDATED, HEAP_MOVED);
+from backend.access.heap.visibilitymap import (visibilitymap_get_status, visibilitymap_set,
+    VISIBILITYMAP_ALL_VISIBLE, VISIBILITYMAP_ALL_FROZEN);
 from backend.utils.time.snapmgr import (GlobalVisIsRemovableXid);
 from backend.utils.cache.relcache import (Relation, RelationGetTargetPageFreeSpace);
 
@@ -34,6 +45,24 @@ class PruneState {
     pub var ndeleted: int = 0;
     pub let dbid: int;
     pub let temp: bool;
+    # VACUUM (PRUNE_VACUUM_SCAN): the cutoffs and what the pass counts
+    pub var markUnusedNow: bool = false;
+    pub var attemptFreeze: bool = false;
+    pub var oldestXmin: int = 0;
+    pub var freezeLimit: int = 0;
+    pub var liveTuples: int = 0;
+    pub var recentlyDeadTuples: int = 0;
+    pub var lpdeadItems: int = 0;
+    pub var hastup: bool = false;
+    pub var setAllVisible: bool = false;
+    pub var setAllFrozen: bool = false;
+    pub var newestLiveXid: int = 0;
+    ## Freeze plans: the offsets of tuples whose xmin / xmax would be frozen (flags: 1 xmin, 2 xmax).
+    pub var frozenOffs: list[int] = [];
+    pub var frozenFlags: list[int] = [];
+    pub var freezeRequired: bool = false;
+    pub var freezeRelfrozenXid: int = 0;
+    pub var noFreezeRelfrozenXid: int = 0;
 
     pub func constructor(maxoff: int, dbid: int, temp: bool) {
         for (var i = 0; i <= maxoff; i = i + 1) {
@@ -54,15 +83,77 @@ safe func recordPrunable(edits st: PruneState, xid: int): void {
     }
 }
 
+## heap_prune_record_unchanged_lp_normal.
 safe func recordUnchangedNormal(edits st: PruneState, p: PageData, offnum: int): void {
     st.processed[offnum] = true;
+    st.hastup = true;
     let off = ItemIdGetOffset(p, offnum);
     let h = st.htsv[offnum];
-    if (h == HEAPTUPLE_RECENTLY_DEAD or h == HEAPTUPLE_DELETE_IN_PROGRESS) {
+    if (h == HEAPTUPLE_LIVE) {
+        st.liveTuples = st.liveTuples + 1;
+        if ((htInfomask(p, off) & HEAP_XMIN_COMMITTED) == 0) {
+            st.setAllVisible = false;
+            st.setAllFrozen = false;
+        } else {
+            let xmin = htXmin(p, off);
+            if (TransactionIdIsNormal(xmin) and (not TransactionIdIsValid(st.newestLiveXid)
+                    or TransactionIdFollows(xmin, st.newestLiveXid))) {
+                st.newestLiveXid = xmin;
+            }
+        }
+    } else if (h == HEAPTUPLE_RECENTLY_DEAD) {
+        st.recentlyDeadTuples = st.recentlyDeadTuples + 1;
+        st.setAllVisible = false;
+        st.setAllFrozen = false;
         recordPrunable(edits: st, htRawXmax(p, off));
     } else if (h == HEAPTUPLE_INSERT_IN_PROGRESS) {
+        st.setAllVisible = false;
+        st.setAllFrozen = false;
         recordPrunable(edits: st, htXmin(p, off));
+    } else if (h == HEAPTUPLE_DELETE_IN_PROGRESS) {
+        st.liveTuples = st.liveTuples + 1;
+        st.setAllVisible = false;
+        st.setAllFrozen = false;
+        recordPrunable(edits: st, htRawXmax(p, off));
     }
+    if (st.attemptFreeze) { prepareFreezeTuple(edits: st, p, off, offnum); }
+}
+
+## heap_prepare_freeze_tuple + heap_tuple_should_freeze for a plain (non-MultiXact) tuple: plan freezing xmin
+## when it precedes OldestXmin and xmax when it is an aborted or locking XID before OldestXmin; keep the
+## relfrozenxid trackers and freeze_required (an XID before FreezeLimit) up to date.
+safe func prepareFreezeTuple(edits st: PruneState, p: PageData, off: int, offnum: int): void {
+    let infomask = htInfomask(p, off);
+    var flags = 0;
+    var xminDone = true;
+    var xmaxDone = true;
+    let xmin = htXmin(p, off);
+    if (TransactionIdIsNormal(xmin) and (infomask & HEAP_XMIN_FROZEN) != HEAP_XMIN_FROZEN) {
+        if (TransactionIdPrecedes(xmin, st.oldestXmin)) {
+            flags = flags | 1;
+        } else {
+            xminDone = false;
+            if (TransactionIdPrecedes(xmin, st.freezeRelfrozenXid)) { st.freezeRelfrozenXid = xmin; }
+        }
+        if (TransactionIdPrecedes(xmin, st.noFreezeRelfrozenXid)) { st.noFreezeRelfrozenXid = xmin; }
+        if (TransactionIdPrecedes(xmin, st.freezeLimit)) { st.freezeRequired = true; }
+    }
+    let xmax = htRawXmax(p, off);
+    if (TransactionIdIsNormal(xmax)) {
+        if (TransactionIdPrecedes(xmax, st.oldestXmin)) {
+            flags = flags | 2;
+        } else {
+            xmaxDone = false;
+            if (TransactionIdPrecedes(xmax, st.freezeRelfrozenXid)) { st.freezeRelfrozenXid = xmax; }
+        }
+        if (TransactionIdPrecedes(xmax, st.noFreezeRelfrozenXid)) { st.noFreezeRelfrozenXid = xmax; }
+        if (TransactionIdPrecedes(xmax, st.freezeLimit)) { st.freezeRequired = true; }
+    }
+    if (flags != 0) {
+        st.frozenOffs.push(offnum);
+        st.frozenFlags.push(flags);
+    }
+    if (not (xminDone and xmaxDone)) { st.setAllFrozen = false; }
 }
 
 safe func recordUnused(edits st: PruneState, offnum: int, wasNormal: bool): void {
@@ -74,13 +165,24 @@ safe func recordUnused(edits st: PruneState, offnum: int, wasNormal: bool): void
 safe func recordDead(edits st: PruneState, offnum: int, wasNormal: bool): void {
     st.processed[offnum] = true;
     st.nowdead.push(offnum);
+    st.lpdeadItems = st.lpdeadItems + 1;
     if (wasNormal) { st.ndeleted = st.ndeleted + 1; }
+}
+
+## heap_prune_record_dead_or_unused.
+safe func recordDeadOrUnused(edits st: PruneState, offnum: int, wasNormal: bool): void {
+    if (st.markUnusedNow) {
+        recordUnused(edits: st, offnum, wasNormal);
+    } else {
+        recordDead(edits: st, offnum, wasNormal);
+    }
 }
 
 safe func recordRedirect(edits st: PruneState, offnum: int, rdoffnum: int, wasNormal: bool): void {
     st.processed[offnum] = true;
     st.redirected.push(offnum);
     st.redirected.push(rdoffnum);
+    st.hastup = true;
     if (wasNormal) { st.ndeleted = st.ndeleted + 1; }
 }
 
@@ -89,6 +191,10 @@ safe func pruneSatisfiesVacuum(edits p: PageData, off: int, st: PruneState): int
     let r = HtsvResult();
     HeapTupleSatisfiesVacuumHorizon(edits: p, off, r);
     if (r.result != HEAPTUPLE_RECENTLY_DEAD) { return r.result; }
+    if (TransactionIdIsValid(st.oldestXmin) and TransactionIdIsNormal(r.deadAfter)
+            and TransactionIdPrecedes(r.deadAfter, st.oldestXmin)) {
+        return HEAPTUPLE_DEAD;
+    }
     if (GlobalVisIsRemovableXid(st.dbid, st.temp, r.deadAfter)) { return HEAPTUPLE_DEAD; }
     return r.result;
 }
@@ -132,7 +238,7 @@ safe func pruneChain(p: PageData, maxoff: int, rootoffnum: int, edits st: PruneS
         priorXmax = htRawXmax(p, off);
     }
     if (complete and rootRedirected and chain.length() < 2) {
-        recordDead(edits: st, rootoffnum, false);
+        recordDeadOrUnused(edits: st, rootoffnum, false);
         return;
     }
     let nchain = chain.length();
@@ -147,7 +253,7 @@ safe func pruneChain(p: PageData, maxoff: int, rootoffnum: int, edits st: PruneS
             i = i + 1;
         }
     } else if (ndeadchain == nchain) {
-        recordDead(edits: st, rootoffnum, rootNormal);
+        recordDeadOrUnused(edits: st, rootoffnum, rootNormal);
         for (var i = 1; i < nchain; i = i + 1) { recordUnused(edits: st, chain[i], true); }
     } else {
         recordRedirect(edits: st, rootoffnum, chain[ndeadchain], rootNormal);
@@ -156,12 +262,8 @@ safe func pruneChain(p: PageData, maxoff: int, rootoffnum: int, edits st: PruneS
     }
 }
 
-## heap_page_prune_and_freeze for PRUNE_ON_ACCESS (no freezing, no visibility map). Returns the number of
-## tuples removed.
-pub safe func heap_page_prune(rel: Relation, buf: int): int {
-    var p = BufferGetPage(buf);
-    let maxoff = PageGetMaxOffsetNumber(p);
-    var st = PruneState(maxoff, rel.dbOid, rel.isTemp());
+## prune_freeze_plan: decide what happens to every line pointer of the page.
+safe func prunePlan(edits p: PageData, maxoff: int, edits st: PruneState): void {
     var roots: list[int] = [];
     var heaponly: list[int] = [];
     var offnum = maxoff;
@@ -169,7 +271,12 @@ pub safe func heap_page_prune(rel: Relation, buf: int): int {
         if (not ItemIdIsUsed(p, offnum)) {
             st.processed[offnum] = true;
         } else if (ItemIdIsDead(p, offnum)) {
-            st.processed[offnum] = true;
+            if (st.markUnusedNow) {
+                recordUnused(edits: st, offnum, false);
+            } else {
+                st.processed[offnum] = true;
+                st.lpdeadItems = st.lpdeadItems + 1;
+            }
         } else if (ItemIdIsRedirected(p, offnum)) {
             roots.push(offnum);
         } else {
@@ -197,25 +304,15 @@ pub safe func heap_page_prune(rel: Relation, buf: int): int {
         }
         i = i - 1;
     }
-    let doPrune = st.redirected.length() > 0 or st.nowdead.length() > 0 or st.nowunused.length() > 0;
-    let doHintPrune = PageGetPruneXid(p) != st.newPruneXid or PageIsFull(p);
-    if (doHintPrune) {
-        PageSetPruneXidRaw(edits: p, st.newPruneXid);
-        PageClearFull(edits: p);
-        MarkBufferDirty(buf);
-    }
-    if (doPrune) {
-        var k = 0;
-        while (k + 1 < st.redirected.length()) {
-            ItemIdSetRedirect(edits: p, st.redirected[k], st.redirected[k + 1]);
-            k = k + 2;
-        }
-        for (o in st.nowdead) { ItemIdSetDead(edits: p, o); }
-        for (o in st.nowunused) { ItemIdSetUnused(edits: p, o); }
-        PageRepairFragmentation(edits: p);
-        MarkBufferDirty(buf);
-    }
-    return st.ndeleted;
+}
+
+## heap_page_prune_and_freeze for PRUNE_ON_ACCESS (HEAP_PAGE_PRUNE_ALLOW_FAST_PATH | HEAP_PAGE_PRUNE_SET_VM: no
+## freezing; a page found all-visible gets PD_ALL_VISIBLE and its visibility map bit, as in PostgreSQL 19).
+## Returns the number of tuples removed. Upstream skips setting the bit when that would cost a full-page image
+## (a dirty page not WAL-logged since the checkpoint began); with no WAL here that never applies.
+pub safe func heap_page_prune(rel: Relation, buf: int): int {
+    let r = pruneAndFreeze(rel, buf, true, 0, 0, false, 0);
+    return r.ndeleted;
 }
 
 ## heap_page_prune_opt: prune the page if it might have something to remove and is short of space.
@@ -230,4 +327,133 @@ pub safe func heap_page_prune_opt(rel: Relation, buf: int): void {
         if (not ConditionalLockBufferForCleanup(buf)) { return; }
         heap_page_prune(rel, buf);
     }
+}
+
+## What VACUUM's prune-and-freeze pass found on one page (PruneFreezeResult).
+pub class VacPruneResult {
+    pub var ndeleted: int = 0;
+    pub var nfrozen: int = 0;
+    pub var liveTuples: int = 0;
+    pub var recentlyDeadTuples: int = 0;
+    pub var lpdeadItems: int = 0;
+    pub var hastup: bool = false;
+    pub var newlyAllVisible: bool = false;
+    pub var newlyAllFrozen: bool = false;
+    ## The page's contribution to the new relfrozenxid (the running value, lowered).
+    pub var newRelfrozenXid: int = 0;
+
+    pub func constructor() { }
+}
+
+## heap_page_prune_and_freeze for PRUNE_VACUUM_SCAN with HEAP_PAGE_PRUNE_FREEZE | HEAP_PAGE_PRUNE_SET_VM (and
+## MARK_UNUSED_NOW when the table has no indexes). `relfrozenXid` is VACUUM's running NewRelfrozenXid.
+pub safe func heap_page_prune_and_freeze_vacuum(rel: Relation, buf: int, oldestXmin: int, freezeLimit: int,
+        markUnusedNow: bool, relfrozenXid: int): VacPruneResult {
+    return pruneAndFreeze(rel, buf, false, oldestXmin, freezeLimit, markUnusedNow, relfrozenXid);
+}
+
+## The common heap_page_prune_and_freeze: on access (no cutoffs, no freezing) or for VACUUM.
+safe func pruneAndFreeze(rel: Relation, buf: int, onAccess: bool, oldestXmin: int, freezeLimit: int,
+        markUnusedNow: bool, relfrozenXid: int): VacPruneResult {
+    var p = BufferGetPage(buf);
+    let blk = BufferGetBlockNumber(buf);
+    let maxoff = PageGetMaxOffsetNumber(p);
+    let oldVmbits = visibilitymap_get_status(rel.br, blk);
+    if (onAccess and (oldVmbits & VISIBILITYMAP_ALL_VISIBLE) != 0) {
+        # prune_freeze_fast_path: nothing to do but drop a stale prune hint
+        if (TransactionIdIsValid(PageGetPruneXid(p))) {
+            PageSetPruneXidRaw(edits: p, 0);
+            MarkBufferDirty(buf);
+        }
+        return VacPruneResult();
+    }
+    var st = PruneState(maxoff, rel.dbOid, rel.isTemp());
+    st.markUnusedNow = markUnusedNow;
+    st.attemptFreeze = not onAccess;
+    st.oldestXmin = oldestXmin;
+    st.freezeLimit = freezeLimit;
+    st.setAllVisible = true;
+    st.setAllFrozen = not onAccess;
+    st.freezeRelfrozenXid = relfrozenXid;
+    st.noFreezeRelfrozenXid = relfrozenXid;
+    prunePlan(edits: p, maxoff, edits: st);
+    # the newest live xmin must not be considered running for the page to be all-visible
+    if (st.setAllVisible and TransactionIdIsNormal(st.newestLiveXid)
+            and not GlobalVisIsRemovableXid(rel.dbOid, rel.isTemp(), st.newestLiveXid)) {
+        st.setAllVisible = false;
+        st.setAllFrozen = false;
+    }
+    let doPrune = st.redirected.length() > 0 or st.nowdead.length() > 0 or st.nowunused.length() > 0;
+    let doHintPrune = PageGetPruneXid(p) != st.newPruneXid or PageIsFull(p);
+    # heap_page_will_freeze: only when required (no full-page images are ever written here)
+    var nfrozen = st.frozenOffs.length();
+    let doFreeze = st.freezeRequired and nfrozen > 0;
+    if (not doFreeze and nfrozen > 0) {
+        st.setAllFrozen = false;
+        nfrozen = 0;
+    }
+    if (st.lpdeadItems > 0) {
+        st.setAllVisible = false;
+        st.setAllFrozen = false;
+    }
+    # heap_page_will_set_vm
+    var newVmbits = 0;
+    if (st.setAllVisible) {
+        newVmbits = VISIBILITYMAP_ALL_VISIBLE;
+        if (st.setAllFrozen) { newVmbits = newVmbits | VISIBILITYMAP_ALL_FROZEN; }
+        if (newVmbits == oldVmbits) { newVmbits = 0; }
+    }
+    let doSetVm = newVmbits != 0;
+    if (doHintPrune) {
+        PageSetPruneXidRaw(edits: p, st.newPruneXid);
+        PageClearFull(edits: p);
+        MarkBufferDirty(buf);
+    }
+    if (doPrune) {
+        var k = 0;
+        while (k + 1 < st.redirected.length()) {
+            ItemIdSetRedirect(edits: p, st.redirected[k], st.redirected[k + 1]);
+            k = k + 2;
+        }
+        for (o in st.nowdead) { ItemIdSetDead(edits: p, o); }
+        for (o in st.nowunused) { ItemIdSetUnused(edits: p, o); }
+        PageRepairFragmentation(edits: p);
+    }
+    if (doFreeze) {
+        # heap_freeze_prepared_tuples / heap_execute_freeze_tuple
+        for (var i = 0; i < st.frozenOffs.length(); i = i + 1) {
+            let off = ItemIdGetOffset(p, st.frozenOffs[i]);
+            let fl = st.frozenFlags[i];
+            var mask = htInfomask(p, off);
+            if ((fl & 1) != 0) { mask = mask | HEAP_XMIN_FROZEN; }
+            if ((fl & 2) != 0) {
+                htSetXmax(edits: p, off, 0);
+                mask = (mask & (65535 - HEAP_XMAX_BITS - HEAP_MOVED)) | HEAP_XMAX_INVALID;
+                htSetInfomask2(edits: p, off, htInfomask2(p, off) & (65535 - HEAP_HOT_UPDATED - HEAP_KEYS_UPDATED));
+            }
+            htSetInfomask(edits: p, off, mask);
+        }
+    }
+    if (doSetVm) {
+        PageSetAllVisible(edits: p);
+        PageSetPruneXidRaw(edits: p, 0);
+        visibilitymap_set(rel.br, blk, newVmbits);
+    }
+    if (doPrune or doFreeze or doSetVm) { MarkBufferDirty(buf); }
+    var r = VacPruneResult();
+    r.ndeleted = st.ndeleted;
+    r.nfrozen = nfrozen;
+    r.liveTuples = st.liveTuples;
+    r.recentlyDeadTuples = st.recentlyDeadTuples;
+    r.lpdeadItems = st.lpdeadItems;
+    r.hastup = st.hastup;
+    if (doSetVm) {
+        if ((oldVmbits & VISIBILITYMAP_ALL_VISIBLE) == 0) {
+            r.newlyAllVisible = true;
+        } else if ((oldVmbits & VISIBILITYMAP_ALL_FROZEN) == 0 and st.setAllFrozen) {
+            r.newlyAllFrozen = true;
+        }
+    }
+    if (nfrozen > 0) { r.newRelfrozenXid = st.freezeRelfrozenXid; } else { r.newRelfrozenXid = st.noFreezeRelfrozenXid; }
+    return r;
 }
