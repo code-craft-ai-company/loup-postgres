@@ -48,6 +48,10 @@
   pg_regress: the full schedule was stopped by Claude Code for low memory (the server alone passes 12 GB in the
   opr_sanity group: the Result-payload leak fixed in Loup 1.36.2). Not restarted; last complete run (without
   opr_sanity, before the panic fix) 3/242. Link-AI monitor off since a memory stop; restart only when asked.
+  diff_plan on 75dce27 (native plan runner, 14 min / 9.2 GB build): 13,599/15,328 regress plans identical (was
+  13,098 at e98d207); left: 710 unimplemented fmgr functions, parallel_safe 198, Sort/Unique startup cost 146,
+  utility statements 43, eager aggregation 31, time zone abbreviations MSK/VET 27, ICU collations 22.
+  Running (wave 8, 2 agents): EXPLAIN + ruleutils expression deparser (E08.10); PK/UNIQUE/NOT NULL/CHECK (E10.2).
   Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
