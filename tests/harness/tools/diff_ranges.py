@@ -15,7 +15,9 @@ Corpus: one session, in order. Kept: queries (SELECT, VALUES, WITH, EXPLAIN), th
 functions the tests create and fill (CREATE / INSERT / UPDATE / DELETE / DROP), SET / RESET of anything but the
 enable_* planner switches. Left out: CREATE INDEX (no GiST / SP-GiST / btree range indexes here), ANALYZE (no
 statistics), psql meta-commands. Before and after a run, every table, type, domain and function the corpus
-creates is dropped (not compared), so capture and check can be repeated on the same database.
+creates is dropped (not compared), so capture and check can be repeated on the same database. A column type
+OID of a type the corpus creates (16384 and up) is compared as "user": the reference's OID counter depends on the
+cluster's history.
 """
 import argparse
 import os
@@ -131,6 +133,19 @@ def run_cleanup(conn, stmts):
         conn.query(c)
 
 
+USER_OID = re.compile(r":(\d+)(?=,|$)")
+
+
+def normalized(lines):
+    """RowDescription type OIDs of user-created types (>= 16384) replaced by "user"."""
+    out = []
+    for l in lines:
+        if l.startswith("T "):
+            l = USER_OID.sub(lambda m: ":user" if int(m.group(1)) >= 16384 else m.group(0), l)
+        out.append(l)
+    return out
+
+
 def corpus():
     return dj.split_statements(open(os.path.join(DATA, "corpus.sql"), encoding="utf-8").read())
 
@@ -183,6 +198,8 @@ def check(args):
                 print("server gone; stopping")
                 break
             continue
+        got = normalized(got)
+        want = normalized(want)
         if got == want:
             same += 1
             continue
