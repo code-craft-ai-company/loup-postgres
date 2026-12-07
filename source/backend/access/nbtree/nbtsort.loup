@@ -1,0 +1,502 @@
+@mode(host.dual)
+
+# Building a btree (CREATE INDEX, REINDEX): every heap tuple that some transaction may still see is spooled with
+# the TID of its HOT chain's root, the spool is sorted (keys, then heap TID; a unique index's duplicates raise
+# the error), and the leaves are loaded left to right, deduplicating when allowed, each level's pages filled to
+# the fillfactor and finished with their high keys; the upper levels grow as the leaves fill, and the metapage
+# is written last.
+# Upstream: src/backend/access/nbtree/nbtsort.c (btbuild, _bt_spools_heapscan, _bt_leafbuild, _bt_blnewpage,
+# _bt_pagestate, _bt_slideleft, _bt_sortaddtup, _bt_buildadd, _bt_sort_dedup_finish_pending,
+# _bt_uppershutdown, _bt_load), src/backend/access/heap/heapam_handler.c (heapam_index_build_range_scan),
+# src/backend/utils/sort/tuplesortvariants.c (comparetup_index_btree's order and unique check),
+# src/backend/access/nbtree/nbtutils.c (_bt_allequalimage).
+#
+# The sort is a merge sort of the spooled entries (the order is total: keys, then TID). Parallel builds are not
+# here.
+
+from backend.storage.page.bufpage import (PageData, newPageData, PageGetMaxOffsetNumber, PageGetFreeSpace,
+    PageGetLower, PageSetLower, PageAddItemExtended, PageIndexTupleOverwrite, ItemIdRaw, ItemIdGetOffset,
+    ItemIdGetLength, ItemIdIsNormal, itemIdPos, InvalidOffsetNumber, MAXALIGN, BLCKSZ, SizeOfItemIdData, setU16,
+    setU32, copyBytes, pageCopyInto);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, MarkBufferDirty,
+    ExtendBufferedRelBy);
+from backend.access.nbtree.nbtpage import (BTRel, BTREE_METAPAGE, P_NONE, P_HIKEY, P_FIRSTKEY, BTP_LEAF, BTP_ROOT,
+    btFlags, btSetFlags, btSetPrev, btSetNext, btSetLevel, btSetCycleId, BTreeTupleSetNAtts,
+    BTreeTupleSetDownLink, BTreeTupleGetPostingOffset, CopyIndexTuple, newIndexTuple, index_form_tuple, itSize,
+    readTid, _bt_pageinit, _bt_initmetapage, BTMaxItemSize, BTREE_NONLEAF_FILLFACTOR, SizeOfIndexTupleData,
+    btError);
+from backend.access.nbtree.nbtdedup import (BTDedupState, _bt_dedup_start_pending, _bt_dedup_save_htid,
+    _bt_form_posting);
+from backend.access.heap.heapam import (HeapSlotDeformer);
+from backend.access.heap.pruneheap import (heap_page_prune_opt, heap_get_root_tuples);
+from backend.access.heap.heapam_visibility import (HeapTupleSatisfiesVacuum, HEAPTUPLE_DEAD, HEAPTUPLE_LIVE,
+    HEAPTUPLE_RECENTLY_DEAD, HEAPTUPLE_INSERT_IN_PROGRESS, HEAPTUPLE_DELETE_IN_PROGRESS,
+    HeapTupleHeaderGetUpdateXid);
+from backend.access.common.heaptuple import (HEAP_ONLY_TUPLE, HEAP_HOT_UPDATED, htInfomask2, htXmin);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.utils.time.snapmgr import (OldestNonRemovableXid, TransactionIdIsCurrentTransactionId);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (errtableconstraint);
+from backend.executor.execnodes import (TupleTableSlot, slot_getsomeattrs);
+from backend.executor.execCompare import (get_opfamily_proc);
+from backend.access.nbtree.nbtinsert import (BuildIndexValueDescription);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.errcodes import (ERRCODE_UNIQUE_VIOLATION);
+
+## One spooled index entry: its key values (for the sort) and the formed tuple.
+class SpoolItem {
+    pub let values: list[int];
+    pub let refs: list[Datum];
+    pub let isnull: list[bool];
+    pub let tid: int;
+    pub let tup: PageData;
+
+    pub func constructor(values: list[int], refs: list[Datum], isnull: list[bool], tid: int, tup: PageData) {
+        self.values = values;
+        self.refs = refs;
+        self.isnull = isnull;
+        self.tid = tid;
+        self.tup = tup;
+    }
+}
+
+## What a build found: the heap's tuple count (reltuples) and the index's.
+pub class IndexBuildResult {
+    pub var heapTuples: float = 0.0;
+    pub var indexTuples: float = 0.0;
+
+    pub func constructor() { }
+}
+
+## comparetup_index_btree's order: the key columns, then the heap TID.
+safe func btSpoolCompare(edits bt: BTRel, a: SpoolItem, b: SpoolItem): int {
+    for (var i = 0; i < bt.nkeyatts; i = i + 1) {
+        let c = bt.compareCol(i, a.isnull[i], a.values[i], a.refs[i], b.isnull[i], b.values[i], b.refs[i]);
+        if (c != 0) { return c; }
+    }
+    if (a.tid < b.tid) { return -1; }
+    if (a.tid > b.tid) { return 1; }
+    return 0;
+}
+
+## The positions of `items` in sorted order (a merge sort: no closure).
+safe func sortItems(edits bt: BTRel, items: list[SpoolItem]): list[int] {
+    var order: list[int] = [];
+    for (var i = 0; i < items.length(); i = i + 1) { order.push(i); }
+    var width = 1;
+    let n = order.length();
+    while (width < n) {
+        var out: list[int] = [];
+        var lo = 0;
+        while (lo < n) {
+            var mid = lo + width;
+            if (mid > n) { mid = n; }
+            var hi = lo + 2 * width;
+            if (hi > n) { hi = n; }
+            var i = lo;
+            var j = mid;
+            while (i < mid and j < hi) {
+                if (btSpoolCompare(edits: bt, items[order[j]], items[order[i]]) < 0) {
+                    out.push(order[j]);
+                    j = j + 1;
+                } else {
+                    out.push(order[i]);
+                    i = i + 1;
+                }
+            }
+            while (i < mid) { out.push(order[i]); i = i + 1; }
+            while (j < hi) { out.push(order[j]); j = j + 1; }
+            lo = hi;
+        }
+        order = out;
+        width = width * 2;
+    }
+    return order;
+}
+
+## The unique check of a sorted spool: two entries with equal keys (and no NULL key, unless NULLS NOT DISTINCT)
+## raise "could not create unique index".
+safe func checkSortedUnique(cache: SysCache, edits bt: BTRel, items: list[SpoolItem], order: list[int]): void {
+    for (var k = 1; k < order.length(); k = k + 1) {
+        let a = items[order[k - 1]];
+        let b = items[order[k]];
+        var equal = true;
+        var hasnull = false;
+        for (var i = 0; i < bt.nkeyatts; i = i + 1) {
+            if (bt.compareCol(i, a.isnull[i], a.values[i], a.refs[i], b.isnull[i], b.values[i], b.refs[i]) != 0) {
+                equal = false;
+                break;
+            }
+            if (a.isnull[i]) { hasnull = true; }
+        }
+        if (not equal) { continue; }
+        if (hasnull and not bt.info.nullsNotDistinct) { continue; }
+        bt.deformA(a.tup, 0, bt.nkeyatts);
+        let desc = BuildIndexValueDescription(cache, bt, bt.wa);
+        let name = bt.index.relname;
+        let e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_UNIQUE_VIOLATION,
+            message = "could not create unique index \"" + name + "\"", detail = "Key " + desc + " is duplicated.",
+            file = "tuplesortvariants.c", line = 1706, routine = "comparetup_index_btree_tiebreak");
+        throw PgError(errtableconstraint(e, cache, bt.heap, name));
+    }
+}
+
+## The pages of one level being filled (BTPageState).
+class BTPageState {
+    pub var page: PageData;
+    pub var blkno: int;
+    pub var lowkey: PageData;
+    pub var lastoff: int = P_HIKEY;
+    pub var lastextra: int = 0;
+    pub let level: int;
+    pub let full: int;
+
+    pub func constructor(page: PageData, blkno: int, level: int, full: int) {
+        self.page = page;
+        self.blkno = blkno;
+        self.level = level;
+        self.full = full;
+        self.lowkey = PageData(0);
+    }
+}
+
+## BTWriteState: the pages written so far (by block number) and the levels being filled.
+class BTWriteState {
+    pub var pages: dict[int, PageData] = {};
+    pub var states: list[BTPageState] = [];
+    pub var allocated: int = 1;
+    pub let leafFull: int;
+
+    pub func constructor(leafFull: int) { self.leafFull = leafFull; }
+
+    pub modifier func write(blkno: int, page: PageData): void { self.pages[blkno] = page; }
+}
+
+## _bt_blnewpage.
+safe func blnewpage(level: int): PageData {
+    var p = newPageData();
+    _bt_pageinit(edits: p);
+    btSetPrev(edits: p, P_NONE);
+    btSetNext(edits: p, P_NONE);
+    btSetLevel(edits: p, level);
+    if (level > 0) { btSetFlags(edits: p, 0); } else { btSetFlags(edits: p, BTP_LEAF); }
+    btSetCycleId(edits: p, 0);
+    PageSetLower(edits: p, PageGetLower(p) + SizeOfItemIdData);
+    return p;
+}
+
+## _bt_pagestate.
+safe func pagestate(edits ws: BTWriteState, level: int): BTPageState {
+    let p = blnewpage(level);
+    let blkno = ws.allocated;
+    ws.allocated = ws.allocated + 1;
+    var full = ws.leafFull;
+    if (level > 0) { full = BLCKSZ * (100 - BTREE_NONLEAF_FILLFACTOR) / 100; }
+    return BTPageState(p, blkno, level, full);
+}
+
+## _bt_slideleft: the rightmost page of a level has no high key: its items move down one line pointer.
+func slideleft(edits p: PageData): void {
+    let maxoff = PageGetMaxOffsetNumber(p);
+    for (var off = P_FIRSTKEY; off <= maxoff; off = off + 1) {
+        setU32(edits: p, itemIdPos(off - 1), ItemIdRaw(p, off));
+    }
+    PageSetLower(edits: p, PageGetLower(p) - SizeOfItemIdData);
+}
+
+## _bt_sortaddtup.
+safe func sortaddtup(edits page: PageData, itemsize: int, t: PageData, to: int, off: int, newfirstdataitem: bool): void {
+    var ok = 0;
+    if (newfirstdataitem) {
+        var trunc = newIndexTuple(SizeOfIndexTupleData);
+        copyBytes(edits: trunc, 0, t, to, 6);
+        setU16(edits: trunc, 6, SizeOfIndexTupleData);
+        BTreeTupleSetNAtts(edits: trunc, 0, 0, false);
+        ok = PageAddItemExtended(edits: page, trunc, 0, SizeOfIndexTupleData, off, 0);
+    } else {
+        ok = PageAddItemExtended(edits: page, t, to, itemsize, off, 0);
+    }
+    if (ok == InvalidOffsetNumber) { throw btError("failed to add item to the index page", "_bt_sortaddtup"); }
+}
+
+## _bt_buildadd: add `itup` to the page being filled at `level` (finishing that page first when it is full).
+safe func buildadd(edits bt: BTRel, edits ws: BTWriteState, level: int, itup: PageData, truncextra: int): void {
+    var st = ws.states[level];
+    var npage = st.page;
+    var nblkno = st.blkno;
+    var lastOff = st.lastoff;
+    let lastTruncextra = st.lastextra;
+    st.lastextra = truncextra;
+    let pgspc = PageGetFreeSpace(npage);
+    let itupsz = MAXALIGN(itSize(itup, 0));
+    let isleaf = level == 0;
+    if (itupsz > BTMaxItemSize) {
+        throw btError("index row size " + itupsz.to_string() + " exceeds btree version 4 maximum " +
+            BTMaxItemSize.to_string() + " for index \"" + bt.index.relname + "\"", "_bt_check_third_page");
+    }
+    var leafExtra = 0;
+    if (isleaf) { leafExtra = MAXALIGN(6); }
+    if (pgspc < itupsz + leafExtra or (pgspc + lastTruncextra < st.full and lastOff > P_FIRSTKEY)) {
+        var opage = npage;
+        let oblkno = nblkno;
+        npage = blnewpage(level);
+        nblkno = ws.allocated;
+        ws.allocated = ws.allocated + 1;
+        let lastLen = ItemIdGetLength(opage, lastOff);
+        var oitup = CopyIndexTuple(opage, ItemIdGetOffset(opage, lastOff));
+        sortaddtup(edits: npage, lastLen, oitup, 0, P_FIRSTKEY, not isleaf);
+        # the moved item's line pointer becomes the old page's high key
+        setU32(edits: opage, itemIdPos(P_HIKEY), ItemIdRaw(opage, lastOff));
+        setU32(edits: opage, itemIdPos(lastOff), 0);
+        PageSetLower(edits: opage, PageGetLower(opage) - SizeOfItemIdData);
+        if (isleaf) {
+            let lastleftOff = ItemIdGetOffset(opage, lastOff - 1);
+            let truncated = bt.truncate(opage, lastleftOff, oitup, 0);
+            if (not PageIndexTupleOverwrite(edits: opage, P_HIKEY, truncated, 0, itSize(truncated, 0))) {
+                throw btError("failed to add high key to the index page", "_bt_buildadd");
+            }
+            oitup = CopyIndexTuple(opage, ItemIdGetOffset(opage, P_HIKEY));
+        }
+        if (ws.states.length() == level + 1) {
+            let ns = pagestate(edits: ws, level + 1);
+            ws.states.push(ns);
+        }
+        var lk = st.lowkey;
+        BTreeTupleSetDownLink(edits: lk, 0, oblkno);
+        buildadd(edits: bt, edits: ws, level + 1, lk, 0);
+        st.lowkey = CopyIndexTuple(oitup, 0);
+        btSetNext(edits: opage, nblkno);
+        btSetPrev(edits: npage, oblkno);
+        btSetNext(edits: npage, P_NONE);
+        ws.write(oblkno, opage);
+        lastOff = P_FIRSTKEY;
+    }
+    if (lastOff == P_HIKEY) {
+        var lk = newIndexTuple(SizeOfIndexTupleData);
+        BTreeTupleSetNAtts(edits: lk, 0, 0, false);
+        st.lowkey = lk;
+    }
+    lastOff = lastOff + 1;
+    sortaddtup(edits: npage, itupsz, itup, 0, lastOff, not isleaf and lastOff == P_FIRSTKEY);
+    st.page = npage;
+    st.blkno = nblkno;
+    st.lastoff = lastOff;
+}
+
+## _bt_uppershutdown: finish each level's last page (the top one is the root) and write the metapage.
+safe func uppershutdown(edits bt: BTRel, edits ws: BTWriteState, allequalimage: bool): void {
+    var rootblkno = P_NONE;
+    var rootlevel = 0;
+    var level = 0;
+    while (level < ws.states.length()) {
+        var s = ws.states[level];
+        if (level == ws.states.length() - 1) {
+            var pg = s.page;
+            btSetFlags(edits: pg, btFlags(pg) | BTP_ROOT);
+            rootblkno = s.blkno;
+            rootlevel = level;
+        } else {
+            var lk = s.lowkey;
+            BTreeTupleSetDownLink(edits: lk, 0, s.blkno);
+            buildadd(edits: bt, edits: ws, level + 1, lk, 0);
+        }
+        var pg = s.page;
+        slideleft(edits: pg);
+        ws.write(s.blkno, pg);
+        level = level + 1;
+    }
+    var meta = newPageData();
+    _bt_initmetapage(edits: meta, rootblkno, rootlevel, allequalimage);
+    ws.write(BTREE_METAPAGE, meta);
+}
+
+## _bt_sort_dedup_finish_pending.
+safe func sortDedupFinishPending(edits bt: BTRel, edits ws: BTWriteState, edits d: BTDedupState): void {
+    if (d.nitems == 1) {
+        buildadd(edits: bt, edits: ws, 0, d.base, 0);
+    } else {
+        let posting = _bt_form_posting(d.base, d.htids);
+        let truncextra = itSize(posting, 0) - BTreeTupleGetPostingOffset(posting, 0);
+        buildadd(edits: bt, edits: ws, 0, posting, truncextra);
+    }
+    d.nmaxitems = 0;
+    d.htids = [];
+    d.nitems = 0;
+    d.phystupsize = 0;
+}
+
+## _bt_allequalimage: deduplication is safe when every key column's opclass has an equalimage function that
+## says so (and there are no INCLUDE columns).
+pub safe func _bt_allequalimage(cache: SysCache, bt: BTRel): bool {
+    if (bt.natts != bt.nkeyatts) { return false; }
+    for (var i = 0; i < bt.nkeyatts; i = i + 1) {
+        let t = bt.info.opcintype[i];
+        if (get_opfamily_proc(cache, bt.info.opfamily[i], t, t, 4) == 0) { return false; }
+    }
+    return true;
+}
+
+## btbuild: build the index of `bt` (whose storage is empty) from its heap; returns the tuple counts.
+pub safe func btbuild(cache: SysCache, edits bt: BTRel): IndexBuildResult {
+    var res = IndexBuildResult();
+    if (bt.index.br.nblocks != 0) {
+        throw btError("index \"" + bt.index.relname + "\" already contains data", "btbuild");
+    }
+    let heap = bt.heap;
+    let isunique = bt.info.isUnique;
+    let oldestXmin = OldestNonRemovableXid(heap.dbOid, heap.isTemp());
+    let hdesc = heapTupleDesc(heap);
+    var hslot = TupleTableSlot(hdesc);
+    var hd = HeapSlotDeformer(heap.desc, heap.relid);
+    hslot.setDeformer(hd);
+    var maxatt = 0;
+    for (a in bt.info.indkey) { if (a > maxatt) { maxatt = a; } }
+    var spool: list[SpoolItem] = [];
+    var spool2: list[SpoolItem] = [];
+    var havedead = false;
+    var reltuples = 0.0;
+    var indtuples = 0.0;
+    let nblocks = heap.br.nblocks;
+    for (var blk = 0; blk < nblocks; blk = blk + 1) {
+        let buf = ReadBuffer(heap.br, blk);
+        heap_page_prune_opt(heap, buf);
+        var page = BufferGetPage(buf);
+        let roots = heap_get_root_tuples(page);
+        let maxoff = PageGetMaxOffsetNumber(page);
+        for (var offnum = 1; offnum <= maxoff; offnum = offnum + 1) {
+            if (not ItemIdIsNormal(page, offnum)) { continue; }
+            let off = ItemIdGetOffset(page, offnum);
+            var indexIt = true;
+            var alive = true;
+            let htsv = HeapTupleSatisfiesVacuum(edits: page, off, oldestXmin);
+            let im2 = htInfomask2(page, off);
+            if (htsv == HEAPTUPLE_DEAD) {
+                indexIt = false;
+                alive = false;
+            } else if (htsv == HEAPTUPLE_LIVE) {
+                reltuples = reltuples + 1.0;
+            } else if (htsv == HEAPTUPLE_RECENTLY_DEAD) {
+                if ((im2 & HEAP_HOT_UPDATED) != 0) { indexIt = false; }
+                alive = false;
+            } else if (htsv == HEAPTUPLE_INSERT_IN_PROGRESS) {
+                if (TransactionIdIsCurrentTransactionId(htXmin(page, off))) { reltuples = reltuples + 1.0; }
+            } else if (htsv == HEAPTUPLE_DELETE_IN_PROGRESS) {
+                let xwait = HeapTupleHeaderGetUpdateXid(page, off);
+                if (not TransactionIdIsCurrentTransactionId(xwait)) {
+                    reltuples = reltuples + 1.0;
+                } else if ((im2 & HEAP_HOT_UPDATED) != 0) {
+                    indexIt = false;
+                }
+                alive = false;
+            }
+            if (not indexIt) { continue; }
+            var tid = blk * 65536 + offnum;
+            if ((im2 & HEAP_ONLY_TUPLE) != 0) {
+                let root = roots[offnum - 1];
+                if (root == 0) {
+                    throw btError("failed to find parent tuple for heap-only tuple at (" + blk.to_string() + "," +
+                        offnum.to_string() + ") in table \"" + heap.relname + "\"", "heapam_index_build_range_scan");
+                }
+                tid = blk * 65536 + root;
+            }
+            hd.setTuple(page, off, blk, offnum);
+            hslot.storeDeformable();
+            slot_getsomeattrs(edits: hslot, maxatt);
+            var vals: list[int] = [];
+            var refs: list[Datum] = [];
+            var nulls: list[bool] = [];
+            for (a in bt.info.indkey) {
+                vals.push(hslot.values[a - 1]);
+                refs.push(hslot.refs[a - 1]);
+                nulls.push(hslot.isnull[a - 1]);
+            }
+            let t = index_form_tuple(bt.desc, bt.natts, vals, refs, nulls, tid);
+            let item = SpoolItem(vals, refs, nulls, tid, t);
+            if (alive or not isunique) {
+                spool.push(item);
+            } else {
+                havedead = true;
+                spool2.push(item);
+            }
+            indtuples = indtuples + 1.0;
+        }
+        ReleaseBuffer(buf);
+    }
+    res.heapTuples = reltuples;
+    res.indexTuples = indtuples;
+    # _bt_leafbuild / _bt_load
+    let order = sortItems(edits: bt, spool);
+    if (isunique) { checkSortedUnique(cache, edits: bt, spool, order); }
+    let allequalimage = _bt_allequalimage(cache, bt);
+    var ws = BTWriteState(BLCKSZ * (100 - bt.info.fillfactor) / 100);
+    let deduplicate = allequalimage and not isunique and bt.info.deduplicate;
+    if (havedead) {
+        let order2 = sortItems(edits: bt, spool2);
+        var i = 0;
+        var j = 0;
+        while (i < order.length() or j < order2.length()) {
+            var load1 = true;
+            if (i >= order.length()) {
+                load1 = false;
+            } else if (j < order2.length()) {
+                if (btSpoolCompare(edits: bt, spool[order[i]], spool2[order2[j]]) > 0) { load1 = false; }
+            }
+            if (ws.states.length() == 0) {
+                let s = pagestate(edits: ws, 0);
+                ws.states.push(s);
+            }
+            if (load1) {
+                buildadd(edits: bt, edits: ws, 0, spool[order[i]].tup, 0);
+                i = i + 1;
+            } else {
+                buildadd(edits: bt, edits: ws, 0, spool2[order2[j]].tup, 0);
+                j = j + 1;
+            }
+        }
+    } else if (deduplicate) {
+        var d = BTDedupState();
+        d.maxpostingsize = (BLCKSZ * 10 / 100) / 8 * 8 - SizeOfItemIdData;
+        for (k in order) {
+            let t = spool[k].tup;
+            if (ws.states.length() == 0) {
+                let s = pagestate(edits: ws, 0);
+                ws.states.push(s);
+                _bt_dedup_start_pending(edits: d, t, 0, InvalidOffsetNumber);
+            } else if (bt.keepNattsFast(d.base, 0, t, 0) > bt.nkeyatts and _bt_dedup_save_htid(edits: d, t, 0)) {
+            } else {
+                sortDedupFinishPending(edits: bt, edits: ws, edits: d);
+                _bt_dedup_start_pending(edits: d, t, 0, InvalidOffsetNumber);
+            }
+        }
+        if (ws.states.length() > 0) { sortDedupFinishPending(edits: bt, edits: ws, edits: d); }
+    } else {
+        for (k in order) {
+            if (ws.states.length() == 0) {
+                let s = pagestate(edits: ws, 0);
+                ws.states.push(s);
+            }
+            buildadd(edits: bt, edits: ws, 0, spool[k].tup, 0);
+        }
+    }
+    uppershutdown(edits: bt, edits: ws, allequalimage);
+    # smgr_bulk_finish: the pages into the index's storage
+    let n = ws.allocated;
+    let bufs = ExtendBufferedRelBy(bt.index.br, n);
+    for (var b = 0; b < n; b = b + 1) {
+        var dst = BufferGetPage(bufs[b]);
+        if (ws.pages.contains(b)) { pageCopyInto(edits: dst, ws.pages[b]); }
+        MarkBufferDirty(bufs[b]);
+        ReleaseBuffer(bufs[b]);
+    }
+    return res;
+}
+
+## btbuildempty-like initialization of an empty index (no heap rows to read): just the metapage.
+pub safe func btbuildEmptyMeta(cache: SysCache, edits bt: BTRel): void {
+    let bufs = ExtendBufferedRelBy(bt.index.br, 1);
+    var p = BufferGetPage(bufs[0]);
+    _bt_initmetapage(edits: p, P_NONE, 0, _bt_allequalimage(cache, bt));
+    MarkBufferDirty(bufs[0]);
+    ReleaseBuffer(bufs[0]);
+}

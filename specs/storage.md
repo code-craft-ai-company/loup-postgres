@@ -108,8 +108,8 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
   - a new page when nothing fits;
   - so ctids match upstream for the same DML sequence.
 - **Update.** `heap_update` tries the same page first.
-  - When the new tuple fits and no indexed column changed (no indexes exist yet), the update is HOT
-    (HEAP_HOT_UPDATED + HEAP_ONLY_TUPLE).
+  - When the new tuple fits and no indexed column changed (`ExecIndexedColumnsUnchanged` over the table's
+    indexes), the update is HOT (HEAP_HOT_UPDATED + HEAP_ONLY_TUPLE).
   - Otherwise the old tuple is marked with xmax and lock bits, and the new version goes through
     `RelationGetBufferForTuple`.
   - `pd_prune_xid` is set as upstream sets it.
@@ -125,6 +125,29 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
 - **TOAST.** Not implemented (E04.11). A row too big for a page raises upstream's "row is too big" error.
   - CREATE TABLE still creates the TOAST table and index catalog rows, so OIDs match upstream.
   - Values are never compressed.
+
+## Indexes
+
+- **btree only**, over the same smgr pages as the heap (`source/backend/access/nbtree/`): the metapage,
+  BTPageOpaque, high keys, posting-list deduplication, `_bt_findsplitloc`'s split choice and
+  BTMaxItemSize are upstream's, so pageinspect, `relpages` and index-scan order match.
+- **CREATE INDEX** (`DefineIndex` → `index_create` → `index_build`) writes pg_class, pg_attribute, pg_index
+  and pg_depend as upstream and builds the index with a sort (`nbtsort.loup`, upstream's `_bt_buildadd` /
+  `_bt_uppershutdown` page layout). `index_update_stats` sets relpages/reltuples (an empty index keeps
+  relpages 0 and reltuples -1, as upstream's `reltuples < 0` rule gives).
+- **Maintenance**: `ExecInsertIndexTuples` on INSERT/COPY and on a non-HOT UPDATE; DELETE leaves the entries
+  for VACUUM. UNIQUE indexes check with `_bt_check_unique` at insert time and while building.
+- **VACUUM** removes the entries of dead line pointers (`btbulkdelete`, posting lists lose the dead TIDs) and
+  updates the index's pg_class row; it does not delete pages that become empty.
+- **Scans**: IndexScan, IndexOnlyScan (visibility map first, heap tuple only when the page is not
+  all-visible), and bitmap scans whose bitmaps are exact TID lists (no lossy pages, so no recheck).
+- **The catalog indexes** (the `DECLARE_*_INDEX` ones) are catcache keys, not stored pages: their pg_class
+  rows carry `relpages` 0 and `reltuples` -1 where upstream, which really builds them in initdb, reports the
+  pages it wrote. `indisprimary` of a `DECLARE_UNIQUE_INDEX_PKEY` index is true, as initdb's
+  `ALTER TABLE ... ADD PRIMARY KEY USING INDEX ...` leaves it; the matching pg_constraint row is missing
+  until table constraints exist.
+- Not here: expressions, partial indexes, CONCURRENTLY, REINDEX, the other access methods, and the
+  PRIMARY KEY / UNIQUE table constraints (those need pg_constraint).
 
 ## Catalog changes under transactions
 
@@ -161,7 +184,8 @@ The tests compare these rows with the reference (`tests/unit/tcop/tables_test.lp
 
 ## Not yet
 
-- Indexes (E04.8).
+- Index access methods other than btree (E11.2 hash, E11.3-E11.6), index expressions, partial indexes,
+  CREATE INDEX CONCURRENTLY and REINDEX (E10.4); the btree slice above is E11.1 with E07.4's scan nodes.
 - TRUNCATE.
 - ALTER TABLE.
 - VACUUM / ANALYZE, which would update relpages, reltuples and relallvisible.
