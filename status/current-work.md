@@ -1,4 +1,4 @@
-# Current work — 2026-12-06
+# Current work — 2026-12-08
 
 ## NOW
 - 2026-12-06 (lead): toolchain Loup Lite 1.36.1 (user: better perf and memory; 1.36.0 kept in ~/.loup-1.36.0),
@@ -81,7 +81,7 @@
   pg_sequence_parameters, pg_sequences view, privileges. indxpath (19b5993): partial index paths are dropped (no
   Gather) instead of failing; 120,000-row serial PK table inserts in 4.4 s natively and its index plans work.
   Verified on main ab1f65a: 200/200 unit files, native build, wire corpora identical except indexes (known gaps).
-  Views (branch worktree-agent-a76e63b45fa2e6a11): CREATE [OR REPLACE] [TEMP] VIEW, DROP VIEW (CASCADE/RESTRICT
+  Views merged (f2690ee -> 47b679d): CREATE [OR REPLACE] [TEMP] VIEW, DROP VIEW (CASCADE/RESTRICT
   over pg_depend), the _RETURN rule, rewriter view expansion, pg_get_viewdef/pg_get_ruledef, system_views.sql run
   at startup (99/102 commands: CREATE RULE pg_settings_u/_n and a column-privilege REVOKE fail). Also: fmgr_sql
   (non-inlined SQL functions, so psql's col_description/obj_description and \d+ work), ARRAY sublinks,
@@ -90,8 +90,16 @@
   constraints 1348 -> 842, create_index 1490 -> 1354, inherit 3271 -> 2741, select_views 1511 -> 1179, create_table
   771 -> 771. Open: CREATE RULE, updatable views, security_barrier/check_option at run time, setup_privileges,
   COMMENT/initdb descriptions, pg_settings (SRF in FROM returning rows), pg_table_size. Startup is now ~4.3-4.5 s
-  (bootstrap ~2.3 s + system_views ~2.1 s), close to loup_server.sh's 5 s readiness wait: a problem to fix.
-  Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
+  (bootstrap ~2.3 s + system_views ~2.1 s); loup_server.sh now waits up to 30 s (fc7328f). Still a problem to fix.
+  Verified on main fc7328f: 206/206 unit files, native build, wire corpora identical except indexes (known gaps).
+  pg_regress 2026-12-07 23:03 on fc7328f (full schedule minus opr_sanity): stopped at test 55 (pg_ndistinct), 4/55 ok
+  (test_setup, md5, circle, comments), probably killed for low memory: server RSS 4 GB at 1 min, 11 GB at 3 min,
+  12.9 GB at the end (scratch lead/regress-rss.log). So the leak is not only opr_sanity; type_sanity (140 s) and
+  stats_import (79 s) are heavy. No JSON written; tests/compat latest is still the 3/242 run of 2026-12-07 10:41.
+  Do not rerun the full schedule until Loup 1.36.2 (Result-payload release) or unless asked; meanwhile run it in
+  groups with a server restart between them.
+  Next gaps: SRFs in FROM returning rows (pg_settings, pg_input_error_info), CREATE RULE + updatable views, ALTER
+  TABLE, to_char/extract, network types, E01.7 extended query protocol, startup time.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
   diff_analyze 30,672/31,999 identical. Native checker builds in diff_syntax now take the build lock (61ca3bc).
@@ -136,7 +144,9 @@ part by part and libOS has no TCP_NODELAY (40 ms delayed-ACK stall per response 
   tcop/simple_query.loup GetCurrentTimestamp() feeds now() / statement_timestamp() / 'now' (verified on the native server).
 
 ## NEXT
-1. Merge lexer / catalog / float branches as they finish.
-2. Grammar semantic actions (gram.y → parse nodes) once tables + nodes land; then parse analysis E02.7/E02.8.
-3. E09.3 numeric, E09.4 text/varchar/char; E06 executor + E05 planner minimum to run `SELECT 1` → pg_regress past setup.
-4. E01.7 extended query protocol; E00.10 TAP runner; E00.11 scoreboard posting; E00.15 regress.so helpers.
+Wave 10 (at most 2 agents, one native build at a time):
+1. SRFs in FROM returning rows (pg_settings, pg_input_error_info) and CREATE RULE + updatable views.
+2. ALTER TABLE; to_char/extract; network types (inet/cidr/macaddr).
+3. E01.7 extended query protocol; startup time (bootstrap + system_views.sql ~4.4 s).
+4. On Loup 1.36.2: re-measure server RSS and run the full pg_regress schedule.
+Later: E00.10 TAP runner; E00.11 scoreboard posting; E00.15 regress.so helpers.
