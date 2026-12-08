@@ -60,7 +60,8 @@ FAMILIES = [
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
-    ("reg", ["regproc", "partitionfuncs", "enum_funcs", "acl_funcs", "ruleutils_fmgr", "backend.catalog.pg_publication",
+    ("reg", ["regproc", "partitionfuncs", "enum_funcs", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
+             "backend.catalog.pg_publication",
              "backend.catalog.objectaddress"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
