@@ -74,6 +74,16 @@
     ruleutils (24 cases) identical; fmgr 1,719/3,149. psql \d t still fails: no pg_roles view (no views at all yet);
     \d+ needs col_description, \di+ pg_table_size; ARRAY(subquery) in a join gives "datum is Word, not Array".
   Verified on main b09ef5e: 199/199 unit files, native build, all wire corpora identical except indexes (known gaps).
+  Wave 9: sequences merged (30b1372 -> e4587e5): CREATE/ALTER/DROP SEQUENCE, nextval/currval/setval/lastval,
+  pg_sequence_last_value, pg_get_serial_sequence, serial/bigserial/smallserial, GENERATED AS IDENTITY, OVERRIDING;
+  wire sequences (78 cases) identical. Regress diff lines: sequence 832 -> 231, identity 942 -> 610, delete 39 -> 4,
+  returning 913 -> 728. Open: ALTER SEQUENCE RENAME/OWNER/SCHEMA (no ALTER TABLE yet), TRUNCATE RESTART IDENTITY,
+  pg_sequence_parameters, pg_sequences view, privileges. indxpath (19b5993): partial index paths are dropped (no
+  Gather) instead of failing; 120,000-row serial PK table inserts in 4.4 s natively and its index plans work.
+  Verified on main ab1f65a: 200/200 unit files, native build, wire corpora identical except indexes (known gaps).
+  Views (CREATE/DROP VIEW, rewriter expansion, system_views.sql at startup, pg_get_viewdef/ruledef): written,
+  uncommitted in worktree agent-a76e63b45fa2e6a11; its native build was killed for low memory and, per the user's
+  rule, not restarted: waiting for the user's go-ahead. Not yet natively built or wire-tested.
   Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
