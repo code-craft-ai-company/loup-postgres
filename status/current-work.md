@@ -81,9 +81,16 @@
   pg_sequence_parameters, pg_sequences view, privileges. indxpath (19b5993): partial index paths are dropped (no
   Gather) instead of failing; 120,000-row serial PK table inserts in 4.4 s natively and its index plans work.
   Verified on main ab1f65a: 200/200 unit files, native build, wire corpora identical except indexes (known gaps).
-  Views (CREATE/DROP VIEW, rewriter expansion, system_views.sql at startup, pg_get_viewdef/ruledef): written,
-  uncommitted in worktree agent-a76e63b45fa2e6a11; its native build was killed for low memory and, per the user's
-  rule, not restarted: waiting for the user's go-ahead. Not yet natively built or wire-tested.
+  Views (branch worktree-agent-a76e63b45fa2e6a11): CREATE [OR REPLACE] [TEMP] VIEW, DROP VIEW (CASCADE/RESTRICT
+  over pg_depend), the _RETURN rule, rewriter view expansion, pg_get_viewdef/pg_get_ruledef, system_views.sql run
+  at startup (99/102 commands: CREATE RULE pg_settings_u/_n and a column-privilege REVOKE fail). Also: fmgr_sql
+  (non-inlined SQL functions, so psql's col_description/obj_description and \d+ work), ARRAY sublinks,
+  CURRENT_USER/SESSION_USER/CURRENT_CATALOG, aclitem in heap tuples and Consts, pg_rewrite descriptions, SELECT INTO
+  natively. Wire views (67 cases) identical with \d, \d+, \dv, \dt. Regress diff lines: create_view 2023 -> 1453,
+  constraints 1348 -> 842, create_index 1490 -> 1354, inherit 3271 -> 2741, select_views 1511 -> 1179, create_table
+  771 -> 771. Open: CREATE RULE, updatable views, security_barrier/check_option at run time, setup_privileges,
+  COMMENT/initdb descriptions, pg_settings (SRF in FROM returning rows), pg_table_size. Startup is now ~4.3-4.5 s
+  (bootstrap ~2.3 s + system_views ~2.1 s), close to loup_server.sh's 5 s readiness wait: a problem to fix.
   Next gaps: EXPLAIN, PRIMARY KEY/UNIQUE constraints, expression deparser (pg_get_expr), SRFs in FROM returning rows.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
