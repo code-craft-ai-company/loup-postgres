@@ -1,0 +1,1050 @@
+@mode(host.dual)
+
+# The trigger manager's run-time half: a relation's triggers (RelationBuildTriggers), the BEFORE and AFTER
+# row and statement trigger calls of INSERT, UPDATE and DELETE (ExecBR*/ExecAR*/ExecBS*/ExecAS* Triggers,
+# TriggerEnabled, ExecCallTriggerFunc), the after-trigger event queue with its query levels, deferred events,
+# SET CONSTRAINTS and the transaction and subtransaction ends (AfterTriggerSaveEvent, AfterTriggerBeginQuery,
+# AfterTriggerEndQuery, AfterTriggerFireDeferred, AfterTriggerEndXact, AfterTriggerBeginSubXact,
+# AfterTriggerEndSubXact, AfterTriggerSetState).
+# Upstream: src/backend/commands/trigger.c (the second half).
+#
+# An event keeps the trigger, the relation and the ctids of its rows; the rows are fetched again when it fires
+# (SnapshotAny), as upstream does. Trigger functions that run here: the referential integrity functions
+# (backend.utils.adt.ri_triggers), suppress_redundant_updates_trigger, and regress.so's trigger_return_old.
+# A trigger whose function cannot run here (no procedural languages yet) fails when it fires. Not yet:
+# transition tables, INSTEAD OF triggers (views are not modified yet), TRUNCATE triggers, EXPLAIN ANALYZE's
+# trigger times, partitioned tables, the session_replication_role "replica" and "local" roles.
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_UNDEFINED_OBJECT);
+from backend.utils.fmgr.datum import (Datum, noRef, datumIsEqual);
+from backend.utils.fmgr.fmgrsession import (FmgrSession, runningFmgrSession);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.catalog.catstore import (Datum as CatDatum, CatTuple);
+from backend.catalog.heap import (catalogTuples, classTuple);
+from backend.catalog.namespaces import (LookupExplicitNamespace);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relhastriggers);
+from backend.catalog.generated.pg_trigger_d import (TriggerRelationId, Anum_pg_trigger_oid, Anum_pg_trigger_tgrelid,
+    Anum_pg_trigger_tgparentid, Anum_pg_trigger_tgname, Anum_pg_trigger_tgfoid, Anum_pg_trigger_tgtype,
+    Anum_pg_trigger_tgenabled, Anum_pg_trigger_tgisinternal, Anum_pg_trigger_tgconstrrelid,
+    Anum_pg_trigger_tgconstrindid, Anum_pg_trigger_tgconstraint, Anum_pg_trigger_tgdeferrable,
+    Anum_pg_trigger_tginitdeferred, Anum_pg_trigger_tgattr, Anum_pg_trigger_tgargs, Anum_pg_trigger_tgqual,
+    Anum_pg_trigger_tgoldtable, Anum_pg_trigger_tgnewtable);
+from backend.catalog.generated.pg_constraint_d import (ConstraintRelationId, Anum_pg_constraint_oid,
+    Anum_pg_constraint_conname, Anum_pg_constraint_connamespace, Anum_pg_constraint_condeferrable,
+    Anum_pg_constraint_conparentid);
+from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_prolang, Anum_pg_proc_prosrc);
+from backend.catalog.generated.syscache_ids import (PROCOID);
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.list import (listCells, makeList);
+from backend.nodes.readfuncs import (stringToNode);
+from backend.nodes.generated.parsenodes import (ConstraintsSetStmt);
+from backend.nodes.generated.primnodes import (RangeVar);
+from backend.rewrite.rewriteManip_rules import (ChangeVarNodes);
+from backend.executor.execnodes import (EState, TupleDesc, TupleTableSlot, ExprState, ExprContext, slot_getallattrs);
+from backend.executor.execExpr import (ExecInitQual, ExprBuildContext, INNER_VAR, OUTER_VAR);
+from backend.executor.execExprInterp import (ExecQual);
+from backend.access.heap.heapam import (heap_fetch, HeapSlotDeformer);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.transam.xact import (Xact, XactTriggerHooks, currentXact, haveCurrentXact, GetCurrentCommandId,
+    GetCurrentTransactionNestLevel);
+from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_ANY, PushActiveSnapshot, PopActiveSnapshot,
+    GetSnapshotData);
+from backend.utils.fmgroids import (F_SUPPRESS_REDUNDANT_UPDATES_TRIGGER);
+from backend.utils.adt.ri_triggers import (RI_FKey_trigger_type, callRITriggerFunction, isRITriggerFunction,
+    RI_FKey_pk_upd_check_required, RI_FKey_fk_upd_check_required);
+from backend.commands.trigger_types import (Trigger, TriggerDesc, TriggerData, TRIGGER_TYPE_ROW,
+    TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT, TRIGGER_TYPE_DELETE, TRIGGER_TYPE_UPDATE, TRIGGER_TYPE_AFTER,
+    TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_MATCHES, TRIGGER_EVENT_INSERT, TRIGGER_EVENT_DELETE,
+    TRIGGER_EVENT_UPDATE, TRIGGER_EVENT_TIMINGMASK,
+    TRIGGER_EVENT_OPMASK, TRIGGER_EVENT_ROW, TRIGGER_EVENT_BEFORE, TRIGGER_FIRES_ON_REPLICA,
+    TRIGGER_DISABLED, RI_TRIGGER_PK, RI_TRIGGER_FK);
+
+# what a trigger function returned (ExecCallTriggerFunc): NULL, tg_trigtuple, tg_newtuple
+const TRIGGER_RESULT_NULL: int = 0;
+const TRIGGER_RESULT_TRIGTUPLE: int = 1;
+const TRIGGER_RESULT_NEWTUPLE: int = 2;
+
+const C_LANGUAGE_ID: int = 13;
+
+func teStr(s: string?): string {
+    match (s) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+
+# ---------------------------------------------------------------- RelationBuildTriggers
+
+## The tgargs bytea as stored (byteain's input: each argument followed by \000, backslashes doubled), split.
+pub func decodeTriggerArgs(s: string): list[string] {
+    var out: list[string] = [];
+    var cur = "";
+    var i = 0;
+    let n = s.byteLength();
+    while (i < n) {
+        let c = s.byteAt(i);
+        if (c == 92 and i + 3 < n and s.substring(i, i + 4) == "\\000") {
+            out.push(cur);
+            cur = "";
+            i = i + 4;
+        } else if (c == 92 and i + 1 < n and s.byteAt(i + 1) == 92) {
+            cur = cur + "\\";
+            i = i + 2;
+        } else {
+            cur = cur + s.substring(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+## The Trigger of one pg_trigger row.
+pub safe func triggerFromTuple(t: CatTuple): Trigger {
+    var tg = Trigger();
+    tg.tgoid = t.getOid(Anum_pg_trigger_oid);
+    tg.tgname = t.getText(Anum_pg_trigger_tgname);
+    tg.tgfoid = t.getOid(Anum_pg_trigger_tgfoid);
+    tg.tgtype = t.getInt(Anum_pg_trigger_tgtype);
+    tg.tgenabled = t.getText(Anum_pg_trigger_tgenabled);
+    tg.tgisinternal = t.getBool(Anum_pg_trigger_tgisinternal);
+    tg.tgisclone = t.getOid(Anum_pg_trigger_tgparentid) != 0;
+    tg.tgconstrrelid = t.getOid(Anum_pg_trigger_tgconstrrelid);
+    tg.tgconstrindid = t.getOid(Anum_pg_trigger_tgconstrindid);
+    tg.tgconstraint = t.getOid(Anum_pg_trigger_tgconstraint);
+    tg.tgdeferrable = t.getBool(Anum_pg_trigger_tgdeferrable);
+    tg.tginitdeferred = t.getBool(Anum_pg_trigger_tginitdeferred);
+    match (t.get(Anum_pg_trigger_tgattr)) {
+        CatDatum.IntArray(a) => { tg.tgattr = a; }
+        _ => {}
+    }
+    match (t.get(Anum_pg_trigger_tgargs)) {
+        CatDatum.Text(a) => { tg.tgargs = decodeTriggerArgs(a); }
+        _ => {}
+    }
+    match (t.get(Anum_pg_trigger_tgqual)) {
+        CatDatum.Text(q) => { tg.tgqual = q; }
+        _ => {}
+    }
+    match (t.get(Anum_pg_trigger_tgoldtable)) {
+        CatDatum.Text(q) => { tg.tgoldtable = q; }
+        _ => {}
+    }
+    match (t.get(Anum_pg_trigger_tgnewtable)) {
+        CatDatum.Text(q) => { tg.tgnewtable = q; }
+        _ => {}
+    }
+    return tg;
+}
+
+## Byte-wise name order (the trigger name index's C collation).
+func trigNameBefore(a: string, b: string): bool {
+    let n = a.byteLength();
+    let m = b.byteLength();
+    var i = 0;
+    while (i < n and i < m) {
+        let x = a.byteAt(i);
+        let y = b.byteAt(i);
+        if (x != y) { return x < y; }
+        i = i + 1;
+    }
+    return n < m;
+}
+
+## RelationBuildTriggers: the triggers of relation `relid` in name order (they fire in that order).
+pub safe func RelationBuildTriggers(cache: SysCache, relid: int): TriggerDesc {
+    var td = TriggerDesc();
+    var found: list[Trigger] = [];
+    for (t in catalogTuples(cache, TriggerRelationId)) {
+        if (t.getOid(Anum_pg_trigger_tgrelid) != relid) { continue; }
+        let tg = triggerFromTuple(t);
+        # insertion in name order
+        var out: list[Trigger] = [];
+        var placed = false;
+        for (x in found) {
+            if (not placed and trigNameBefore(tg.tgname, x.tgname)) {
+                out.push(tg);
+                placed = true;
+            }
+            out.push(x);
+        }
+        if (not placed) { out.push(tg); }
+        found = out;
+    }
+    td.triggers = found;
+    return td;
+}
+
+## The triggers of a relation whose pg_class row says it has some (relhastriggers), else none.
+pub safe func relationTriggers(cache: SysCache, relid: int): TriggerDesc {
+    let ct = classTuple(cache, relid);
+    if (not ct.getBool(Anum_pg_class_relhastriggers)) { return TriggerDesc(); }
+    return RelationBuildTriggers(cache, relid);
+}
+
+# ---------------------------------------------------------------- calling a trigger function
+
+## ExecCallTriggerFunc: what the function of `trigger` returns for `td`.
+safe func ExecCallTriggerFunc(cache: SysCache, td: TriggerData, rel: Relation): int {
+    let foid = td.trigger.tgfoid;
+    if (isRITriggerFunction(foid)) {
+        callRITriggerFunction(cache, foid, td, rel);
+        return TRIGGER_RESULT_NULL;
+    }
+    if (foid == F_SUPPRESS_REDUNDANT_UPDATES_TRIGGER) { return suppressRedundantUpdates(td); }
+    var proname = foid.to_string();
+    match (SearchSysCache1(cache, PROCOID, CatDatum.Int(foid))) {
+        Some(p) => {
+            proname = p.getText(2);
+            if (p.getOid(Anum_pg_proc_prolang) == C_LANGUAGE_ID and p.getText(Anum_pg_proc_prosrc) == "trigger_return_old") {
+                return TRIGGER_RESULT_TRIGTUPLE;
+            }
+        }
+        None => {}
+    }
+    throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "trigger function " + proname +
+        " is not supported by the Loup PostgreSQL server yet", "trigger.c", 0, "ExecCallTriggerFunc"));
+}
+
+## suppress_redundant_updates_trigger (utils/adt/trigfuncs.c): an UPDATE that changes nothing is skipped.
+safe func suppressRedundantUpdates(td: TriggerData): int {
+    if ((td.event & TRIGGER_EVENT_OPMASK) != TRIGGER_EVENT_UPDATE) {
+        throw PgError(makeError("39P01", "suppress_redundant_updates_trigger: must be called on update",
+            "trigfuncs.c", 45, "suppress_redundant_updates_trigger"));
+    }
+    if ((td.event & TRIGGER_EVENT_TIMINGMASK) != TRIGGER_EVENT_BEFORE) {
+        throw PgError(makeError("39P01", "suppress_redundant_updates_trigger: must be called before update",
+            "trigfuncs.c", 51, "suppress_redundant_updates_trigger"));
+    }
+    if ((td.event & TRIGGER_EVENT_ROW) == 0) {
+        throw PgError(makeError("39P01", "suppress_redundant_updates_trigger: must be called for each row",
+            "trigfuncs.c", 57, "suppress_redundant_updates_trigger"));
+    }
+    let o = td.trigSlot;
+    let n = td.newSlot;
+    for (var i = 0; i < o.natts; i = i + 1) {
+        if (o.isnull[i] != n.isnull[i]) { return TRIGGER_RESULT_NEWTUPLE; }
+        if (o.isnull[i]) { continue; }
+        if (o.values[i] != n.values[i]) { return TRIGGER_RESULT_NEWTUPLE; }
+        if (not datumIsEqual(o.refs[i], n.refs[i])) { return TRIGGER_RESULT_NEWTUPLE; }
+    }
+    return TRIGGER_RESULT_NULL;
+}
+
+func sessionCache(): SysCache {
+    match (runningFmgrSession()) {
+        Some(s) => { return s.cache; }
+        None => {}
+    }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "the trigger manager needs a session", "trigger.c", 0,
+        "AfterTriggerExecute"));
+}
+
+# ---------------------------------------------------------------- the event queue
+
+## One queued AFTER trigger event (AfterTriggerEventData + AfterTriggerSharedData): the trigger, its relation,
+## the event bits, its deferrability, and the ctids of its rows (old then new for an UPDATE; blk -1: none).
+pub class AfterTriggerEvent {
+    pub var tgoid: int = 0;
+    pub var relid: int = 0;
+    pub var event: int = 0;
+    pub var deferrable: bool = false;
+    pub var initdeferred: bool = false;
+    pub var done: bool = false;
+    pub var inProgress: bool = false;
+    pub var firingId: int = 0;
+    pub var blk1: int = -1;
+    pub var off1: int = 0;
+    pub var blk2: int = -1;
+    pub var off2: int = 0;
+
+    pub func constructor() { }
+
+    pub safe modifier func setInProgress(firingId: int): void {
+        self.inProgress = true;
+        self.firingId = firingId;
+    }
+
+    pub safe modifier func setDone(): void {
+        self.inProgress = false;
+        self.done = true;
+    }
+
+    pub safe modifier func clearFlags(): void {
+        self.inProgress = false;
+        self.done = false;
+    }
+
+    pub safe func copy(): AfterTriggerEvent {
+        var e = AfterTriggerEvent();
+        e.tgoid = self.tgoid;
+        e.relid = self.relid;
+        e.event = self.event;
+        e.deferrable = self.deferrable;
+        e.initdeferred = self.initdeferred;
+        e.firingId = self.firingId;
+        e.blk1 = self.blk1;
+        e.off1 = self.off1;
+        e.blk2 = self.blk2;
+        e.off2 = self.off2;
+        return e;
+    }
+}
+
+## The events of one query level (AfterTriggersQueryData).
+class QueryLevel {
+    pub var events: list[AfterTriggerEvent] = [];
+    pub func constructor() { }
+    pub safe modifier func add(e: AfterTriggerEvent): void { self.events.push(e); }
+    pub safe modifier func reset(): void { self.events = []; }
+    ## The events not fired yet (the fired ones are dropped).
+    pub safe modifier func dropDone(): void {
+        var keep: list[AfterTriggerEvent] = [];
+        for (e in self.events) { if (not e.done) { keep.push(e); } }
+        self.events = keep;
+    }
+}
+
+## SET CONSTRAINTS state (SetConstraintStateData): ALL, and per trigger.
+class SetConstraintState {
+    pub var allIsset: bool = false;
+    pub var allIsdeferred: bool = false;
+    pub var tgoids: list[int] = [];
+    pub var deferred: list[bool] = [];
+    pub func constructor() { }
+
+    pub safe func copy(): SetConstraintState {
+        var s = SetConstraintState();
+        s.allIsset = self.allIsset;
+        s.allIsdeferred = self.allIsdeferred;
+        s.tgoids = self.tgoids;
+        s.deferred = self.deferred;
+        return s;
+    }
+
+    pub safe modifier func setAll(deferred: bool): void {
+        self.tgoids = [];
+        self.deferred = [];
+        self.allIsset = true;
+        self.allIsdeferred = deferred;
+    }
+
+    pub safe modifier func setTrigger(tgoid: int, deferred: bool): void {
+        var ds: list[bool] = [];
+        var found = false;
+        for (var i = 0; i < self.tgoids.length(); i = i + 1) {
+            if (self.tgoids[i] == tgoid) {
+                ds.push(deferred);
+                found = true;
+            } else {
+                ds.push(self.deferred[i]);
+            }
+        }
+        if (not found) {
+            self.tgoids.push(tgoid);
+            ds.push(deferred);
+        }
+        self.deferred = ds;
+    }
+}
+
+## What a subtransaction start saved (AfterTriggersTransData).
+class TransLevel {
+    pub let level: int;
+    pub let eventsLen: int;
+    pub let queryDepth: int;
+    pub let firingCounter: int;
+    pub var hasState: bool = false;
+    pub var state: SetConstraintState;
+    pub func constructor(level: int, eventsLen: int, queryDepth: int, firingCounter: int) {
+        self.level = level;
+        self.eventsLen = eventsLen;
+        self.queryDepth = queryDepth;
+        self.firingCounter = firingCounter;
+        self.state = SetConstraintState();
+    }
+    pub safe modifier func saveState(s: SetConstraintState): void {
+        self.state = s;
+        self.hasState = true;
+    }
+}
+
+## A session's after-trigger state (upstream's static afterTriggers), installed as its transaction's
+## XactTriggerHooks.
+pub class AfterTriggersData : XactTriggerHooks {
+    ## The transaction's deferred events (afterTriggers.events).
+    pub var events: list[AfterTriggerEvent] = [];
+    pub var queryStack: list[QueryLevel] = [];
+    pub var queryDepth: int = -1;
+    pub var firingCounter: int = 1;
+    pub var state: SetConstraintState;
+    var transStack: list[TransLevel] = [];
+
+    pub func constructor() {
+        super();
+        self.state = SetConstraintState();
+    }
+
+    override pub func isQueue(): bool { return true; }
+
+    pub safe modifier func nextFiringId(): int {
+        let f = self.firingCounter;
+        self.firingCounter = f + 1;
+        return f;
+    }
+
+    ## AfterTriggerBeginQuery: the new query level.
+    pub safe modifier func beginQuery(): int {
+        self.queryDepth = self.queryDepth + 1;
+        if (self.queryStack.length() <= self.queryDepth) {
+            self.queryStack.push(QueryLevel());
+        } else {
+            var q = self.queryStack[self.queryDepth];
+            q.reset();
+        }
+        return self.queryDepth;
+    }
+
+    pub safe modifier func addEvent(e: AfterTriggerEvent): void {
+        if (self.queryDepth < 0) {
+            self.events.push(e);
+            return;
+        }
+        var q = self.queryStack[self.queryDepth];
+        q.add(e);
+    }
+
+    pub safe modifier func addDeferred(e: AfterTriggerEvent): void { self.events.push(e); }
+
+    pub safe modifier func setStateAll(deferred: bool): void {
+        var s = self.state;
+        s.setAll(deferred);
+    }
+
+    pub safe modifier func setStateTrigger(tgoid: int, deferred: bool): void {
+        var s = self.state;
+        s.setTrigger(tgoid, deferred);
+    }
+
+    ## The state is about to change in subtransaction `level`: keep a copy to restore on its abort.
+    pub safe modifier func saveStateForSubXact(level: int): void {
+        var k = self.transStack.length() - 1;
+        while (k >= 0) {
+            var t = self.transStack[k];
+            if (t.level == level) {
+                if (not t.hasState) { t.saveState(self.state.copy()); }
+                return;
+            }
+            k = k - 1;
+        }
+    }
+
+    pub safe modifier func popQueryLevel(level: int): void {
+        if (level < self.queryStack.length()) {
+            var q = self.queryStack[level];
+            q.reset();
+        }
+        self.queryDepth = level - 1;
+    }
+
+    pub safe modifier func dropDoneEvents(): void {
+        var keep: list[AfterTriggerEvent] = [];
+        for (e in self.events) { if (not e.done) { keep.push(e); } }
+        self.events = keep;
+    }
+
+    override pub safe modifier func fireDeferred(): void {
+        if (self.events.length() == 0) { return; }
+        AfterTriggerFireDeferred(edits: self);
+    }
+
+    override pub safe modifier func endXact(isCommit: bool): void {
+        self.events = [];
+        self.queryStack = [];
+        self.queryDepth = -1;
+        self.state = SetConstraintState();
+        self.transStack = [];
+    }
+
+    override pub safe modifier func beginSubXact(level: int): void {
+        self.transStack.push(TransLevel(level, self.events.length(), self.queryDepth, self.firingCounter));
+    }
+
+    override pub safe modifier func endSubXact(isCommit: bool, level: int): void {
+        var idx = -1;
+        var k = self.transStack.length() - 1;
+        while (k >= 0) {
+            if (self.transStack[k].level == level) {
+                idx = k;
+                break;
+            }
+            k = k - 1;
+        }
+        if (idx < 0) { return; }
+        let t = self.transStack[idx];
+        var rest: list[TransLevel] = [];
+        for (var i = 0; i < idx; i = i + 1) { rest.push(self.transStack[i]); }
+        self.transStack = rest;
+        if (isCommit) { return; }
+        while (self.queryDepth > t.queryDepth) {
+            let d = self.queryDepth;
+            self.popQueryLevel(d);
+        }
+        var kept: list[AfterTriggerEvent] = [];
+        for (var i = 0; i < self.events.length() and i < t.eventsLen; i = i + 1) { kept.push(self.events[i]); }
+        self.events = kept;
+        if (t.hasState) { self.state = t.state; }
+        for (e in self.events) {
+            if ((e.done or e.inProgress) and e.firingId >= t.firingCounter) {
+                var ev = e;
+                ev.clearFlags();
+            }
+        }
+    }
+}
+
+var FALLBACK_QUEUE: list[AfterTriggersData] = [];
+
+## The running session's after-trigger state (made on first use).
+pub safe func afterTriggers(): AfterTriggersData {
+    if (not haveCurrentXact()) {
+        if (FALLBACK_QUEUE.length() == 0) { FALLBACK_QUEUE.push(AfterTriggersData()); }
+        return FALLBACK_QUEUE[0];
+    }
+    var x = currentXact();
+    let h = x.triggers;
+    if (h.isQueue()) {
+        let d: AfterTriggersData = h as AfterTriggersData;
+        return d;
+    }
+    let d = AfterTriggersData();
+    let hh: XactTriggerHooks = d;
+    x.setTriggerQueue(hh);
+    return d;
+}
+
+## AfterTriggerBeginQuery: a statement that may queue events starts; returns its query level.
+pub safe func AfterTriggerBeginQuery(): int {
+    var at = afterTriggers();
+    return at.beginQuery();
+}
+
+## afterTriggerCheckState: whether the event is deferred now.
+func afterTriggerCheckState(at: AfterTriggersData, e: AfterTriggerEvent): bool {
+    if (not e.deferrable) { return false; }
+    let st = at.state;
+    for (var i = 0; i < st.tgoids.length(); i = i + 1) {
+        if (st.tgoids[i] == e.tgoid) { return st.deferred[i]; }
+    }
+    if (st.allIsset) { return st.allIsdeferred; }
+    return e.initdeferred;
+}
+
+## afterTriggerMarkEvents: the events of `evs` not fired or scheduled are marked to fire in firing cycle
+## `firingId`, but deferred ones when `immediateOnly`, which move to the transaction's list when `moveDeferred`.
+## Returns whether any was marked.
+safe func afterTriggerMarkEvents(edits at: AfterTriggersData, evs: list[AfterTriggerEvent], immediateOnly: bool,
+        moveDeferred: bool, firingId: int): bool {
+    var found = false;
+    for (e in evs) {
+        if (e.done or e.inProgress) { continue; }
+        var ev = e;
+        if (immediateOnly and afterTriggerCheckState(at, e)) {
+            if (moveDeferred) {
+                at.addDeferred(e.copy());
+                ev.setDone();
+            }
+            continue;
+        }
+        ev.setInProgress(firingId);
+        found = true;
+    }
+    return found;
+}
+
+## The triggers of the relations events fire on, loaded once per firing cycle.
+class TriggerDescCache {
+    pub var relids: list[int] = [];
+    pub var descs: list[TriggerDesc] = [];
+    pub var rels: list[Relation] = [];
+    pub func constructor() { }
+
+    pub safe modifier func lookup(cache: SysCache, relid: int): int {
+        for (var i = 0; i < self.relids.length(); i = i + 1) { if (self.relids[i] == relid) { return i; } }
+        self.relids.push(relid);
+        self.descs.push(RelationBuildTriggers(cache, relid));
+        self.rels.push(RelationIdGetRelation(cache, relid));
+        return self.relids.length() - 1;
+    }
+}
+
+## The row at (blk, off) of `rel`, whatever its visibility (SnapshotAny), into `slot`.
+safe func fetchEventRow(rel: Relation, blk: int, off: int, edits slot: TupleTableSlot): void {
+    let d = HeapSlotDeformer(rel.desc, rel.relid);
+    slot.setDeformer(d);
+    if (not heap_fetch(rel, blk, off, Snapshot(SNAPSHOT_ANY), d, edits: slot)) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "failed to fetch tuple1 for AFTER trigger", "trigger.c", 4450,
+            "AfterTriggerExecute"));
+    }
+    slot_getallattrs(edits: slot);
+}
+
+## AfterTriggerExecute: fire one event (nothing when its trigger is gone).
+safe func AfterTriggerExecute(cache: SysCache, e: AfterTriggerEvent, edits descs: TriggerDescCache): void {
+    let k = descs.lookup(cache, e.relid);
+    let td0 = descs.descs[k];
+    let rel = descs.rels[k];
+    var trig = Trigger();
+    var found = false;
+    for (t in td0.triggers) {
+        if (t.tgoid == e.tgoid) {
+            trig = t;
+            found = true;
+            break;
+        }
+    }
+    if (not found) { return; }
+    let desc = heapTupleDesc(rel);
+    var td = TriggerData(trig, desc);
+    td.event = e.event;
+    td.relid = e.relid;
+    if (e.blk1 >= 0) {
+        var s1 = td.trigSlot;
+        fetchEventRow(rel, e.blk1, e.off1, edits: s1);
+        td.hasTrigSlot = true;
+        td.trigBlk = e.blk1;
+        td.trigOff = e.off1;
+    }
+    if (e.blk2 >= 0) {
+        var s2 = td.newSlot;
+        fetchEventRow(rel, e.blk2, e.off2, edits: s2);
+        td.hasNewSlot = true;
+        td.newBlk = e.blk2;
+        td.newOff = e.off2;
+    }
+    ExecCallTriggerFunc(cache, td, rel);
+}
+
+## afterTriggerInvokeEvents: fire the events of `evs` marked for firing cycle `firingId`. Returns whether all
+## events of the list are fired.
+safe func afterTriggerInvokeEvents(cache: SysCache, evs: list[AfterTriggerEvent], firingId: int): bool {
+    var allFired = true;
+    var descs = TriggerDescCache();
+    for (e in evs) {
+        if (e.inProgress and e.firingId == firingId) {
+            AfterTriggerExecute(cache, e, edits: descs);
+            var ev = e;
+            ev.setDone();
+        } else if (not e.done) {
+            allFired = false;
+        }
+    }
+    return allFired;
+}
+
+## AfterTriggerEndQuery: the statement at query level `level` is done: its immediate events fire (and the
+## events those queue at this level), its deferred ones move to the transaction's list.
+pub safe func AfterTriggerEndQuery(level: int): void {
+    var at = afterTriggers();
+    if (level != at.queryDepth or level < 0) { return; }
+    let cache = sessionCache();
+    while (true) {
+        let q = at.queryStack[level];
+        let evs = q.events;
+        let fid = at.nextFiringId();
+        if (not afterTriggerMarkEvents(edits: at, evs, true, true, fid)) { break; }
+        if (afterTriggerInvokeEvents(cache, evs, fid)) {
+            # events queued while firing are in the level's list after `evs`
+            let q2 = at.queryStack[level];
+            if (q2.events.length() == evs.length()) { break; }
+        }
+        var qm = at.queryStack[level];
+        qm.dropDone();
+    }
+    at.popQueryLevel(level);
+}
+
+## AfterTriggerFireDeferred: at commit, every event still queued fires.
+safe func AfterTriggerFireDeferred(edits at: AfterTriggersData): void {
+    let cache = sessionCache();
+    PushActiveSnapshot(GetSnapshotData(GetCurrentCommandId(false)));
+    try {
+        while (true) {
+            let evs = at.events;
+            let fid = at.nextFiringId();
+            if (not afterTriggerMarkEvents(edits: at, evs, false, false, fid)) { break; }
+            let all = afterTriggerInvokeEvents(cache, evs, fid);
+            at.dropDoneEvents();
+            if (all and at.events.length() == 0) { break; }
+        }
+    } catch (PgError as e) {
+        PopActiveSnapshot();
+        throw e;
+    }
+    PopActiveSnapshot();
+}
+
+## Fire the transaction's events that are no longer deferred (SET CONSTRAINTS ... IMMEDIATE).
+safe func fireImmediateXactEvents(edits at: AfterTriggersData): void {
+    if (at.events.length() == 0) { return; }
+    let cache = sessionCache();
+    var pushed = false;
+    try {
+        while (true) {
+            let evs = at.events;
+            let fid = at.nextFiringId();
+            if (not afterTriggerMarkEvents(edits: at, evs, true, false, fid)) { break; }
+            if (not pushed) {
+                PushActiveSnapshot(GetSnapshotData(GetCurrentCommandId(false)));
+                pushed = true;
+            }
+            let all = afterTriggerInvokeEvents(cache, evs, fid);
+            if (GetCurrentTransactionNestLevel() <= 1) { at.dropDoneEvents(); }
+            if (all) { break; }
+        }
+    } catch (PgError as e) {
+        if (pushed) { PopActiveSnapshot(); }
+        throw e;
+    }
+    if (pushed) { PopActiveSnapshot(); }
+}
+
+# ---------------------------------------------------------------- SET CONSTRAINTS
+
+func setStateError(sqlstate: string, message: string, line: int): PgError {
+    return PgError(makeError(sqlstate, message, "trigger.c", line, "AfterTriggerSetState"));
+}
+
+## AfterTriggerSetState: SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }. `searchPath` is the
+## namespaces searched for an unqualified name, `dbname` the current database.
+pub safe func AfterTriggerSetState(cache: SysCache, stmt: ConstraintsSetStmt, searchPath: list[int],
+        dbname: string): void {
+    var at = afterTriggers();
+    let level = GetCurrentTransactionNestLevel();
+    if (level > 1) { at.saveStateForSubXact(level); }
+    if (stmt.constraints == None) {
+        at.setStateAll(stmt.deferred);
+    } else {
+        var conoids: list[int] = [];
+        let cons = catalogTuples(cache, ConstraintRelationId);
+        for (c in listCells(stmt.constraints)) {
+            let rv: RangeVar = c! as RangeVar;
+            let conname = teStr(rv.relname);
+            match (rv.catalogname) {
+                Some(cat) => {
+                    if (cat != dbname) {
+                        throw setStateError(ERRCODE_FEATURE_NOT_SUPPORTED, "cross-database references are not implemented: \"" +
+                            cat + "." + teStr(rv.schemaname) + "." + conname + "\"", 5851);
+                    }
+                }
+                None => {}
+            }
+            var nsps: list[int] = [];
+            match (rv.schemaname) {
+                Some(s) => { nsps.push(LookupExplicitNamespace(cache, s, false)); }
+                None => { nsps = searchPath; }
+            }
+            var found = false;
+            for (nsp in nsps) {
+                for (t in cons) {
+                    if (t.getText(Anum_pg_constraint_conname) != conname or
+                        t.getOid(Anum_pg_constraint_connamespace) != nsp) {
+                        continue;
+                    }
+                    if (t.getBool(Anum_pg_constraint_condeferrable)) {
+                        conoids.push(t.getOid(Anum_pg_constraint_oid));
+                    } else if (stmt.deferred) {
+                        throw setStateError(ERRCODE_WRONG_OBJECT_TYPE, "constraint \"" + conname + "\" is not deferrable",
+                            5902);
+                    }
+                    found = true;
+                }
+                if (found) { break; }
+            }
+            if (not found) {
+                throw setStateError(ERRCODE_UNDEFINED_OBJECT, "constraint \"" + conname + "\" does not exist", 5925);
+            }
+        }
+        # the constraints' children (partitions' constraints)
+        var k = 0;
+        while (k < conoids.length()) {
+            let parent = conoids[k];
+            for (t in cons) {
+                if (t.getOid(Anum_pg_constraint_conparentid) == parent) { conoids.push(t.getOid(Anum_pg_constraint_oid)); }
+            }
+            k = k + 1;
+        }
+        var tgoids: list[int] = [];
+        let trigs = catalogTuples(cache, TriggerRelationId);
+        for (conoid in conoids) {
+            for (t in trigs) {
+                if (t.getOid(Anum_pg_trigger_tgconstraint) == conoid and t.getBool(Anum_pg_trigger_tgdeferrable)) {
+                    tgoids.push(t.getOid(Anum_pg_trigger_oid));
+                }
+            }
+        }
+        for (tg in tgoids) { at.setStateTrigger(tg, stmt.deferred); }
+    }
+    if (not stmt.deferred) { fireImmediateXactEvents(edits: at); }
+}
+
+## AfterTriggerPendingOnRel: whether events on relation `relid` wait to fire in this transaction.
+pub safe func AfterTriggerPendingOnRel(relid: int): bool {
+    if (not haveCurrentXact()) { return false; }
+    let at = afterTriggers();
+    for (e in at.events) { if (e.relid == relid and not e.done) { return true; } }
+    for (var d = 0; d <= at.queryDepth and d < at.queryStack.length(); d = d + 1) {
+        for (e in at.queryStack[d].events) { if (e.relid == relid and not e.done) { return true; } }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- ModifyTable's trigger calls
+
+## The triggers of a statement's result relation and what checking them needs (ri_TrigDesc, the WHEN
+## conditions compiled once per statement, the slots they read).
+pub class ResultRelTriggers {
+    pub let cache: SysCache;
+    pub let rel: Relation;
+    pub let desc: TupleDesc;
+    pub let trigdesc: TriggerDesc;
+    pub let estate: EState;
+    var whenOids: list[int] = [];
+    var whenExprs: list[ExprState] = [];
+    var econtext: ExprContext;
+    pub var hasBeforeRow: bool = false;
+    pub var hasAfterRow: bool = false;
+    pub var hasStatement: bool = false;
+    var bsFired: bool = false;
+    var asQueued: bool = false;
+
+    pub func constructor(cache: SysCache, rel: Relation, desc: TupleDesc, trigdesc: TriggerDesc, estate: EState) {
+        self.cache = cache;
+        self.rel = rel;
+        self.desc = desc;
+        self.trigdesc = trigdesc;
+        self.estate = estate;
+        self.econtext = ExprContext(estate);
+        let ev = TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE | TRIGGER_TYPE_DELETE;
+        self.hasBeforeRow = trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, ev);
+        self.hasAfterRow = trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_AFTER, ev);
+        self.hasStatement = trigdesc.has(TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_BEFORE, ev) or
+            trigdesc.has(TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_AFTER, ev);
+    }
+
+    ## The compiled WHEN condition of trigger `tg` (OLD as the inner tuple, NEW as the outer one).
+    safe modifier func whenQual(tg: Trigger): ExprState {
+        for (var i = 0; i < self.whenOids.length(); i = i + 1) {
+            if (self.whenOids[i] == tg.tgoid) { return self.whenExprs[i]; }
+        }
+        let n = stringToNode(tg.tgqual);
+        ChangeVarNodes(n, 1, INNER_VAR, 0);
+        ChangeVarNodes(n, 2, OUTER_VAR, 0);
+        let one: list[Node?] = [n];
+        let st = ExecInitQual(makeList(one), ExprBuildContext(self.estate, false));
+        self.whenOids.push(tg.tgoid);
+        self.whenExprs.push(st);
+        return st;
+    }
+
+    ## TriggerEnabled: the trigger fires for this event (tgenabled, its UPDATE column list, its WHEN).
+    safe modifier func triggerEnabled(tg: Trigger, event: int, modifiedCols: list[int], oldslot: TupleTableSlot,
+            newslot: TupleTableSlot): bool {
+        # session_replication_role origin: replica-only and disabled triggers do not fire
+        if (tg.tgenabled == TRIGGER_FIRES_ON_REPLICA or tg.tgenabled == TRIGGER_DISABLED) { return false; }
+        if ((event & TRIGGER_EVENT_OPMASK) == TRIGGER_EVENT_UPDATE and tg.tgattr.length() > 0) {
+            var modified = false;
+            for (a in tg.tgattr) {
+                for (m in modifiedCols) { if (a == m) { modified = true; } }
+            }
+            if (not modified) { return false; }
+        }
+        if (tg.tgqual != "") {
+            var st = self.whenQual(tg);
+            var ec = self.econtext;
+            ec.setInner(oldslot);
+            ec.setOuter(newslot);
+            if (not ExecQual(edits: st, edits: ec)) { return false; }
+        }
+        return true;
+    }
+
+    ## A row slot holding `values` (a new row).
+    safe func rowSlot(values: list[int], refs: list[Datum], nulls: list[bool]): TupleTableSlot {
+        var s = TupleTableSlot(self.desc);
+        for (var i = 0; i < self.desc.natts; i = i + 1) {
+            s.values[i] = values[i];
+            s.refs[i] = refs[i];
+            s.isnull[i] = nulls[i];
+        }
+        s.storeVirtual();
+        return s;
+    }
+
+    ## ExecBSInsertTriggers / ExecBSUpdateTriggers / ExecBSDeleteTriggers (once per statement).
+    pub safe modifier func ExecBSTriggers(event: int, tgtypeEvent: int): void {
+        if (self.bsFired or not self.hasStatement) { return; }
+        self.bsFired = true;
+        let empty = TupleTableSlot(self.desc);
+        let none: list[int] = [];
+        for (tg in self.trigdesc.triggers) {
+            if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_BEFORE, tgtypeEvent)) {
+                continue;
+            }
+            if (not self.triggerEnabled(tg, event, none, empty, empty)) { continue; }
+            var td = TriggerData(tg, self.desc);
+            td.event = event | TRIGGER_EVENT_BEFORE;
+            td.relid = self.rel.relid;
+            ExecCallTriggerFunc(self.cache, td, self.rel);
+        }
+    }
+
+    ## ExecASInsertTriggers etc.: the statement's AFTER STATEMENT events (once per statement).
+    pub safe modifier func ExecASTriggers(event: int, tgtypeEvent: int): void {
+        if (self.asQueued or not self.hasStatement) { return; }
+        self.asQueued = true;
+        let empty = TupleTableSlot(self.desc);
+        let none: list[int] = [];
+        for (tg in self.trigdesc.triggers) {
+            if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_AFTER, tgtypeEvent)) {
+                continue;
+            }
+            if (not self.triggerEnabled(tg, event, none, empty, empty)) { continue; }
+            var e = AfterTriggerEvent();
+            e.tgoid = tg.tgoid;
+            e.relid = self.rel.relid;
+            e.event = event;
+            e.deferrable = tg.tgdeferrable;
+            e.initdeferred = tg.tginitdeferred;
+            var at = afterTriggers();
+            at.addEvent(e);
+        }
+    }
+
+    ## ExecBRInsertTriggers: the BEFORE ROW INSERT triggers; false when one returned NULL (the row is skipped).
+    pub safe modifier func ExecBRInsertTriggers(values: list[int], refs: list[Datum], nulls: list[bool]): bool {
+        if (not self.hasBeforeRow) { return true; }
+        let newslot = self.rowSlot(values, refs, nulls);
+        let empty = TupleTableSlot(self.desc);
+        let none: list[int] = [];
+        for (tg in self.trigdesc.triggers) {
+            if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT)) {
+                continue;
+            }
+            if (not self.triggerEnabled(tg, TRIGGER_EVENT_INSERT, none, empty, newslot)) { continue; }
+            var td = TriggerData(tg, self.desc);
+            td.event = TRIGGER_EVENT_INSERT | TRIGGER_EVENT_ROW | TRIGGER_EVENT_BEFORE;
+            td.relid = self.rel.relid;
+            td.trigSlot = newslot;
+            td.hasTrigSlot = true;
+            if (ExecCallTriggerFunc(self.cache, td, self.rel) == TRIGGER_RESULT_NULL) { return false; }
+        }
+        return true;
+    }
+
+    ## ExecBRUpdateTriggers: the BEFORE ROW UPDATE triggers; false when one returned NULL. A trigger that
+    ## returns the old row (tg_trigtuple) makes it the new row: `newValues` etc. are changed then.
+    pub safe modifier func ExecBRUpdateTriggers(oldslot: TupleTableSlot, edits newValues: list[int],
+            edits newRefs: list[Datum], edits newNulls: list[bool], modifiedCols: list[int]): bool {
+        if (not self.hasBeforeRow) { return true; }
+        for (tg in self.trigdesc.triggers) {
+            if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_UPDATE)) {
+                continue;
+            }
+            let newslot = self.rowSlot(newValues, newRefs, newNulls);
+            if (not self.triggerEnabled(tg, TRIGGER_EVENT_UPDATE, modifiedCols, oldslot, newslot)) { continue; }
+            var td = TriggerData(tg, self.desc);
+            td.event = TRIGGER_EVENT_UPDATE | TRIGGER_EVENT_ROW | TRIGGER_EVENT_BEFORE;
+            td.relid = self.rel.relid;
+            td.trigSlot = oldslot;
+            td.hasTrigSlot = true;
+            td.newSlot = newslot;
+            td.hasNewSlot = true;
+            let r = ExecCallTriggerFunc(self.cache, td, self.rel);
+            if (r == TRIGGER_RESULT_NULL) { return false; }
+            if (r == TRIGGER_RESULT_TRIGTUPLE) {
+                for (var i = 0; i < self.desc.natts; i = i + 1) {
+                    newValues[i] = oldslot.values[i];
+                    newRefs[i] = oldslot.refs[i];
+                    newNulls[i] = oldslot.isnull[i];
+                }
+            }
+        }
+        return true;
+    }
+
+    ## ExecBRDeleteTriggers: the BEFORE ROW DELETE triggers; false when one returned NULL.
+    pub safe modifier func ExecBRDeleteTriggers(oldslot: TupleTableSlot): bool {
+        if (not self.hasBeforeRow) { return true; }
+        let empty = TupleTableSlot(self.desc);
+        let none: list[int] = [];
+        for (tg in self.trigdesc.triggers) {
+            if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_DELETE)) {
+                continue;
+            }
+            if (not self.triggerEnabled(tg, TRIGGER_EVENT_DELETE, none, oldslot, empty)) { continue; }
+            var td = TriggerData(tg, self.desc);
+            td.event = TRIGGER_EVENT_DELETE | TRIGGER_EVENT_ROW | TRIGGER_EVENT_BEFORE;
+            td.relid = self.rel.relid;
+            td.trigSlot = oldslot;
+            td.hasTrigSlot = true;
+            if (ExecCallTriggerFunc(self.cache, td, self.rel) == TRIGGER_RESULT_NULL) { return false; }
+        }
+        return true;
+    }
+
+    ## AfterTriggerSaveEvent for a row event: the AFTER ROW triggers of `event` that fire for it are queued.
+    ## `oldslot` / `newslot` are the rows (an empty slot where the event has none), at (oldBlk, oldOff) and
+    ## (newBlk, newOff); `oldXmin` is the inserting transaction of the old row.
+    pub safe modifier func AfterTriggerSaveEvent(event: int, tgtypeEvent: int, oldslot: TupleTableSlot, oldBlk: int,
+            oldOff: int, oldXmin: int, newslot: TupleTableSlot, newBlk: int, newOff: int,
+            modifiedCols: list[int]): void {
+        if (not self.hasAfterRow) { return; }
+        for (tg in self.trigdesc.triggers) {
+            if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_ROW, TRIGGER_TYPE_AFTER, tgtypeEvent)) { continue; }
+            if (not self.triggerEnabled(tg, event, modifiedCols, oldslot, newslot)) { continue; }
+            if (event == TRIGGER_EVENT_UPDATE or event == TRIGGER_EVENT_DELETE) {
+                let rt = RI_FKey_trigger_type(tg.tgfoid);
+                if (rt == RI_TRIGGER_PK) {
+                    if (not RI_FKey_pk_upd_check_required(self.cache, tg, self.rel, oldslot, newslot,
+                        event == TRIGGER_EVENT_UPDATE)) {
+                        continue;
+                    }
+                } else if (rt == RI_TRIGGER_FK) {
+                    if (not RI_FKey_fk_upd_check_required(self.cache, tg, self.rel, oldslot, newslot, oldXmin)) {
+                        continue;
+                    }
+                }
+            }
+            var e = AfterTriggerEvent();
+            e.tgoid = tg.tgoid;
+            e.relid = self.rel.relid;
+            e.event = event | TRIGGER_EVENT_ROW;
+            e.deferrable = tg.tgdeferrable;
+            e.initdeferred = tg.tginitdeferred;
+            if (event == TRIGGER_EVENT_INSERT) {
+                e.blk1 = newBlk;
+                e.off1 = newOff;
+            } else if (event == TRIGGER_EVENT_DELETE) {
+                e.blk1 = oldBlk;
+                e.off1 = oldOff;
+            } else {
+                e.blk1 = oldBlk;
+                e.off1 = oldOff;
+                e.blk2 = newBlk;
+                e.off2 = newOff;
+            }
+            var at = afterTriggers();
+            at.addEvent(e);
+        }
+    }
+
+    ## A slot holding a new row's values, for AfterTriggerSaveEvent.
+    pub safe func newRowSlot(values: list[int], refs: list[Datum], nulls: list[bool]): TupleTableSlot {
+        return self.rowSlot(values, refs, nulls);
+    }
+
+    pub func emptySlot(): TupleTableSlot { return TupleTableSlot(self.desc); }
+}
