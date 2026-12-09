@@ -1,0 +1,720 @@
+@mode(host.dual)
+
+# The referential integrity trigger functions (foreign keys): the check triggers of the referencing table
+# (RI_FKey_check_ins / _upd), the action triggers of the referenced table (NO ACTION, RESTRICT, CASCADE,
+# SET NULL, SET DEFAULT on DELETE and UPDATE), the tests AfterTriggerSaveEvent makes before queueing an UPDATE
+# event (RI_FKey_pk_upd_check_required, RI_FKey_fk_upd_check_required), and the check of the existing rows when
+# a foreign key is added or validated (RI_Initial_Check).
+# Upstream: src/backend/utils/adt/ri_triggers.c, ruleutils.c (generate_operator_clause, add_cast_to).
+#
+# The queries are upstream's, run through the session's SPI (FmgrSession.spiExecute). Not yet: FOR KEY SHARE
+# row locks on the referenced rows (no row locks yet: the clause is left out), the fast path that probes the
+# referenced table's index directly (ri_FastPathCheck; the query does the same), cached plans, running the
+# queries as the table owner, the permission-dependent "Key is not present" detail, PERIOD foreign keys,
+# partitioned tables.
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_FOREIGN_KEY_VIOLATION, ERRCODE_RESTRICT_VIOLATION,
+    ERRCODE_INTERNAL_ERROR);
+from backend.utils.fmgr.datum import (Datum, noRef, datumIsEqual);
+from backend.utils.fmgr.fmgrsession import (FmgrSession, SqlFunctionRows, runningFmgrSession);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation, errtableconstraint);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.adt.ruleutils_quote import (quote_identifier);
+from backend.catalog.catstore import (Datum as CatDatum, CatTuple);
+from backend.catalog.generated.syscache_ids import (CONSTROID, OPEROID, TYPEOID, COLLOID);
+from backend.catalog.generated.pg_collation_d import (Anum_pg_collation_collname, Anum_pg_collation_collnamespace);
+from backend.catalog.generated.pg_constraint_d import (Anum_pg_constraint_conname, Anum_pg_constraint_conrelid,
+    Anum_pg_constraint_confrelid, Anum_pg_constraint_confupdtype, Anum_pg_constraint_confdeltype,
+    Anum_pg_constraint_confmatchtype, Anum_pg_constraint_conkey, Anum_pg_constraint_confkey,
+    Anum_pg_constraint_conpfeqop, Anum_pg_constraint_conppeqop, Anum_pg_constraint_conffeqop,
+    Anum_pg_constraint_confdelsetcols, Anum_pg_constraint_conperiod, Anum_pg_constraint_contype);
+from backend.catalog.generated.pg_operator_d import (Anum_pg_operator_oprname, Anum_pg_operator_oprnamespace,
+    Anum_pg_operator_oprleft, Anum_pg_operator_oprright);
+from backend.catalog.generated.pg_type_d import (Anum_pg_type_typname, Anum_pg_type_typnamespace);
+from backend.utils.fmgroids import (F_RI_FKEY_CHECK_INS, F_RI_FKEY_CHECK_UPD, F_RI_FKEY_CASCADE_DEL,
+    F_RI_FKEY_CASCADE_UPD, F_RI_FKEY_RESTRICT_DEL, F_RI_FKEY_RESTRICT_UPD, F_RI_FKEY_SETNULL_DEL,
+    F_RI_FKEY_SETNULL_UPD, F_RI_FKEY_SETDEFAULT_DEL, F_RI_FKEY_SETDEFAULT_UPD, F_RI_FKEY_NOACTION_DEL,
+    F_RI_FKEY_NOACTION_UPD);
+from backend.executor.execnodes import (TupleTableSlot, TupleDesc);
+from backend.access.common.printtup import (OutputFuncs);
+from backend.access.heap.heapam import (heap_fetch, HeapSlotDeformer);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_SELF, TransactionIdIsCurrentTransactionId);
+from backend.commands.trigger_types import (Trigger, TriggerData, TRIGGER_EVENT_OPMASK, TRIGGER_EVENT_UPDATE,
+    RI_TRIGGER_PK, RI_TRIGGER_FK, RI_TRIGGER_NONE);
+
+# the queries (constr_queryno)
+const RI_PLAN_CHECK_LOOKUPPK: int = 1;
+const RI_PLAN_CHECK_LOOKUPPK_FROM_PK: int = 2;
+const RI_PLAN_LAST_ON_PK: int = 2;
+const RI_PLAN_CASCADE_ONDELETE: int = 3;
+const RI_PLAN_CASCADE_ONUPDATE: int = 4;
+const RI_PLAN_NO_ACTION: int = 5;
+const RI_PLAN_RESTRICT: int = 6;
+const RI_PLAN_SETNULL_ONDELETE: int = 7;
+const RI_PLAN_SETNULL_ONUPDATE: int = 8;
+const RI_PLAN_SETDEFAULT_ONDELETE: int = 9;
+const RI_PLAN_SETDEFAULT_ONUPDATE: int = 10;
+
+# ri_NullCheck
+const RI_KEYS_ALL_NULL: int = 0;
+const RI_KEYS_SOME_NULL: int = 1;
+const RI_KEYS_NONE_NULL: int = 2;
+
+# confmatchtype
+const FKCONSTR_MATCH_FULL: string = "f";
+const FKCONSTR_MATCH_PARTIAL: string = "p";
+const FKCONSTR_MATCH_SIMPLE: string = "s";
+
+## RI_ConstraintInfo: what a foreign key's triggers need of its pg_constraint row.
+pub class RIConstraintInfo {
+    pub var conoid: int = 0;
+    pub var conname: string = "";
+    pub var pkRelid: int = 0;
+    pub var fkRelid: int = 0;
+    pub var confupdtype: string = "a";
+    pub var confdeltype: string = "a";
+    pub var confmatchtype: string = "s";
+    pub var hasperiod: bool = false;
+    pub var nkeys: int = 0;
+    pub var pkAttnums: list[int] = [];
+    pub var fkAttnums: list[int] = [];
+    pub var pfEqOprs: list[int] = [];
+    pub var ppEqOprs: list[int] = [];
+    pub var ffEqOprs: list[int] = [];
+    pub var confdelsetcols: list[int] = [];
+
+    pub func constructor() { }
+}
+
+func riStr(s: string?): string {
+    match (s) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+
+func riIntArray(t: CatTuple, attnum: int): list[int] {
+    match (t.get(attnum)) {
+        CatDatum.IntArray(a) => { return a; }
+        _ => {}
+    }
+    let none: list[int] = [];
+    return none;
+}
+
+func riSession(): FmgrSession {
+    match (runningFmgrSession()) {
+        Some(s) => { return s; }
+        None => {}
+    }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "SPI_connect failed", "ri_triggers.c", 0, "ri_PerformCheck"));
+}
+
+## ri_LoadConstraintInfo: the foreign key constraint `conoid`.
+pub safe func ri_LoadConstraintInfo(cache: SysCache, conoid: int): RIConstraintInfo {
+    var info = RIConstraintInfo();
+    match (SearchSysCache1(cache, CONSTROID, CatDatum.Int(conoid))) {
+        Some(t) => {
+            if (t.getText(Anum_pg_constraint_contype) != "f") {
+                throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "constraint " + conoid.to_string() +
+                    " is not a foreign key constraint", "ri_triggers.c", 2407, "ri_LoadConstraintInfo"));
+            }
+            info.conoid = conoid;
+            info.conname = t.getText(Anum_pg_constraint_conname);
+            info.fkRelid = t.getOid(Anum_pg_constraint_conrelid);
+            info.pkRelid = t.getOid(Anum_pg_constraint_confrelid);
+            info.confupdtype = t.getText(Anum_pg_constraint_confupdtype);
+            info.confdeltype = t.getText(Anum_pg_constraint_confdeltype);
+            info.confmatchtype = t.getText(Anum_pg_constraint_confmatchtype);
+            info.hasperiod = t.getBool(Anum_pg_constraint_conperiod);
+            info.fkAttnums = riIntArray(t, Anum_pg_constraint_conkey);
+            info.pkAttnums = riIntArray(t, Anum_pg_constraint_confkey);
+            info.pfEqOprs = riIntArray(t, Anum_pg_constraint_conpfeqop);
+            info.ppEqOprs = riIntArray(t, Anum_pg_constraint_conppeqop);
+            info.ffEqOprs = riIntArray(t, Anum_pg_constraint_conffeqop);
+            info.confdelsetcols = riIntArray(t, Anum_pg_constraint_confdelsetcols);
+            info.nkeys = info.fkAttnums.length();
+        }
+        None => {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for constraint " + conoid.to_string(),
+                "ri_triggers.c", 2403, "ri_LoadConstraintInfo"));
+        }
+    }
+    return info;
+}
+
+## ri_FetchConstraintInfo: the constraint of an RI trigger on `relid` (the referenced table when `relIsPk`).
+safe func ri_FetchConstraintInfo(cache: SysCache, trigger: Trigger, rel: Relation, relIsPk: bool): RIConstraintInfo {
+    if (trigger.tgconstraint == 0) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR,
+            message = "no pg_constraint entry for trigger \"" + trigger.tgname + "\" on table \"" + rel.relname + "\"",
+            hint = "Remove this referential integrity trigger and its mates, then do ALTER TABLE ADD CONSTRAINT.",
+            file = "ri_triggers.c", line = 2331, routine = "ri_FetchConstraintInfo"));
+    }
+    let info = ri_LoadConstraintInfo(cache, trigger.tgconstraint);
+    if ((relIsPk and info.pkRelid != rel.relid) or (not relIsPk and info.fkRelid != rel.relid)) {
+        var line = 2352;
+        if (relIsPk) { line = 2345; }
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "wrong pg_constraint entry for trigger \"" + trigger.tgname +
+            "\" on table \"" + rel.relname + "\"", "ri_triggers.c", line, "ri_FetchConstraintInfo"));
+    }
+    return info;
+}
+
+## RI_FKey_trigger_type: whether function `tgfoid` is a referenced-side or referencing-side RI trigger function.
+pub func RI_FKey_trigger_type(tgfoid: int): int {
+    if (tgfoid == F_RI_FKEY_CASCADE_DEL or tgfoid == F_RI_FKEY_CASCADE_UPD or tgfoid == F_RI_FKEY_RESTRICT_DEL or
+        tgfoid == F_RI_FKEY_RESTRICT_UPD or tgfoid == F_RI_FKEY_SETNULL_DEL or tgfoid == F_RI_FKEY_SETNULL_UPD or
+        tgfoid == F_RI_FKEY_SETDEFAULT_DEL or tgfoid == F_RI_FKEY_SETDEFAULT_UPD or
+        tgfoid == F_RI_FKEY_NOACTION_DEL or tgfoid == F_RI_FKEY_NOACTION_UPD) {
+        return RI_TRIGGER_PK;
+    }
+    if (tgfoid == F_RI_FKEY_CHECK_INS or tgfoid == F_RI_FKEY_CHECK_UPD) { return RI_TRIGGER_FK; }
+    return RI_TRIGGER_NONE;
+}
+
+## Whether `tgfoid` is one of the RI trigger functions.
+pub func isRITriggerFunction(tgfoid: int): bool { return RI_FKey_trigger_type(tgfoid) != RI_TRIGGER_NONE; }
+
+# ---------------------------------------------------------------- query text
+
+## quoteOneName: the name in double quotes, embedded quotes doubled.
+pub func quoteOneName(name: string): string {
+    var out = "\"";
+    for (var i = 0; i < name.byteLength(); i = i + 1) {
+        if (name.byteAt(i) == 34) {
+            out = out + "\"\"";
+        } else {
+            out = out + name.substring(i, i + 1);
+        }
+    }
+    return out + "\"";
+}
+
+## quoteRelationName: "schema"."relation".
+safe func quoteRelationName(cache: SysCache, rel: Relation): string {
+    return quoteOneName(riStr(get_namespace_name(cache, rel.relnamespace))) + "." + quoteOneName(rel.relname);
+}
+
+## add_cast_to: "::schema.type", each part quoted when it needs it.
+safe func addCastTo(cache: SysCache, typid: int): string {
+    match (SearchSysCache1(cache, TYPEOID, CatDatum.Int(typid))) {
+        Some(t) => {
+            let nsp = riStr(get_namespace_name(cache, t.getOid(Anum_pg_type_typnamespace)));
+            return "::" + quote_identifier(nsp) + "." + quote_identifier(t.getText(Anum_pg_type_typname));
+        }
+        None => {}
+    }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for type " + typid.to_string(), "ruleutils.c",
+        0, "add_cast_to"));
+}
+
+## generate_operator_clause: "leftop[::type] OPERATOR(schema.op) rightop[::type]", the casts where the operand
+## type is not the operator's input type.
+pub safe func generate_operator_clause(cache: SysCache, leftop: string, leftoptype: int, opoid: int, rightop: string,
+        rightoptype: int): string {
+    match (SearchSysCache1(cache, OPEROID, CatDatum.Int(opoid))) {
+        Some(o) => {
+            var out = leftop;
+            if (leftoptype != o.getOid(Anum_pg_operator_oprleft)) {
+                out = out + addCastTo(cache, o.getOid(Anum_pg_operator_oprleft));
+            }
+            let nsp = riStr(get_namespace_name(cache, o.getOid(Anum_pg_operator_oprnamespace)));
+            out = out + " OPERATOR(" + quote_identifier(nsp) + "." + o.getText(Anum_pg_operator_oprname) + ") " + rightop;
+            if (rightoptype != o.getOid(Anum_pg_operator_oprright)) {
+                out = out + addCastTo(cache, o.getOid(Anum_pg_operator_oprright));
+            }
+            return out;
+        }
+        None => {}
+    }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for operator " + opoid.to_string(),
+        "ruleutils.c", 0, "generate_operator_clause"));
+}
+
+## ri_GenerateQual: " sep leftop op rightop".
+safe func riQual(cache: SysCache, sep: string, leftop: string, leftoptype: int, opoid: int, rightop: string,
+        rightoptype: int): string {
+    return " " + sep + " " + generate_operator_clause(cache, leftop, leftoptype, opoid, rightop, rightoptype);
+}
+
+func attType(rel: Relation, attnum: int): int { return rel.desc.typid[attnum - 1]; }
+
+func attName(rel: Relation, attnum: int): string { return rel.desc.attname[attnum - 1]; }
+
+func onlyOf(rel: Relation): string {
+    if (rel.relkind == "p") { return ""; }
+    return "ONLY ";
+}
+
+# ---------------------------------------------------------------- rows
+
+## ri_NullCheck: whether the key columns of the row are all, some or none NULL.
+func ri_NullCheck(slot: TupleTableSlot, info: RIConstraintInfo, relIsPk: bool): int {
+    var allnull = true;
+    var nonenull = true;
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        var a = info.fkAttnums[i];
+        if (relIsPk) { a = info.pkAttnums[i]; }
+        if (slot.isnull[a - 1]) { nonenull = false; } else { allnull = false; }
+    }
+    if (allnull) { return RI_KEYS_ALL_NULL; }
+    if (nonenull) { return RI_KEYS_NONE_NULL; }
+    return RI_KEYS_SOME_NULL;
+}
+
+## ri_KeysEqual: the key columns of the two rows are equal (the referenced side's by image, the referencing
+## side's too: datums equal by content).
+func ri_KeysEqual(oldslot: TupleTableSlot, newslot: TupleTableSlot, info: RIConstraintInfo, relIsPk: bool): bool {
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        var a = info.fkAttnums[i];
+        if (relIsPk) { a = info.pkAttnums[i]; }
+        if (oldslot.isnull[a - 1] or newslot.isnull[a - 1]) { return false; }
+        if (oldslot.values[a - 1] != newslot.values[a - 1]) { return false; }
+        if (not datumIsEqual(oldslot.refs[a - 1], newslot.refs[a - 1])) { return false; }
+    }
+    return true;
+}
+
+## The values of the key columns (ri_ExtractValues), appended to the parameter lanes.
+safe func ri_ExtractValues(slot: TupleTableSlot, info: RIConstraintInfo, relIsPk: bool, edits vals: list[int],
+        edits refs: list[Datum], edits nulls: list[bool]): void {
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        var a = info.fkAttnums[i];
+        if (relIsPk) { a = info.pkAttnums[i]; }
+        vals.push(slot.values[a - 1]);
+        refs.push(slot.refs[a - 1]);
+        nulls.push(slot.isnull[a - 1]);
+    }
+}
+
+## The text of each value for the violation report ("null" for NULL), by output function of `typids`.
+safe func riValueTexts(names: list[string], typids: list[int], vals: list[int], refs: list[Datum],
+        nulls: list[bool]): string {
+    var desc = TupleDesc();
+    for (var i = 0; i < typids.length(); i = i + 1) { desc.addAttr(names[i], typids[i], -1, 0); }
+    var slot = TupleTableSlot(desc);
+    for (var i = 0; i < typids.length(); i = i + 1) {
+        slot.values[i] = vals[i];
+        slot.refs[i] = refs[i];
+        slot.isnull[i] = nulls[i];
+    }
+    slot.storeVirtual();
+    var out = OutputFuncs(desc);
+    var s = "";
+    for (var i = 0; i < typids.length(); i = i + 1) {
+        if (i > 0) { s = s + ", "; }
+        if (nulls[i]) { s = s + "null"; } else { s = s + out.output(i, edits: slot); }
+    }
+    return s;
+}
+
+## ri_ReportViolation for the key columns `attnums` of `violator` (a row of the referencing table when the
+## query was RI_PLAN_CHECK_LOOKUPPK, else of the referenced one).
+safe func ri_ReportViolation(cache: SysCache, info: RIConstraintInfo, pkRel: Relation, fkRel: Relation,
+        violator: TupleTableSlot, queryno: int, isRestrict: bool): void {
+    let onfk = queryno == RI_PLAN_CHECK_LOOKUPPK;
+    var rel = pkRel;
+    var attnums = info.pkAttnums;
+    if (onfk) {
+        rel = fkRel;
+        attnums = info.fkAttnums;
+    }
+    var names: list[string] = [];
+    var typids: list[int] = [];
+    var vals: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    for (a in attnums) {
+        names.push(attName(rel, a));
+        typids.push(attType(rel, a));
+        vals.push(violator.values[a - 1]);
+        refs.push(violator.refs[a - 1]);
+        nulls.push(violator.isnull[a - 1]);
+    }
+    riReport(cache, info, pkRel, fkRel, names, typids, vals, refs, nulls, onfk, isRestrict);
+}
+
+safe func riReport(cache: SysCache, info: RIConstraintInfo, pkRel: Relation, fkRel: Relation, names: list[string],
+        typids: list[int], vals: list[int], refs: list[Datum], nulls: list[bool], onfk: bool, isRestrict: bool): void {
+    let keyNames = names.join(", ");
+    let keyValues = riValueTexts(names, typids, vals, refs, nulls);
+    var e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_FOREIGN_KEY_VIOLATION,
+        message = "update or delete on table \"" + pkRel.relname + "\" violates foreign key constraint \"" +
+            info.conname + "\" on table \"" + fkRel.relname + "\"",
+        detail = "Key (" + keyNames + ")=(" + keyValues + ") is still referenced from table \"" + fkRel.relname + "\".",
+        file = "ri_triggers.c", line = 3605, routine = "ri_ReportViolation");
+    if (onfk) {
+        e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_FOREIGN_KEY_VIOLATION,
+            message = "insert or update on table \"" + fkRel.relname + "\" violates foreign key constraint \"" +
+                info.conname + "\"",
+            detail = "Key (" + keyNames + ")=(" + keyValues + ") is not present in table \"" + pkRel.relname + "\".",
+            file = "ri_triggers.c", line = 3578, routine = "ri_ReportViolation");
+    } else if (isRestrict) {
+        e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_RESTRICT_VIOLATION,
+            message = "update or delete on table \"" + pkRel.relname +
+                "\" violates RESTRICT setting of foreign key constraint \"" + info.conname + "\" on table \"" +
+                fkRel.relname + "\"",
+            detail = "Key (" + keyNames + ")=(" + keyValues + ") is referenced from table \"" + fkRel.relname + "\".",
+            file = "ri_triggers.c", line = 3591, routine = "ri_ReportViolation");
+    }
+    throw PgError(errtableconstraint(e, cache, fkRel, info.conname));
+}
+
+func matchFullError(cache: SysCache, fkRel: Relation, conname: string, line: int, routine: string): PgError {
+    let e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_FOREIGN_KEY_VIOLATION,
+        message = "insert or update on table \"" + fkRel.relname + "\" violates foreign key constraint \"" + conname +
+            "\"",
+        detail = "MATCH FULL does not allow mixing of null and nonnull key values.", file = "ri_triggers.c",
+        line = line, routine = routine);
+    return PgError(errtableconstraint(e, cache, fkRel, conname));
+}
+
+## ri_PerformCheck: run the query with the key values of the rows (the source table's: the referencing table
+## for RI_PLAN_CHECK_LOOKUPPK, else the referenced one; the new row's first when both are given); for a SELECT,
+## report the violation its result shows. Returns whether the query found or changed rows.
+safe func ri_PerformCheck(cache: SysCache, info: RIConstraintInfo, queryno: int, sql: string, argtypes: list[int],
+        fkRel: Relation, pkRel: Relation, oldslot: Option[TupleTableSlot], newslot: Option[TupleTableSlot],
+        isRestrict: bool, isSelect: bool): bool {
+    let sourceIsPk = queryno != RI_PLAN_CHECK_LOOKUPPK;
+    var vals: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    var violator = TupleTableSlot(TupleDesc());
+    match (newslot) {
+        Some(ns) => {
+            ri_ExtractValues(ns, info, sourceIsPk, edits: vals, edits: refs, edits: nulls);
+            violator = ns;
+            match (oldslot) {
+                Some(os) => { ri_ExtractValues(os, info, sourceIsPk, edits: vals, edits: refs, edits: nulls); }
+                None => {}
+            }
+        }
+        None => {
+            match (oldslot) {
+                Some(os) => {
+                    ri_ExtractValues(os, info, sourceIsPk, edits: vals, edits: refs, edits: nulls);
+                    violator = os;
+                }
+                None => {}
+            }
+        }
+    }
+    var limit = 0;
+    if (isSelect) { limit = 1; }
+    let sess = riSession();
+    let rows = sess.spiExecute(sql, argtypes, vals, refs, nulls, limit, false);
+    if (isSelect and queryno != RI_PLAN_CHECK_LOOKUPPK_FROM_PK and
+        (rows.nrows == 0) == (queryno == RI_PLAN_CHECK_LOOKUPPK)) {
+        ri_ReportViolation(cache, info, pkRel, fkRel, violator, queryno, isRestrict);
+    }
+    return rows.nrows != 0;
+}
+
+# ---------------------------------------------------------------- the trigger functions
+
+## Whether the row at (blk, off) of `rel` is still the live version this transaction sees
+## (table_tuple_satisfies_snapshot with SnapshotSelf).
+safe func rowSatisfiesSelf(rel: Relation, blk: int, off: int): bool {
+    if (blk < 0) { return true; }
+    let desc = heapTupleDesc(rel);
+    var slot = TupleTableSlot(desc);
+    let d = HeapSlotDeformer(rel.desc, rel.relid);
+    slot.setDeformer(d);
+    return heap_fetch(rel, blk, off, Snapshot(SNAPSHOT_SELF), d, edits: slot);
+}
+
+## RI_FKey_check (RI_FKey_check_ins / RI_FKey_check_upd): the new referencing row's key must be present in the
+## referenced table.
+safe func RI_FKey_check(cache: SysCache, td: TriggerData, rel: Relation): void {
+    let info = ri_FetchConstraintInfo(cache, td.trigger, rel, false);
+    var newslot = td.trigSlot;
+    var blk = td.trigBlk;
+    var off = td.trigOff;
+    if ((td.event & TRIGGER_EVENT_OPMASK) == TRIGGER_EVENT_UPDATE) {
+        newslot = td.newSlot;
+        blk = td.newBlk;
+        off = td.newOff;
+    }
+    # the row was updated or deleted again since: the event of that change checks the newer version
+    if (not rowSatisfiesSelf(rel, blk, off)) { return; }
+    let fkRel = rel;
+    let nc = ri_NullCheck(newslot, info, false);
+    if (nc == RI_KEYS_ALL_NULL) { return; }
+    if (nc == RI_KEYS_SOME_NULL) {
+        if (info.confmatchtype == FKCONSTR_MATCH_FULL) {
+            throw matchFullError(cache, fkRel, info.conname, 397, "RI_FKey_check");
+        }
+        return;
+    }
+    let pkRel = RelationIdGetRelation(cache, info.pkRelid);
+    var sql = "SELECT 1 FROM " + onlyOf(pkRel) + quoteRelationName(cache, pkRel) + " x";
+    var sep = "WHERE";
+    var argtypes: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pkType = attType(pkRel, info.pkAttnums[i]);
+        let fkType = attType(fkRel, info.fkAttnums[i]);
+        sql = sql + riQual(cache, sep, quoteOneName(attName(pkRel, info.pkAttnums[i])), pkType, info.pfEqOprs[i],
+            "$" + (i + 1).to_string(), fkType);
+        sep = "AND";
+        argtypes.push(fkType);
+    }
+    let ns: Option[TupleTableSlot] = Some(newslot);
+    ri_PerformCheck(cache, info, RI_PLAN_CHECK_LOOKUPPK, sql, argtypes, fkRel, pkRel, None, ns, false, true);
+}
+
+## ri_Check_Pk_Match: another row of the referenced table has the old row's key (so nothing is orphaned).
+safe func ri_Check_Pk_Match(cache: SysCache, pkRel: Relation, fkRel: Relation, oldslot: TupleTableSlot,
+        info: RIConstraintInfo): bool {
+    var sql = "SELECT 1 FROM " + onlyOf(pkRel) + quoteRelationName(cache, pkRel) + " x";
+    var sep = "WHERE";
+    var argtypes: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pkType = attType(pkRel, info.pkAttnums[i]);
+        sql = sql + riQual(cache, sep, quoteOneName(attName(pkRel, info.pkAttnums[i])), pkType, info.ppEqOprs[i],
+            "$" + (i + 1).to_string(), pkType);
+        sep = "AND";
+        argtypes.push(pkType);
+    }
+    let os: Option[TupleTableSlot] = Some(oldslot);
+    return ri_PerformCheck(cache, info, RI_PLAN_CHECK_LOOKUPPK_FROM_PK, sql, argtypes, fkRel, pkRel, os, None, false,
+        true);
+}
+
+## ri_restrict (NO ACTION and RESTRICT on DELETE and UPDATE): no referencing row may have the old key.
+safe func ri_restrict(cache: SysCache, td: TriggerData, rel: Relation, isNoAction: bool): void {
+    let info = ri_FetchConstraintInfo(cache, td.trigger, rel, true);
+    let fkRel = RelationIdGetRelation(cache, info.fkRelid);
+    let pkRel = rel;
+    let oldslot = td.trigSlot;
+    if (isNoAction and not info.hasperiod and ri_Check_Pk_Match(cache, pkRel, fkRel, oldslot, info)) { return; }
+    var sql = "SELECT 1 FROM " + onlyOf(fkRel) + quoteRelationName(cache, fkRel) + " x";
+    var sep = "WHERE";
+    var argtypes: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pkType = attType(pkRel, info.pkAttnums[i]);
+        let fkType = attType(fkRel, info.fkAttnums[i]);
+        sql = sql + riQual(cache, sep, "$" + (i + 1).to_string(), pkType, info.pfEqOprs[i],
+            quoteOneName(attName(fkRel, info.fkAttnums[i])), fkType);
+        sep = "AND";
+        argtypes.push(pkType);
+    }
+    var queryno = RI_PLAN_RESTRICT;
+    if (isNoAction) { queryno = RI_PLAN_NO_ACTION; }
+    let os: Option[TupleTableSlot] = Some(oldslot);
+    ri_PerformCheck(cache, info, queryno, sql, argtypes, fkRel, pkRel, os, None, not isNoAction, true);
+}
+
+## RI_FKey_cascade_del: the referencing rows of the deleted row go too.
+safe func RI_FKey_cascade_del(cache: SysCache, td: TriggerData, rel: Relation): void {
+    let info = ri_FetchConstraintInfo(cache, td.trigger, rel, true);
+    let fkRel = RelationIdGetRelation(cache, info.fkRelid);
+    let pkRel = rel;
+    var sql = "DELETE FROM " + onlyOf(fkRel) + quoteRelationName(cache, fkRel);
+    var sep = "WHERE";
+    var argtypes: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pkType = attType(pkRel, info.pkAttnums[i]);
+        let fkType = attType(fkRel, info.fkAttnums[i]);
+        sql = sql + riQual(cache, sep, "$" + (i + 1).to_string(), pkType, info.pfEqOprs[i],
+            quoteOneName(attName(fkRel, info.fkAttnums[i])), fkType);
+        sep = "AND";
+        argtypes.push(pkType);
+    }
+    let os: Option[TupleTableSlot] = Some(td.trigSlot);
+    ri_PerformCheck(cache, info, RI_PLAN_CASCADE_ONDELETE, sql, argtypes, fkRel, pkRel, os, None, false, false);
+}
+
+## RI_FKey_cascade_upd: the referencing rows of the updated row get its new key.
+safe func RI_FKey_cascade_upd(cache: SysCache, td: TriggerData, rel: Relation): void {
+    let info = ri_FetchConstraintInfo(cache, td.trigger, rel, true);
+    let fkRel = RelationIdGetRelation(cache, info.fkRelid);
+    let pkRel = rel;
+    var sql = "UPDATE " + onlyOf(fkRel) + quoteRelationName(cache, fkRel) + " SET";
+    var qual = "";
+    var sep = "";
+    var qualsep = "WHERE";
+    var argtypes: list[int] = [];
+    var qualtypes: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pkType = attType(pkRel, info.pkAttnums[i]);
+        let fkType = attType(fkRel, info.fkAttnums[i]);
+        let att = quoteOneName(attName(fkRel, info.fkAttnums[i]));
+        sql = sql + sep + " " + att + " = $" + (i + 1).to_string();
+        qual = qual + riQual(cache, qualsep, "$" + (info.nkeys + i + 1).to_string(), pkType, info.pfEqOprs[i], att,
+            fkType);
+        sep = ",";
+        qualsep = "AND";
+        argtypes.push(pkType);
+        qualtypes.push(pkType);
+    }
+    for (t in qualtypes) { argtypes.push(t); }
+    let os: Option[TupleTableSlot] = Some(td.trigSlot);
+    let ns: Option[TupleTableSlot] = Some(td.newSlot);
+    ri_PerformCheck(cache, info, RI_PLAN_CASCADE_ONUPDATE, sql + qual, argtypes, fkRel, pkRel, os, ns, false, false);
+}
+
+## ri_set (SET NULL and SET DEFAULT on DELETE and UPDATE): the referencing rows' key columns (ON DELETE: the
+## SET column list when there is one) set to NULL or their defaults; after SET DEFAULT the default key itself
+## must still be present (ri_restrict as NO ACTION).
+safe func ri_set(cache: SysCache, td: TriggerData, rel: Relation, isSetNull: bool, isUpdate: bool): void {
+    let info = ri_FetchConstraintInfo(cache, td.trigger, rel, true);
+    let fkRel = RelationIdGetRelation(cache, info.fkRelid);
+    let pkRel = rel;
+    var setCols = info.fkAttnums;
+    if (not isUpdate and info.confdelsetcols.length() > 0) { setCols = info.confdelsetcols; }
+    var sql = "UPDATE " + onlyOf(fkRel) + quoteRelationName(cache, fkRel) + " SET";
+    var sep = "";
+    var what = "DEFAULT";
+    if (isSetNull) { what = "NULL"; }
+    for (c in setCols) {
+        sql = sql + sep + " " + quoteOneName(attName(fkRel, c)) + " = " + what;
+        sep = ",";
+    }
+    var qualsep = "WHERE";
+    var argtypes: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pkType = attType(pkRel, info.pkAttnums[i]);
+        let fkType = attType(fkRel, info.fkAttnums[i]);
+        sql = sql + riQual(cache, qualsep, "$" + (i + 1).to_string(), pkType, info.pfEqOprs[i],
+            quoteOneName(attName(fkRel, info.fkAttnums[i])), fkType);
+        qualsep = "AND";
+        argtypes.push(pkType);
+    }
+    var queryno = RI_PLAN_SETDEFAULT_ONDELETE;
+    if (isSetNull and isUpdate) { queryno = RI_PLAN_SETNULL_ONUPDATE; }
+    if (isSetNull and not isUpdate) { queryno = RI_PLAN_SETNULL_ONDELETE; }
+    if (not isSetNull and isUpdate) { queryno = RI_PLAN_SETDEFAULT_ONUPDATE; }
+    let os: Option[TupleTableSlot] = Some(td.trigSlot);
+    ri_PerformCheck(cache, info, queryno, sql, argtypes, fkRel, pkRel, os, None, false, false);
+    if (not isSetNull) { ri_restrict(cache, td, rel, true); }
+}
+
+## The RI trigger function `tgfoid` called for `td` on relation `rel` (fmgr's call of RI_FKey_*).
+pub safe func callRITriggerFunction(cache: SysCache, tgfoid: int, td: TriggerData, rel: Relation): void {
+    if (tgfoid == F_RI_FKEY_CHECK_INS or tgfoid == F_RI_FKEY_CHECK_UPD) {
+        RI_FKey_check(cache, td, rel);
+    } else if (tgfoid == F_RI_FKEY_NOACTION_DEL or tgfoid == F_RI_FKEY_NOACTION_UPD) {
+        ri_restrict(cache, td, rel, true);
+    } else if (tgfoid == F_RI_FKEY_RESTRICT_DEL or tgfoid == F_RI_FKEY_RESTRICT_UPD) {
+        ri_restrict(cache, td, rel, false);
+    } else if (tgfoid == F_RI_FKEY_CASCADE_DEL) {
+        RI_FKey_cascade_del(cache, td, rel);
+    } else if (tgfoid == F_RI_FKEY_CASCADE_UPD) {
+        RI_FKey_cascade_upd(cache, td, rel);
+    } else if (tgfoid == F_RI_FKEY_SETNULL_DEL) {
+        ri_set(cache, td, rel, true, false);
+    } else if (tgfoid == F_RI_FKEY_SETNULL_UPD) {
+        ri_set(cache, td, rel, true, true);
+    } else if (tgfoid == F_RI_FKEY_SETDEFAULT_DEL) {
+        ri_set(cache, td, rel, false, false);
+    } else if (tgfoid == F_RI_FKEY_SETDEFAULT_UPD) {
+        ri_set(cache, td, rel, false, true);
+    }
+}
+
+# ---------------------------------------------------------------- AfterTriggerSaveEvent's tests
+
+## RI_FKey_pk_upd_check_required: an UPDATE (or DELETE: `hasNew` false) of a referenced row needs the action
+## only when its old key has no NULL and changes.
+pub safe func RI_FKey_pk_upd_check_required(cache: SysCache, trigger: Trigger, rel: Relation, oldslot: TupleTableSlot,
+        newslot: TupleTableSlot, hasNew: bool): bool {
+    let info = ri_FetchConstraintInfo(cache, trigger, rel, true);
+    if (ri_NullCheck(oldslot, info, true) != RI_KEYS_NONE_NULL) { return false; }
+    if (hasNew and ri_KeysEqual(oldslot, newslot, info, true)) { return false; }
+    return true;
+}
+
+## RI_FKey_fk_upd_check_required: an UPDATE of a referencing row needs the check when its new key is not
+## (partly, MATCH SIMPLE) NULL and either the old row was inserted by this transaction or the key changed.
+pub safe func RI_FKey_fk_upd_check_required(cache: SysCache, trigger: Trigger, rel: Relation,
+        oldslot: TupleTableSlot, newslot: TupleTableSlot, oldXmin: int): bool {
+    let info = ri_FetchConstraintInfo(cache, trigger, rel, false);
+    let nc = ri_NullCheck(newslot, info, false);
+    if (nc == RI_KEYS_ALL_NULL) { return false; }
+    if (nc == RI_KEYS_SOME_NULL) {
+        if (info.confmatchtype == FKCONSTR_MATCH_SIMPLE) { return false; }
+        if (info.confmatchtype == FKCONSTR_MATCH_FULL) { return true; }
+    }
+    # slot_is_current_xact_tuple
+    if (oldXmin != 0 and TransactionIdIsCurrentTransactionId(oldXmin)) { return true; }
+    if (ri_KeysEqual(oldslot, newslot, info, false)) { return false; }
+    return true;
+}
+
+# ---------------------------------------------------------------- RI_Initial_Check
+
+## RI_Initial_Check: every existing row of the referencing table of constraint `conoid` must reference a row of
+## the referenced table (one outer join; the first violating row is reported).
+pub safe func RI_Initial_Check(cache: SysCache, conoid: int): void {
+    let info = ri_LoadConstraintInfo(cache, conoid);
+    let fkRel = RelationIdGetRelation(cache, info.fkRelid);
+    let pkRel = RelationIdGetRelation(cache, info.pkRelid);
+    var sql = "SELECT ";
+    var sep = "";
+    var names: list[string] = [];
+    var typids: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let a = info.fkAttnums[i];
+        sql = sql + sep + "fk." + quoteOneName(attName(fkRel, a));
+        names.push(attName(fkRel, a));
+        typids.push(attType(fkRel, a));
+        sep = ", ";
+    }
+    sql = sql + " FROM " + onlyOf(fkRel) + quoteRelationName(cache, fkRel) + " fk LEFT OUTER JOIN " + onlyOf(pkRel) +
+        quoteRelationName(cache, pkRel) + " pk ON";
+    sep = "(";
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pa = info.pkAttnums[i];
+        let fa = info.fkAttnums[i];
+        sql = sql + riQual(cache, sep, "pk." + quoteOneName(attName(pkRel, pa)), attType(pkRel, pa), info.pfEqOprs[i],
+            "fk." + quoteOneName(attName(fkRel, fa)), attType(fkRel, fa));
+        let pkColl = pkRel.desc.attcollation[pa - 1];
+        let fkColl = fkRel.desc.attcollation[fa - 1];
+        if (pkColl != fkColl) { sql = sql + riCollation(cache, pkColl); }
+        sep = "AND";
+    }
+    sql = sql + ") WHERE pk." + quoteOneName(attName(pkRel, info.pkAttnums[0])) + " IS NULL AND (";
+    sep = "";
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        sql = sql + sep + "fk." + quoteOneName(attName(fkRel, info.fkAttnums[i])) + " IS NOT NULL";
+        if (info.confmatchtype == FKCONSTR_MATCH_FULL) { sep = " OR "; } else { sep = " AND "; }
+    }
+    sql = sql + ")";
+    let sess = riSession();
+    let none: list[int] = [];
+    let noneRefs: list[Datum] = [];
+    let noneNulls: list[bool] = [];
+    let rows = sess.spiExecute(sql, none, none, noneRefs, noneNulls, 1, false);
+    if (rows.nrows == 0) { return; }
+    var vals: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    var anyNull = false;
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        vals.push(rows.values[i]);
+        refs.push(rows.refs[i]);
+        nulls.push(rows.isnull[i]);
+        if (rows.isnull[i]) { anyNull = true; }
+    }
+    if (info.confmatchtype == FKCONSTR_MATCH_FULL and anyNull) {
+        throw matchFullError(cache, fkRel, info.conname, 1879, "RI_Initial_Check");
+    }
+    riReport(cache, info, pkRel, fkRel, names, typids, vals, refs, nulls, true, false);
+}
+
+## ri_GenerateQualCollation: " COLLATE schema.collation".
+safe func riCollation(cache: SysCache, collation: int): string {
+    match (SearchSysCache1(cache, COLLOID, CatDatum.Int(collation))) {
+        Some(c) => {
+            let nsp = riStr(get_namespace_name(cache, c.getOid(Anum_pg_collation_collnamespace)));
+            return " COLLATE " + quoteOneName(nsp) + "." + quoteOneName(c.getText(Anum_pg_collation_collname));
+        }
+        None => {}
+    }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for collation " + collation.to_string(),
+        "ri_triggers.c", 2214, "ri_GenerateQualCollation"));
+}
