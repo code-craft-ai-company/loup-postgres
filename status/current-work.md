@@ -1,7 +1,9 @@
 # Current work — 2026-12-08
 
-## HANDOFF (2026-12-08, lead paused here)
-- State: main 93a560d, clean tree, no worktrees, no agents, no test servers. Wave 10 merged (below).
+## HANDOFF (2026-12-09, lead)
+- State: main 1bf1677 (waves 11d+e merged), no worktrees, no agents. Verify of 1bf1677 running, logs in
+  $LOUP_PG_SCRATCH/lead/verify-1bf1677/.
+- Wave 10 merged at 93a560d (below).
 - Verified on main 93a560d (2026-12-08 18:53): 208/208 unit files, native build (47.3 MB), all 15 wire corpora
   identical except indexes (74 lines, unchanged from 19e9d1d: MIN/MAX via index, hash AM). Logs in
   $LOUP_PG_SCRATCH/lead/verify-93a560d/.
@@ -46,8 +48,30 @@
   primitive), TRUNCATE, CREATE CAST / base types, avg(interval), GiST/SP-GiST inet, hash AM, inet_client_*/
   inet_server_*. New Loup ask written: status/loup-asks/native-bytelength-if-expression.md (not filed).
   Verified on main bbe8cf9: 217/217 unit files, native build, 18/19 wire corpora identical (indexes 59 lines).
-- Running: (d) extended query protocol + startup time (ports 554xx, scratch wave11-extproto); (e) trigger
-  machinery, then foreign keys on it (ports 555xx, scratch wave11-triggers-fk).
+- Wave 11e merged 2026-12-09 (ab32473, clean merge): triggers — pg_trigger, CREATE [OR REPLACE] [CONSTRAINT]
+  TRIGGER, DROP/ALTER ... RENAME, ENABLE/DISABLE TRIGGER, pg_get_triggerdef, BEFORE/AFTER ROW/STATEMENT, WHEN,
+  UPDATE OF, after-trigger queue with deferred events, SET CONSTRAINTS, savepoints; COPY FROM fires triggers.
+  Foreign keys — REFERENCES/FOREIGN KEY in CREATE/ALTER TABLE, MATCH SIMPLE/FULL, all actions incl. SET NULL/DEFAULT
+  column lists, DEFERRABLE, NOT VALID + VALIDATE, ALTER CONSTRAINT, DROP TABLE dependency/CASCADE, minimal SPI for
+  the RI queries. Trigger functions that run: RI, suppress_redundant_updates_trigger, trigger_return_old; anything
+  else (plpgsql) errors at firing. Wire triggers (79) and foreign-keys (84) identical. Regress diff lines: triggers
+  2337 -> 2138, foreign_key 3454 -> 2000, constraints 698 -> 692, alter_table 1872 -> 1700, inherit 2237 -> 2186
+  (rest: plpgsql, partitioning, roles, COMMENT, TRUNCATE, opfamilies). Open: INSTEAD OF / TRUNCATE triggers,
+  transition tables, partitioned FKs, PERIOD FKs, FOR KEY SHARE in RI queries, session_replication_role, SET
+  LOGGED/UNLOGGED with FKs; an OR on a key column in the referenced DELETE hits "predicate proofs not supported".
+  Agent notes: `gen`, `del` are reserved words; multi-session unit tests need resetRelcache()/resetStorage().
+- Wave 11d merged 2026-12-09 (1bf1677; conflicts: float4/8 send/recv on both sides, kept the pqformat MsgBuf one;
+  fmgr regenerated, count 1,866): extended query protocol (Parse/Bind/Describe/Execute/Close/Sync/Flush, binary
+  formats, row limits/PortalSuspended, skip-till-Sync, pipelines), plancache.loup (5 custom then generic,
+  plan_cache_mode), portals, PREPARE/EXECUTE/DEALLOCATE, pg_prepared_statements, CREATE TABLE AS EXECUTE, EXPLAIN
+  EXECUTE, errors/notices flushed at once mid-batch. diff_psql.sh: lines between `@begin`/`@end` run as one psql
+  script. Wire extended (109) identical; raw protocol probe (~30 scenarios) byte-identical. Regress diff lines:
+  prepare -> pass, psql 4382 -> 1219, psql_pipeline 404 -> 41, plancache 296 -> 197. Startup: initdb catalog cache
+  `build/postgres.initdb-cache` keyed by the build fingerprint (tools/build.sh deletes it), 4.6 s -> 0.48 s;
+  LOUP_PG_INITDB_CACHE=off disables it. OPEN, IMPORTANT: server RSS grows per statement — simple query ~77 KB (on
+  main before 11d too), unnamed Parse/Bind/Execute ~116 KB, Bind+Execute prepared ~11 KB, SQL EXECUTE ~24 KB; cause
+  unknown, leakcheck does not cover sessions; scripts in $LOUP_PG_SCRATCH/wave11-extproto/scripts/ (leak_ext.py,
+  leak_run.sh). Agent notes: `portal`, `final`, `gen` reserved; natively `let d = obj.bytesField` copies all bytes.
 - Wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
   scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
   native build, wire corpora), removes the worktree.
