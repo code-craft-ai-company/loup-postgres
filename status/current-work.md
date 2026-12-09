@@ -31,8 +31,20 @@
   74 lines).
 - Memory rule until the RAM upgrade (lead, 2026-12-09): unit-test runs also take the build lock
   (`flock $LOUP_PG_SCRATCH/native-build.lock tools/test.sh`); heavy tcop/initdb test files take ~2 GB each.
-- Running: (c) to_char/extract, network types, MIN/MAX via index (ports 553xx, scratch wave11-tochar-inet);
-  (d) extended query protocol + startup time (ports 554xx, scratch wave11-extproto).
+- Wave 11c merged 2026-12-09 (bbe8cf9; fmgr_test count conflict -> 1,841): to_char/to_number (numeric, int, float;
+  formatting_num.loup), to_char for timestamp/timestamptz/interval, extract/date_part numeric for all datetime
+  types, inet/cidr/macaddr/macaddr8 (I/O, operators, functions, hashes, btree), MIN/MAX via index (planagg.loup),
+  startup packet `-c name=value` options (pg_regress's IntervalStyle), CURRENT_DATE/TIME/TIMESTAMP/LOCALTIME[STAMP],
+  float4/8 send/recv, generate_series(numeric). fmgr 1,736 -> 1,839 on the branch. Wire to-char (53) and network
+  (45) identical; indexes 74 -> 59 lines (left: hash/expression/partial indexes, predtest, pg_class_oid_index
+  relpages). Regress diff lines: numeric 1113 -> 69, int4/int8/date/time/timetz -> pass, float4 477 -> 339,
+  float8 311 -> 289, timestamp 1542 -> 544, timestamptz 1687 -> ~563, interval 254 -> 111, horology 2273 -> 165,
+  inet 1324 -> 70, macaddr 264 -> 11, macaddr8 539 -> 11. network_cmp returns glibc memcmp's raw value upstream
+  (platform-dependent); modelled, 8/1,089 reference cases excluded from the data. Open: pg_sleep (no Loup sleep
+  primitive), TRUNCATE, CREATE CAST / base types, avg(interval), GiST/SP-GiST inet, hash AM, inet_client_*/
+  inet_server_*. New Loup ask written: status/loup-asks/native-bytelength-if-expression.md (not filed).
+  Verification of bbe8cf9 running (logs $LOUP_PG_SCRATCH/lead/verify-bbe8cf9/).
+- Running: (d) extended query protocol + startup time (ports 554xx, scratch wave11-extproto).
 - Wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
   scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
   native build, wire corpora), removes the worktree.
