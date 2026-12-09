@@ -14,7 +14,10 @@
   none); lateral PHV wrong rows in subselect (~expected line 2760, pre-existing); current_schemas, record_in;
   "predicate proofs not supported yet" on OR'd pg_depend quals; CREATE TABLE without a creation schema lacks the
   error position; invalidNotNullAtts scans all of pg_constraint per relation (planner cost). Verification of
-  9c524f8 running (logs $LOUP_PG_SCRATCH/lead/verify-9c524f8/).
+  9c524f8: first attempt's build OOM-killed at 00:10 (two agents' unit suites ran beside it); rerun under way
+  (logs $LOUP_PG_SCRATCH/lead/verify-9c524f8/).
+- Memory rule until the RAM upgrade (lead, 2026-12-09): unit-test runs also take the build lock
+  (`flock $LOUP_PG_SCRATCH/native-build.lock tools/test.sh`); heavy tcop/initdb test files take ~2 GB each.
 - Running: (b) CREATE RULE + updatable views + ALTER CONSTRAINT + FKs (ports 552xx, scratch wave11-rules-fk);
   (c) to_char/extract, network types, MIN/MAX via index (ports 553xx, scratch wave11-tochar-inet). Item 4 of NEXT
   (extended protocol, startup time) not started.
