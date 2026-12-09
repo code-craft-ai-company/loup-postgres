@@ -12,4 +12,6 @@ set +o pipefail
 loup build --runtime libos -o build/postgres "$@" 2>&1 | grep -v "W_ANY_IN_AOT_MODE"
 status=${PIPESTATUS[0]}
 set -o pipefail
+# the server's cache of initdb's catalog (source/bin/initdb/initdb_cache.loup) belongs to the previous binary
+[ "$status" = 0 ] && rm -f build/postgres.initdb-cache
 exit "$status"
