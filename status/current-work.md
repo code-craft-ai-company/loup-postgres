@@ -5,7 +5,10 @@
 - Verified on main 93a560d (2026-12-08 18:53): 208/208 unit files, native build (47.3 MB), all 15 wire corpora
   identical except indexes (74 lines, unchanged from 19e9d1d: MIN/MAX via index, hash AM). Logs in
   $LOUP_PG_SCRATCH/lead/verify-93a560d/.
-- Next: wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
+- Running since 2026-12-08 19:25: wave 11 agents in worktrees (.claude/worktrees/): (a) subselect crash + CREATE
+  SCHEMA / CREATE TYPE composite / DROP FUNCTION/TYPE (ports 551xx, scratch wave11-schema-types); (b) CREATE RULE +
+  updatable views + ALTER CONSTRAINT + FKs (ports 552xx, scratch wave11-rules-fk). Items 3-4 of NEXT not started.
+- Wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
   scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
   native build, wire corpora), removes the worktree.
 - Unchanged and waiting on the user: Link-AI monitor off (restart only when asked); native-and-guard-clobbers-var.md
