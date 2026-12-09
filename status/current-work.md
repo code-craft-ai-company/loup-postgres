@@ -44,7 +44,8 @@
   primitive), TRUNCATE, CREATE CAST / base types, avg(interval), GiST/SP-GiST inet, hash AM, inet_client_*/
   inet_server_*. New Loup ask written: status/loup-asks/native-bytelength-if-expression.md (not filed).
   Verification of bbe8cf9 running (logs $LOUP_PG_SCRATCH/lead/verify-bbe8cf9/).
-- Running: (d) extended query protocol + startup time (ports 554xx, scratch wave11-extproto).
+- Running: (d) extended query protocol + startup time (ports 554xx, scratch wave11-extproto); (e) trigger
+  machinery, then foreign keys on it (ports 555xx, scratch wave11-triggers-fk).
 - Wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
   scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
   native build, wire corpora), removes the worktree.
