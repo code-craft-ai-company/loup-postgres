@@ -5,9 +5,19 @@
 - Verified on main 93a560d (2026-12-08 18:53): 208/208 unit files, native build (47.3 MB), all 15 wire corpora
   identical except indexes (74 lines, unchanged from 19e9d1d: MIN/MAX via index, hash AM). Logs in
   $LOUP_PG_SCRATCH/lead/verify-93a560d/.
-- Running since 2026-12-08 19:25: wave 11 agents in worktrees (.claude/worktrees/): (a) subselect crash + CREATE
-  SCHEMA / CREATE TYPE composite / DROP FUNCTION/TYPE (ports 551xx, scratch wave11-schema-types); (b) CREATE RULE +
-  updatable views + ALTER CONSTRAINT + FKs (ports 552xx, scratch wave11-rules-fk). Items 3-4 of NEXT not started.
+- Wave 11a merged 2026-12-08 23:11 (9c524f8): subselect NOT IN crash fixed (empty safe_quals unwrapped in
+  query_outputs_are_not_nullable), find_join_rel used an empty list, NOT VALID not-null no longer proves non-null;
+  CREATE/DROP/ALTER SCHEMA, search_path recomputed on schema changes, CREATE TYPE AS + shell types, DROP
+  TYPE/DOMAIN/FUNCTION/PROCEDURE/ROUTINE/AGGREGATE; wire schema-types identical. Regress diff lines: subselect
+  1692 -> 1315, rangefuncs 1149 -> 844, alter_table 1957 -> 1791, create_type 266 -> 222, namespace 92 -> 31,
+  create_schema 112 -> 77, drop_if_exists 240 -> 178. Open: views get system attributes in pg_attribute (upstream
+  none); lateral PHV wrong rows in subselect (~expected line 2760, pre-existing); current_schemas, record_in;
+  "predicate proofs not supported yet" on OR'd pg_depend quals; CREATE TABLE without a creation schema lacks the
+  error position; invalidNotNullAtts scans all of pg_constraint per relation (planner cost). Verification of
+  9c524f8 running (logs $LOUP_PG_SCRATCH/lead/verify-9c524f8/).
+- Running: (b) CREATE RULE + updatable views + ALTER CONSTRAINT + FKs (ports 552xx, scratch wave11-rules-fk);
+  (c) to_char/extract, network types, MIN/MAX via index (ports 553xx, scratch wave11-tochar-inet). Item 4 of NEXT
+  (extended protocol, startup time) not started.
 - Wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
   scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
   native build, wire corpora), removes the worktree.
