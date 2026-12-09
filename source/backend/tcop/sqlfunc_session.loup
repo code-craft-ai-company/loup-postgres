@@ -1,28 +1,44 @@
 @mode(host.dual)
 
 # fmgr_sql (src/backend/executor/functions.c) for the SQL functions the planner did not inline: the statement's
-# FmgrSession runs the function's body (one SELECT) with the call's arguments as its parameters and returns the
-# first column of the first row, NULL when there is none (a non-set function's result, init_sql_fcache +
-# fmgr_sql + postquel_getnext with count 1). psql's col_description / obj_description are such functions.
+# FmgrSession runs the function's body with the call's arguments as its parameters (init_sql_fcache + fmgr_sql +
+# postquel_getnext): every statement but the last to completion, then the last one's rows, shaped by
+# check_sql_fn_retval into the function's result (a scalar, or a row of the declared row type / OUT parameters /
+# the caller's column definition list), every row for a set-returning function (which fmgr.loup's fmgr_sql then
+# returns in materialize mode), else the first row (NULL when there is none). psql's col_description /
+# obj_description are such functions.
 #
-# Not yet: bodies of more than one statement or that are not a SELECT, set-returning SQL functions, result types
-# that need check_sql_fn_retval's coercion or a row result, SQL-standard bodies (prosqlbody), the function's own
-# search_path (proconfig is refused by fmgr_info anyway), the cached plans of fcache.
+# Not yet: utility statements in a body, a final statement whose result columns need a coercion that cannot be
+# made in place (a set operation, a coerced sort column: upstream wraps it in another query), the function's own
+# search_path (proconfig is refused by fmgr_info anyway), the cached plans of fcache, lazy evaluation (value per
+# call) of set-returning functions, the CONTEXT line of errors raised inside the body.
 
-from backend.utils.error.elog import (PgError, makeError);
-from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED);
-from backend.utils.fmgr.datum import (Datum, noRef);
-from backend.utils.fmgr.fmgrsession import (SqlFunctionResult);
+from backend.utils.error.elog import (PgError, makeError, errorDataCopy);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_DATATYPE_MISMATCH);
+from backend.parser.parse_coerce import (IsPolymorphicType);
+from backend.utils.adt.format_type import (format_type_be);
+from backend.utils.fmgr.datum import (Datum, noRef, datumComposite, compositeRefs);
+from backend.utils.fmgr.fmgrsession import (SqlFunctionRows, SqlFunctionCall);
+from backend.utils.fmgr.funcapi import (get_func_result_type, tupleDescTypes, TupleDesc as FuncTupleDesc, TupleAttr);
+from backend.utils.cache.lsyscache import (get_typtype);
+from backend.utils.misc.guc import (GucSession);
+from backend.access.transam.xact import (CommandCounterIncrement);
+from backend.catalog.pg_proc import (check_sql_stmt_retval, SqlRetval);
 from backend.catalog.catstore import (Datum as CatDatum, CatTuple);
 from backend.utils.cache.syscache import (SearchSysCache1);
 from backend.catalog.generated.syscache_ids import (PROCOID);
 from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_proname, Anum_pg_proc_prosrc, Anum_pg_proc_prorettype,
-    Anum_pg_proc_proargtypes);
+    Anum_pg_proc_proargtypes, Anum_pg_proc_prokind);
+from backend.catalog.generated.pg_type_d import (RECORDOID, VOIDOID);
 from backend.nodes.nodes import (Node, NodeList, isA);
-from backend.nodes.list import (listCells);
-from backend.nodes.generated.parsenodes import (RawStmt, Query);
+from backend.nodes.list import (listCells, makeList);
+from backend.nodes.value import (makeString);
+from backend.nodes.makefuncs import (makeAlias, makeFromExpr);
+from backend.nodes.generated.parsenodes import (RawStmt, Query, RangeTblEntry);
+from backend.nodes.generated.primnodes import (RangeTblRef);
+from backend.nodes.generated.node_enums import (RTE_SUBQUERY);
 from backend.nodes.generated.primnodes import (TargetEntry);
-from backend.nodes.generated.node_enums import (CMD_SELECT);
+from backend.nodes.generated.node_enums import (CMD_SELECT, CMD_UTILITY);
 from backend.nodes.nodeFuncs import (exprType);
 from backend.parser.raw_parser import (raw_parser);
 from backend.nodes.readfuncs import (stringToNode);
@@ -38,37 +54,84 @@ from backend.executor.execnodes import (ParamListInfo, TupleDesc, TupleTableSlot
 from backend.access.common.printtup import (DestReceiver);
 from backend.commands.sequence import (SequenceFmgrSession);
 
-## The statement's FmgrSession: the sequence functions, the deparser, the parser services and fmgr_sql.
+## The statement's FmgrSession: the sequence functions, the deparser, the parser services, fmgr_sql and the
+## session's parameters (current_setting, set_config, pg_show_all_settings).
 pub class StatementFmgrSession : SequenceFmgrSession {
     let plannerEnv: PlannerEnv;
+    var gucs: GucSession? = None;
 
     pub func constructor(env: ParseEnv, readOnly: bool, plannerEnv: PlannerEnv) {
         super(env, readOnly);
         self.plannerEnv = plannerEnv;
     }
 
-    override pub func callSqlFunction(funcOid: int, args: list[int], argref: list[Datum],
-            argnull: list[bool]): SqlFunctionResult {
-        safe { return runSqlFunction(self.penv, self.plannerEnv, funcOid, args, argref, argnull); }
+    ## The session's parameters, which the GUC functions read and change.
+    pub modifier func setGucs(g: GucSession): void { self.gucs = Some(g); }
+
+    func sessionGucs(what: string): GucSession {
+        match self.gucs {
+            Some(g) => { return g; }
+            None => {
+                throw PgError(makeError("XX000", what + " needs the session's parameters", "sqlfunc_session.loup", 0,
+                    what));
+            }
+        }
+    }
+
+    override pub func gucShow(name: string, missingOk: bool): string? {
+        let g = self.sessionGucs("current_setting");
+        return g.showOptionMissingOk(name, missingOk);
+    }
+
+    override pub func gucSet(name: string, value: string?, isLocal: bool): string {
+        var g = self.sessionGucs("set_config");
+        safe { g.setFromSQL(name, value, isLocal); }
+        return g.showOption(name);
+    }
+
+    override pub func gucSettingsRows(): list[list[string?]] {
+        let g = self.sessionGucs("pg_show_all_settings");
+        return g.settingsRows();
+    }
+
+    override pub func gucSettingsFlags(name: string): list[string]? {
+        let g = self.sessionGucs("pg_settings_get_flags");
+        return g.settingsFlags(name);
+    }
+
+    override pub func callSqlFunctionRows(funcOid: int, args: list[int], argref: list[Datum], argnull: list[bool],
+            allRows: bool, call: SqlFunctionCall): SqlFunctionRows {
+        safe {
+            return runSqlFunction(self.penv, self.plannerEnv, funcOid, args, argref, argnull, allRows, call);
+        }
     }
 }
 
-## Keeps the first column of the first row and stops the executor.
-class FirstValueReceiver : DestReceiver {
-    pub var found: bool = false;
-    pub var word: int = 0;
-    pub var ref: Datum = noRef();
-    pub var isnull: bool = true;
+## Collects the rows of the function's final statement: the first `ncols` columns of each (every row when
+## `allRows`, else the first, and then stops the executor).
+class RowsReceiver : DestReceiver {
+    pub let ncols: int;
+    pub let allRows: bool;
+    pub var nrows: int = 0;
+    pub var values: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var isnull: list[bool] = [];
 
-    pub func constructor() { super(); }
+    pub func constructor(ncols: int, allRows: bool) {
+        super();
+        self.ncols = ncols;
+        self.allRows = allRows;
+    }
 
     override pub modifier func receiveSlot(edits slot: TupleTableSlot): bool {
-        slot_getsomeattrs(edits: slot, 1);
-        self.found = true;
-        self.word = slot.values[0];
-        self.ref = slot.refs[0];
-        self.isnull = slot.isnull[0];
-        return false;
+        slot_getsomeattrs(edits: slot, self.ncols);
+        for (var i = 0; i < self.ncols; i = i + 1) {
+            self.values.push(slot.values[i]);
+            self.refs.push(slot.refs[i]);
+            self.isnull.push(slot.isnull[i]);
+        }
+        self.nrows = self.nrows + 1;
+        return self.allRows;
     }
 }
 
@@ -77,9 +140,168 @@ func sqlFunctionNotSupported(what: string): PgError {
         "functions.c", 0, "fmgr_sql"));
 }
 
-## fmgr_sql for function `funcOid` called with `args` (words, by-reference values, NULL flags).
+## The statements of function `t`'s body: a SQL-standard body is stored analysed (BEGIN ATOMIC: a list of
+## statement lists); a string body is raw-parsed here and each statement analysed when it is reached
+## (prepare_next_query), so that it sees what the ones before it did.
+class SqlFunctionBody {
+    pub var analysed: list[Query] = [];
+    pub var raw: list[RawStmt] = [];
+    pub var isRaw: bool = false;
+    pub func constructor() {}
+
+    pub func count(): int {
+        if (self.isRaw) { return self.raw.length(); }
+        return self.analysed.length();
+    }
+}
+
+safe func sqlFunctionBody(funcOid: int, t: CatTuple, prosrc: string): SqlFunctionBody {
+    var out = SqlFunctionBody();
+    match (sql_function_body_text(funcOid, t)) {
+        Some(body) => {
+            var n: Node? = stringToNode(body);
+            if (isA(n, T_List)) {
+                let ol: NodeList = n! as NodeList;
+                let outer = listCells(Some(ol));
+                for (o in outer) {
+                    let inner: Node? = o;
+                    if (isA(inner, T_List)) {
+                        let sl: NodeList = inner! as NodeList;
+                        for (st in listCells(Some(sl))) {
+                            let bq: Query = st! as Query;
+                            out.analysed.push(bq);
+                        }
+                    } else {
+                        let bq: Query = inner! as Query;
+                        out.analysed.push(bq);
+                    }
+                }
+            } else {
+                let bq: Query = n! as Query;
+                out.analysed.push(bq);
+            }
+        }
+        None => {
+            out.isRaw = true;
+            for (r in listCells(raw_parser(prosrc))) {
+                let stmt: RawStmt = r! as RawStmt;
+                out.raw.push(stmt);
+            }
+        }
+    }
+    return out;
+}
+
+## Statement `k` of the body, analysed.
+safe func sqlFunctionStatement(body: SqlFunctionBody, k: int, prosrc: string, aenv: ParseEnv): Query {
+    if (body.isRaw) { return sql_fn_parse_analyze(body.raw[k], prosrc, aenv); }
+    return body.analysed[k];
+}
+
+## Where fmgr_sql is in the body (fcache->error_query_index: 0 before the first statement).
+class SqlFunctionProgress {
+    pub var index: int = 0;
+    pub var proname: string = "";
+    pub func constructor() {}
+}
+
+## sql_exec_error_callback: the CONTEXT line of an error raised while the function runs.
+func sqlExecErrorContext(e: PgError, proname: string, index: int): PgError {
+    let d = e.edata;
+    var ctx = "SQL function \"" + proname + "\" during startup";
+    if (index > 0) { ctx = "SQL function \"" + proname + "\" statement " + index.to_string(); }
+    if (d.context != "") { ctx = d.context + "\n" + ctx; }
+    # a cursor position is into the body: upstream reports it as an internal query position (not done), never
+    # against the calling statement
+    return PgError(errorDataCopy(d, d.severity, 0, ctx));
+}
+
+## Runs one statement of the body; the rows of the last one go to `dest`.
+safe func runSqlStatement(env: ParseEnv, penv: PlannerEnv, aenv: ParseEnv, q: Query, params: ParamListInfo,
+        edits dest: DestReceiver, count: int): void {
+    if (q.commandType == CMD_UTILITY) {
+        throw sqlFunctionNotSupported("a utility statement in a SQL function");
+    }
+    let rewritten = QueryRewrite(aenv, q);
+    for (rq in rewritten) {
+        let pstmt = standard_planner(penv, rq, 0);
+        let pl: Option[ParamListInfo] = Some(params);
+        var qd = ExecutorStart(pstmt, env.cache, pl);
+        ExecutorRun(edits: qd, edits: dest, count, true);
+        ExecutorEnd(edits: qd, edits: dest);
+    }
+}
+
+## The row descriptor of the call's result (a row result), None for a scalar.
+func callResultDesc(call: SqlFunctionCall): FuncTupleDesc? {
+    if (not call.hasDesc) { return None; }
+    var d = FuncTupleDesc();
+    for (var i = 0; i < call.descTypes.length(); i = i + 1) {
+        d.attrs.push(TupleAttr("", call.descTypes[i], call.descTypmods[i], 0));
+    }
+    return Some(d);
+}
+
+## The query whose rows are the function's result: the final statement, under a projection step when its
+## columns could not be coerced in place.
+safe func finalQuery(q0: Query, info: SqlRetval): Query {
+    if (info.needsUpperTlist) { return projectionStep(q0, info.upperTlist); }
+    return q0;
+}
+
+## check_sql_fn_retval's projection step: a SELECT of `upperTlist` over the final statement as a subquery.
+safe func projectionStep(parse: Query, upperTlist: list[Node?]): Query {
+    var nq = Query();
+    nq.commandType = CMD_SELECT;
+    nq.querySource = parse.querySource;
+    nq.canSetTag = true;
+    nq.targetList = makeList(upperTlist);
+    var colnames: list[Node?] = [];
+    for (c in listCells(parse.targetList)) {
+        let tle: TargetEntry = c! as TargetEntry;
+        if (tle.resjunk) { continue; }
+        let name: Node = makeString(tle.resname ?? "");
+        colnames.push(Some(name));
+    }
+    var rte = RangeTblEntry();
+    rte.rtekind = RTE_SUBQUERY;
+    rte.subquery = Some(parse);
+    let alias: Node = makeAlias(Some("unnamed_subquery"), makeList(colnames));
+    rte.eref = Some(alias);
+    rte.lateral = false;
+    rte.inh = false;
+    rte.inFromCl = true;
+    let rten: Node = rte;
+    let rtes: list[Node?] = [Some(rten)];
+    nq.rtable = makeList(rtes);
+    var rtr = RangeTblRef();
+    rtr.rtindex = 1;
+    let rtrn: Node = rtr;
+    let froms: list[Node?] = [Some(rtrn)];
+    let fe: Node = makeFromExpr(makeList(froms), None);
+    nq.jointree = Some(fe);
+    nq.hasRowSecurity = parse.hasRowSecurity;
+    return nq;
+}
+
+## fmgr_sql for function `funcOid` called with `args` (words, by-reference values, NULL flags): the rows of the
+## body's final statement as the function's result columns (check_sql_fn_retval: one column for a scalar
+## result, the row type's columns for a composite one, dropped columns NULL). Every row when `allRows` (a
+## set-returning function), else at most the first. `expectedTypes` (when `hasExpected`) is the row a RECORD
+## function without OUT parameters is expected to return.
 safe func runSqlFunction(env: ParseEnv, penv: PlannerEnv, funcOid: int, args: list[int], argref: list[Datum],
-        argnull: list[bool]): SqlFunctionResult {
+        argnull: list[bool], allRows: bool, call: SqlFunctionCall): SqlFunctionRows {
+    var progress = SqlFunctionProgress();
+    try {
+        return runSqlFunctionBody(env, penv, funcOid, args, argref, argnull, allRows, call, edits: progress);
+    } catch (PgError as e) {
+        if (progress.proname == "") { throw e; }
+        throw sqlExecErrorContext(e, progress.proname, progress.index);
+    }
+}
+
+safe func runSqlFunctionBody(env: ParseEnv, penv: PlannerEnv, funcOid: int, args: list[int], argref: list[Datum],
+        argnull: list[bool], allRows: bool, call: SqlFunctionCall, edits progress: SqlFunctionProgress): SqlFunctionRows {
     var found: Option[CatTuple] = SearchSysCache1(env.cache, PROCOID, CatDatum.Int(funcOid));
     if (found == None) {
         throw PgError(makeError("XX000", "cache lookup failed for function " + funcOid.to_string(), "functions.c",
@@ -87,9 +309,26 @@ safe func runSqlFunction(env: ParseEnv, penv: PlannerEnv, funcOid: int, args: li
     }
     let t: CatTuple = found!;
     let proname = t.getText(Anum_pg_proc_proname);
+    progress.proname = proname;
     let prosrc = t.getText(Anum_pg_proc_prosrc);
-    let rettype = t.getOid(Anum_pg_proc_prorettype);
-    let argtypes = t.getIntArray(Anum_pg_proc_proargtypes);
+    # the result type with polymorphism resolved (get_call_result_type)
+    var rettype = t.getOid(Anum_pg_proc_prorettype);
+    if (call.rettype != 0) { rettype = call.rettype; }
+    let prokind = t.getText(Anum_pg_proc_prokind);
+    # prepare_sql_fn_parse_info: a polymorphic argument takes the type it has at the call site
+    var argtypes = t.getIntArray(Anum_pg_proc_proargtypes);
+    for (var i = 0; i < argtypes.length(); i = i + 1) {
+        if (IsPolymorphicType(argtypes[i])) {
+            var actual = 0;
+            if (i < call.argtypes.length()) { actual = call.argtypes[i]; }
+            if (actual == 0) {
+                throw PgError(makeError(ERRCODE_DATATYPE_MISMATCH, "could not determine actual type of argument declared " +
+                    format_type_be(env.cache, env.searchPath, argtypes[i]), "functions.c", 291,
+                    "prepare_sql_fn_parse_info"));
+            }
+            argtypes[i] = actual;
+        }
+    }
     let argnames = sql_fn_argnames(t);
     var aenv = analysisEnv(env.cache, env.searchPath);
     aenv.paramTypes = argtypes;
@@ -98,59 +337,120 @@ safe func runSqlFunction(env: ParseEnv, penv: PlannerEnv, funcOid: int, args: li
     aenv.dbname = env.dbname;
     aenv.userid = env.userid;
     aenv.dtsettings = env.dtsettings;
-    var q = Query();
-    match (sql_function_body_text(funcOid, t)) {
-        Some(body) => {
-            # a SQL-standard body (prosqlbody): already analysed; BEGIN ATOMIC is a list of statement lists
-            var n: Node? = stringToNode(body);
-            if (isA(n, T_List)) {
-                let ol: NodeList = n! as NodeList;
-                let outer = listCells(Some(ol));
-                if (outer.length() != 1) { throw sqlFunctionNotSupported("calling a SQL function of several statements"); }
-                let inner: Node? = outer[0];
-                n = inner;
-                if (isA(n, T_List)) {
-                    let sl: NodeList = n! as NodeList;
-                    let stmts = listCells(Some(sl));
-                    if (stmts.length() != 1) {
-                        throw sqlFunctionNotSupported("calling a SQL function of several statements");
-                    }
-                    let only: Node? = stmts[0];
-                    n = only;
-                }
-            }
-            let bq: Query = n! as Query;
-            q = bq;
-        }
-        None => {
-            let raw = listCells(raw_parser(prosrc));
-            if (raw.length() != 1) { throw sqlFunctionNotSupported("calling a SQL function of several statements"); }
-            let stmt: RawStmt = raw[0]! as RawStmt;
-            let pq = sql_fn_parse_analyze(stmt, prosrc, aenv);
-            q = pq;
-        }
-    }
-    if (q.commandType != CMD_SELECT) { throw sqlFunctionNotSupported("calling a SQL function that is not a SELECT"); }
-    var firstType = -1;
-    for (c in listCells(q.targetList)) {
-        let tle: TargetEntry = c! as TargetEntry;
-        if (tle.resjunk) { continue; }
-        if (firstType < 0) { firstType = exprType(tle.expr); }
-    }
-    if (firstType != rettype) {
-        throw sqlFunctionNotSupported("calling a SQL function whose result needs a coercion");
-    }
-    let rewritten = QueryRewrite(aenv, q);
-    let pstmt = standard_planner(penv, rewritten[0], 0);
     var params = ParamListInfo();
     for (var i = 0; i < argtypes.length(); i = i + 1) {
         params.add(argtypes[i], args[i], argref[i], argnull[i]);
     }
-    let pl: Option[ParamListInfo] = Some(params);
-    var qd = ExecutorStart(pstmt, env.cache, pl);
-    var dest = FirstValueReceiver();
-    var d: DestReceiver = dest;
-    ExecutorRun(edits: qd, edits: d, 1, true);
-    ExecutorEnd(edits: qd, edits: d);
-    return SqlFunctionResult(word = dest.word, ref = dest.ref, isnull = dest.isnull or not dest.found);
+    let body = sqlFunctionBody(funcOid, t, prosrc);
+    let nstmts = body.count();
+    if (nstmts == 0) {
+        # an empty body: only a VOID function may have one (the validator checks), its result is NULL
+        return SqlFunctionRows([rettype], false, 0);
+    }
+    # every statement but the last runs to completion, each seeing what the ones before it did
+    for (var k = 0; k < nstmts - 1; k = k + 1) {
+        progress.index = k + 1;
+        let sq = sqlFunctionStatement(body, k, prosrc, aenv);
+        var none: DestReceiver = DestReceiver();
+        runSqlStatement(env, penv, aenv, sq, params, edits: none, 0);
+        CommandCounterIncrement();
+    }
+    progress.index = nstmts;
+    let q0 = sqlFunctionStatement(body, nstmts - 1, prosrc, aenv);
+    # check_sql_fn_retval with the function's result type and row descriptor (get_call_result_type: a RECORD
+    # function's is the caller's expected row)
+    let rettupdesc: FuncTupleDesc? = callResultDesc(call);
+    var parse: Option[Query] = None;
+    if (q0.canSetTag) { parse = Some(q0); }
+    let info = check_sql_stmt_retval(aenv, parse, rettype, rettupdesc, prokind);
+    let q: Query = finalQuery(q0, info);
+    if (rettype == VOIDOID) {
+        var none: DestReceiver = DestReceiver();
+        runSqlStatement(env, penv, aenv, q, params, edits: none, 0);
+        return SqlFunctionRows([rettype], false, 0);
+    }
+    var tlistTypes: list[int] = [];
+    var tlist: NodeList? = q.targetList;
+    if (q.commandType != CMD_SELECT) { tlist = q.returningList; }
+    for (c in listCells(tlist)) {
+        let tle: TargetEntry = c! as TargetEntry;
+        if (not tle.resjunk) { tlistTypes.push(exprType(tle.expr)); }
+    }
+    var count = 1;
+    if (allRows) { count = 0; }
+    var recv = RowsReceiver(tlistTypes.length(), allRows);
+    var dest: DestReceiver = recv;
+    runSqlStatement(env, penv, aenv, q, params, edits: dest, count);
+    if (not info.isTuple) {
+        var out = SqlFunctionRows([rettype], false, 0);
+        for (var r = 0; r < recv.nrows; r = r + 1) {
+            let base = r * recv.ncols;
+            safe {
+                out.addValue(recv.values[base], recv.refs[base], recv.isnull[base]);
+                out.endRow();
+            }
+        }
+        return out;
+    }
+    # a row result: its type and column types
+    var rowTypid = RECORDOID;
+    if (get_typtype(env.cache, rettype) == "c") { rowTypid = rettype; }
+    var rowTypes: list[int] = [];
+    match (rettupdesc) {
+        Some(d) => { rowTypes = tupleDescTypes(d); }
+        None => {
+            if (not info.wholeRow) {
+                rowTypes = tlistTypes;
+            }
+        }
+    }
+    if (info.wholeRow) {
+        # the one column is the row itself (or NULL)
+        var out = SqlFunctionRows(rowTypes, true, rowTypid);
+        var typesKnown = rowTypes.length() > 0 or call.hasDesc;
+        for (var r = 0; r < recv.nrows; r = r + 1) {
+            if (recv.isnull[r]) {
+                if (not typesKnown) { continue; }
+                for (var i = 0; i < out.ncols; i = i + 1) { safe { out.addValue(0, noRef(), true); } }
+                safe { out.endRow(); }
+                continue;
+            }
+            let c = datumComposite(recv.refs[r]);
+            if (not typesKnown) {
+                out = SqlFunctionRows(c.atttypids, true, rowTypid);
+                typesKnown = true;
+            }
+            let crefs = compositeRefs(c);
+            for (var i = 0; i < out.ncols; i = i + 1) {
+                if (i < c.words.length()) {
+                    safe { out.addValue(c.words[i], crefs[i], c.nulls[i]); }
+                } else {
+                    safe { out.addValue(0, noRef(), true); }
+                }
+            }
+            safe { out.endRow(); }
+        }
+        return out;
+    }
+    var out = SqlFunctionRows(rowTypes, true, rowTypid);
+    # the result column each row attribute comes from (-1: a dropped column, NULL)
+    var source: list[int] = [];
+    for (var i = 0; i < rowTypes.length(); i = i + 1) { source.push(-1); }
+    for (var k = 0; k < info.rowAttnos.length(); k = k + 1) {
+        let a = info.rowAttnos[k];
+        if (a < source.length()) { source[a] = k; }
+    }
+    for (var r = 0; r < recv.nrows; r = r + 1) {
+        let base = r * recv.ncols;
+        for (var i = 0; i < source.length(); i = i + 1) {
+            let k = source[i];
+            if (k < 0) {
+                safe { out.addValue(0, noRef(), true); }
+            } else {
+                safe { out.addValue(recv.values[base + k], recv.refs[base + k], recv.isnull[base + k]); }
+            }
+        }
+        safe { out.endRow(); }
+    }
+    return out;
 }
