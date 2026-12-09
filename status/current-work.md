@@ -2,11 +2,9 @@
 
 ## HANDOFF (2026-12-08, lead paused here)
 - State: main 93a560d, clean tree, no worktrees, no agents, no test servers. Wave 10 merged (below).
-- Last check in progress when paused: verification of 93a560d (`tools/test.sh` 208/208 passed; native build + wire
-  corpora were running, logs in $LOUP_PG_SCRATCH/lead/verify-93a560d/). If build.log does not end in "Built
-  build/postgres" or wire-*.diff files are missing, rerun: `tools/build.sh`, then `tests/harness/diff_psql.sh` on each
-  tests/compat/wire/*.cases. Expected: all identical except indexes (74 lines: MIN/MAX via index, hash AM, as on
-  19e9d1d).
+- Verified on main 93a560d (2026-12-08 18:53): 208/208 unit files, native build (47.3 MB), all 15 wire corpora
+  identical except indexes (74 lines, unchanged from 19e9d1d: MIN/MAX via index, hash AM). Logs in
+  $LOUP_PG_SCRATCH/lead/verify-93a560d/.
 - Next: wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
   scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
   native build, wire corpora), removes the worktree.
@@ -129,6 +127,7 @@
     inlining (EXPLAIN shows Function Scan), internal query position for body errors, CREATE TYPE (composite),
     DROP FUNCTION/TYPE, pg_typeof, pg_num_nulls.
   Verified on main 19e9d1d: 207/207 unit files, native build, wire corpora identical except indexes (known gaps).
+  Verified on main 93a560d: 208/208 unit files, native build, wire corpora identical except indexes (known gaps).
   KNOWN CRASH on main: subselect's "No ANTI JOIN: inner side is nullable" query kills the server (every later
   regress test then fails): fix first in wave 11.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
