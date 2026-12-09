@@ -13,14 +13,25 @@
   create_schema 112 -> 77, drop_if_exists 240 -> 178. Open: views get system attributes in pg_attribute (upstream
   none); lateral PHV wrong rows in subselect (~expected line 2760, pre-existing); current_schemas, record_in;
   "predicate proofs not supported yet" on OR'd pg_depend quals; CREATE TABLE without a creation schema lacks the
-  error position; invalidNotNullAtts scans all of pg_constraint per relation (planner cost). Verification of
-  9c524f8: first attempt's build OOM-killed at 00:10 (two agents' unit suites ran beside it); rerun under way
-  (logs $LOUP_PG_SCRATCH/lead/verify-9c524f8/).
+  error position; invalidNotNullAtts scans all of pg_constraint per relation (planner cost). 9c524f8 natively:
+  build clean (first attempt OOM-killed at 00:10 beside two agents' unit suites), wire corpora identical except
+  indexes (same 74 lines); its unit tests folded into the bfbf46a run.
+- Wave 11b merged 2026-12-09 ~02:20 (bfbf46a; utility.loup conflict resolved, DROP tags via DropCommandTag):
+  CREATE [OR REPLACE]/DROP/ALTER RULE ... RENAME, ENABLE/DISABLE RULE, rewriter applies rules (multi-query
+  statements take upstream's completion tag), pg_get_ruledef for INSERT/UPDATE/DELETE/NOTIFY actions,
+  system_views pg_settings_u/_n now created; auto-updatable views, LOCAL/CASCADED CHECK OPTION, security_barrier,
+  pg_relation/column_is_updatable; ALTER CONSTRAINT for CHECK [NOT] ENFORCED and not-null [NO] INHERIT; crash in
+  pull_up_subqueries (rule action FROM subquery referencing OLD) fixed; wire rules (115) identical. Regress diff
+  lines: rules 2288 -> 837, updatable_views 5473 -> 4465, inherit 3340 -> 3074, constraints 1366 -> 1335,
+  alter_table 4089 -> 4029. NOT done: foreign keys (no trigger machinery: pg_trigger, after-trigger queue — plan
+  triggers first, then FKs on them). Open: RETURNING old.*/new.* through a rule (whole-row record Var),
+  session_replication_role for rules, ON CONFLICT on views, SQL functions lack CommandCounterIncrement between a
+  rule's queries, non_strict(NULL) in alter_table gives "arithmetic overflow" (pre-existing).
+  Verification of bfbf46a running (logs $LOUP_PG_SCRATCH/lead/verify-bfbf46a/).
 - Memory rule until the RAM upgrade (lead, 2026-12-09): unit-test runs also take the build lock
   (`flock $LOUP_PG_SCRATCH/native-build.lock tools/test.sh`); heavy tcop/initdb test files take ~2 GB each.
-- Running: (b) CREATE RULE + updatable views + ALTER CONSTRAINT + FKs (ports 552xx, scratch wave11-rules-fk);
-  (c) to_char/extract, network types, MIN/MAX via index (ports 553xx, scratch wave11-tochar-inet). Item 4 of NEXT
-  (extended protocol, startup time) not started.
+- Running: (c) to_char/extract, network types, MIN/MAX via index (ports 553xx, scratch wave11-tochar-inet);
+  (d) extended query protocol + startup time (ports 554xx, scratch wave11-extproto).
 - Wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
   scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
   native build, wire corpora), removes the worktree.
