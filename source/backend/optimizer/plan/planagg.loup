@@ -1,0 +1,404 @@
+@mode(host.dual)
+
+# Special planning for aggregate queries: MIN/MAX through an index. A query whose aggregates are all MIN / MAX
+# of one table's column (or expression) gets, besides the usual Agg, a MinMaxAggPath: one InitPlan per aggregate,
+# "SELECT col FROM tab WHERE col IS NOT NULL AND quals ORDER BY col ASC/DESC LIMIT 1", planned by query_planner on
+# a clone of the query level, under a Result that reads the InitPlans' output Params.
+# Upstream: src/backend/optimizer/plan/planagg.c (preprocess_minmax_aggregates, can_minmax_aggs,
+# build_minmax_path, minmax_qp_callback, fetch_agg_sort_op); create_minmaxagg_path (pathnode.c) is here too.
+
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.nodeFuncs import (exprType, exprCollation);
+from backend.nodes.generated.nodetags import (T_FromExpr, T_RangeTblRef, T_Result);
+from backend.nodes.generated.primnodes import (FromExpr, RangeTblRef, Aggref, TargetEntry, NullTest, Param);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, SortGroupClause);
+from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget, AggInfo, MinMaxAggInfo, MinMaxAggPath);
+from backend.nodes.generated.node_enums import (RTE_RELATION, RTE_SUBQUERY, IS_NOT_NULL, UPPERREL_GROUP_AGG,
+    LIMIT_OPTION_COUNT);
+from backend.nodes.makefuncs import (makeTargetEntry);
+from backend.catalog.generated.pg_type_d import (INT8OID);
+from backend.catalog.generated.syscache_ids import (PROCOID);
+from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_prorettype, Anum_pg_proc_pronargs, Anum_pg_proc_proargtypes);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.utils.cache.syscache import (SearchSysCache1);
+from backend.utils.cache.lsyscache import (type_is_rowtype);
+from backend.rewrite.rewriteManip import (IncrementVarSublevelsUp);
+from backend.parser.parse_clause import (assignSortGroupRef);
+from backend.optimizer.util.optnodes import (planError, nodeList, makeConst, asList);
+from backend.optimizer.util.datumimage import (word8);
+from backend.optimizer.util.plancore import (PRoot, pathCells, choose_plan_name, setParse, jointreeOf, rtFetch);
+from backend.optimizer.util.lsys import (get_equality_op_for_ordering_op);
+from backend.optimizer.util.clauses import (contain_mutable_functions, is_parallel_safe);
+from backend.optimizer.util.relnode import (fetch_upper_rel);
+from backend.optimizer.util.pathnode import (add_path, apply_projection_to_path, listNode);
+from backend.optimizer.util.tlist import (create_pathtarget);
+from backend.optimizer.path.pathkeys import (make_pathkeys_for_sortclauses, get_cheapest_fractional_path_for_pathkeys);
+from backend.optimizer.path.costsize import (cost_qual_eval);
+from backend.optimizer.prep.prepagg import (fetch_agg_sort_op);
+from backend.optimizer.plan.planmain import (QpCallback, query_planner);
+from backend.optimizer.plan.subselect import (SS_identify_outer_params, SS_charge_for_initplans,
+    SS_make_initplan_output_param);
+
+## minmax_qp_callback: the ORDER BY of the generated subquery is the only ordering wanted.
+class MinMaxQp : QpCallback {
+    pub func constructor() { super(); }
+
+    override pub safe func run(root: PRoot): void {
+        var r = root;
+        r.group_pathkeys = None;
+        r.window_pathkeys = None;
+        r.distinct_pathkeys = None;
+        r.sort_pathkeys = make_pathkeys_for_sortclauses(r, r.q.sortClause, r.q.targetList);
+        r.query_pathkeys = r.sort_pathkeys;
+    }
+}
+
+## preprocess_minmax_aggregates(root): adds a MinMaxAggPath to the (UPPERREL_GROUP_AGG, NULL) upper rel when
+## every aggregate of the query is a MIN / MAX that an index can answer.
+pub safe func preprocess_minmax_aggregates(root: PRoot): void {
+    let parse = root.q;
+    if (not parse.hasAggs) { return; }
+    # no GROUP BY or windowing: they look at all the rows anyway
+    if (parse.groupClause != None or list_length(parse.groupingSets) > 1 or parse.hasWindowFuncs) { return; }
+    # no CTEs: no index scan can be built on one
+    if (parse.cteList != None) { return; }
+    # exactly one table, possibly under several FromExprs
+    var jt: Node = parse.jointree!;
+    while (jt.tag == T_FromExpr) {
+        let f: FromExpr = jt as FromExpr;
+        if (list_length(f.fromlist) != 1) { return; }
+        let c: Node = f.fromlist!.elems[0]!;
+        jt = c;
+    }
+    if (jt.tag != T_RangeTblRef) { return; }
+    let rtr: RangeTblRef = jt as RangeTblRef;
+    let rte = rtFetch(root, rtr.rtindex);
+    if (rte.rtekind == RTE_RELATION) {
+        # ordinary relation, ok
+    } else if (rte.rtekind == RTE_SUBQUERY and rte.inh) {
+        # flattened UNION ALL subquery, ok
+    } else {
+        return;
+    }
+    var aggs: list[MinMaxAggInfo] = [];
+    if (not can_minmax_aggs(root, edits: aggs)) { return; }
+    # an access path for each aggregate; give up if any is not indexable
+    for (mminfo in aggs) {
+        let eq = get_equality_op_for_ordering_op(root.env.cache, mminfo.aggsortop);
+        let eqop = eq[0];
+        let reverse = eq[1] != 0;
+        if (eqop == 0) {
+            throw planError("could not find equality operator for ordering operator " + mminfo.aggsortop.to_string(),
+                "planagg.c", 166, "preprocess_minmax_aggregates");
+        }
+        # NULLS FIRST is more likely to be available for a reverse-sort operator, so try that first then
+        if (build_minmax_path(root, mminfo, eqop, mminfo.aggsortop, reverse, reverse)) { continue; }
+        if (build_minmax_path(root, mminfo, eqop, mminfo.aggsortop, reverse, not reverse)) { continue; }
+        return;
+    }
+    # an output Param for each aggregate
+    var mmlist: list[Node?] = [];
+    for (mminfo in aggs) {
+        var m = mminfo;
+        let target: Node? = m.target;
+        let prm = SS_make_initplan_output_param(root, exprType(target), -1, exprCollation(target));
+        m.param = Some(prm);
+        mmlist.push(Some(m));
+    }
+    let grouped_rel = fetch_upper_rel(root, UPPERREL_GROUP_AGG, None);
+    let target = create_pathtarget(root, root.processed_tlist);
+    let path = create_minmaxagg_path(root, grouped_rel, target, nodeList(mmlist), asList(parse.havingQual));
+    add_path(grouped_rel, path);
+}
+
+## The aggregate's pg_aggregate.aggsortop, InvalidOid unless its input type is its result type.
+func minmaxSortOp(root: PRoot, aggfnoid: int): int {
+    let sortop = fetch_agg_sort_op(root, aggfnoid);
+    if (sortop == 0) { return 0; }
+    match (SearchSysCache1(root.env.cache, PROCOID, CatDatum.Int(aggfnoid))) {
+        Some(t) => {
+            let rettype = t.getOid(Anum_pg_proc_prorettype);
+            let nargs = t.getInt(Anum_pg_proc_pronargs);
+            let argtypes = t.getIntArray(Anum_pg_proc_proargtypes);
+            if (nargs != 1 or argtypes.length() < 1 or rettype != argtypes[0]) { return 0; }
+            return sortop;
+        }
+        None => { return 0; }
+    }
+}
+
+## can_minmax_aggs: whether every aggregate is a MIN / MAX of one argument without ORDER BY or FILTER; their
+## MinMaxAggInfos.
+safe func can_minmax_aggs(root: PRoot, edits out: list[MinMaxAggInfo]): bool {
+    for (e in listCells(root.agginfos)) {
+        let ai: AggInfo = e! as AggInfo;
+        let aggref: Aggref = ai.aggrefs!.elems[0]! as Aggref;
+        if (list_length(aggref.args) != 1) { return false; }
+        if (aggref.aggorder != None) { return false; }
+        if (aggref.aggfilter != None) { return false; }
+        let aggsortop = minmaxSortOp(root, aggref.aggfnoid);
+        if (aggsortop == 0) { return false; }
+        let curTarget: TargetEntry = aggref.args!.elems[0]! as TargetEntry;
+        if (contain_mutable_functions(root.env, curTarget.expr)) { return false; }
+        if (type_is_rowtype(root.env.cache, exprType(curTarget.expr))) { return false; }
+        var mminfo = MinMaxAggInfo();
+        mminfo.aggfnoid = aggref.aggfnoid;
+        mminfo.aggsortop = aggsortop;
+        mminfo.target = curTarget.expr;
+        mminfo.subroot = None;
+        mminfo.path = None;
+        mminfo.pathcost = 0.0;
+        mminfo.param = None;
+        out.push(mminfo);
+    }
+    return true;
+}
+
+## A copy of the query level's planner state (upstream's memcpy of the PlannerInfo).
+safe func clone_planner_info(root: PRoot): PRoot {
+    var s = PRoot(root.env, root.q, root.g);
+    s.parse = root.parse;
+    s.glob = root.glob;
+    s.query_level = root.query_level;
+    s.parent_root = root.parent_root;
+    s.plan_name = root.plan_name;
+    s.alternative_plan_name = root.alternative_plan_name;
+    s.plan_params = root.plan_params;
+    s.outer_params = root.outer_params;
+    s.simple_rel_array = root.simple_rel_array;
+    s.simple_rel_array_size = root.simple_rel_array_size;
+    s.simple_rte_array = root.simple_rte_array;
+    s.append_rel_array = root.append_rel_array;
+    s.all_baserels = root.all_baserels;
+    s.outer_join_rels = root.outer_join_rels;
+    s.all_query_rels = root.all_query_rels;
+    s.join_rel_list = root.join_rel_list;
+    s.join_rel_hash = root.join_rel_hash;
+    s.join_rel_level = root.join_rel_level;
+    s.join_cur_level = root.join_cur_level;
+    s.init_plans = root.init_plans;
+    s.cte_plan_ids = root.cte_plan_ids;
+    s.multiexpr_params = root.multiexpr_params;
+    s.join_domains = root.join_domains;
+    s.eq_classes = root.eq_classes;
+    s.ec_merging_done = root.ec_merging_done;
+    s.canon_pathkeys = root.canon_pathkeys;
+    s.left_join_clauses = root.left_join_clauses;
+    s.right_join_clauses = root.right_join_clauses;
+    s.full_join_clauses = root.full_join_clauses;
+    s.join_info_list = root.join_info_list;
+    s.last_rinfo_serial = root.last_rinfo_serial;
+    s.all_result_relids = root.all_result_relids;
+    s.leaf_result_relids = root.leaf_result_relids;
+    s.append_rel_list = root.append_rel_list;
+    s.row_identity_vars = root.row_identity_vars;
+    s.rowMarks = root.rowMarks;
+    s.placeholder_list = root.placeholder_list;
+    s.join_alias_phvs = root.join_alias_phvs;
+    s.agg_clause_list = root.agg_clause_list;
+    s.group_expr_list = root.group_expr_list;
+    s.tlist_vars = root.tlist_vars;
+    s.placeholder_array = root.placeholder_array;
+    s.placeholder_array_size = root.placeholder_array_size;
+    s.fkey_list = root.fkey_list;
+    s.query_pathkeys = root.query_pathkeys;
+    s.group_pathkeys = root.group_pathkeys;
+    s.num_groupby_pathkeys = root.num_groupby_pathkeys;
+    s.window_pathkeys = root.window_pathkeys;
+    s.distinct_pathkeys = root.distinct_pathkeys;
+    s.sort_pathkeys = root.sort_pathkeys;
+    s.setop_pathkeys = root.setop_pathkeys;
+    s.part_schemes = root.part_schemes;
+    s.initial_rels = root.initial_rels;
+    s.upper_rels = root.upper_rels;
+    s.upper_targets = root.upper_targets;
+    s.processed_groupClause = root.processed_groupClause;
+    s.processed_distinctClause = root.processed_distinctClause;
+    s.processed_tlist = root.processed_tlist;
+    s.update_colnos = root.update_colnos;
+    s.grouping_map = root.grouping_map;
+    s.minmax_aggs = root.minmax_aggs;
+    s.planner_cxt = root.planner_cxt;
+    s.total_table_pages = root.total_table_pages;
+    s.tuple_fraction = root.tuple_fraction;
+    s.limit_tuples = root.limit_tuples;
+    s.qual_security_level = root.qual_security_level;
+    s.hasJoinRTEs = root.hasJoinRTEs;
+    s.hasLateralRTEs = root.hasLateralRTEs;
+    s.hasHavingQual = root.hasHavingQual;
+    s.hasPseudoConstantQuals = root.hasPseudoConstantQuals;
+    s.hasAlternativeSubPlans = root.hasAlternativeSubPlans;
+    s.placeholdersFrozen = root.placeholdersFrozen;
+    s.hasRecursion = root.hasRecursion;
+    s.assumeReplanning = root.assumeReplanning;
+    s.group_rtindex = root.group_rtindex;
+    s.agginfos = root.agginfos;
+    s.aggtransinfos = root.aggtransinfos;
+    s.numOrderedAggs = root.numOrderedAggs;
+    s.hasNonPartialAggs = root.hasNonPartialAggs;
+    s.hasNonSerialAggs = root.hasNonSerialAggs;
+    s.wt_param_id = root.wt_param_id;
+    s.non_recursive_path = root.non_recursive_path;
+    s.curOuterRels = root.curOuterRels;
+    s.curOuterParams = root.curOuterParams;
+    s.isAltSubplan = root.isAltSubplan;
+    s.isUsedSubplan = root.isUsedSubplan;
+    s.partPruneInfos = root.partPruneInfos;
+    s.extension_state = root.extension_state;
+    s.extension_state_allocated = root.extension_state_allocated;
+    # the Loup-side state of PRoot
+    s.parentR = root.parentR;
+    s.rels = root.rels;
+    s.rtes = root.rtes;
+    s.appinfos = root.appinfos;
+    s.upperRels = root.upperRels;
+    s.upperTargets = root.upperTargets;
+    s.qpActiveWindows = root.qpActiveWindows;
+    s.qpGsetData = root.qpGsetData;
+    s.qpSetop = root.qpSetop;
+    s.setopsParent = root.setopsParent;
+    s.attrNeeded = root.attrNeeded;
+    s.joinRels = root.joinRels;
+    s.joinRelLevel = root.joinRelLevel;
+    s.initialRels = root.initialRels;
+    s.plannerShared = root.plannerShared;
+    return s;
+}
+
+## build_minmax_path: plan "SELECT target FROM ... WHERE target IS NOT NULL AND quals ORDER BY target LIMIT 1" and
+## keep its cheapest presorted path in `mminfo`; false when there is none.
+safe func build_minmax_path(root: PRoot, mminfo: MinMaxAggInfo, eqop: int, sortop: int, reverse_sort: bool,
+    nulls_first: bool): bool {
+    # a sub-SELECT one level down: clone the query level's state
+    var subroot = clone_planner_info(root);
+    subroot.query_level = root.query_level + 1;
+    subroot.parent_root = Some(root);
+    subroot.parentR = Some(root);
+    subroot.plan_name = Some(choose_plan_name(root.plannerShared, "minmax", true));
+    subroot.alternative_plan_name = root.plan_name;
+    # reset subplan-related stuff
+    subroot.plan_params = None;
+    subroot.outer_params = None;
+    subroot.init_plans = None;
+    subroot.agginfos = None;
+    subroot.aggtransinfos = None;
+    let pq: Node = root.q;
+    let parse: Query = copyObject(Some(pq))! as Query;
+    IncrementVarSublevelsUp(Some(parse), 1, 1);
+    setParse(subroot, parse);
+    # append_rel_list might contain outer Vars
+    let arl: Node? = listNode(root.append_rel_list);
+    let arlCopy = copyObject(arl);
+    IncrementVarSublevelsUp(arlCopy, 1, 1);
+    subroot.append_rel_list = asList(arlCopy);
+    # the single tlist entry: the aggregate's argument
+    let tle = makeTargetEntry(copyObject(mminfo.target), 1, Some("agg_target"), false);
+    let tlist = nodeList([Some(tle)]);
+    subroot.processed_tlist = tlist;
+    parse.targetList = tlist;
+    # no HAVING, no DISTINCT, no aggregates anymore
+    parse.havingQual = None;
+    subroot.hasHavingQual = false;
+    parse.distinctClause = None;
+    parse.hasDistinctOn = false;
+    parse.hasAggs = false;
+    # "target IS NOT NULL", unless WHERE has it already
+    var ntest = NullTest();
+    ntest.nulltesttype = IS_NOT_NULL;
+    ntest.arg = copyObject(mminfo.target);
+    ntest.argisrow = false;
+    ntest.location = -1;
+    var jt = jointreeOf(parse);
+    var quals = listCells(asList(jt.quals));
+    var present = false;
+    for (q in quals) {
+        let nt: Node = ntest;
+        if (equal(q, Some(nt))) {
+            present = true;
+            break;
+        }
+    }
+    if (not present) {
+        var nq: list[Node?] = [Some(ntest)];
+        for (q in quals) { nq.push(q); }
+        jt.quals = listNode(nodeList(nq));
+    }
+    # ORDER BY target
+    var sortcl = SortGroupClause();
+    sortcl.tleSortGroupRef = assignSortGroupRef(tle, subroot.processed_tlist);
+    sortcl.eqop = eqop;
+    sortcl.sortop = sortop;
+    sortcl.reverse_sort = reverse_sort;
+    sortcl.nulls_first = nulls_first;
+    sortcl.hashable = false;
+    parse.sortClause = nodeList([Some(sortcl)]);
+    # LIMIT 1
+    parse.limitOffset = None;
+    parse.limitCount = Some(makeConst(INT8OID, -1, 0, 8, word8(1), false, true));
+    parse.limitOption = LIMIT_OPTION_COUNT;
+    subroot.tuple_fraction = 1.0;
+    subroot.limit_tuples = 1.0;
+    let final_rel = query_planner(subroot, MinMaxQp());
+    # what subquery_planner would do for params and initplans used within this subquery
+    SS_identify_outer_params(subroot);
+    SS_charge_for_initplans(subroot, final_rel);
+    # the cheapest presorted path for fetching just one row
+    var path_fraction = 1.0;
+    if (final_rel.rows > 1.0) { path_fraction = 1.0 / final_rel.rows; }
+    let paths = pathCells(final_rel.pathlist);
+    var sorted: Path? = get_cheapest_fractional_path_for_pathkeys(paths, subroot.query_pathkeys, None, path_fraction);
+    if (sorted == None) { return false; }
+    let sp: Path = sorted!;
+    # the path might not return exactly what we want
+    let projected = apply_projection_to_path(subroot, final_rel, sp, create_pathtarget(subroot, subroot.processed_tlist));
+    let path_cost = projected.startup_cost + path_fraction * (projected.total_cost - projected.startup_cost);
+    var m = mminfo;
+    let srn: Node = subroot;
+    m.subroot = Some(srn);
+    m.path = Some(projected);
+    m.pathcost = path_cost;
+    return true;
+}
+
+## create_minmaxagg_path(root, rel, target, mmaggregates, quals): a Result over one InitPlan per aggregate.
+pub safe func create_minmaxagg_path(root: PRoot, rel: RelOptInfo, target: PathTarget, mmaggregates: NodeList?,
+    quals: NodeList?): MinMaxAggPath {
+    var p = MinMaxAggPath();
+    p.pathtype = T_Result;
+    p.parent = Some(rel);
+    p.pathtarget = Some(target);
+    p.param_info = None;
+    p.parallel_aware = false;
+    p.parallel_safe = true;
+    p.parallel_workers = 0;
+    p.rows = 1.0;
+    p.pathkeys = None;
+    p.mmaggregates = mmaggregates;
+    p.quals = quals;
+    var initplan_cost = 0.0;
+    var initplan_disabled_nodes = 0;
+    for (e in listCells(mmaggregates)) {
+        let mminfo: MinMaxAggInfo = e! as MinMaxAggInfo;
+        let mp: Path = mminfo.path! as Path;
+        initplan_disabled_nodes = initplan_disabled_nodes + mp.disabled_nodes;
+        initplan_cost = initplan_cost + mminfo.pathcost;
+        if (not mp.parallel_safe) { p.parallel_safe = false; }
+    }
+    let cpu_tuple_cost = root.env.settings.cpu_tuple_cost;
+    p.disabled_nodes = initplan_disabled_nodes;
+    p.startup_cost = initplan_cost + target.cost.startup;
+    p.total_cost = initplan_cost + target.cost.startup + target.cost.per_tuple + cpu_tuple_cost;
+    if (quals != None) {
+        let qc = cost_qual_eval(root.env, Some(root), quals);
+        p.startup_cost = p.startup_cost + qc.startup;
+        p.total_cost = p.total_cost + qc.startup + qc.per_tuple;
+    }
+    if (p.parallel_safe) {
+        p.parallel_safe = is_parallel_safe(root.env, root, listNode(target.exprs)) and is_parallel_safe(root.env, root,
+            listNode(quals));
+    }
+    return p;
+}
