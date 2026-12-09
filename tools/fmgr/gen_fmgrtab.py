@@ -56,7 +56,7 @@ FAMILIES = [
     ("int", ["bool", "int", "int8", "oid", "xid"]),
     ("float", ["float"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
-    ("numeric", ["numeric", "cash"]),
+    ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
@@ -76,6 +76,8 @@ FAMILIES = [
     ("range", ["rangetypes", "multirangetypes", "misc"]),
     # the geometric types (geo_ops.c, geo_selfuncs.c, the index-free part of geo_spgist.c)
     ("geo", ["geo_ops", "geo_selfuncs", "geo_spgist"]),
+    # network types (E09.13)
+    ("network", ["network", "mac", "mac8"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
     ("record", ["rowtypes", "backend.utils.misc.guc_fmgr"]),
 ]
@@ -137,9 +139,10 @@ STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json
 # the int32 bit length, little-endian, then the bits); uuid (its 16 bytes); tid (its 6 bytes);
 # jsonb (upstream's Jsonb without the varlena header: the root container); jsonpath (upstream's JsonPath without
 # the varlena header: the uint32 header, then the flattened items); the geometric types (their structs, path and
-# polygon without the varlena header: source/backend/utils/adt/geo_decls.loup)
+# polygon without the varlena header: source/backend/utils/adt/geo_decls.loup); inet and cidr (upstream's
+# inet_struct: family, bits, the 4 or 16 address bytes), macaddr (6 bytes) and macaddr8 (8 bytes)
 BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath",
-               "point", "lseg", "path", "box", "polygon", "line", "circle"}
+               "point", "lseg", "path", "box", "polygon", "line", "circle", "inet", "cidr", "macaddr", "macaddr8"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}

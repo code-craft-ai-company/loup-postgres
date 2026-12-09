@@ -12,7 +12,7 @@ cd "$(dirname "$0")/../.."
 . tools/env.sh
 ulimit -c 0
 repo="$(pwd)"
-work="$LOUP_PG_SCRATCH/datetime-check"
+work="${DATETIME_CHECK_WORK:-$LOUP_PG_SCRATCH/datetime-check}"
 if [ -z "${NOBUILD:-}" ]; then
     rm -rf "$work"
     mkdir -p "$work"

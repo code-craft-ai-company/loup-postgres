@@ -24,6 +24,13 @@ plus the runners themselves. Data format (UTF-8, tab-separated, \\t \\n \\\\ esc
     kind      w | b | f | iv | tz | s | set:<kind>   (set: a set-returning function; the values joined by ',')
     expected  ok|<value> | null | err|<sqlstate>|<file>|<line>|<routine>|<message>|<detail>|<hint>
 
+The areas "extract" (extract(), numeric results), "tochar" (to_char of timestamp, timestamptz and interval) and
+"numfmt" (to_char of numeric, int4, int8, float4, float8, and to_number) are formatting.c's to-char half and
+extract (E09.9); `--areas extract,tochar,numfmt` regenerates them. Numeric arguments are written as their text
+(nm:<text>) and numeric results as numeric_out's text. The area "network" (`--areas network`) is not date/time
+at all: the inet, cidr, macaddr and macaddr8 functions (E09.13), arguments written as their input text
+(inet:<text>, cidr:..., macaddr:..., macaddr8:...) and results as text(inet) / the mac types' output.
+
 Cases whose result depends on the current time are left out ('now', 'today', ..., time zone inputs of time
 with time zone that need today's date), and so are functions returning numeric (extract(); numeric is a later
 merge), to_char (E09.9), the binary send/recv functions, random(), aggregates' support functions, range
@@ -92,12 +99,19 @@ TYPES = {
     "text": (None, "s"),
     "cstring": (None, "s"),
     "_cstring": (None, "ta"),
+    "float4": ("float4send", "f4"),
+    "numeric": (None, "nm"),
+    "inet": (None, "net"),
+    "cidr": (None, "net"),
+    "macaddr": (None, "net"),
+    "macaddr8": (None, "net"),
 }
 RESULT_KIND = {"date": "w", "time": "w", "timestamp": "w", "timestamptz": "w", "timetz": "tz", "interval": "iv",
-               "float8": "f", "int4": "w", "int8": "w", "bool": "b", "text": "s", "cstring": "s"}
+               "float8": "f", "int4": "w", "int8": "w", "bool": "b", "text": "s", "cstring": "s", "numeric": "n",
+               "inet": "ns", "cidr": "ns", "macaddr": "m6", "macaddr8": "m8"}
 CANON = {"timestamp without time zone": "timestamp", "timestamp with time zone": "timestamptz",
          "time without time zone": "time", "time with time zone": "timetz", "integer": "int4", "bigint": "int8",
-         "boolean": "bool", "double precision": "float8", "cstring[]": "_cstring"}
+         "boolean": "bool", "double precision": "float8", "real": "float4", "cstring[]": "_cstring"}
 
 
 def canon(t):
@@ -127,6 +141,8 @@ def decode_send(kind, h):
     b = bytes.fromhex(h)
     if kind in ("w4", "w8", "f"):
         return str(int.from_bytes(b, "big", signed=True))
+    if kind == "f4":
+        return str(int.from_bytes(b, "big", signed=False))
     if kind == "tz":
         return "{},{}".format(int.from_bytes(b[:8], "big", signed=True), int.from_bytes(b[8:12], "big", signed=True))
     if kind == "iv":
@@ -135,7 +151,7 @@ def decode_send(kind, h):
     raise ValueError(kind)
 
 
-ARG_PREFIX = {"w4": "w:", "w8": "w:", "f": "w:", "tz": "tz:", "iv": "iv:"}
+ARG_PREFIX = {"w4": "w:", "w8": "w:", "f": "w:", "f4": "w:", "tz": "tz:", "iv": "iv:"}
 
 
 # ---------------------------------------------------------------- reference session
@@ -216,6 +232,11 @@ class Ref:
             return "s:" + esc(lit)
         if kind == "ta":
             return "ta:" + ",".join(lit)
+        if kind == "net":
+            return typ + ":" + esc(lit)
+        if kind == "nm":
+            status, v = self.conn.query("SELECT {}::numeric::text".format(sql_literal(str(lit))))
+            return "nm:" + esc(v) if status == "ok" else None
         key = (self.current, typ, lit)
         if key not in self.argcache:
             status, v = self.conn.query("SELECT encode(pg_catalog.{}({}), 'hex')".format(send, arg_expr(typ, lit)))
@@ -963,6 +984,232 @@ def corpus_fromchar(ref, areas):
             case(s, "to_timestamp", a, f)
 
 
+# to_char pictures for the date/time types: the regression tests' and some edge cases
+DCH_EXTRA = ["", "HH HH12 HH24 MI SS MS US SSSS SSSSS", "FF1 FF2 FF3 FF4 FF5 FF6 ff3", "AM am A.M. a.m. PM pm P.M. p.m.",
+             "Y,YYY YYYY YYY YY Y IYYY IYY IY I", "MONTH Month month MON Mon mon MM", "DAY Day day DY Dy dy",
+             "DDD DD D ID IDDD", "WW IW W J Q CC RM rm", "TZ tz OF TZH TZM", "AD ad A.D. a.d. BC bc B.C. b.c.",
+             "FMDD FMMM FMYYYY FMHH24 FMMI FMOF", "DDth DDTH MMth HH24th SSth Jth Qth Wth CCth", "TMDay TMMonth TMDY tmmon",
+             "\"text\" \\\" HH24", "FMMonth FMDay FMRM FMrm", "YYYY-MM-DD\"T\"HH24:MI:SS.US", "SP SPth thSP",
+             "1234567890 !@#$%^&*()", "Y,YYYth", "YYYYTH IYYYth", "HH12th FMHH12", "FX DD Mon"]
+
+
+def harvest_to_char_pictures(files):
+    out = []
+    pat = re.compile(r"to_char\s*\(\s*[^,()]+(?:\([^()]*\))?\s*,\s*" + LIT_RE + r"\s*\)", re.I)
+    for name in files:
+        path = os.path.join(REGRESS_SQL, name + ".sql")
+        if not os.path.exists(path):
+            continue
+        text = strip_comments(open(path, encoding="utf-8").read())
+        for m in pat.finditer(text):
+            lit = m.group(1).replace("''", "'")
+            if lit not in out:
+                out.append(lit)
+    return out
+
+
+def harvest_to_number_pairs():
+    out = []
+    pat = re.compile(r"to_number\s*\(\s*" + LIT_RE + r"\s*,\s*" + LIT_RE + r"\s*\)", re.I)
+    for name in ("numeric", "int8", "int4", "float8", "float4", "horology"):
+        path = os.path.join(REGRESS_SQL, name + ".sql")
+        if not os.path.exists(path):
+            continue
+        text = strip_comments(open(path, encoding="utf-8").read())
+        for m in pat.finditer(text):
+            pair = (m.group(1).replace("''", "'"), m.group(2).replace("''", "'"))
+            if pair not in out:
+                out.append(pair)
+    return out
+
+
+NUM_PICTURES_EXTRA = ["", "9999", "FM9999", "0000", "9,999.99", "FM9,999.99", "S9999", "9999S", "9999MI", "MI9999",
+                      "PL9999", "SG9999", "9999PR", "9.99EEEE", "FM9.99EEEE", "RN", "FMRN", "rn", "9999th", "9999TH",
+                      "FM9999th", "L9999", "G999", "999D99", "9V99", "99V9", "B9999", "0.00", "FM0.00", ".99", "9.",
+                      "FM9.", "9.9.9", "9 9 9", "\"pre\" 999 \"post\"", "9999999999999999999", "999.999999999999",
+                      "S9.99EEEE", "EEEE", "9EEEE9", "PR9", "S9S", "SPL9", "RNRN", "RN9", "MIS9", "FM9.99MI", "99.99PR",
+                      "FM99.99PR", "000.000", "990.990", "9 G 9", "x9x", "9,9,9,9"]
+NUM_VALUES_NUMERIC = ["0", "1", "-1", "0.5", "-0.5", "1234.5678", "-1234.5678", "12345678901234567890.123",
+                      "0.0001", "-0.0001", "99.99", "999.995", "1e10", "-34338492.215397047", "4.31", "7799461.4119",
+                      "NaN", "Infinity", "-Infinity", "3999", "4000", "21", "13", "112"]
+NUM_VALUES_INT = ["0", "1", "-1", "123", "-123", "4567890123456789", "-4567890123456789", "2147483647",
+                  "-2147483648", "3999", "21", "13", "112", "11"]
+NUM_VALUES_FLOAT = ["0", "1", "-1", "0.5", "-0.5", "1234.5678", "-1234.5678", "1e10", "1e-10", "123456789012",
+                    "NaN", "Infinity", "-Infinity", "-0", "3999.4", "21.5", "0.0005", "1.5e300"]
+NUMFMT_FILES = ["numeric", "int8", "int4", "float8", "float4"]
+
+
+def corpus_tochar(ref, areas):
+    def case(area, settings, prosrc, argtypes, lits):
+        r = ref.run(SETTINGS_NAMED[settings] if isinstance(settings, str) else settings, prosrc, argtypes, lits)
+        if r is not None:
+            areas.setdefault(area, []).append(r)
+
+    # ---- extract (numeric results)
+    for u in UNITS:
+        for v in TSS:
+            case("extract", "reg", "extract_timestamp", ["text", "timestamp"], [u, v])
+        for s in ("reg", "iso_lh", "iso_kath"):
+            for v in TSTZS:
+                case("extract", s, "extract_timestamptz", ["text", "timestamptz"], [u, v])
+        for v in INTERVALS:
+            case("extract", "reg", "extract_interval", ["text", "interval"], [u, v])
+        for v in TIMES:
+            case("extract", "reg", "extract_time", ["text", "time"], [u, v])
+        for v in TIMETZS:
+            case("extract", "iso_utc", "extract_timetz", ["text", "timetz"], [u, v])
+        for v in DATES:
+            case("extract", "reg", "extract_date", ["text", "date"], [u, v])
+
+    # ---- to_char of date/time values
+    pictures = harvest_to_char_pictures(["timestamp", "timestamptz", "horology", "interval", "date"]) + DCH_EXTRA
+    for f in pictures:
+        for v in TSS:
+            case("tochar", "reg", "timestamp_to_char", ["timestamp", "text"], [v, f])
+        for s in ("reg", "iso_lh", "iso_kath", "iso_utc"):
+            for v in TSTZS:
+                case("tochar", s, "timestamptz_to_char", ["timestamptz", "text"], [v, f])
+        for v in INTERVALS:
+            case("tochar", "reg", "interval_to_char", ["interval", "text"], [v, f])
+
+    # ---- to_char of numbers, to_number
+    pictures = harvest_to_char_pictures(NUMFMT_FILES) + NUM_PICTURES_EXTRA
+    for f in pictures:
+        for v in NUM_VALUES_NUMERIC:
+            case("numfmt", "reg", "numeric_to_char", ["numeric", "text"], [v, f])
+        for v in NUM_VALUES_INT:
+            if -2**31 <= int(v) < 2**31:
+                case("numfmt", "reg", "int4_to_char", ["int4", "text"], [v, f])
+            case("numfmt", "reg", "int8_to_char", ["int8", "text"], [v, f])
+        for v in NUM_VALUES_FLOAT:
+            case("numfmt", "reg", "float8_to_char", ["float8", "text"], [v, f])
+            case("numfmt", "reg", "float4_to_char", ["float4", "text"], [v, f])
+    pairs = harvest_to_number_pairs()
+    for v, f in pairs:
+        case("numfmt", "reg", "numeric_to_number", ["text", "text"], [v, f])
+    for f in pictures:
+        for v in ("123", "-123", "1,234.56", "  12.5-", "<12>", "+5", "1e5", "MMXXIV", "xiv", "", "12th", "$ 12"):
+            case("numfmt", "reg", "numeric_to_number", ["text", "text"], [v, f])
+
+
+# ---- the network types (E09.13): every inet / cidr / macaddr / macaddr8 literal of their regression tests
+NET_EXTRA_INET = ["0.0.0.0/0", "255.255.255.255", "10.1.2.3/8", "::", "::1", "::ffff:1.2.3.4", "::1.2.3.4/120",
+                  "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "1:2:3:4:5:6:7:8/64", "1::8", "1:0:0:2::3", "fe80::/10",
+                  "1.2.3.4.", "1.2.3", "1.2.3.4/33", "::/129", ":1", "1:::2", "1.2.3.4/024", "0x0a01", "10/8",
+                  "1:2:3:4:5:6:1.2.3.4", "::ffff:0:0/96", "1.2.3.256", " 1.2.3.4", "1.2.3.4 ", "", "a::b:c:d/60",
+                  "1:2:3:4:5:6:7:8:9", "10.0.0.0/4294967304"]
+NET_EXTRA_CIDR = ["10/8", "10.1/16", "10.1.2/24", "10.1.2.3/32", "224", "224.0", "240.1", "192.168.1", "128.1",
+                  "0x0a01/16", "0x0a0", "10.0.0.1/24", "::/0", "1::/16", "1:2::/32", "fe80::1/10", "1.2.3.4/33",
+                  "1.2.3", "192.168.1.2/30", "0/0", "0.0.0.0/0"]
+NET_EXTRA_MAC = ["08:00:2b:01:02:03", "08-00-2b-01-02-03", "08002b:010203", "08002b-010203", "0800.2b01.0203",
+                 "0800-2b01-0203", "08002b010203", "0800:2b01:0203", "not even close", "08:00:2b:01:02:ZZ",
+                 "08:00:2b:01:02:", " 08:00:2b:01:02:03 ", "8:0:2b:1:2:3", "0x08:0x00:0x2b:1:2:3", "-1:0:0:0:0:0",
+                 "100:0:0:0:0:0", "08:00:2b:01:02:03:04", "08:00:2b:01:02:03 x", "+8:0:0:0:0:0",
+                 "ffffffffffffffffff:0:0:0:0:0"]
+NET_EXTRA_MAC8 = ["08:00:2b:01:02:03:04:05", "08-00-2b-01-02-03-04-05", "08002b:0102030405", "08002b-0102030405",
+                  "0800.2b01.0203.0405", "0800-2b01-0203-0405", "08002b01:02030405", "08002b0102030405",
+                  "08:00:2b:01:02:03", "08002b010203", "08:00:2b:01:02:03:04:05:06", " 08:00:2b:01:02:03:04:05 ",
+                  "08:00:2b:01:02:03:04:0", "08:00-2b:01:02:03:04:05", "zz:00:2b:01:02:03:04:05", "", "0"]
+
+
+def harvest_net(files, typename):
+    out = []
+    pats = [re.compile(LIT_RE + r"\s*::\s*" + typename + r"\b", re.I),
+            re.compile(r"(?<![\w.'])" + typename + r"\s*" + LIT_RE, re.I),
+            re.compile(r"pg_input_(?:is_valid|error_info)\s*\(\s*" + LIT_RE + r"\s*,\s*'" + typename + "'", re.I)]
+    for name in files:
+        path = os.path.join(REGRESS_SQL, name + ".sql")
+        if not os.path.exists(path):
+            continue
+        text = strip_comments(open(path, encoding="utf-8").read())
+        for pat in pats:
+            for m in pat.finditer(text):
+                lit = m.group(1).replace("''", "'")
+                if lit not in out:
+                    out.append(lit)
+        # INSERT ... VALUES lists of the tables of these types
+        for m in re.finditer(r"INSERT INTO (\w+)\s*\([^)]*\)\s*VALUES\s*\(([^;]*)\)\s*;", text, re.I):
+            for lm in re.finditer(LIT_RE, m.group(2)):
+                lit = lm.group(1).replace("''", "'")
+                if lit not in out:
+                    out.append(lit)
+        for m in re.finditer(r"INSERT INTO (\w+) VALUES\s*\(\s*\d+\s*,\s*" + LIT_RE, text, re.I):
+            lit = m.group(2).replace("''", "'")
+            if lit not in out:
+                out.append(lit)
+    return out
+
+
+def corpus_network(ref, areas):
+    def case(prosrc, argtypes, lits):
+        r = ref.run(SETTINGS_NAMED["reg"], prosrc, argtypes, lits)
+        if r is not None:
+            areas.setdefault("network", []).append(r)
+
+    def valid(typ, lits, fn):
+        out = []
+        for l in lits:
+            st, v = ref.conn.query("SELECT pg_input_is_valid({}, '{}')".format(sql_literal(l), typ))
+            if st == "ok" and v in ("t", "true"):
+                out.append(l)
+        return out
+
+    raw_inet = harvest_net(["inet"], "inet") + NET_EXTRA_INET
+    raw_cidr = harvest_net(["inet"], "cidr") + NET_EXTRA_CIDR
+    raw_mac = harvest_net(["macaddr"], "macaddr") + NET_EXTRA_MAC
+    raw_mac8 = harvest_net(["macaddr8"], "macaddr8") + NET_EXTRA_MAC8
+    # the inputs themselves, valid or not
+    for l in dict.fromkeys(raw_inet + raw_cidr):
+        case("inet_in", ["cstring"], [l])
+        case("cidr_in", ["cstring"], [l])
+    for l in dict.fromkeys(raw_mac + raw_mac8):
+        case("macaddr_in", ["cstring"], [l])
+        case("macaddr8_in", ["cstring"], [l])
+    inets = valid("inet", list(dict.fromkeys(raw_inet + raw_cidr)), None)
+    cidrs = valid("cidr", list(dict.fromkeys(raw_cidr + raw_inet)), None)
+    macs = valid("macaddr", list(dict.fromkeys(raw_mac)), None)
+    mac8s = valid("macaddr8", list(dict.fromkeys(raw_mac8 + raw_mac)), None)
+    for v in inets:
+        for f in ("inet_out", "network_host", "network_show", "inet_abbrev", "network_masklen", "network_family",
+                  "network_broadcast", "network_network", "network_netmask", "network_hostmask", "inet_to_cidr",
+                  "inetnot", "hashinet"):
+            case(f, ["inet"], [v])
+        case("hashinetextended", ["inet", "int8"], [v, "1"])
+        for n in ("-1", "0", "8", "24", "31", "32", "33", "64", "128", "129"):
+            case("inet_set_masklen", ["inet", "int4"], [v, n])
+        for n in ("0", "1", "-1", "255", "256", "4294967295", "-4294967296", "9223372036854775807",
+                  "-9223372036854775808", "1000000"):
+            case("inetpl", ["inet", "int8"], [v, n])
+            case("inetmi_int8", ["inet", "int8"], [v, n])
+    for v in cidrs:
+        for f in ("cidr_out", "cidr_abbrev"):
+            case(f, ["cidr"], [v])
+        for n in ("-1", "0", "8", "16", "24", "32", "33", "64", "128", "129"):
+            case("cidr_set_masklen", ["cidr", "int4"], [v, n])
+    pairs = inets[::max(1, len(inets) // 30)]
+    for a in pairs:
+        for b in pairs:
+            for f in ("network_cmp", "network_lt", "network_eq", "network_sub", "network_subeq", "network_sup",
+                      "network_supeq", "network_overlap", "inet_same_family", "inet_merge", "inetand", "inetor",
+                      "inetmi", "network_smaller", "network_larger"):
+                case(f, ["inet", "inet"], [a, b])
+    for v in macs:
+        for f in ("macaddr_out", "macaddr_not", "macaddr_trunc", "hashmacaddr", "macaddrtomacaddr8"):
+            case(f, ["macaddr"], [v])
+        case("hashmacaddrextended", ["macaddr", "int8"], [v, "7"])
+        for w in macs:
+            for f in ("macaddr_cmp", "macaddr_lt", "macaddr_eq", "macaddr_and", "macaddr_or"):
+                case(f, ["macaddr", "macaddr"], [v, w])
+    for v in mac8s:
+        for f in ("macaddr8_out", "macaddr8_not", "macaddr8_trunc", "macaddr8_set7bit", "hashmacaddr8",
+                  "macaddr8tomacaddr"):
+            case(f, ["macaddr8"], [v])
+        case("hashmacaddr8extended", ["macaddr8", "int8"], [v, "7"])
+        for w in mac8s:
+            for f in ("macaddr8_cmp", "macaddr8_lt", "macaddr8_and", "macaddr8_or"):
+                case(f, ["macaddr8", "macaddr8"], [v, w])
+
+
 def edge_inputs():
     """Hand-written input literals beyond the regression tests'."""
     out = []
@@ -1096,6 +1343,11 @@ from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, ReturnSetInfo, InitFun
 from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_internal_function);
 from backend.utils.adt.datetypes import (Interval, TimeTzADT);
 from backend.utils.adt.datetime_settings import (DateTimeSettings);
+from backend.utils.adt.numeric import (Numeric, numeric_in, numeric_out);
+from backend.utils.fmgr.datum import (datumNumeric, datumBytes);
+from backend.utils.adt.network import (inet_in, cidr_in, network_show);
+from backend.utils.adt.mac import (macaddr_in, macaddr_out);
+from backend.utils.adt.mac8 import (macaddr8_in, macaddr8_out);
 from backend.commands.variable import (datetimeSettings);
 
 # The test runs from a temporary copy, so find the data through LOUPPATH (<repo>/source, tools/env.sh).
@@ -1153,6 +1405,18 @@ func setOne(edits fc: FunctionCallInfo, i: int, a: string): bool {{
     }} else if (tag == "tz") {{
         let f = ints(v);
         setArgRef(edits: fc, i, Datum.TimeTz(TimeTzADT(time = f[0], zone = f[1])));
+    }} else if (tag == "inet" or tag == "cidr" or tag == "macaddr" or tag == "macaddr8") {{
+        let r = if (tag == "inet") {{ inet_in(unesc(v)) }} else if (tag == "cidr") {{ cidr_in(unesc(v)) }}
+            else if (tag == "macaddr") {{ macaddr_in(unesc(v)) }} else {{ macaddr8_in(unesc(v)) }};
+        match r {{
+            Ok(b) => {{ setArgRef(edits: fc, i, Datum.Bytes(b)); }}
+            Err(e) => {{ throw PgError(e); }}
+        }}
+    }} else if (tag == "nm") {{
+        match numeric_in(unesc(v), 0, -1) {{
+            Ok(n) => {{ setArgRef(edits: fc, i, Datum.Numeric(n)); }}
+            Err(e) => {{ throw PgError(e); }}
+        }}
     }} else if (tag == "ta") {{
         var elems: list[string] = [];
         if (v != "") {{ elems = v.split(","); }}
@@ -1178,6 +1442,10 @@ func render(fc: FunctionCallInfo, w: int, kind: string): string {{
         return v.time.to_string() + "," + v.zone.to_string();
     }}
     if (kind == "s") {{ return datumText(fc.result); }}
+    if (kind == "n") {{ return numeric_out(datumNumeric(fc.result)); }}
+    if (kind == "ns") {{ return network_show(datumBytes(fc.result)); }}
+    if (kind == "m6") {{ return macaddr_out(datumBytes(fc.result)); }}
+    if (kind == "m8") {{ return macaddr8_out(datumBytes(fc.result)); }}
     return w.to_string();
 }}
 
@@ -1303,10 +1571,14 @@ def main():
     ref = Ref(Conn(opts.host, opts.port, opts.user, opts.database))
     areas = {}
     only = set(opts.areas.split(",")) if opts.areas else None
-    if only is None or only - {"fromchar"}:
+    if only is None or only - {"fromchar", "extract", "tochar", "numfmt", "network"}:
         corpus(ref, areas)
     if only is None or "fromchar" in only:
         corpus_fromchar(ref, areas)
+    if only is None or only & {"extract", "tochar", "numfmt"}:
+        corpus_tochar(ref, areas)
+    if only is None or "network" in only:
+        corpus_network(ref, areas)
     if only is not None:
         areas = {k: v for k, v in areas.items() if k in only}
     total = sum(len(v) for v in areas.values())
