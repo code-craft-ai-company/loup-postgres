@@ -3,7 +3,7 @@
 ## HANDOFF (2026-12-09, lead)
 - State: main 1bf1677 (waves 11d+e merged), no worktrees, no agents, no test servers.
 - Verified on main 1bf1677 (2026-12-09): 221/221 unit files, native build, 22/23 wire corpora identical; indexes
-  differs only by the known gaps (hash/expression/partial indexes, pg_class_oid_index relhasindex-style flag,
+  differs only by the known gaps (hash/expression/partial indexes, one pg_class_oid_index column (t vs f),
   predtest). Logs in $LOUP_PG_SCRATCH/lead/verify-1bf1677/.
 - Next (proposal): first the per-statement RSS growth (wave 11d note below), with a session-level leak harness.
 - Wave 10 merged at 93a560d (below).
