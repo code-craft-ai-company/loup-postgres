@@ -1,5 +1,18 @@
 # Current work — 2026-12-08
 
+## HANDOFF (2026-12-08, lead paused here)
+- State: main 93a560d, clean tree, no worktrees, no agents, no test servers. Wave 10 merged (below).
+- Last check in progress when paused: verification of 93a560d (`tools/test.sh` 208/208 passed; native build + wire
+  corpora were running, logs in $LOUP_PG_SCRATCH/lead/verify-93a560d/). If build.log does not end in "Built
+  build/postgres" or wire-*.diff files are missing, rerun: `tools/build.sh`, then `tests/harness/diff_psql.sh` on each
+  tests/compat/wire/*.cases. Expected: all identical except indexes (74 lines: MIN/MAX via index, hash AM, as on
+  19e9d1d).
+- Next: wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
+  scratch under $LOUP_PG_SCRATCH/<topic>, no full pg_regress, JOBS=2). Lead reviews, merges --no-ff, verifies (unit,
+  native build, wire corpora), removes the worktree.
+- Unchanged and waiting on the user: Link-AI monitor off (restart only when asked); native-and-guard-clobbers-var.md
+  not filed; full pg_regress waits for Loup 1.36.2.
+
 ## NOW
 - 2026-12-06 (lead): toolchain Loup Lite 1.36.1 (user: better perf and memory; 1.36.0 kept in ~/.loup-1.36.0),
   verified: 149/149 unit files, build 33 min / 7.5 GB peak, wire corpora select-basics/types-session/planner/json/
@@ -98,8 +111,26 @@
   stats_import (79 s) are heavy. No JSON written; tests/compat latest is still the 3/242 run of 2026-12-07 10:41.
   Do not rerun the full schedule until Loup 1.36.2 (Result-payload release) or unless asked; meanwhile run it in
   groups with a server restart between them.
-  Next gaps: SRFs in FROM returning rows (pg_settings, pg_input_error_info), CREATE RULE + updatable views, ALTER
-  TABLE, to_char/extract, network types, E01.7 extended query protocol, startup time.
+  Wave 10 merged 2026-12-08:
+  - ALTER TABLE E10.1 (7120ea1, 358bfdc, 88dfb13 -> 19e9d1d): ADD COLUMN (missing values, rewrite for volatile
+    defaults), DROP COLUMN, SET/DROP DEFAULT and NOT NULL, ADD/DROP CONSTRAINT CHECK/UNIQUE/PK/NOT NULL (NOT VALID +
+    VALIDATE), ALTER COLUMN TYPE USING (rewrite, index/constraint rebuild), RENAME (also via ALTER INDEX/SEQUENCE/
+    VIEW), SET SCHEMA, OWNER, SET/RESET options, STATISTICS/STORAGE, REPLICA IDENTITY, INHERIT/NO INHERIT; wire
+    alter_table identical. Regress diff lines: alter_table 3089 -> 1953, inherit 2662 -> 2205, constraints 810 -> 676,
+    sequence 229 -> 198. Open (fail with "not supported"): FK, partitions, identity/generated ALTERs, triggers, rules,
+    RLS, ALTER CONSTRAINT (~60 uses in inherit/constraints), SET LOGGED/TABLESPACE/ACCESS METHOD, CLUSTER ON, OF.
+  - SRFs E12.1 part (99cdd4e -> 93a560d): composite Datum with its own column types, record_out/ROW/field selection/
+    whole-row Vars, funcapi get_call_result_type, materialize + value-per-call SRFs, FunctionScan column definition
+    lists / ORDINALITY / ROWS FROM, SQL functions RETURNS SETOF/TABLE/OUT/record (check_sql_stmt_retval),
+    pg_show_all_settings (pg_settings), current_setting/set_config, pg_input_error_info, pg_get_keywords; wire srf (52)
+    identical. Regress diff lines: rangefuncs 2389 -> 1909, guc 486 -> 376, rangetypes 629 -> 510, int2 and boolean
+    -> 0. System views returning rows: 11/86 (rest: pg_stat_get_* functions, eager aggregation, server introspection
+    SRFs, a few small functions; pg_timezone_abbrevs hits "unrecognized node type: 6" in union pull-up). Open: SQL SRF
+    inlining (EXPLAIN shows Function Scan), internal query position for body errors, CREATE TYPE (composite),
+    DROP FUNCTION/TYPE, pg_typeof, pg_num_nulls.
+  Verified on main 19e9d1d: 207/207 unit files, native build, wire corpora identical except indexes (known gaps).
+  KNOWN CRASH on main: subselect's "No ANTI JOIN: inner side is nullable" query kills the server (every later
+  regress test then fails): fix first in wave 11.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
   executor 12-20x slower than upstream (the jsonb builder in jsonb_util.loup dominates whole-object results);
   diff_analyze 30,672/31,999 identical. Native checker builds in diff_syntax now take the build lock (61ca3bc).
@@ -144,9 +175,11 @@ part by part and libOS has no TCP_NODELAY (40 ms delayed-ACK stall per response 
   tcop/simple_query.loup GetCurrentTimestamp() feeds now() / statement_timestamp() / 'now' (verified on the native server).
 
 ## NEXT
-Wave 10 (at most 2 agents, one native build at a time):
-1. SRFs in FROM returning rows (pg_settings, pg_input_error_info) and CREATE RULE + updatable views.
-2. ALTER TABLE; to_char/extract; network types (inet/cidr/macaddr).
-3. E01.7 extended query protocol; startup time (bootstrap + system_views.sql ~4.4 s).
-4. On Loup 1.36.2: re-measure server RSS and run the full pg_regress schedule.
+Wave 11 (at most 2 agents, one native build at a time):
+1. The subselect server crash (anti-join query above); CREATE SCHEMA / CREATE TYPE (composite) / DROP FUNCTION/TYPE
+   (block much of rangefuncs and alter_table).
+2. CREATE RULE + updatable views (E10.5/E10.6); ALTER CONSTRAINT; foreign keys (E10.2 rest).
+3. to_char/extract (E09.9); network types (E09.13); MIN/MAX via index (preprocess_minmax_aggregates).
+4. E01.7 extended query protocol; startup time (bootstrap + system_views.sql ~4.4 s).
+5. On Loup 1.36.2: re-measure server RSS and run the full pg_regress schedule.
 Later: E00.10 TAP runner; E00.11 scoreboard posting; E00.15 regress.so helpers.
