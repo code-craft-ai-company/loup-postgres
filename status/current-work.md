@@ -29,8 +29,10 @@
   rule's queries, non_strict(NULL) in alter_table gives "arithmetic overflow" (pre-existing).
   Verified on main bfbf46a: 212/212 unit files, native build, all 17 wire corpora identical except indexes (same
   74 lines).
-- Memory rule until the RAM upgrade (lead, 2026-12-09): unit-test runs also take the build lock
-  (`flock $LOUP_PG_SCRATCH/native-build.lock tools/test.sh`); heavy tcop/initdb test files take ~2 GB each.
+- Memory rule until the RAM upgrade (lead, 2026-12-09): everything heavy takes the build lock, not only builds:
+  unit tests, `loup check`/`loup run`, test servers with their diff_psql/regress runs (start+queries+stop in one
+  locked command): `flock $LOUP_PG_SCRATCH/native-build.lock <cmd>`. Builds peak ~10 GB (loup-llbe); two were
+  OOM-killed on 2026-12-09 (00:10, 06:55) by tests, a `loup check` and a server running beside them.
 - Wave 11c merged 2026-12-09 (bbe8cf9; fmgr_test count conflict -> 1,841): to_char/to_number (numeric, int, float;
   formatting_num.loup), to_char for timestamp/timestamptz/interval, extract/date_part numeric for all datetime
   types, inet/cidr/macaddr/macaddr8 (I/O, operators, functions, hashes, btree), MIN/MAX via index (planagg.loup),
