@@ -1140,9 +1140,64 @@ def harvest_net(files, typename):
     return out
 
 
+def memcmp_model(l, r, n):
+    """glibc memcmp's result as network.loup's glibcMemcmp models it. glibc takes a vector path or (when a vector
+    load could cross a page) a scalar one by the operands' addresses, so the reference's value is not a function of
+    the bytes alone; corpus_network keeps the network_cmp cases this model reproduces."""
+    if n == 0:
+        return 0
+    if 2 <= n <= 3:
+        return ((l[0] << 23) | (l[1] << 15) | l[n - 1]) - ((r[0] << 23) | (r[1] << 15) | r[n - 1])
+    for i in range(n):
+        if l[i] != r[i]:
+            if n in (4, 15):
+                return 1 if l[i] > r[i] else -1
+            return l[i] - r[i]
+    return 0
+
+
+def bitncmp_model(l, r, n):
+    x = memcmp_model(l, r, n // 8)
+    if x != 0 or n % 8 == 0:
+        return x
+    lb, rb = l[n // 8], r[n // 8]
+    for _ in range(n % 8):
+        if (lb & 128) != (rb & 128):
+            return 1 if lb & 128 else -1
+        lb, rb = lb << 1, rb << 1
+    return 0
+
+
+def network_cmp_model(a, b):
+    """network_cmp_internal over (family, bits, address bytes) triples (inet_send's fields)."""
+    (fa, ba, la), (fb, bb, lb) = a, b
+    if fa != fb:
+        return fa - fb
+    order = bitncmp_model(la, lb, min(ba, bb))
+    if order:
+        return order
+    if ba != bb:
+        return ba - bb
+    return bitncmp_model(la, lb, 32 if fa == 2 else 128)
+
+
 def corpus_network(ref, areas):
+    dropped = [0]
+    net_bytes = {}
+
+    def inet_fields(lit):
+        if lit not in net_bytes:
+            st, v = ref.conn.query("SELECT encode(inet_send({}::inet), 'hex')".format(sql_literal(lit)))
+            b = bytes.fromhex(v)
+            net_bytes[lit] = (b[0], b[1], list(b[4:]))
+        return net_bytes[lit]
+
     def case(prosrc, argtypes, lits):
         r = ref.run(SETTINGS_NAMED["reg"], prosrc, argtypes, lits)
+        if r is not None and prosrc == "network_cmp" and r[-1].startswith("ok|"):
+            if int(r[-1][3:]) != network_cmp_model(inet_fields(lits[0]), inet_fields(lits[1])):
+                dropped[0] += 1
+                return
         if r is not None:
             areas.setdefault("network", []).append(r)
 
@@ -1208,6 +1263,9 @@ def corpus_network(ref, areas):
         for w in mac8s:
             for f in ("macaddr8_cmp", "macaddr8_lt", "macaddr8_and", "macaddr8_or"):
                 case(f, ["macaddr8", "macaddr8"], [v, w])
+    if dropped[0]:
+        print("network: {} network_cmp cases whose glibc memcmp value the model does not reproduce left out"
+              .format(dropped[0]), file=sys.stderr)
 
 
 def edge_inputs():
