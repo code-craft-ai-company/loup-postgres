@@ -77,7 +77,7 @@ FAMILIES = [
     # the geometric types (geo_ops.c, geo_selfuncs.c, the index-free part of geo_spgist.c)
     ("geo", ["geo_ops", "geo_selfuncs", "geo_spgist"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
-    ("record", ["rowtypes", "backend.utils.misc.guc_fmgr"]),
+    ("record", ["rowtypes", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of

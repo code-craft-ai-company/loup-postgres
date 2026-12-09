@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run each line of a case file as one psql -c command (VERBOSITY=verbose) against a private reference 19.0
 # cluster and the Loup server, and diff the outputs. Exit 0 when identical.
+# Lines between "@begin" and "@end" form one script fed to psql on stdin (psql -f -): for meta-commands mixed
+# with SQL (\bind, \parse, pipelines) and for several commands in one session.
 #   tests/harness/diff_psql.sh tests/compat/wire/syntax-errors.cases
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -17,8 +19,20 @@ fi
 tests/harness/loup_server.sh start "$loupport" >/dev/null
 trap 'tests/harness/loup_server.sh stop "$loupport" >/dev/null; "$R/pg_ctl" -D "$data" -w stop >/dev/null' EXIT
 run() {
+    local block="" inblock=0
     while IFS= read -r q || [ -n "$q" ]; do
-        case "$q" in ''|'#'*) continue ;; esac
+        if [ "$inblock" = 1 ]; then
+            if [ "$q" = "@end" ]; then
+                inblock=0
+                printf '%s' "$block" | "$R/psql" -X -h 127.0.0.1 -p "$1" -d postgres -v VERBOSITY=verbose -f - 2>&1 || true
+                block=""
+            else
+                echo "-- $q"
+                block+="$q"$'\n'
+            fi
+            continue
+        fi
+        case "$q" in ''|'#'*) continue ;; '@begin') inblock=1; continue ;; esac
         echo "-- $q"
         "$R/psql" -X -h 127.0.0.1 -p "$1" -d postgres -v VERBOSITY=verbose -c "$q" 2>&1 || true
     done < "$cases"
