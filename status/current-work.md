@@ -5,7 +5,8 @@
 - Verified on main 1bf1677 (2026-12-09): 221/221 unit files, native build, 22/23 wire corpora identical; indexes
   differs only by the known gaps (hash/expression/partial indexes, one pg_class_oid_index column (t vs f),
   predtest). Logs in $LOUP_PG_SCRATCH/lead/verify-1bf1677/.
-- Next (proposal): first the per-statement RSS growth (wave 11d note below), with a session-level leak harness.
+- Running: wave 12 (NEXT): (a) per-statement RSS growth (ports 551xx, scratch wave12-session-leaks);
+  (b) predtest + partial/expression/hash indexes + TRUNCATE (ports 552xx, scratch wave12-predtest-indexes).
 - Wave 10 merged at 93a560d (below).
 - Verified on main 93a560d (2026-12-08 18:53): 208/208 unit files, native build (47.3 MB), all 15 wire corpora
   identical except indexes (74 lines, unchanged from 19e9d1d: MIN/MAX via index, hash AM). Logs in
@@ -247,7 +248,14 @@ part by part and libOS has no TCP_NODELAY (40 ms delayed-ACK stall per response 
   tcop/simple_query.loup GetCurrentTimestamp() feeds now() / statement_timestamp() / 'now' (verified on the native server).
 
 ## NEXT
-Wave 11 (at most 2 agents, one native build at a time):
+Wave 12 (lead, 2026-12-09; at most 2 agents until the RAM upgrade):
+a. Server RSS grows per statement (simple query ~77 KB, unnamed extended round ~116 KB): a session-level leak
+   harness (repeat N statements against build/postgres, RSS before/after) and the fixes it finds.
+b. predtest.c (operator predicate proofs: partial-index use, "predicate proofs not supported" in pg_depend quals
+   and the FK referenced-side DELETE), partial indexes, indexes on expressions, the hash AM; TRUNCATE.
+Then (more agents after the RAM upgrade): PL/pgSQL (blocks most of triggers, plancache, many others),
+partitioning, roles/privileges, COMMENT, pg_sleep.
+Wave 11 (done 2026-12-09: 1-4 merged; 5 waits for Loup 1.36.2):
 1. The subselect server crash (anti-join query above); CREATE SCHEMA / CREATE TYPE (composite) / DROP FUNCTION/TYPE
    (block much of rangefuncs and alter_table).
 2. CREATE RULE + updatable views (E10.5/E10.6); ALTER CONSTRAINT; foreign keys (E10.2 rest).
