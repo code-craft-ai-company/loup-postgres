@@ -13,6 +13,8 @@
   native build, wire corpora), removes the worktree.
 - Unchanged and waiting on the user: Link-AI monitor off (restart only when asked); native-and-guard-clobbers-var.md
   not filed; full pg_regress waits for Loup 1.36.2.
+- RAM: user installs 2x32 GB on 2026-12-09 (from 15 GB). After that, check `free -g`, then propose more agents /
+  pg_regress beside builds; relaxing one-build-at-a-time is the user's call.
 
 ## NOW
 - 2026-12-06 (lead): toolchain Loup Lite 1.36.1 (user: better perf and memory; 1.36.0 kept in ~/.loup-1.36.0),
