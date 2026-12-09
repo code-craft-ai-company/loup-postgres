@@ -27,7 +27,8 @@
   triggers first, then FKs on them). Open: RETURNING old.*/new.* through a rule (whole-row record Var),
   session_replication_role for rules, ON CONFLICT on views, SQL functions lack CommandCounterIncrement between a
   rule's queries, non_strict(NULL) in alter_table gives "arithmetic overflow" (pre-existing).
-  Verification of bfbf46a running (logs $LOUP_PG_SCRATCH/lead/verify-bfbf46a/).
+  Verified on main bfbf46a: 212/212 unit files, native build, all 17 wire corpora identical except indexes (same
+  74 lines).
 - Memory rule until the RAM upgrade (lead, 2026-12-09): unit-test runs also take the build lock
   (`flock $LOUP_PG_SCRATCH/native-build.lock tools/test.sh`); heavy tcop/initdb test files take ~2 GB each.
 - Running: (c) to_char/extract, network types, MIN/MAX via index (ports 553xx, scratch wave11-tochar-inet);
@@ -157,6 +158,7 @@
     DROP FUNCTION/TYPE, pg_typeof, pg_num_nulls.
   Verified on main 19e9d1d: 207/207 unit files, native build, wire corpora identical except indexes (known gaps).
   Verified on main 93a560d: 208/208 unit files, native build, wire corpora identical except indexes (known gaps).
+  Verified on main bfbf46a (wave 11a+b): 212/212 unit files, native build, wire corpora identical except indexes.
   KNOWN CRASH on main: subselect's "No ANTI JOIN: inner side is nullable" query kills the server (every later
   regress test then fails): fix first in wave 11.
   E09.16 merged (7a54984): jsonpath 1,357/1,362 and sqljson 426/463 natively, JSON_TABLE end to end; jsonpath
