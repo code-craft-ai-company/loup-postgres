@@ -25,7 +25,7 @@ from backend.catalog.generated.pg_rewrite_d import (Anum_pg_rewrite_ev_action);
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_reloptions);
 from backend.utils.errcodes import (ERRCODE_INVALID_OBJECT_DEFINITION);
 from backend.nodes.generated.node_enums import (CMD_SELECT, CMD_INSERT, CMD_UPDATE, CMD_DELETE, CMD_MERGE,
-    CMD_UTILITY, RTE_RELATION, RTE_VALUES, RTE_SUBQUERY, OVERRIDING_USER_VALUE, OVERRIDING_SYSTEM_VALUE, COERCION_ASSIGNMENT,
+    CMD_UTILITY, RTE_RELATION, RTE_VALUES, RTE_SUBQUERY, RTE_FUNCTION, RTE_TABLEFUNC, OVERRIDING_USER_VALUE, OVERRIDING_SYSTEM_VALUE, COERCION_ASSIGNMENT,
     COERCE_IMPLICIT_CAST);
 from backend.nodes.generated.primnodes import (Var, TargetEntry, SetToDefault, CoerceToDomain, FieldStore,
     SubscriptingRef, RangeTblRef, FromExpr);
@@ -57,6 +57,20 @@ from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_FEATURE_NOT_SU
 from backend.parser.parse_node import (ParseEnv, ParseState, make_parsestate, plainError, internalError);
 from backend.parser.parse_relation import (rt_fetch);
 from backend.parser.parse_coerce import (coerce_to_target_type, coerce_null_to_domain);
+from backend.parser.parse_relation import (getRTEPermissionInfo, get_tle_by_resno);
+from backend.nodes.generated.parsenodes import (RTEPermissionInfo, WithCheckOption);
+from backend.nodes.generated.primnodes import (OnConflictExpr);
+from backend.nodes.generated.node_enums import (CMD_NOTHING, QSRC_ORIGINAL, QSRC_INSTEAD_RULE,
+    QSRC_QUAL_INSTEAD_RULE, QSRC_NON_INSTEAD_RULE, ONCONFLICT_UPDATE, ONCONFLICT_SELECT, WCO_VIEW_CHECK);
+from backend.nodes.bitmapset import (bms_union, bms_next_member, bms_int_members);
+from backend.optimizer.util.vars_parser import (contain_vars_of_level);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relowner);
+from backend.utils.errcodes import (ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.rewrite.rewriteSupport import (RewriteRule, RelationGetRules, RULE_FIRES_ON_REPLICA, RULE_DISABLED);
+from backend.rewrite.rewriteManip import (checkExprHasSubLink);
+from backend.rewrite.rewriteManip_rules import (PRS2_OLD_VARNO, PRS2_NEW_VARNO, REPLACEVARS_REPORT_ERROR,
+    REPLACEVARS_CHANGE_VARNO, REPLACEVARS_SUBSTITUTE_NULL, CombineRuleRangeTables, OffsetVarNodes, ChangeVarNodes,
+    getInsertSelectQuery, AddQual, AddInvertedQual, ReplaceVarsFromTargetList);
 
 const RELKIND_VIEW: int = 118;
 const ATTRIBUTE_IDENTITY_ALWAYS: int = 97;
@@ -535,9 +549,22 @@ func findDefaultOnlyColumns(rte: RangeTblEntry): Bitmapset? {
 ## rewriteValuesRTE: replace the DEFAULT items of a multi-row VALUES list with the column defaults.
 ## Returns whether every DEFAULT was replaced (always, without auto-updatable views).
 pub safe func rewriteValuesRTE(pstate: ParseState, parsetree: Query, rte0: RangeTblEntry, rti: int,
-        rel: RwRelation, unused_cols: Bitmapset?): bool {
+        rel: RwRelation, unused_cols: Bitmapset?, rules: list[RewriteRule]): bool {
     var rte = rte0;
     if (not searchForDefault(rte)) { return true; }
+    # an automatically updatable view leaves the DEFAULTs of columns without a view default to the base relation
+    var isAutoUpdatableView = false;
+    if (rel.relkind == RELKIND_VIEW) {
+        var found = false;
+        for (r in matchLocks(CMD_INSERT, rules, rel.relname, parsetree.resultRelation, parsetree)) {
+            if (r.isInstead and r.qual == None) {
+                found = true;
+                break;
+            }
+        }
+        if (not found) { isAutoUpdatableView = true; }
+    }
+    var allReplaced = true;
     let firstRow: NodeList = rte.values_lists!.elems[0]! as NodeList;
     let numattrs = firstRow.elems.length();
     var attrnos: list[int] = [];
@@ -574,7 +601,14 @@ pub safe func rewriteValuesRTE(pstate: ParseState, parsetree: Query, rte0: Range
                 let att = rel.atts[attrno - 1];
                 var new_expr: Node? = None;
                 if (not att.attisdropped) { new_expr = build_column_default(pstate, rel, attrno); }
-                if (new_expr == None) { new_expr = nullForColumn(pstate, att); }
+                if (new_expr == None) {
+                    if (isAutoUpdatableView) {
+                        newList.push(col);
+                        allReplaced = false;
+                        continue;
+                    }
+                    new_expr = nullForColumn(pstate, att);
+                }
                 newList.push(new_expr);
             } else {
                 newList.push(col);
@@ -583,7 +617,7 @@ pub safe func rewriteValuesRTE(pstate: ParseState, parsetree: Query, rte0: Range
         newValues.push(makeList(newList));
     }
     rte.values_lists = makeList(newValues);
-    return true;
+    return allReplaced;
 }
 
 ## makeNullConst(type, typmod, collation).
@@ -593,31 +627,427 @@ func nullConstOfType(pstate: ParseState, typid: int, typmod: int, collation: int
     return c;
 }
 
+# ---------------------------------------------------------------- rules: matchLocks, fireRules, rewriteRuleAction
+
+## The flags fireRules reports to RewriteQuery: an unqualified INSTEAD rule was found, a rule supplied the
+## RETURNING list, and the original query with the negated quals of the qualified INSTEAD rules.
+class FireRulesState {
+    pub var instead: bool = false;
+    pub var returning: bool = false;
+    pub var qual_product: Query? = None;
+    pub func constructor() {}
+}
+
+## rewrite_event: a (relation, event) pair being rewritten (recursion detection).
+class RewriteEvent {
+    pub let relation: int;
+    pub let event: int;
+    pub func constructor(relation: int, event: int) {
+        self.relation = relation;
+        self.event = event;
+    }
+}
+
+## matchLocks: the rules of the relation that fire for `event` on query `parsetree` (result relation `varno`).
+safe func matchLocks(event: int, rules: list[RewriteRule], relname: string, varno: int, parsetree: Query):
+        list[RewriteRule] {
+    var matching: list[RewriteRule] = [];
+    if (rules.length() == 0) { return matching; }
+    if (parsetree.commandType != CMD_SELECT and parsetree.resultRelation != varno) { return matching; }
+    for (oneLock in rules) {
+        if (oneLock.event != CMD_SELECT) {
+            # SessionReplicationRole is origin/local: rules firing on replica only, and disabled ones, are skipped
+            if (oneLock.enabled == RULE_FIRES_ON_REPLICA or oneLock.enabled == RULE_DISABLED) { continue; }
+            if (parsetree.commandType == CMD_MERGE) {
+                throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot execute MERGE on relation \"" + relname + "\"",
+                    1737, "matchLocks", "MERGE is not supported for relations with rules.");
+            }
+        }
+        if (oneLock.event == event) {
+            let pn: Node? = Some(parsetree);
+            if (parsetree.commandType != CMD_SELECT or rangeTableEntry_used(pn, varno, 0)) { matching.push(oneLock); }
+        }
+    }
+    return matching;
+}
+
+func hasUpdateRule(rules: list[RewriteRule]): bool {
+    for (r in rules) { if (r.event == CMD_UPDATE) { return true; } }
+    return false;
+}
+
+## adjustJoinTreeList: a copy of the query's FROM list, without the reference to `rt_index` when `removert`.
+safe func adjustJoinTreeList(parsetree: Query, removert: bool, rt_index: int): list[Node?] {
+    let jt: FromExpr = parsetree.jointree! as FromExpr;
+    let c = copyObject(jt.fromlist);
+    var items: list[Node?] = [];
+    match (c) {
+        Some(n) => {
+            let l: NodeList = n as NodeList;
+            items = l.elems;
+        }
+        None => {}
+    }
+    if (not removert) { return items; }
+    var out: list[Node?] = [];
+    var removed = false;
+    for (it in items) {
+        if (not removed and isA(it, T_RangeTblRef)) {
+            let rtr: RangeTblRef = it! as RangeTblRef;
+            if (rtr.rtindex == rt_index) {
+                removed = true;
+                continue;
+            }
+        }
+        out.push(it);
+    }
+    return out;
+}
+
+## get_generated_columns(rel, rt_index, include_stored): a target entry per generated column holding its
+## generation expression with its Vars on `rt_index`.
+safe func get_generated_columns(pstate: ParseState, rel: RwRelation, rt_index: int): NodeList? {
+    var out: list[Node?] = [];
+    var i = 0;
+    while (i < rel.atts.length()) {
+        let att = rel.atts[i];
+        if (att.attgenerated != 0 and not att.attisdropped) {
+            match (attrDefaultText(pstate.cache(), rel.relid, i + 1)) {
+                Some(txt) => {
+                    let defexpr = stringToNode(txt);
+                    ChangeVarNodes(defexpr, 1, rt_index, 0);
+                    let te = makeTargetEntry(defexpr, i + 1, Some(att.attname), false);
+                    out.push(Some(te));
+                }
+                None => {}
+            }
+        }
+        i = i + 1;
+    }
+    if (out.length() == 0) { return None; }
+    return makeList(out);
+}
+
+func concatTlists(a: NodeList?, b: NodeList?): NodeList? {
+    var items = listCells(a);
+    for (x in listCells(b)) { items.push(x); }
+    if (items.length() == 0) { return None; }
+    return makeList(items);
+}
+
+## rewriteRuleAction: one rule action turned into a query to run in place of / besides the original query.
+safe func rewriteRuleAction(pstate: ParseState, parsetree: Query, rule_action0: Query, rule_qual0: Node?,
+        rt_index: int, event: int, st: FireRulesState): Query {
+    let ran: Node? = Some(rule_action0);
+    var rule_action: Query = copyObject(ran)! as Query;
+    let rule_qual = copyObject(rule_qual0);
+    let current_varno = rt_index;
+    let rt_length = listLength(parsetree.rtable);
+    let new_varno = PRS2_NEW_VARNO + rt_length;
+    let isq = getInsertSelectQuery(rule_action);
+    var sub_action = isq.query;
+    let san: Node? = Some(sub_action);
+    OffsetVarNodes(san, rt_length, 0);
+    OffsetVarNodes(rule_qual, rt_length, 0);
+    ChangeVarNodes(san, PRS2_OLD_VARNO + rt_length, rt_index, 0);
+    ChangeVarNodes(rule_qual, PRS2_OLD_VARNO + rt_length, rt_index, 0);
+    for (e in listCells(sub_action.rtable)) {
+        var rte: RangeTblEntry = e! as RangeTblEntry;
+        if (rte.rtekind == RTE_SUBQUERY and not rte.lateral and contain_vars_of_level(rte.subquery, 1)) {
+            rte.lateral = true;
+        }
+    }
+    # the original query's range table, then the action's
+    let rtable_tail = sub_action.rtable;
+    let perminfos_tail = sub_action.rteperminfos;
+    sub_action.rtable = asNodeListRW(copyObject(parsetree.rtable));
+    sub_action.rteperminfos = asNodeListRW(copyObject(parsetree.rteperminfos));
+    CombineRuleRangeTables(sub_action, rtable_tail, perminfos_tail);
+    if (parsetree.hasSubLinks and not sub_action.hasSubLinks) {
+        for (e in listCells(parsetree.rtable)) {
+            let rte: RangeTblEntry = e! as RangeTblEntry;
+            let k = rte.rtekind;
+            if (k == RTE_RELATION) {
+                sub_action.hasSubLinks = checkExprHasSubLink(rte.tablesample);
+            } else if (k == RTE_FUNCTION) {
+                sub_action.hasSubLinks = checkExprHasSubLink(listNodeRW(rte.functions));
+            } else if (k == RTE_TABLEFUNC) {
+                sub_action.hasSubLinks = checkExprHasSubLink(rte.tablefunc);
+            } else if (k == RTE_VALUES) {
+                sub_action.hasSubLinks = checkExprHasSubLink(listNodeRW(rte.values_lists));
+            }
+            sub_action.hasSubLinks = sub_action.hasSubLinks or checkExprHasSubLink(listNodeRW(rte.securityQuals));
+            if (sub_action.hasSubLinks) { break; }
+        }
+    }
+    sub_action.hasRowSecurity = sub_action.hasRowSecurity or parsetree.hasRowSecurity;
+    let ptjt: FromExpr = parsetree.jointree! as FromExpr;
+    if (sub_action.commandType != CMD_UTILITY) {
+        let sajt: FromExpr = sub_action.jointree! as FromExpr;
+        let keeporig = (not rangeTableEntry_used(Some(sajt), rt_index, 0)) and
+            (rangeTableEntry_used(rule_qual, rt_index, 0) or rangeTableEntry_used(ptjt.quals, rt_index, 0));
+        let newjointree = adjustJoinTreeList(parsetree, not keeporig, rt_index);
+        if (newjointree.length() > 0) {
+            if (sub_action.setOperations != None) {
+                throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "conditional UNION/INTERSECT/EXCEPT statements are not implemented", 543, "rewriteRuleAction");
+            }
+            var fl = newjointree;
+            for (x in listCells(sajt.fromlist)) { fl.push(x); }
+            var sj = sajt;
+            sj.fromlist = makeList(fl);
+            if (parsetree.hasSubLinks and not sub_action.hasSubLinks) {
+                sub_action.hasSubLinks = checkExprHasSubLink(makeList(newjointree));
+            }
+        }
+    }
+    if (listLength(parsetree.cteList) > 0 and sub_action.commandType != CMD_UTILITY) {
+        for (c in listCells(parsetree.cteList)) {
+            let cte: CommonTableExpr = c! as CommonTableExpr;
+            for (c2 in listCells(sub_action.cteList)) {
+                let cte2: CommonTableExpr = c2! as CommonTableExpr;
+                if (cte.ctename == cte2.ctename) {
+                    var nm = "";
+                    match (cte.ctename) { Some(x) => { nm = x; } None => {} }
+                    throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "WITH query name \"" + nm +
+                        "\" appears in both a rule action and the query being rewritten", 587, "rewriteRuleAction");
+                }
+            }
+        }
+        var ctes = listCells(sub_action.cteList);
+        for (c in listCells(asNodeListRW(copyObject(parsetree.cteList)))) { ctes.push(c); }
+        sub_action.cteList = makeList(ctes);
+        sub_action.hasRecursive = sub_action.hasRecursive or parsetree.hasRecursive;
+        sub_action.hasModifyingCTE = sub_action.hasModifyingCTE or parsetree.hasModifyingCTE;
+        if (sub_action.hasModifyingCTE and isq.selectRte != None) {
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "INSERT ... SELECT rule actions are not supported for " +
+                "queries having data-modifying statements in WITH", 617, "rewriteRuleAction");
+        }
+    }
+    AddQual(sub_action, rule_qual);
+    AddQual(sub_action, ptjt.quals);
+    if ((event == CMD_INSERT or event == CMD_UPDATE) and sub_action.commandType != CMD_UTILITY) {
+        let new_rte = rt_fetch(new_varno, sub_action.rtable);
+        let new_rel = rwOpenRelation(pstate.cache(), new_rte.relid);
+        var nomatch = REPLACEVARS_SUBSTITUTE_NULL;
+        if (event == CMD_UPDATE) { nomatch = REPLACEVARS_CHANGE_VARNO; }
+        let gen0 = get_generated_columns(pstate, new_rel, new_varno);
+        var gen_cols: NodeList? = None;
+        if (gen0 != None) {
+            let rg = ReplaceVarsFromTargetList(pstate, listNodeRW(gen0), new_varno, 0, new_rte, parsetree.targetList,
+                sub_action.resultRelation, nomatch, current_varno, sub_action.hasSubLinks);
+            sub_action.hasSubLinks = rg.insertedSublink;
+            gen_cols = asNodeListRW(rg.node);
+        }
+        let r = ReplaceVarsFromTargetList(pstate, Some(sub_action), new_varno, 0, new_rte,
+            concatTlists(gen_cols, parsetree.targetList), sub_action.resultRelation, nomatch, current_varno, false);
+        let newsub: Query = r.node! as Query;
+        sub_action = newsub;
+        match (isq.selectRte) {
+            Some(srte) => {
+                var sr = srte;
+                sr.subquery = Some(newsub);
+            }
+            None => { rule_action = newsub; }
+        }
+    }
+    if (rule_action.onConflict != None) {
+        let oc: OnConflictExpr = rule_action.onConflict! as OnConflictExpr;
+        if (oc.action == ONCONFLICT_SELECT and (rule_action.returningList == None or parsetree.returningList == None)) {
+            throw rwError(ERRCODE_SYNTAX_ERROR, "ON CONFLICT DO SELECT requires a RETURNING clause", 702,
+                "rewriteRuleAction",
+                "A rule action is INSERT ... ON CONFLICT DO SELECT, which requires a RETURNING clause.");
+        }
+    }
+    if (parsetree.returningList == None) {
+        rule_action.returningList = None;
+    } else if (rule_action.returningList != None) {
+        if (st.returning) {
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot have RETURNING lists in multiple rules", 718,
+                "rewriteRuleAction");
+        }
+        var stw = st;
+        stw.returning = true;
+        let rr = ReplaceVarsFromTargetList(pstate, listNodeRW(parsetree.returningList), parsetree.resultRelation, 0,
+            rt_fetch(parsetree.resultRelation, parsetree.rtable), rule_action.returningList,
+            rule_action.resultRelation, REPLACEVARS_REPORT_ERROR, 0, rule_action.hasSubLinks);
+        rule_action.returningList = asNodeListRW(rr.node);
+        rule_action.hasSubLinks = rr.insertedSublink;
+        rule_action.returningOldAlias = parsetree.returningOldAlias;
+        rule_action.returningNewAlias = parsetree.returningNewAlias;
+        if (parsetree.hasSubLinks and not rule_action.hasSubLinks) {
+            rule_action.hasSubLinks = checkExprHasSubLink(listNodeRW(rule_action.returningList));
+        }
+    }
+    return rule_action;
+}
+
+func asNodeListRW(n: Node?): NodeList? {
+    match (n) {
+        Some(x) => {
+            let l: NodeList = x as NodeList;
+            return Some(l);
+        }
+        None => { return None; }
+    }
+}
+
+func listNodeRW(l: NodeList?): Node? {
+    match (l) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+## CopyAndAddInvertedQual: the query with "NOT rule_qual" added (the original query of qualified INSTEAD rules).
+safe func CopyAndAddInvertedQual(pstate: ParseState, parsetree: Query, rule_qual: Node?, rt_index: int,
+        event: int): Query {
+    var new_qual = copyObject(rule_qual);
+    var pt = parsetree;
+    ChangeVarNodes(new_qual, PRS2_OLD_VARNO, rt_index, 0);
+    if (event == CMD_INSERT or event == CMD_UPDATE) {
+        let rte = rt_fetch(rt_index, pt.rtable);
+        let rel = rwOpenRelation(pstate.cache(), rte.relid);
+        var nomatch = REPLACEVARS_SUBSTITUTE_NULL;
+        if (event == CMD_UPDATE) { nomatch = REPLACEVARS_CHANGE_VARNO; }
+        let gen0 = get_generated_columns(pstate, rel, PRS2_NEW_VARNO);
+        var gen_cols: NodeList? = None;
+        if (gen0 != None) {
+            let rg = ReplaceVarsFromTargetList(pstate, listNodeRW(gen0), PRS2_NEW_VARNO, 0, rte, pt.targetList,
+                pt.resultRelation, nomatch, rt_index, pt.hasSubLinks);
+            pt.hasSubLinks = rg.insertedSublink;
+            gen_cols = asNodeListRW(rg.node);
+        }
+        let r = ReplaceVarsFromTargetList(pstate, new_qual, PRS2_NEW_VARNO, 0, rte, concatTlists(gen_cols,
+            pt.targetList), pt.resultRelation, nomatch, rt_index, pt.hasSubLinks);
+        new_qual = r.node;
+        pt.hasSubLinks = r.insertedSublink;
+    }
+    AddInvertedQual(pt, new_qual);
+    return pt;
+}
+
+## fireRules: the queries the matching rules' actions become.
+safe func fireRules(pstate: ParseState, parsetree: Query, rt_index: int, event: int, locks: list[RewriteRule],
+        st: FireRulesState): list[Query] {
+    var results: list[Query] = [];
+    var stw = st;
+    for (rule_lock in locks) {
+        let event_qual = rule_lock.qual;
+        var qsrc = QSRC_NON_INSTEAD_RULE;
+        if (rule_lock.isInstead) {
+            if (event_qual != None) {
+                qsrc = QSRC_QUAL_INSTEAD_RULE;
+            } else {
+                qsrc = QSRC_INSTEAD_RULE;
+                stw.instead = true;
+            }
+        }
+        if (qsrc == QSRC_QUAL_INSTEAD_RULE and not st.instead) {
+            var qp: Query = parsetree;
+            match (st.qual_product) {
+                Some(q) => { qp = q; }
+                None => {
+                    let pn: Node? = Some(parsetree);
+                    let c: Query = copyObject(pn)! as Query;
+                    qp = c;
+                }
+            }
+            stw.qual_product = Some(CopyAndAddInvertedQual(pstate, qp, event_qual, rt_index, event));
+        }
+        for (a in rule_lock.actions) {
+            if (a.commandType == CMD_NOTHING) { continue; }
+            var rule_action = rewriteRuleAction(pstate, parsetree, a, event_qual, rt_index, event, st);
+            rule_action.querySource = qsrc;
+            rule_action.canSetTag = false;
+            results.push(rule_action);
+        }
+    }
+    return results;
+}
+
 # ---------------------------------------------------------------- RewriteQuery / QueryRewrite
 
-## RewriteQuery without rules: the data-modifying CTEs rewritten, then (INSERT / UPDATE) the target list.
-safe func RewriteQuery(pstate: ParseState, parsetree0: Query, orig_rt_length: int): list[Query] {
+## rewriteValuesRTEToNulls: the DEFAULT items still in a VALUES list become NULLs.
+safe func rewriteValuesRTEToNulls(pstate: ParseState, rte0: RangeTblEntry): void {
+    var rte = rte0;
+    var newValues: list[Node?] = [];
+    for (sub in listCells(rte.values_lists)) {
+        let sublist: NodeList = sub! as NodeList;
+        var newList: list[Node?] = [];
+        for (col in sublist.elems) {
+            if (isSetToDefault(col)) {
+                let def: SetToDefault = col! as SetToDefault;
+                newList.push(Some(nullConstOfType(pstate, def.typeId, def.typeMod, def.collation)));
+            } else {
+                newList.push(col);
+            }
+        }
+        newValues.push(makeList(newList));
+    }
+    rte.values_lists = makeList(newValues);
+}
+
+## RewriteQuery: the queries an INSERT / UPDATE / DELETE becomes through its target's rules (and, for a view,
+## the automatic update of its base relation); SELECT and utility statements come back as they are.
+safe func RewriteQuery(pstate: ParseState, parsetree0: Query, rewrite_events: list[RewriteEvent],
+        orig_rt_length: int, num_ctes_processed0: int): list[Query] {
     var parsetree = parsetree0;
-    for (c in listCells(parsetree.cteList)) {
+    let event = parsetree.commandType;
+    let st = FireRulesState();
+    var updatableview = false;
+    var viewQueryIndex = -1;
+    var rewritten: list[Query] = [];
+    let ctes = listCells(parsetree.cteList);
+    var ci = 0;
+    for (c in ctes) {
+        if (ci >= ctes.length() - num_ctes_processed0) { break; }
+        ci = ci + 1;
         var cte: CommonTableExpr = c! as CommonTableExpr;
         let ctequery: Query = cte.ctequery! as Query;
         if (ctequery.commandType == CMD_SELECT) { continue; }
-        let newstuff = RewriteQuery(pstate, ctequery, 0);
+        let noEvents: list[RewriteEvent] = rewrite_events;
+        let newstuff = RewriteQuery(pstate, ctequery, noEvents, 0, 0);
         if (newstuff.length() == 1) {
-            cte.ctequery = Some(newstuff[0]);
+            let cq = newstuff[0];
+            let ct = cq.commandType;
+            if (not (ct == CMD_SELECT or ct == CMD_UPDATE or ct == CMD_INSERT or ct == CMD_DELETE or
+                    ct == CMD_MERGE)) {
+                throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "DO INSTEAD NOTIFY rules are not supported for " +
+                    "data-modifying statements in WITH", 4053, "RewriteQuery");
+            }
+            cte.ctequery = Some(cq);
+        } else if (newstuff.length() == 0) {
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "DO INSTEAD NOTHING rules are not supported for " +
+                "data-modifying statements in WITH", 4064, "RewriteQuery");
+        } else {
+            for (q in newstuff) {
+                if (q.querySource == QSRC_QUAL_INSTEAD_RULE) {
+                    throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "conditional DO INSTEAD rules are not supported " +
+                        "for data-modifying statements in WITH", 4078, "RewriteQuery");
+                }
+                if (q.querySource == QSRC_NON_INSTEAD_RULE) {
+                    throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "DO ALSO rules are not supported for " +
+                        "data-modifying statements in WITH", 4082, "RewriteQuery");
+                }
+            }
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "multi-statement DO INSTEAD rules are not supported for " +
+                "data-modifying statements in WITH", 4087, "RewriteQuery");
         }
     }
-    let event = parsetree.commandType;
+    let num_ctes_processed = listLength(parsetree.cteList);
     if (event != CMD_SELECT and event != CMD_UTILITY) {
-        let rt_entry = rt_fetch(parsetree.resultRelation, parsetree.rtable);
+        let result_relation = parsetree.resultRelation;
+        let rt_entry = rt_fetch(result_relation, parsetree.rtable);
         let rel = rwOpenRelation(pstate.cache(), rt_entry.relid);
-        if (rel.relkind == RELKIND_VIEW) {
-            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "views as the target of INSERT, UPDATE or DELETE are not " +
-                "supported yet", 0, "RewriteQuery");
-        }
+        let rules = RelationGetRules(pstate.cache(), rel.relid);
+        var values_rte_index = 0;
+        var defaults_remaining = false;
         if (event == CMD_INSERT) {
             var values_rte: RangeTblEntry? = None;
-            var values_rte_index = 0;
             let jt: FromExpr = parsetree.jointree! as FromExpr;
             for (n in listCells(jt.fromlist)) {
                 if (isA(n, T_RangeTblRef)) {
@@ -639,11 +1069,20 @@ safe func RewriteQuery(pstate: ParseState, parsetree0: Query, orig_rt_length: in
                     let unused = UnusedValuesAttrnos();
                     parsetree.targetList = rewriteTargetListIU(pstate, parsetree.targetList, event,
                         parsetree.override_, rel, Some(vr), values_rte_index, Some(unused));
-                    rewriteValuesRTE(pstate, parsetree, vr, values_rte_index, rel, unused.cols);
+                    if (not rewriteValuesRTE(pstate, parsetree, vr, values_rte_index, rel, unused.cols, rules)) {
+                        defaults_remaining = true;
+                    }
                 }
                 None => {
                     parsetree.targetList = rewriteTargetListIU(pstate, parsetree.targetList, event,
                         parsetree.override_, rel, None, 0, None);
+                }
+            }
+            if (parsetree.onConflict != None) {
+                var oc: OnConflictExpr = parsetree.onConflict! as OnConflictExpr;
+                if (oc.action == ONCONFLICT_UPDATE) {
+                    oc.onConflictSet = rewriteTargetListIU(pstate, oc.onConflictSet, CMD_UPDATE, parsetree.override_,
+                        rel, None, 0, None);
                 }
             }
         } else if (event == CMD_UPDATE) {
@@ -652,21 +1091,146 @@ safe func RewriteQuery(pstate: ParseState, parsetree0: Query, orig_rt_length: in
         } else if (event == CMD_MERGE) {
             throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "MERGE is not supported yet", 0, "RewriteQuery");
         }
+        let locks = matchLocks(event, rules, rel.relname, result_relation, parsetree);
+        let hasUpdate = hasUpdateRule(rules);
+        let product_orig_rt_length = listLength(parsetree.rtable);
+        var product_queries = fireRules(pstate, parsetree, result_relation, event, locks, st);
+        if (defaults_remaining and product_queries.length() > 0) {
+            for (pt0 in product_queries) {
+                var pt = pt0;
+                if (pt.commandType == CMD_INSERT and isA(pt.jointree, T_FromExpr)) {
+                    let pjt: FromExpr = pt.jointree! as FromExpr;
+                    let pfl = listCells(pjt.fromlist);
+                    if (pfl.length() == 1 and isA(pfl[0], T_RangeTblRef)) {
+                        let prtr: RangeTblRef = pfl[0]! as RangeTblRef;
+                        let src_rte = rt_fetch(prtr.rtindex, pt.rtable);
+                        if (src_rte.rtekind == RTE_SUBQUERY and isA(src_rte.subquery, T_Query)) {
+                            let sq: Query = src_rte.subquery! as Query;
+                            if (sq.commandType == CMD_SELECT) { pt = sq; }
+                        }
+                    }
+                }
+                let values_rte = rt_fetch(values_rte_index, pt.rtable);
+                if (values_rte.rtekind != RTE_VALUES) {
+                    throw rwError("XX000", "failed to find VALUES RTE in product query", 4315, "RewriteQuery");
+                }
+                rewriteValuesRTEToNulls(pstate, values_rte);
+            }
+        }
+        if (not st.instead and rel.relkind == RELKIND_VIEW) {
+            if (st.qual_product != None) {
+                error_view_not_updatable(rel, parsetree.commandType,
+                    "Views with conditional DO INSTEAD rules are not automatically updatable.");
+            }
+            parsetree = rewriteTargetView(pstate, parsetree, rel);
+            if (parsetree.commandType == CMD_INSERT) {
+                var pq: list[Query] = [parsetree];
+                for (q in product_queries) { pq.push(q); }
+                product_queries = pq;
+                viewQueryIndex = 0;
+            } else {
+                viewQueryIndex = product_queries.length();
+                product_queries.push(parsetree);
+            }
+            st.instead = true;
+            st.returning = true;
+            updatableview = true;
+        }
+        if (product_queries.length() > 0) {
+            for (rev in rewrite_events) {
+                if (rev.relation == rel.relid and rev.event == event) {
+                    throw rwError(ERRCODE_INVALID_OBJECT_DEFINITION, "infinite recursion detected in rules for " +
+                        "relation \"" + rel.relname + "\"", 4396, "RewriteQuery");
+                }
+            }
+            var events2: list[RewriteEvent] = [];
+            for (rev in rewrite_events) { events2.push(rev); }
+            events2.push(RewriteEvent(rel.relid, event));
+            var pi = 0;
+            for (pt in product_queries) {
+                var ortl = product_orig_rt_length;
+                if (pi == viewQueryIndex) { ortl = orig_rt_length; }
+                pi = pi + 1;
+                let newstuff = RewriteQuery(pstate, pt, events2, ortl, num_ctes_processed);
+                for (q in newstuff) { rewritten.push(q); }
+            }
+        }
+        if ((st.instead or st.qual_product != None) and parsetree.returningList != None and not st.returning) {
+            if (event == CMD_INSERT) {
+                throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot perform INSERT RETURNING on relation \"" +
+                    rel.relname + "\"", 4446, "RewriteQuery", "",
+                    "You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.");
+            }
+            if (event == CMD_UPDATE) {
+                throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot perform UPDATE RETURNING on relation \"" +
+                    rel.relname + "\"", 4453, "RewriteQuery", "",
+                    "You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.");
+            }
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot perform DELETE RETURNING on relation \"" +
+                rel.relname + "\"", 4460, "RewriteQuery", "",
+                "You need an unconditional ON DELETE DO INSTEAD rule with a RETURNING clause.");
+        }
+        if (parsetree.onConflict != None and (product_queries.length() > 0 or hasUpdate) and not updatableview) {
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "INSERT with ON CONFLICT clause cannot be used with table " +
+                "that has INSERT or UPDATE rules", 4480, "RewriteQuery");
+        }
     }
-    return [parsetree];
+    if (not st.instead) {
+        var orig = parsetree;
+        match (st.qual_product) {
+            Some(qp) => { orig = qp; }
+            None => {}
+        }
+        if (parsetree.commandType == CMD_INSERT) {
+            var r2: list[Query] = [orig];
+            for (q in rewritten) { r2.push(q); }
+            rewritten = r2;
+        } else {
+            rewritten.push(orig);
+        }
+    }
+    if (listLength(parsetree.cteList) > 0) {
+        var qcount = 0;
+        for (q in rewritten) { if (q.commandType != CMD_UTILITY) { qcount = qcount + 1; } }
+        if (qcount > 1) {
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "WITH cannot be used in a query that is rewritten by rules " +
+                "into multiple queries", 4537, "RewriteQuery");
+        }
+    }
+    return rewritten;
 }
 
-## QueryRewrite: the queries a parsed query becomes (one, without rules).
+## QueryRewrite: the queries a parsed query becomes (rules applied, views expanded); the one that sets the
+## command tag is marked canSetTag.
 pub safe func QueryRewrite(env: ParseEnv, parsetree: Query): list[Query] {
     let input_query_id = parsetree.queryId;
     let pstate = make_parsestate(None, env);
-    let querylist = RewriteQuery(pstate, parsetree, 0);
+    let none: list[RewriteEvent] = [];
+    let querylist = RewriteQuery(pstate, parsetree, none, 0, 0);
     var results: list[Query] = [];
     for (q in querylist) {
         let noRIRs: list[int] = [];
         var query = fireRIRrules(pstate, q, noRIRs);
         query.queryId = input_query_id;
         results.push(query);
+    }
+    let origCmdType = parsetree.commandType;
+    var foundOriginalQuery = false;
+    var lastInstead = -1;
+    var i = 0;
+    for (query in results) {
+        if (query.querySource == QSRC_ORIGINAL) {
+            foundOriginalQuery = true;
+            break;
+        } else if (query.commandType == origCmdType and (query.querySource == QSRC_INSTEAD_RULE or
+                query.querySource == QSRC_QUAL_INSTEAD_RULE)) {
+            lastInstead = i;
+        }
+        i = i + 1;
+    }
+    if (not foundOriginalQuery and lastInstead >= 0) {
+        var li = results[lastInstead];
+        li.canSetTag = true;
     }
     return results;
 }
@@ -945,3 +1509,325 @@ pub safe func view_query_is_auto_updatable(cache: SysCache, viewquery: Query, ch
     return "";
 }
 
+# ---------------------------------------------------------------- automatically updatable views: the rewrite
+
+## FirstLowInvalidHeapAttributeNumber (access/sysattr.h): the offset of column numbers in permission bitmaps.
+const RW_FIRST_LOW_INVALID_ATTNO: int = -7;
+const RowExclusiveLockRW: int = 3;
+
+## A view's reloption `name` ("" when not set).
+safe func viewReloption(cache: SysCache, relid: int, name: string): string {
+    match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+        Some(t) => {
+            if (t.isNull(Anum_pg_class_reloptions)) { return ""; }
+            let prefix = name + "=";
+            for (o in t.getTextArray(Anum_pg_class_reloptions)) {
+                if (o.startsWith(prefix)) { return o.substring(prefix.byteLength(), o.byteLength()); }
+            }
+            return "";
+        }
+        None => { return ""; }
+    }
+}
+
+func boolReloption(v: string): bool {
+    let s = v.toLowerCase();
+    return s == "true" or s == "on" or s == "yes" or s == "1" or s == "t" or s == "y";
+}
+
+## error_view_not_updatable: cannot insert into / update / delete from the view.
+pub safe func error_view_not_updatable(view: RwRelation, command: int, detail: string): void {
+    if (command == CMD_INSERT) {
+        throw rwError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot insert into view \"" + view.relname + "\"", 3210,
+            "error_view_not_updatable", detail, "To enable inserting into the view, provide an INSTEAD OF INSERT " +
+            "trigger or an unconditional ON INSERT DO INSTEAD rule.");
+    }
+    if (command == CMD_UPDATE) {
+        throw rwError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot update view \"" + view.relname + "\"", 3218,
+            "error_view_not_updatable", detail, "To enable updating the view, provide an INSTEAD OF UPDATE trigger " +
+            "or an unconditional ON UPDATE DO INSTEAD rule.");
+    }
+    if (command == CMD_DELETE) {
+        throw rwError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot delete from view \"" + view.relname + "\"",
+            3226, "error_view_not_updatable", detail, "To enable deleting from the view, provide an INSTEAD OF " +
+            "DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.");
+    }
+    throw rwError("XX000", "unrecognized CmdType: " + command.to_string(), 3279, "error_view_not_updatable");
+}
+
+## view_cols_are_auto_updatable's result: "" or the reason the first required column that is not updatable
+## cannot be, and that column's name; the updatable columns (offset by FirstLowInvalidHeapAttributeNumber).
+class ViewColsCheck {
+    pub var detail: string = "";
+    pub var colname: string = "";
+    pub var updatable_cols: Bitmapset? = None;
+    pub func constructor() {}
+}
+
+safe func view_cols_are_auto_updatable(viewquery: Query, required_cols: Bitmapset?): ViewColsCheck {
+    let r = ViewColsCheck();
+    let jt: FromExpr = viewquery.jointree! as FromExpr;
+    let rtr: RangeTblRef = listCells(jt.fromlist)[0]! as RangeTblRef;
+    var col = -RW_FIRST_LOW_INVALID_ATTNO;
+    for (c in listCells(viewquery.targetList)) {
+        let tle: TargetEntry = c! as TargetEntry;
+        col = col + 1;
+        let d = view_col_is_auto_updatable(rtr, tle);
+        if (d == "") {
+            r.updatable_cols = Some(bms_add_member(r.updatable_cols, col));
+        } else if (bms_is_member(col, required_cols)) {
+            match (tle.resname) { Some(s) => { r.colname = s; } None => {} }
+            r.detail = d;
+            return r;
+        }
+    }
+    return r;
+}
+
+## adjust_view_column_set: view column numbers (permission bitmap) mapped onto the base relation's.
+safe func adjust_view_column_set(cols: Bitmapset?, targetlist: NodeList?): Bitmapset? {
+    var result: Bitmapset? = None;
+    var col = bms_next_member(cols, -1);
+    while (col >= 0) {
+        let attno = col + RW_FIRST_LOW_INVALID_ATTNO;
+        if (attno == 0) {
+            for (c in listCells(targetlist)) {
+                let tle: TargetEntry = c! as TargetEntry;
+                if (tle.resjunk) { continue; }
+                let v: Var = tle.expr! as Var;
+                result = Some(bms_add_member(result, v.varattno - RW_FIRST_LOW_INVALID_ATTNO));
+            }
+        } else {
+            var ok = false;
+            match (get_tle_by_resno(targetlist, attno)) {
+                Some(tle) => {
+                    if (not tle.resjunk and isA(tle.expr, T_Var)) {
+                        let v: Var = tle.expr! as Var;
+                        result = Some(bms_add_member(result, v.varattno - RW_FIRST_LOW_INVALID_ATTNO));
+                        ok = true;
+                    }
+                }
+                None => {}
+            }
+            if (not ok) {
+                throw rwError("XX000", "attribute number " + attno.to_string() + " not found in view targetlist",
+                    3177, "adjust_view_column_set");
+            }
+        }
+        col = bms_next_member(cols, col);
+    }
+    return result;
+}
+
+## rewriteTargetView: the query on an automatically updatable view rewritten to change the view's base relation.
+safe func rewriteTargetView(pstate: ParseState, parsetree0: Query, view: RwRelation): Query {
+    let cache = pstate.cache();
+    var parsetree = parsetree0;
+    var viewquery: Query = parsetree0;
+    match (viewRuleAction(cache, view.relid)) {
+        Some(q) => { viewquery = q; }
+        None => { throw rwError("XX000", "failed to find _RETURN rule for view", 2583, "get_view_query"); }
+    }
+    let view_rte = rt_fetch(parsetree.resultRelation, parsetree.rtable);
+    let view_perminfo = getRTEPermissionInfo(parsetree.rteperminfos, view_rte);
+    let insert_or_update = parsetree.commandType == CMD_INSERT or parsetree.commandType == CMD_UPDATE;
+    let auto_update_detail = view_query_is_auto_updatable(cache, viewquery, insert_or_update);
+    if (auto_update_detail != "") { error_view_not_updatable(view, parsetree.commandType, auto_update_detail); }
+    if (insert_or_update) {
+        var modified_cols = bms_union(view_perminfo.insertedCols, view_perminfo.updatedCols);
+        for (c in listCells(parsetree.targetList)) {
+            let tle: TargetEntry = c! as TargetEntry;
+            if (not tle.resjunk) {
+                modified_cols = Some(bms_add_member(modified_cols, tle.resno - RW_FIRST_LOW_INVALID_ATTNO));
+            }
+        }
+        let chk = view_cols_are_auto_updatable(viewquery, modified_cols);
+        if (chk.detail != "") {
+            if (parsetree.commandType == CMD_INSERT) {
+                throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot insert into column \"" + chk.colname +
+                    "\" of view \"" + view.relname + "\"", 3441, "rewriteTargetView", chk.detail);
+            }
+            throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot update column \"" + chk.colname + "\" of view \"" +
+                view.relname + "\"", 3449, "rewriteTargetView", chk.detail);
+        }
+    }
+    let vjt: FromExpr = viewquery.jointree! as FromExpr;
+    let rtr: RangeTblRef = listCells(vjt.fromlist)[0]! as RangeTblRef;
+    let base_rt_index = rtr.rtindex;
+    var base_rte = rt_fetch(base_rt_index, viewquery.rtable);
+    let base_perminfo = getRTEPermissionInfo(viewquery.rteperminfos, base_rte);
+    let base_rel = rwOpenRelation(cache, base_rte.relid);
+    base_rte.relkind = base_rel.relkind;
+    var new_rte = base_rte;
+    new_rte.rellockmode = RowExclusiveLockRW;
+    var rt = listCells(parsetree.rtable);
+    rt.push(Some(new_rte));
+    parsetree.rtable = makeList(rt);
+    let new_rt_index = rt.length();
+    if (parsetree.commandType == CMD_INSERT) { new_rte.inh = false; }
+    let view_targetlist = viewquery.targetList;
+    ChangeVarNodes(listNodeRW(view_targetlist), base_rt_index, new_rt_index, 0);
+    # the base relation's permission info: the view's required permissions, checked as the view's owner
+    new_rte.perminfoindex = 0;
+    let new_perminfo = RTEPermissionInfo();
+    new_perminfo.relid = new_rte.relid;
+    new_perminfo.inh = new_rte.inh;
+    var pis = listCells(parsetree.rteperminfos);
+    pis.push(Some(new_perminfo));
+    parsetree.rteperminfos = makeList(pis);
+    new_rte.perminfoindex = pis.length();
+    if (boolReloption(viewReloption(cache, view.relid, "security_invoker"))) {
+        new_perminfo.checkAsUser = 0;
+    } else {
+        let vct = classTupleRW(cache, view.relid);
+        new_perminfo.checkAsUser = vct.getOid(Anum_pg_class_relowner);
+    }
+    new_perminfo.requiredPerms = view_perminfo.requiredPerms;
+    new_perminfo.selectedCols = base_perminfo.selectedCols;
+    new_perminfo.insertedCols = adjust_view_column_set(view_perminfo.insertedCols, view_targetlist);
+    new_perminfo.updatedCols = adjust_view_column_set(view_perminfo.updatedCols, view_targetlist);
+    new_rte.securityQuals = view_rte.securityQuals;
+    var vr = view_rte;
+    vr.securityQuals = None;
+    let rv = ReplaceVarsFromTargetList(pstate, Some(parsetree), parsetree.resultRelation, 0, view_rte,
+        view_targetlist, new_rt_index, REPLACEVARS_REPORT_ERROR, 0, false);
+    let pq: Query = rv.node! as Query;
+    parsetree = pq;
+    ChangeVarNodes(Some(parsetree), parsetree.resultRelation, new_rt_index, 0);
+    if (parsetree.commandType != CMD_DELETE) {
+        for (c in listCells(parsetree.targetList)) {
+            var tle: TargetEntry = c! as TargetEntry;
+            if (tle.resjunk) { continue; }
+            var found = false;
+            match (get_tle_by_resno(view_targetlist, tle.resno)) {
+                Some(vt) => {
+                    if (not vt.resjunk and isA(vt.expr, T_Var)) {
+                        let v: Var = vt.expr! as Var;
+                        tle.resno = v.varattno;
+                        found = true;
+                    }
+                }
+                None => {}
+            }
+            if (not found) {
+                throw rwError("XX000", "attribute number " + tle.resno.to_string() + " not found in view targetlist",
+                    3696, "rewriteTargetView");
+            }
+        }
+    }
+    if (parsetree.onConflict != None) {
+        throw rwError(ERRCODE_FEATURE_NOT_SUPPORTED, "INSERT ... ON CONFLICT on a view is not supported yet", 0,
+            "rewriteTargetView");
+    }
+    let is_security_view = viewIsSecurityBarrier(cache, view.relid);
+    if (parsetree.commandType != CMD_INSERT and vjt.quals != None) {
+        let viewqual = copyObject(vjt.quals);
+        ChangeVarNodes(viewqual, base_rt_index, new_rt_index, 0);
+        if (is_security_view) {
+            var nrte = rt_fetch(new_rt_index, parsetree.rtable);
+            var sq: list[Node?] = [viewqual];
+            for (x in listCells(nrte.securityQuals)) { sq.push(x); }
+            nrte.securityQuals = makeList(sq);
+            if (not parsetree.hasSubLinks) { parsetree.hasSubLinks = checkExprHasSubLink(viewqual); }
+        } else {
+            AddQual(parsetree, viewqual);
+        }
+    }
+    if (insert_or_update) {
+        let checkopt = viewReloption(cache, view.relid, "check_option");
+        var has_wco = checkopt != "";
+        var cascaded = checkopt == "cascaded";
+        let wcos = listCells(parsetree.withCheckOptions);
+        if (wcos.length() > 0) {
+            let parent_wco: WithCheckOption = wcos[0]! as WithCheckOption;
+            if (parent_wco.cascaded) {
+                has_wco = true;
+                cascaded = true;
+            }
+        }
+        if (has_wco and (cascaded or vjt.quals != None)) {
+            if (vjt.quals != None) {
+                ChangeVarNodes(vjt.quals, base_rt_index, new_rt_index, 0);
+                if (not parsetree.hasSubLinks and parsetree.commandType == CMD_INSERT) {
+                    parsetree.hasSubLinks = checkExprHasSubLink(vjt.quals);
+                }
+            }
+            let wco = WithCheckOption();
+            wco.kind = WCO_VIEW_CHECK;
+            wco.relname = Some(view.relname);
+            wco.polname = None;
+            wco.qual = vjt.quals;
+            wco.cascaded = cascaded;
+            var nw: list[Node?] = [Some(wco)];
+            for (x in wcos) { nw.push(x); }
+            parsetree.withCheckOptions = makeList(nw);
+        }
+    }
+    return parsetree;
+}
+
+safe func classTupleRW(cache: SysCache, relid: int): CatTuple {
+    match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+        Some(t) => { return t; }
+        None => {
+            throw internalError("cache lookup failed for relation " + relid.to_string(), "relcache.c", 0,
+                "RelationIdGetRelation");
+        }
+    }
+}
+
+# ---------------------------------------------------------------- relation_is_updatable
+
+const ALL_EVENTS_RW: int = 28;
+
+## relation_is_updatable: the events (bits 1 << CMD_INSERT/UPDATE/DELETE) the relation supports without
+## triggers (`include_triggers` has no effect: there are no triggers yet), considering only `include_cols`
+## when given.
+pub safe func relation_is_updatable(cache: SysCache, reloid: int, outer_reloids: list[int], include_triggers: bool,
+        include_cols: Bitmapset?): int {
+    var events = 0;
+    var relkind = 0;
+    match (SearchSysCache1(cache, RELOID, Datum.Int(reloid))) {
+        Some(t) => { relkind = charCode(t.getText(Anum_pg_class_relkind)); }
+        None => { return 0; }
+    }
+    for (o in outer_reloids) { if (o == reloid) { return 0; } }
+    if (relkind == 114 or relkind == 112) { return ALL_EVENTS_RW; }
+    for (r in RelationGetRules(cache, reloid)) {
+        if (r.isInstead and r.qual == None) {
+            var bit = 0;
+            if (r.event == CMD_INSERT) { bit = 8; }
+            if (r.event == CMD_UPDATE) { bit = 4; }
+            if (r.event == CMD_DELETE) { bit = 16; }
+            events = events | bit;
+        }
+    }
+    if (events == ALL_EVENTS_RW) { return events; }
+    if (relkind == RELKIND_VIEW) {
+        match (viewRuleAction(cache, reloid)) {
+            Some(viewquery) => {
+                if (view_query_is_auto_updatable(cache, viewquery, false) == "") {
+                    let chk = view_cols_are_auto_updatable(viewquery, None);
+                    var updatable_cols = chk.updatable_cols;
+                    if (include_cols != None) { updatable_cols = bms_int_members(updatable_cols, include_cols); }
+                    var auto_events = ALL_EVENTS_RW;
+                    if (bms_is_empty(updatable_cols)) { auto_events = 16; }
+                    let jt: FromExpr = viewquery.jointree! as FromExpr;
+                    let rtr: RangeTblRef = listCells(jt.fromlist)[0]! as RangeTblRef;
+                    let base_rte = rt_fetch(rtr.rtindex, viewquery.rtable);
+                    if (base_rte.relkind != 114 and base_rte.relkind != 112) {
+                        var outer: list[int] = [];
+                        for (o in outer_reloids) { outer.push(o); }
+                        outer.push(reloid);
+                        let cols = adjust_view_column_set(updatable_cols, viewquery.targetList);
+                        auto_events = auto_events & relation_is_updatable(cache, base_rte.relid, outer,
+                            include_triggers, cols);
+                    }
+                    events = events | auto_events;
+                }
+            }
+            None => {}
+        }
+    }
+    return events;
+}
