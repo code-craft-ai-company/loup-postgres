@@ -79,7 +79,7 @@ FAMILIES = [
     # network types (E09.13)
     ("network", ["network", "mac", "mac8"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
-    ("record", ["rowtypes", "backend.utils.misc.guc_fmgr"]),
+    ("record", ["rowtypes", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of

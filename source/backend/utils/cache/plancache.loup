@@ -1,0 +1,360 @@
+@mode(host.dual)
+
+# The plan cache: a prepared statement's analyzed and rewritten query list (CachedPlanSource), revalidated when the
+# catalogs or the search path changed since it was analyzed, and the plans made from it (CachedPlan): a generic
+# plan kept for reuse, or a custom plan per execution made with the parameter values, chosen as upstream's
+# choose_custom_plan does (the first five executions custom, then generic unless it costs more than the custom
+# plans' average; plan_cache_mode forces either).
+# Upstream: src/backend/utils/cache/plancache.c (CreateCachedPlan, CompleteCachedPlan, RevalidateCachedQuery,
+# CheckCachedPlan, BuildCachedPlan, choose_custom_plan, cached_plan_cost, GetCachedPlan, CachedPlanGetTargetList,
+# PlanCacheComputeResultDesc).
+#
+# Invalidation: upstream tracks each plan's dependencies (relations, functions, types) and invalidates through
+# syscache/relcache callbacks. Here a plan source remembers the server's catalog generation (catxact.loup:
+# bumped by every catalog write, commit and rollback of one) and is revalidated when it moved, which replans at
+# least as often as upstream; a revalidation whose analysis gives the same result is invisible to clients.
+#
+# The session supplies analysis and planning through PlanCacheHooks (parse analysis needs the session's
+# environment, the planner its settings).
+
+from backend.nodes.nodes import (Node, NodeList, nodeTag, listLength);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.generated.nodetags import (T_InsertStmt, T_DeleteStmt, T_UpdateStmt, T_MergeStmt, T_SelectStmt,
+    T_ReturnStmt, T_PLAssignStmt, T_DeclareCursorStmt, T_ExplainStmt, T_CreateTableAsStmt, T_CallStmt);
+from backend.nodes.generated.parsenodes import (RawStmt, Query);
+from backend.nodes.generated.plannodes import (PlannedStmt, Plan);
+from backend.nodes.generated.node_enums import (CMD_UTILITY);
+from backend.executor.execnodes import (TupleDesc, ParamListInfo);
+from backend.executor.execScan import (ExecCleanTypeFromTL);
+from backend.catalog.catxact import (catalogGeneration);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR);
+from backend.tcop.pquery import (PORTAL_ONE_SELECT, PORTAL_ONE_MOD_WITH, PORTAL_ONE_RETURNING, PORTAL_UTIL_SELECT,
+    ChoosePortalStrategyQueries, QueryListGetPrimaryStmt, QueryTargetList);
+
+## plan_cache_mode.
+pub const PLAN_CACHE_MODE_AUTO: int = 0;
+pub const PLAN_CACHE_MODE_FORCE_GENERIC_PLAN: int = 1;
+pub const PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN: int = 2;
+
+## CURSOR_OPT_* (parsenodes.h) the plan cache looks at.
+pub const CURSOR_OPT_GENERIC_PLAN: int = 128;
+pub const CURSOR_OPT_CUSTOM_PLAN: int = 256;
+pub const CURSOR_OPT_PARALLEL_OK: int = 2048;
+
+## What the plan cache needs from the session: parse analysis + rewriting, planning, and what utility statements
+## return (EXECUTE returns its prepared statement's rows).
+pub class PlanCacheHooks {
+    pub func constructor() { }
+
+    ## pg_analyze_and_rewrite_fixedparams(raw, sql, paramTypes).
+    pub func analyzeAndRewrite(raw: RawStmt, sql: string, paramTypes: list[int]): list[Query] {
+        throw hookMissing("analyzeAndRewrite");
+    }
+
+    ## pg_plan_query(query, sql, cursorOptions, boundParams) for a query that is not a utility statement.
+    pub func planQuery(q: Query, cursorOptions: int, boundParams: ParamListInfo?): PlannedStmt {
+        throw hookMissing("planQuery");
+    }
+
+    ## UtilityReturnsTuples.
+    pub func utilityReturnsTuples(stmt: Node?): bool { return false; }
+
+    ## UtilityTupleDescriptor (None when the statement returns no rows).
+    pub func utilityTupleDescriptor(stmt: Node?): TupleDesc? { return None; }
+
+    ## FetchStatementTargetList of a utility statement.
+    pub func utilityTargetList(stmt: Node?): NodeList? { return None; }
+
+    ## The active search path (SearchPathMatchesCurrentEnvironment compares it).
+    pub func searchPath(): list[int] { return []; }
+
+    ## plan_cache_mode and cpu_operator_cost.
+    pub func planCacheMode(): int { return PLAN_CACHE_MODE_AUTO; }
+    pub func cpuOperatorCost(): float { return 0.0025; }
+}
+
+func hookMissing(what: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, "plan cache hook " + what + " is not set", "plancache.loup", 0,
+        what));
+}
+
+## CachedPlan: the planned statements of one plan (utility statements as PlannedStmts of CMD_UTILITY).
+pub class CachedPlan {
+    pub let stmts: list[PlannedStmt];
+    pub let isCustom: bool;
+    pub let generation: int;
+
+    pub func constructor(stmts: list[PlannedStmt], isCustom: bool, generation: int) {
+        self.stmts = stmts;
+        self.isCustom = isCustom;
+        self.generation = generation;
+    }
+}
+
+## CachedPlanSource.
+pub class CachedPlanSource {
+    ## The raw statement (None for an empty query string).
+    pub let rawStmt: RawStmt?;
+    pub let queryString: string;
+    ## The command tag's name ("" for an empty query string: CMDTAG_UNKNOWN).
+    pub let commandTag: string;
+    pub var paramTypes: list[int] = [];
+    pub var cursorOptions: int = CURSOR_OPT_PARALLEL_OK;
+    pub var fixedResult: bool = true;
+    pub var resultDesc: TupleDesc? = None;
+    pub var queryList: list[Query] = [];
+    pub var isValid: bool = false;
+    pub var generation: int = 0;
+    pub var searchPathAtAnalysis: list[int] = [];
+    pub var gplan: CachedPlan? = None;
+    pub var genericCost: float = -1.0;
+    pub var totalCustomCost: float = 0.0;
+    pub var numCustomPlans: int = 0;
+    pub var numGenericPlans: int = 0;
+
+    pub func constructor(rawStmt: RawStmt?, queryString: string, commandTag: string) {
+        self.rawStmt = rawStmt;
+        self.queryString = queryString;
+        self.commandTag = commandTag;
+    }
+
+    pub func numParams(): int { return self.paramTypes.length(); }
+}
+
+## stmt_requires_parse_analysis (analyze.c): statements whose analysis reads the catalogs (and so must be
+## revalidated); the others are planned once.
+pub func stmt_requires_parse_analysis(stmt: Node?): bool {
+    let t = nodeTag(stmt);
+    return t == T_InsertStmt or t == T_DeleteStmt or t == T_UpdateStmt or t == T_MergeStmt or t == T_SelectStmt
+        or t == T_ReturnStmt or t == T_PLAssignStmt or t == T_DeclareCursorStmt or t == T_ExplainStmt
+        or t == T_CreateTableAsStmt or t == T_CallStmt;
+}
+
+## StmtPlanRequiresRevalidation.
+func StmtPlanRequiresRevalidation(ps: CachedPlanSource): bool {
+    match (ps.rawStmt) {
+        Some(r) => { return stmt_requires_parse_analysis(r.stmt); }
+        None => { return false; }
+    }
+}
+
+## CompleteCachedPlan: the analyzed queries, parameter types and result description (fixed_result).
+pub safe func CompleteCachedPlan(ps: CachedPlanSource, queries: list[Query], paramTypes: list[int],
+        cursorOptions: int, fixedResult: bool, hooks: PlanCacheHooks): void {
+    var p = ps;
+    p.queryList = queries;
+    p.paramTypes = paramTypes;
+    p.cursorOptions = cursorOptions;
+    p.fixedResult = fixedResult;
+    p.resultDesc = PlanCacheComputeResultDesc(queries, hooks);
+    p.generation = catalogGeneration();
+    p.searchPathAtAnalysis = hooks.searchPath();
+    p.isValid = true;
+}
+
+## PlanCacheComputeResultDesc: the row type the statement returns, None when it returns no rows.
+pub safe func PlanCacheComputeResultDesc(queries: list[Query], hooks: PlanCacheHooks): TupleDesc? {
+    var utilTuples = false;
+    if (queries.length() == 1 and queries[0].commandType == CMD_UTILITY) {
+        utilTuples = hooks.utilityReturnsTuples(queries[0].utilityStmt);
+    }
+    let strategy = ChoosePortalStrategyQueries(queries, utilTuples);
+    if (strategy == PORTAL_ONE_SELECT or strategy == PORTAL_ONE_MOD_WITH) {
+        return Some(ExecCleanTypeFromTL(queries[0].targetList));
+    }
+    if (strategy == PORTAL_ONE_RETURNING) {
+        match (QueryListGetPrimaryStmt(queries)) {
+            Some(q) => { return Some(ExecCleanTypeFromTL(q.returningList)); }
+            None => { return None; }
+        }
+    }
+    if (strategy == PORTAL_UTIL_SELECT) {
+        return hooks.utilityTupleDescriptor(queries[0].utilityStmt);
+    }
+    return None;
+}
+
+## equalRowTypes (tupdesc.c) for the result descriptions: column count, names, types, typmods, collations.
+func equalRowTypes(a: TupleDesc, b: TupleDesc): bool {
+    if (a.natts != b.natts) { return false; }
+    for (var i = 0; i < a.natts; i = i + 1) {
+        if (a.attname[i] != b.attname[i] or a.atttypid[i] != b.atttypid[i] or a.atttypmod[i] != b.atttypmod[i]
+            or a.attcollation[i] != b.attcollation[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func sameOids(a: list[int], b: list[int]): bool {
+    if (a.length() != b.length()) { return false; }
+    for (var i = 0; i < a.length(); i = i + 1) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+## RevalidateCachedQuery: analyze and rewrite the statement again when its query list is stale. Returns true when
+## it did (the fresh queries are in `ps.queryList`).
+pub safe func RevalidateCachedQuery(ps: CachedPlanSource, hooks: PlanCacheHooks): bool {
+    if (not StmtPlanRequiresRevalidation(ps)) { return false; }
+    var p = ps;
+    if (p.isValid and not sameOids(p.searchPathAtAnalysis, hooks.searchPath())) { p.isValid = false; }
+    if (p.isValid and p.generation != catalogGeneration()) { p.isValid = false; }
+    if (p.isValid) { return false; }
+    p.queryList = [];
+    p.gplan = None;
+    let raw: RawStmt = p.rawStmt!;
+    let rawCopy: RawStmt = copyObject(Some(raw))! as RawStmt;
+    let curGen = catalogGeneration();
+    let queries = hooks.analyzeAndRewrite(rawCopy, p.queryString, p.paramTypes);
+    let rd = PlanCacheComputeResultDesc(queries, hooks);
+    var changed = false;
+    match (rd) {
+        None => {
+            match (p.resultDesc) {
+                Some(old) => { changed = true; }
+                None => {}
+            }
+        }
+        Some(nd) => {
+            match (p.resultDesc) {
+                Some(old) => { changed = not equalRowTypes(nd, old); }
+                None => { changed = true; }
+            }
+        }
+    }
+    if (changed) {
+        if (p.fixedResult) {
+            throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "cached plan must not change result type",
+                "plancache.c", 884, "RevalidateCachedQuery"));
+        }
+        p.resultDesc = rd;
+    }
+    p.queryList = queries;
+    p.generation = curGen;
+    p.searchPathAtAnalysis = hooks.searchPath();
+    p.isValid = true;
+    return true;
+}
+
+## pg_plan_query of a utility statement: a PlannedStmt of CMD_UTILITY wrapping it.
+pub safe func UtilityPlannedStmt(q: Query): PlannedStmt {
+    var p = PlannedStmt();
+    p.commandType = CMD_UTILITY;
+    p.canSetTag = q.canSetTag;
+    p.utilityStmt = q.utilityStmt;
+    p.stmt_location = q.stmt_location;
+    p.stmt_len = q.stmt_len;
+    return p;
+}
+
+## CheckCachedPlan: the generic plan is still usable.
+func CheckCachedPlan(ps: CachedPlanSource): bool {
+    match (ps.gplan) {
+        Some(g) => { return ps.isValid and g.generation == ps.generation; }
+        None => { return false; }
+    }
+}
+
+## BuildCachedPlan: plan the (fresh copy of the) query list; `boundParams` for a custom plan.
+safe func BuildCachedPlan(ps: CachedPlanSource, boundParams: ParamListInfo?, isCustom: bool,
+        hooks: PlanCacheHooks): CachedPlan {
+    if (not ps.isValid) { RevalidateCachedQuery(ps, hooks); }
+    var stmts: list[PlannedStmt] = [];
+    for (q in ps.queryList) {
+        if (q.commandType == CMD_UTILITY) {
+            stmts.push(UtilityPlannedStmt(q));
+        } else {
+            # the planner scribbles on its input: plan a copy
+            let qc: Query = copyObject(Some(q))! as Query;
+            let p = hooks.planQuery(qc, ps.cursorOptions, boundParams);
+            stmts.push(p);
+        }
+    }
+    return CachedPlan(stmts, isCustom, ps.generation);
+}
+
+## choose_custom_plan.
+func choose_custom_plan(ps: CachedPlanSource, hasParams: bool, hooks: PlanCacheHooks): bool {
+    if (not hasParams) { return false; }
+    if (not StmtPlanRequiresRevalidation(ps)) { return false; }
+    let mode = hooks.planCacheMode();
+    if (mode == PLAN_CACHE_MODE_FORCE_GENERIC_PLAN) { return false; }
+    if (mode == PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN) { return true; }
+    if ((ps.cursorOptions & CURSOR_OPT_GENERIC_PLAN) != 0) { return false; }
+    if ((ps.cursorOptions & CURSOR_OPT_CUSTOM_PLAN) != 0) { return true; }
+    if (ps.numCustomPlans < 5) { return true; }
+    let avg = ps.totalCustomCost / (ps.numCustomPlans as float);
+    if (ps.genericCost < avg) { return false; }
+    return true;
+}
+
+## cached_plan_cost.
+func cached_plan_cost(plan: CachedPlan, includePlanner: bool, hooks: PlanCacheHooks): float {
+    var result = 0.0;
+    for (p in plan.stmts) {
+        if (p.commandType == CMD_UTILITY) { continue; }
+        match (p.planTree) {
+            Some(t) => {
+                let top: Plan = t as Plan;
+                result = result + top.total_cost;
+            }
+            None => {}
+        }
+        if (includePlanner) {
+            let nrelations = listLength(p.rtable);
+            result = result + 1000.0 * hooks.cpuOperatorCost() * ((nrelations + 1) as float);
+        }
+    }
+    return result;
+}
+
+## GetCachedPlan: a plan for one execution with `boundParams` (None: no parameters).
+pub safe func GetCachedPlan(ps: CachedPlanSource, boundParams: ParamListInfo?, hooks: PlanCacheHooks): CachedPlan {
+    RevalidateCachedQuery(ps, hooks);
+    var hasParams = false;
+    match (boundParams) {
+        Some(b) => { hasParams = true; }
+        None => {}
+    }
+    var p = ps;
+    var customplan = choose_custom_plan(ps, hasParams, hooks);
+    if (not customplan) {
+        if (CheckCachedPlan(ps)) {
+            p.numGenericPlans = p.numGenericPlans + 1;
+            let g: CachedPlan = p.gplan!;
+            return g;
+        }
+        let none: ParamListInfo? = None;
+        let plan = BuildCachedPlan(ps, none, false, hooks);
+        p.gplan = Some(plan);
+        p.genericCost = cached_plan_cost(plan, false, hooks);
+        customplan = choose_custom_plan(ps, hasParams, hooks);
+        if (not customplan) {
+            p.numGenericPlans = p.numGenericPlans + 1;
+            return plan;
+        }
+    }
+    let cplan = BuildCachedPlan(ps, boundParams, true, hooks);
+    p.totalCustomCost = p.totalCustomCost + cached_plan_cost(cplan, true, hooks);
+    p.numCustomPlans = p.numCustomPlans + 1;
+    return cplan;
+}
+
+## CachedPlanGetTargetList: the primary statement's target list (for RowDescription's column origins).
+pub safe func CachedPlanGetTargetList(ps: CachedPlanSource, hooks: PlanCacheHooks): NodeList? {
+    match (ps.resultDesc) {
+        None => { return None; }
+        Some(d) => {}
+    }
+    RevalidateCachedQuery(ps, hooks);
+    match (QueryListGetPrimaryStmt(ps.queryList)) {
+        Some(q) => {
+            if (q.commandType == CMD_UTILITY) { return hooks.utilityTargetList(q.utilityStmt); }
+            return QueryTargetList(q);
+        }
+        None => { return None; }
+    }
+}

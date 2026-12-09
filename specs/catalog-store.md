@@ -171,3 +171,18 @@ Partial-key (list) indexes sort only within each bucket. Duplicate candidates ar
 path has more than one schema, as upstream. An earlier version copied the candidate list on every add, which
 made it quadratic, and sorted all of pg_proc on first use; native, these took about 5 ms per operator lookup
 and 1.6 GB.
+
+### Server start: the initdb cache
+
+At every start the server bootstraps the catalog, runs `system_views.sql` and makes template0 and postgres
+(initdb's post-bootstrap steps). Natively these take about 4.4 s, 2.1 s of it for `system_views.sql`. The result
+is written once to `<binary>.initdb-cache` (`source/bin/initdb/initdb_cache.loup`, 2.8 MB) and read back by
+later starts in about 0.32 s. The cache holds every catalog's tuples in order, with their tids, the version id and
+the store's next tuple id. Server start falls from 4.6 s to 0.48 s, measured as `loup_server.sh start` wall
+time. Clients see the same catalog either way: transaction and OID counters are reset after initdb in both
+paths.
+
+The cache is keyed by the superuser's name, a digest of `system_views.sql`, and the build fingerprint `loup
+build` writes beside the binary (`<binary>.loupbuild.fp`). A binary without a fingerprint is hashed whole, which
+takes 1.35 s. `tools/build.sh` deletes the cache after each build. `LOUP_PG_INITDB_CACHE=off` turns the cache off;
+any other value is the path of the cache file.

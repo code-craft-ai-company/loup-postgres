@@ -43,7 +43,7 @@ from backend.access.transam.xact import (Xact, XactCallbacks);
 from backend.catalog.namespaces import (recomputeNamespacePath);
 from backend.catalog.catxact import (namespaceGeneration);
 from backend.utils.cache.syscache import (SysCache);
-from backend.utils.error.elog import (ErrorData, PgError, errorMessage);
+from backend.utils.error.elog import (ErrorData, PgError, errorMessage, makeError);
 from backend.utils.errcodes import (ERRCODE_IN_FAILED_SQL_TRANSACTION, ERRCODE_INTERNAL_ERROR);
 from backend.utils.error.notices import (NoticeSink, sentToClient);
 from backend.utils.adt.datetime_settings import (DateTimeSettings, setSessionDateTimeSettings);
@@ -57,7 +57,41 @@ from backend.commands.explain import (ExplainContext, ExplainQuery);
 from backend.commands.createas import (IntoRelReceiver, CreateTableAsRelExists, create_ctas_nodata, intoOf,
     checkCreateTableAsSupported);
 from backend.nodes.generated.parsenodes import (CreateTableAsStmt, ExplainStmt);
-from backend.utils.errcodes import (ERRCODE_QUERY_CANCELED);
+from backend.nodes.generated.primnodes import (IntoClause);
+from backend.utils.errcodes import (ERRCODE_QUERY_CANCELED, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_PSTATEMENT,
+    ERRCODE_PROTOCOL_VIOLATION, ERRCODE_INVALID_BINARY_REPRESENTATION, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_UNDEFINED_CURSOR, ERRCODE_INDETERMINATE_DATATYPE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_WRONG_OBJECT_TYPE);
+from backend.nodes.nodes import (listLength);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.generated.nodetags import (T_PrepareStmt, T_ExecuteStmt, T_DeallocateStmt, T_DiscardStmt,
+    T_VariableShowStmt);
+from backend.nodes.generated.parsenodes import (PrepareStmt, ExecuteStmt, DeallocateStmt, DiscardStmt,
+    VariableShowStmt, TypeName);
+from backend.nodes.generated.node_enums import (CMD_MERGE, DISCARD_ALL);
+from backend.parser.parse_node import (make_parsestate, ParseState);
+from backend.parser.parse_type import (typenameTypeId);
+from backend.parser.analyze import (parse_analyze_varparams);
+from backend.executor.execnodes import (TupleDesc, ParamListInfo);
+from backend.access.common.printtup import (MessageSink, SendRowDescriptionMessage);
+from backend.commands.prepare import (PreparedStatement, PreparedStatements, checkPrepareName, EvaluateParams);
+from backend.commands.explain import (ExplainResultType, ExplainResult, ExplainExecuteHook, ExplainExecutePlan);
+from backend.utils.cache.plancache import (PlanCacheHooks, CachedPlanSource, CachedPlan, CompleteCachedPlan,
+    GetCachedPlan, CachedPlanGetTargetList, UtilityPlannedStmt, PLAN_CACHE_MODE_AUTO,
+    PLAN_CACHE_MODE_FORCE_GENERIC_PLAN, PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN);
+from backend.utils.mmgr.portalmem import (Portal, PortalTable, PORTAL_READY, PORTAL_ACTIVE, PORTAL_DONE,
+    PORTAL_DEFINED);
+from backend.tcop.pquery import (PORTAL_ONE_SELECT, PORTAL_ONE_RETURNING, PORTAL_ONE_MOD_WITH, PORTAL_UTIL_SELECT,
+    PORTAL_MULTI_QUERY, ChoosePortalStrategyPlanned, PortalListGetPrimaryStmt, PlannedStmtTargetList);
+from backend.libpq.pqformat_getmsg import (MsgBuf, pq_getmsgbyte, pq_getmsgint, pq_getmsgint32, pq_getmsgbytes,
+    pq_getmsgstring, pq_getmsgtext, pq_getmsgend);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef, setArgNull,
+    InputFunctionCall, resultValue, InvalidOid);
+from backend.utils.fmgr.fmgr import (fmgr_info, getTypeInputInfo, getTypeBinaryInputInfo, typeRow);
+from backend.utils.error.elog import (errorDataCopy);
+from backend.optimizer.util.datumimage import (datumImageOf);
+from backend.utils.time.snapmgr import (GetActiveSnapshot);
 
 const CURSOR_OPT_PARALLEL_OK: int = 2048;
 ## Seconds from 1970-01-01 to 2000-01-01 (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE days).
@@ -67,14 +101,174 @@ const UNIX_TO_POSTGRES_EPOCH_SECS: int = 946684800;
 
 var OUT: list[bytes] = [];
 
+## ErrorResponse and NoticeResponse messages among the pending ones (elog's send_message_to_frontend flushes
+## them at once, also in the middle of an extended-protocol batch).
+var OUT_REPORTS: int = 0;
+
 ## A message for the client (MessageSink of printtup).
-pub func emitMessage(b: bytes): void { OUT.push(b); }
+pub func emitMessage(b: bytes): void {
+    if (b.length() > 0 and (b[0] == 69 or b[0] == 78)) { OUT_REPORTS = OUT_REPORTS + 1; }
+    OUT.push(b);
+}
+
+pub func pendingOutputHasReport(): bool { return OUT_REPORTS > 0; }
 
 ## The messages produced since the last call, oldest first.
 pub func takeOutput(): list[bytes] {
     let out = OUT;
     OUT = [];
+    OUT_REPORTS = 0;
     return out;
+}
+
+## How many messages wait in the output buffer.
+pub func pendingOutputCount(): int { return OUT.length(); }
+
+var STORE: list[bytes] = [];
+
+## A DataRow for a portal's holdStore (the MessageSink of the receiver that fills it).
+pub func storeMessage(b: bytes): void { STORE.push(b); }
+
+func takeStore(): list[bytes] {
+    let s = STORE;
+    STORE = [];
+    return s;
+}
+
+## Where a statement's rows go: to the client, after a RowDescription when `sendDescribe` (the simple query
+## protocol's DestRemote; an extended-protocol Execute sends none), or into a portal's holdStore (`toStore`).
+## `formats` are the result format codes.
+class RowOut {
+    pub let sendDescribe: bool;
+    pub let toStore: bool;
+    pub let formats: list[int];
+
+    pub func constructor(sendDescribe: bool, toStore: bool, formats: list[int]) {
+        self.sendDescribe = sendDescribe;
+        self.toStore = toStore;
+        self.formats = formats;
+    }
+
+    pub func describe(b: bytes): void {
+        if (self.sendDescribe) { emitMessage(b); }
+    }
+
+    pub func row(b: bytes): void {
+        if (self.toStore) { storeMessage(b); } else { emitMessage(b); }
+    }
+
+    pub func sink(): MessageSink {
+        if (self.toStore) { return storeMessage; }
+        return emitMessage;
+    }
+}
+
+## What execPlanned returns for a COPY FROM STDIN that waits for its data.
+const COPY_IN_PENDING: string = "\u0001copy";
+
+## An empty protocol message of type `kind` (ParseComplete, BindComplete, CloseComplete, NoData,
+## PortalSuspended, EmptyQueryResponse).
+func emptyMessage(kind: string): bytes {
+    let m = OutMsg(kind);
+    return m.finish();
+}
+
+## The completion tag of a command that set no tag: its name with zero rows (an empty prepared statement:
+## none).
+func defaultCompletionTag(base: string): string {
+    if (base == "INSERT") { return "INSERT 0 0"; }
+    if (base == "SELECT" or base == "UPDATE" or base == "DELETE" or base == "MERGE") { return base + " 0"; }
+    return base;
+}
+
+## A completion tag's command name (the row counts dropped: "INSERT 0 3" is INSERT).
+func tagCommandName(tag: string): string {
+    var end = tag.byteLength();
+    while (true) {
+        var sp = end - 1;
+        while (sp >= 0 and tag.byteAt(sp) != 32) { sp = sp - 1; }
+        if (sp < 0) { break; }
+        var numeric = end - sp > 1;
+        for (var i = sp + 1; i < end; i = i + 1) {
+            let c = tag.byteAt(i);
+            if (c < 48 or c > 57) { numeric = false; }
+        }
+        if (not numeric) { break; }
+        end = sp;
+    }
+    return tag.substring(0, end);
+}
+
+## BuildQueryCompletionString: the command name with the row count for the commands that report one.
+func completionWithCount(name: string, n: int): string {
+    if (name == "INSERT") { return "INSERT 0 " + n.to_string(); }
+    if (name == "SELECT" or name == "UPDATE" or name == "DELETE" or name == "MERGE" or name == "FETCH"
+        or name == "MOVE" or name == "COPY") {
+        return name + " " + n.to_string();
+    }
+    return name;
+}
+
+## IsTransactionStmtList / IsTransactionExitStmtList for a portal's statements.
+func isTransactionStmtList(stmts: list[PlannedStmt]): bool {
+    if (stmts.length() != 1) { return false; }
+    let p = stmts[0];
+    return p.commandType == CMD_UTILITY and nodeTag(p.utilityStmt) == T_TransactionStmt;
+}
+
+func isTransactionExitStmtList(stmts: list[PlannedStmt]): bool {
+    if (stmts.length() != 1) { return false; }
+    let p = stmts[0];
+    return p.commandType == CMD_UTILITY and IsTransactionExitStmt(p.utilityStmt);
+}
+
+## errcontext added to an error (the callback's lines come after the error's own).
+func withBindContext(e: ErrorData, line: string): ErrorData {
+    var c = line;
+    if (e.context != "") { c = e.context + "\n" + line; }
+    return errorDataCopy(e, e.severity, e.position, c);
+}
+
+## appendStringInfoStringQuoted: `s` in single quotes (quotes doubled), cut to `maxlen` bytes with "..." when
+## longer (maxlen < 0: never).
+func quotedParamValue(s: string, maxlen: int): string {
+    var body = s;
+    var ellipsis = false;
+    if (maxlen >= 0 and s.byteLength() > maxlen) {
+        # pg_mbcliplen: the whole characters within maxlen bytes
+        let nb = s.byteLength();
+        var chars = 0;
+        var i = 0;
+        while (i < nb) {
+            var j = i + 1;
+            while (j < nb and (s.byteAt(j) & 192) == 128) { j = j + 1; }
+            if (j > maxlen) { break; }
+            chars = chars + 1;
+            i = j;
+        }
+        body = s.substring(0, chars);
+        ellipsis = true;
+    }
+    let quoted = "'" + body.replace("'", "''");
+    if (ellipsis) { return quoted + "...'"; }
+    return quoted + "'";
+}
+
+## The parameter types and queries of pg_analyze_and_rewrite_varparams.
+class VarparamsResult {
+    pub let queries: list[Query];
+    pub let paramTypes: list[int];
+
+    pub func constructor(queries: list[Query], paramTypes: list[int]) {
+        self.queries = queries;
+        self.paramTypes = paramTypes;
+    }
+}
+
+## What execPortalRun did: ran to completion (`completed`, with tag `tag`) or stopped after the row count.
+struct PortalRunResult {
+    pub let completed: bool;
+    pub let tag: string;
 }
 
 ## GetCurrentTimestamp: now, in PostgreSQL microseconds (since 2000-01-01 00:00:00 UTC).
@@ -154,15 +348,18 @@ pub class SessionXactCallbacks : XactCallbacks {
     pub var gucs: GucSession;
     pub let notices: NoticeSink;
     pub let catalog: SysCache;
+    ## The session's portals (dropped at the end of their transaction: AtCommit_Portals, AtAbort_Portals).
+    pub let portals: PortalTable;
     var savedIso: string = "";
     var savedReadOnly: string = "";
     var savedDeferrable: string = "";
 
-    pub func constructor(gucs: GucSession, notices: NoticeSink, catalog: SysCache) {
+    pub func constructor(gucs: GucSession, notices: NoticeSink, catalog: SysCache, portals: PortalTable) {
         super();
         self.gucs = gucs;
         self.notices = notices;
         self.catalog = catalog;
+        self.portals = portals;
     }
 
     override pub modifier func startTransaction(chained: bool): void {
@@ -198,6 +395,14 @@ pub class SessionXactCallbacks : XactCallbacks {
             self.savedDeferrable = g.showOption("transaction_deferrable");
             g.atEOXact(isCommit, 1);
         }
+        var pt = self.portals;
+        if (pt.portals.length() > 0) {
+            var dropped: list[Portal] = [];
+            safe { dropped = pt.takeAtTransactionEnd(not isCommit); }
+            if (isCommit) {
+                for (p in dropped) { PortalCleanupExecutor(p); }
+            }
+        }
     }
 
     override pub modifier func startSubTransaction(): int {
@@ -210,6 +415,20 @@ pub class SessionXactCallbacks : XactCallbacks {
     override pub modifier func endSubTransaction(isCommit: bool, gucNestLevel: int): void {
         var g = self.gucs;
         safe { g.atEOXact(isCommit, gucNestLevel); }
+    }
+}
+
+## PortalCleanup: the executor of a portal that stopped part way (PORTAL_ONE_SELECT) is shut down.
+safe func PortalCleanupExecutor(prt: Portal): void {
+    match (prt.queryDesc) {
+        Some(q) => {
+            var qd: QueryDesc = q;
+            var dest = DestReceiver();
+            safe { ExecutorEnd(edits: qd, edits: dest); }
+            var p = prt;
+            p.queryDesc = None;
+        }
+        None => {}
     }
 }
 
@@ -233,7 +452,7 @@ func requiresSnapshot(stmt: Node?): bool {
 ## PlannedStmtRequiresSnapshot for the utility statements that read or write tables.
 func utilityRequiresSnapshot(stmt: Node?): bool {
     let t = nodeTag(stmt);
-    return t == T_CreateStmt or t == T_DropStmt or t == T_CopyStmt or t == T_CreatedbStmt or t == T_DropdbStmt
+    return t == T_ExecuteStmt or t == T_CreateStmt or t == T_DropStmt or t == T_CopyStmt or t == T_CreatedbStmt or t == T_DropdbStmt
         or t == T_VacuumStmt or t == T_CreateFunctionStmt or t == T_GrantStmt or t == T_CreateTableSpaceStmt
         or t == T_CreateEnumStmt or t == T_CreateOpClassStmt or t == T_CreateSeqStmt or t == T_AlterSeqStmt;
 }
@@ -293,6 +512,13 @@ pub class BackendSession {
     var suspended: Option[SuspendedQuery] = None;
     ## The session's sequence caches and last_used_seq (commands/sequence.c's seqhashtab).
     var seqState: SeqSessionState = SeqSessionState();
+    ## Prepared statements (commands/prepare.c's prepared_queries), the unnamed statement of the extended
+    ## protocol (postgres.c's unnamed_stmt_psrc) and the portals.
+    pub var prepared: PreparedStatements = PreparedStatements();
+    var unnamedStmt: CachedPlanSource? = None;
+    pub let portals: PortalTable;
+    ## postgres.c's ignore_till_sync: an extended-protocol message failed; messages are skipped until Sync.
+    pub var ignoreTillSync: bool = false;
 
     pub func constructor(catalog: SysCache, gucs: GucSession, user: string, dbname: string) {
         self.catalog = catalog;
@@ -300,7 +526,8 @@ pub class BackendSession {
         self.notices = NoticeSink();
         self.user = user;
         self.dbname = dbname;
-        let cb = SessionXactCallbacks(gucs, self.notices, catalog);
+        self.portals = PortalTable();
+        let cb = SessionXactCallbacks(gucs, self.notices, catalog, self.portals);
         self.xact = Xact(cb, self.notices);
         self.ctx = UtilityContext(self.xact, gucs, self.notices, catalog);
         self.plannerEnv = PlannerEnv(catalog);
@@ -343,6 +570,9 @@ pub class BackendSession {
         if (not self.xactStarted) {
             self.xact.StartTransactionCommand();
             self.xactStarted = true;
+        } else if (self.xact.pipelining) {
+            # after a completed Execute, later commands run in an implicit transaction block
+            self.xact.BeginImplicitTransactionBlock();
         }
     }
 
@@ -419,6 +649,9 @@ pub class BackendSession {
         var stmts: list[Node?] = [];
         try {
             self.startXactCommand();
+            # drop_unnamed_stmt; the unnamed portal is replaced by the one the query runs in
+            self.unnamedStmt = None;
+            self.dropPortalNamed("");
             let acts = NodeActions();
             var parser = GramParser(sql, acts, 0);
             var top = GramNode();
@@ -573,25 +806,7 @@ pub class BackendSession {
             }
         }
 
-        var env = analysisEnv(self.catalog, self.activeSearchPath());
-        env.creationNamespace = self.creationNamespace;
-        env.dtsettings = Some(dts);
-        env.dbname = self.dbname;
-        env.transform_null_equals = self.gucs.boolValue("transform_null_equals");
-        env.array_nulls = self.gucs.boolValue("array_nulls");
-        # the session state functions read at execution (reg* I/O, to_reg*, byteaout): MyDatabaseId, GetUserId(),
-        # activeSearchPath, bytea_output
-        setRunningSeqState(self.seqState);
-        var fsess = StatementFmgrSession(env, self.gucs.boolValue("transaction_read_only"), self.plannerEnvNow());
-        var byteaOut = BYTEA_OUTPUT_HEX;
-        if (self.gucs.showOption("bytea_output") == "escape") { byteaOut = BYTEA_OUTPUT_ESCAPE; }
-        safe { fsess.setByteaOutput(byteaOut); }
-        let maxStackKb = self.gucs.intValue("max_stack_depth");
-        safe { fsess.setMaxStackDepth(maxStackKb); }
-        let sessGucs = self.gucs;
-        safe { fsess.setGucs(sessGucs); }
-        let running: FmgrSession = fsess;
-        setRunningFmgrSession(running);
+        let env = self.statementEnv(dts);
         let analyzed = parse_analyze_fixedparams(raw, sql, env);
         # pg_rewrite_query: the rewriter can turn one statement into none or several (rules); they run in order
         # (PortalRunMulti), the one marked canSetTag giving the completion tag
@@ -603,63 +818,22 @@ pub class BackendSession {
         var completion = "";
         var tagSet = false;
         var qi = 0;
+        let out = RowOut(true, false, []);
         for (query in queries) {
             if (qi > 0) { self.xact.CommandCounterIncrement(); }
             qi = qi + 1;
-            var qtag = "";
-            if (query.commandType == CMD_UTILITY and nodeTag(query.utilityStmt) == T_CreateTableAsStmt) {
-                qtag = self.execCreateTableAs(env, query.utilityStmt, sql);
-            } else if (query.commandType == CMD_UTILITY and nodeTag(query.utilityStmt) == T_ExplainStmt) {
-                let estmt: ExplainStmt = query.utilityStmt! as ExplainStmt;
-                let xc = ExplainContext(env, self.plannerEnvNow(), self.catalog, self.ctx.notices, sql);
-                let r = ExplainQuery(xc, estmt);
-                emitMessage(explainRowDescription(r.typid));
-                for (row in r.rows) {
-                    let vals: list[string] = [row];
-                    emitMessage(textDataRow(vals));
-                }
-                qtag = "EXPLAIN";
-            } else if (query.commandType == CMD_UTILITY) {
-                var uctx = self.ctx;
-                uctx.env = Some(env);
-                uctx.sourceText = sql;
-                uctx.sink = Some(emitMessage);
-                let r = ProcessUtility(self.ctx, query.utilityStmt, true);
-                if (r.copyIn) {
-                    # the snapshot is taken again when the data has arrived (other sessions run meanwhile)
-                    self.xact.popStatementSnapshots();
-                    self.flushNotices();
-                    let pc: PendingCopyIn = self.ctx.pendingCopy!;
-                    emitMessage(copyResponse("G", pc.target.cols.length()));
-                    return true;
-                }
-                if (r.returnsRows) {
-                    emitMessage(textRowDescription(r.colnames));
-                    for (row in r.rows) { emitMessage(textDataRow(row)); }
-                }
-                qtag = r.tag;
-            } else {
-                let penv = self.plannerEnvNow();
-                let pstmt = standard_planner(penv, query, CURSOR_OPT_PARALLEL_OK);
-                SetExecutorMemorySettings(penv.settings.work_mem, penv.settings.hash_mem_multiplier);
-                var qd = ExecutorStart(pstmt, self.catalog, None);
-                var dest: DestReceiver = DestReceiver();
-                if (pstmt.commandType == CMD_SELECT or pstmt.hasReturning) {
-                    dest = PrinttupReceiver(emitMessage, true, []);
-                }
-                let n = ExecutorRun(edits: qd, edits: dest, 0, true);
-                ExecutorEnd(edits: qd, edits: dest);
-                if (pstmt.commandType == CMD_SELECT) {
-                    qtag = CreateCommandTag(stmt) + " " + n.to_string();
-                } else if (pstmt.commandType == CMD_INSERT) {
-                    qtag = "INSERT 0 " + qd.estate.es_processed.to_string();
-                } else if (pstmt.commandType == CMD_UPDATE) {
-                    qtag = "UPDATE " + qd.estate.es_processed.to_string();
-                } else if (pstmt.commandType == CMD_DELETE) {
-                    qtag = "DELETE " + qd.estate.es_processed.to_string();
-                } else {
-                    qtag = CreateCommandTag(stmt) + " " + qd.estate.es_processed.to_string();
-                }
+            var pstmt = UtilityPlannedStmt(query);
+            if (query.commandType != CMD_UTILITY) {
+                pstmt = standard_planner(self.plannerEnvNow(), query, CURSOR_OPT_PARALLEL_OK);
+            }
+            let qtag = self.execPlanned(env, pstmt, sql, None, out, CreateCommandTag(stmt));
+            if (qtag == COPY_IN_PENDING) {
+                # the snapshot is taken again when the data has arrived (other sessions run meanwhile)
+                self.xact.popStatementSnapshots();
+                self.flushNotices();
+                let pc: PendingCopyIn = self.ctx.pendingCopy!;
+                emitMessage(copyResponse("G", pc.target.cols.length()));
+                return true;
             }
             if (query.canSetTag or analyzed.commandType == CMD_UTILITY) {
                 completion = qtag;
@@ -668,18 +842,857 @@ pub class BackendSession {
         }
         if (not tagSet) {
             # no query set the tag (DO INSTEAD NOTHING, or rules of another command): the statement's tag, 0 rows
-            let base = CreateCommandTag(stmt);
-            if (base == "INSERT") {
-                completion = "INSERT 0 0";
-            } else if (base == "SELECT" or base == "UPDATE" or base == "DELETE" or base == "MERGE") {
-                completion = base + " 0";
-            } else {
-                completion = base;
-            }
+            completion = defaultCompletionTag(CreateCommandTag(stmt));
         }
         self.xact.popStatementSnapshots();
         self.endStatement(stmt, completion, useImplicitBlock, isLast);
         return false;
+    }
+
+    # ------------------------------------------------------------ statement execution shared by the protocols
+
+    ## The analysis environment of a statement, and the session state built-in functions read while it runs
+    ## (reg* I/O, to_reg*, byteaout, pg_prepared_statements): MyDatabaseId, GetUserId(), activeSearchPath,
+    ## bytea_output.
+    safe modifier func statementEnv(dts: DateTimeSettings): ParseEnv {
+        var env = analysisEnv(self.catalog, self.activeSearchPath());
+        env.creationNamespace = self.creationNamespace;
+        env.dtsettings = Some(dts);
+        env.dbname = self.dbname;
+        env.transform_null_equals = self.gucs.boolValue("transform_null_equals");
+        env.array_nulls = self.gucs.boolValue("array_nulls");
+        setRunningSeqState(self.seqState);
+        var fsess = StatementFmgrSession(env, self.gucs.boolValue("transaction_read_only"), self.plannerEnvNow());
+        var byteaOut = BYTEA_OUTPUT_HEX;
+        if (self.gucs.showOption("bytea_output") == "escape") { byteaOut = BYTEA_OUTPUT_ESCAPE; }
+        safe { fsess.setByteaOutput(byteaOut); }
+        let maxStackKb = self.gucs.intValue("max_stack_depth");
+        safe { fsess.setMaxStackDepth(maxStackKb); }
+        let sessGucs = self.gucs;
+        safe { fsess.setGucs(sessGucs); }
+        let prep = self.prepared;
+        safe { fsess.setPreparedStatements(prep); }
+        let running: FmgrSession = fsess;
+        setRunningFmgrSession(running);
+        return env;
+    }
+
+    ## The statement's snapshot (GetTransactionSnapshot pushed as the active one).
+    safe modifier func pushSnapshot(): void {
+        if (self.xact.attached) {
+            let iso = self.gucs.showOption("transaction_isolation");
+            self.xact.pushStatementSnapshot(iso == "repeatable read" or iso == "serializable");
+        } else {
+            self.xact.noteSnapshot();
+        }
+    }
+
+    ## One planned statement (ProcessQuery / PortalRunUtility): utility statements through ProcessUtility
+    ## (CREATE TABLE AS, EXPLAIN and PREPARE / EXECUTE / DEALLOCATE here), the others through the executor with
+    ## `params`. Rows go to `out`. Returns the completion tag (COPY_IN_PENDING: a COPY FROM STDIN waits for its
+    ## data); `rawTag` is the statement's command name.
+    safe modifier func execPlanned(env: ParseEnv, pstmt: PlannedStmt, sql: string, params: ParamListInfo?,
+            out: RowOut, rawTag: string): string {
+        if (pstmt.commandType == CMD_UTILITY) {
+            let u = pstmt.utilityStmt;
+            let ut = nodeTag(u);
+            if (ut == T_CreateTableAsStmt) { return self.execCreateTableAs(env, u, sql); }
+            if (ut == T_ExplainStmt) {
+                let estmt: ExplainStmt = u! as ExplainStmt;
+                let penv = self.plannerEnvNow();
+                var xc = ExplainContext(env, penv, self.catalog, self.ctx.notices, sql);
+                xc.params = params;
+                let hook: ExplainExecuteHook = SessionExplainExecute(self, env);
+                xc.executeHook = Some(hook);
+                setPlannerBoundParams(penv, params);
+                let noRows: list[string] = [];
+                var r = ExplainResult(0, noRows);
+                try {
+                    r = ExplainQuery(xc, estmt);
+                } catch (PgError as e) {
+                    clearPlannerBoundParams(penv);
+                    throw e;
+                }
+                clearPlannerBoundParams(penv);
+                out.describe(explainRowDescription(r.typid));
+                for (row in r.rows) {
+                    let vals: list[string] = [row];
+                    out.row(textDataRow(vals));
+                }
+                return "EXPLAIN";
+            }
+            if (ut == T_PrepareStmt) {
+                self.execPrepareStmt(env, u, sql, pstmt.stmt_location, pstmt.stmt_len);
+                return "PREPARE";
+            }
+            if (ut == T_ExecuteStmt) { return self.execExecuteStmt(env, u, sql, out); }
+            if (ut == T_DeallocateStmt) {
+                let d: DeallocateStmt = u! as DeallocateStmt;
+                match (d.name) {
+                    Some(n) => {
+                        var prep = self.prepared;
+                        prep.drop(n, true);
+                        return "DEALLOCATE";
+                    }
+                    None => {
+                        var prep = self.prepared;
+                        prep.dropAll();
+                        return "DEALLOCATE ALL";
+                    }
+                }
+            }
+            var uctx = self.ctx;
+            uctx.env = Some(env);
+            uctx.sourceText = sql;
+            uctx.sink = Some(emitMessage);
+            let r = ProcessUtility(self.ctx, u, true);
+            if (r.copyIn) { return COPY_IN_PENDING; }
+            if (ut == T_DiscardStmt) {
+                let ds: DiscardStmt = u! as DiscardStmt;
+                if (ds.target == DISCARD_ALL) {
+                    # DiscardAll: PortalHashTableDeleteAll, DropAllPreparedStatements
+                    var pt = self.portals;
+                    let dropped = pt.takeAll();
+                    for (p in dropped) { PortalCleanupExecutor(p); }
+                    var prep = self.prepared;
+                    prep.dropAll();
+                }
+            }
+            if (r.returnsRows) {
+                out.describe(textRowDescription(r.colnames));
+                for (row in r.rows) { out.row(textDataRow(row)); }
+            }
+            return r.tag;
+        }
+        let penv = self.plannerEnvNow();
+        SetExecutorMemorySettings(penv.settings.work_mem, penv.settings.hash_mem_multiplier);
+        var qd = ExecutorStart(pstmt, self.catalog, params);
+        var dest: DestReceiver = DestReceiver();
+        if (pstmt.commandType == CMD_SELECT or pstmt.hasReturning) {
+            dest = PrinttupReceiver(out.sink(), out.sendDescribe, out.formats);
+        }
+        let n = ExecutorRun(edits: qd, edits: dest, 0, true);
+        ExecutorEnd(edits: qd, edits: dest);
+        let op = pstmt.commandType;
+        let processed = qd.estate.es_processed;
+        if (op == CMD_SELECT) { return "SELECT " + n.to_string(); }
+        if (op == CMD_INSERT) { return "INSERT 0 " + processed.to_string(); }
+        if (op == CMD_UPDATE) { return "UPDATE " + processed.to_string(); }
+        if (op == CMD_DELETE) { return "DELETE " + processed.to_string(); }
+        if (op == CMD_MERGE) { return "MERGE " + processed.to_string(); }
+        return rawTag + " " + processed.to_string();
+    }
+
+    ## PortalRunMulti: a portal's statements in order (CommandCounterIncrement between them); the tag of the one
+    ## that sets it, else `commandTag` with no rows.
+    safe modifier func runPlannedList(env: ParseEnv, stmts: list[PlannedStmt], sql: string,
+            params: ParamListInfo?, out: RowOut, commandTag: string): string {
+        var completion = "";
+        var tagSet = false;
+        var i = 0;
+        for (p in stmts) {
+            if (i > 0) { self.xact.CommandCounterIncrement(); }
+            i = i + 1;
+            let tag = self.execPlanned(env, p, sql, params, out, commandTag);
+            if (tag == COPY_IN_PENDING) {
+                throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "COPY FROM STDIN is not supported in a prepared statement or portal yet", "pquery.c", 0,
+                    "PortalRunMulti"));
+            }
+            if (p.canSetTag) {
+                completion = tag;
+                tagSet = true;
+            }
+        }
+        if (not tagSet) { completion = defaultCompletionTag(commandTag); }
+        return completion;
+    }
+
+    ## pg_analyze_and_rewrite_varparams: analysis that deduces the unspecified ($n type 0) parameter types.
+    safe modifier func analyzeVarparams(env: ParseEnv, raw: RawStmt, sql: string, types: list[int]): VarparamsResult {
+        var e = env;
+        let none: list[int] = [];
+        e.paramTypes = types;
+        var q = Query();
+        try {
+            q = parse_analyze_varparams(raw, sql, e);
+        } catch (PgError as err) {
+            e.paramTypes = none;
+            throw err;
+        }
+        let finalTypes = e.paramTypes;
+        e.paramTypes = none;
+        for (var i = 0; i < finalTypes.length(); i = i + 1) {
+            if (finalTypes[i] == 0 or finalTypes[i] == 705) {
+                throw PgError(makeError(ERRCODE_INDETERMINATE_DATATYPE, "could not determine data type of parameter $"
+                    + (i + 1).to_string(), "postgres.c", 749, "pg_analyze_and_rewrite_varparams"));
+            }
+        }
+        if (q.commandType == CMD_UTILITY) {
+            let one: list[Query] = [q];
+            return VarparamsResult(one, finalTypes);
+        }
+        let rewritten = QueryRewrite(e, q);
+        return VarparamsResult(rewritten, finalTypes);
+    }
+
+    ## PrepareQuery.
+    safe modifier func execPrepareStmt(env: ParseEnv, u: Node?, sql: string, loc: int, len: int): void {
+        let stmt: PrepareStmt = u! as PrepareStmt;
+        let name = checkPrepareName(stmt.name);
+        let raw = RawStmt();
+        raw.stmt = stmt.query;
+        raw.stmt_location = loc;
+        raw.stmt_len = len;
+        let src = CachedPlanSource(Some(raw), sql, CreateCommandTag(stmt.query));
+        var argtypes: list[int] = [];
+        if (listLength(stmt.argtypes) > 0) {
+            let pstate = make_parsestate(None, env);
+            pstate.p_sourcetext = Some(sql);
+            for (c in listCells(stmt.argtypes)) {
+                let tn: TypeName = c! as TypeName;
+                argtypes.push(typenameTypeId(pstate, tn));
+            }
+        }
+        let rawCopy: RawStmt = copyObject(Some(raw))! as RawStmt;
+        let res = self.analyzeVarparams(env, rawCopy, sql, argtypes);
+        let hooks = SessionPlanHooks(self, env);
+        CompleteCachedPlan(src, res.queries, res.paramTypes, CURSOR_OPT_PARALLEL_OK, true, hooks);
+        var prep = self.prepared;
+        prep.store(name, src, true, self.xact.stmtStartTimestamp);
+    }
+
+    ## ExecuteQuery: the prepared statement's plan, run with the EXECUTE's parameter values.
+    safe modifier func execExecuteStmt(env: ParseEnv, u: Node?, sql: string, out: RowOut): string {
+        let stmt: ExecuteStmt = u! as ExecuteStmt;
+        var name = "";
+        match (stmt.name) {
+            Some(n) => { name = n; }
+            None => {}
+        }
+        let entry: PreparedStatement = self.prepared.fetch(name, true)!;
+        let ps = entry.plansource;
+        var params: ParamListInfo? = None;
+        if (ps.paramTypes.length() > 0) {
+            let pstate = make_parsestate(None, env);
+            pstate.p_sourcetext = Some(sql);
+            params = EvaluateParams(pstate, self.plannerEnvNow(), entry, stmt.params);
+        }
+        let hooks = SessionPlanHooks(self, env);
+        let cplan = GetCachedPlan(ps, params, hooks);
+        let stmts = cplan.stmts;
+        return self.runPlannedList(env, stmts, ps.queryString, params, out, ps.commandTag);
+    }
+
+    ## ExplainExecuteQuery: the cached plan of EXECUTE `u` for its parameters (evaluated in `pstate`).
+    safe modifier func explainExecutePlans(env: ParseEnv, u: Node?, pstate: ParseState): ExplainExecutePlan {
+        let stmt: ExecuteStmt = u! as ExecuteStmt;
+        var name = "";
+        match (stmt.name) {
+            Some(n) => { name = n; }
+            None => {}
+        }
+        let entry: PreparedStatement = self.prepared.fetch(name, true)!;
+        let ps = entry.plansource;
+        var params: ParamListInfo? = None;
+        if (ps.paramTypes.length() > 0) { params = EvaluateParams(pstate, self.plannerEnvNow(), entry, stmt.params); }
+        let planstart = system.time.realtimeNs();
+        let hooks = SessionPlanHooks(self, env);
+        let cplan = GetCachedPlan(ps, params, hooks);
+        let planduration = (system.time.realtimeNs() - planstart) as float / 1000000000.0;
+        let stmts = cplan.stmts;
+        return ExplainExecutePlan(stmts, params, planduration);
+    }
+
+    ## UtilityTupleDescriptor for the utility statements that return rows (SHOW, EXPLAIN, EXECUTE).
+    pub safe modifier func utilityTupleDesc(stmt: Node?): TupleDesc? {
+        let t = nodeTag(stmt);
+        if (t == T_VariableShowStmt) {
+            let v: VariableShowStmt = stmt! as VariableShowStmt;
+            var name = "";
+            match (v.name) {
+                Some(n) => { name = n; }
+                None => {}
+            }
+            var d = TupleDesc();
+            if (name == "all") {
+                d.addAttr("name", 25, -1, 100);
+                d.addAttr("setting", 25, -1, 100);
+                d.addAttr("description", 25, -1, 100);
+            } else {
+                d.addAttr(self.gucs.canonicalName(name), 25, -1, 100);
+            }
+            return Some(d);
+        }
+        if (t == T_ExplainStmt) {
+            let e: ExplainStmt = stmt! as ExplainStmt;
+            var d = TupleDesc();
+            d.addAttr("QUERY PLAN", ExplainResultType(e), -1, 100);
+            return Some(d);
+        }
+        if (t == T_ExecuteStmt) {
+            let x: ExecuteStmt = stmt! as ExecuteStmt;
+            var name = "";
+            match (x.name) {
+                Some(n) => { name = n; }
+                None => {}
+            }
+            let entry: PreparedStatement = self.prepared.fetch(name, true)!;
+            return entry.plansource.resultDesc;
+        }
+        return None;
+    }
+
+    ## Drop the portal `name` if there is one (and it is not running).
+    safe modifier func dropPortalNamed(name: string): void {
+        match (self.portals.get(name)) {
+            Some(p) => {
+                if (p.status != PORTAL_ACTIVE) {
+                    PortalCleanupExecutor(p);
+                    var pt = self.portals;
+                    pt.drop(p);
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ------------------------------------------------------------ the extended query protocol
+
+    ## One extended-protocol message (PostgresMain's Parse, Bind, Describe, Execute, Close, Flush and Sync
+    ## cases; `kind` is the message type byte). An error starts the skip till Sync (ignore_till_sync); the
+    ## ReadyForQuery waits for the Sync.
+    pub safe modifier func execExtendedMessage(kind: int, body: bytes): void {
+        if (self.xact.attached) { self.xact.activate(); }
+        var isSync = kind == 83;
+        try {
+            var m = MsgBuf(body);
+            if (kind == 80) {
+                self.execParse(edits: m);
+            } else if (kind == 66) {
+                self.execBind(edits: m);
+            } else if (kind == 68) {
+                self.execDescribe(edits: m);
+            } else if (kind == 69) {
+                self.execExecute(edits: m);
+            } else if (kind == 67) {
+                self.execClose(edits: m);
+            } else if (kind == 72) {
+                pq_getmsgend(m);
+            } else if (isSync) {
+                pq_getmsgend(m);
+                # a pipeline's implicit transaction block ends here
+                self.xact.EndImplicitTransactionBlock();
+                self.finishXactCommand();
+                self.flushNotices();
+                self.sendReadyForQuery();
+            }
+            return;
+        } catch (PgError as e) {
+            self.recoverFromError(e.edata);
+        } catch (Exception as x) {
+            self.recoverFromError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR,
+                message = "internal error: " + x.message));
+        }
+        if (isSync) {
+            self.sendReadyForQuery();
+        } else {
+            self.ignoreTillSync = true;
+        }
+    }
+
+    ## The prepared statement `name` ("" the unnamed one); `line` is where the caller reports a missing unnamed
+    ## statement.
+    safe modifier func fetchStatement(name: string, line: int, routine: string): CachedPlanSource {
+        if (name != "") {
+            let e: PreparedStatement = self.prepared.fetch(name, true)!;
+            return e.plansource;
+        }
+        match (self.unnamedStmt) {
+            Some(src) => { return src; }
+            None => {
+                throw PgError(makeError(ERRCODE_UNDEFINED_PSTATEMENT, "unnamed prepared statement does not exist",
+                    "postgres.c", line, routine));
+            }
+        }
+    }
+
+    func abortedError(line: int, routine: string): PgError {
+        return PgError(makeError(ERRCODE_IN_FAILED_SQL_TRANSACTION,
+            "current transaction is aborted, commands ignored until end of transaction block", "postgres.c", line,
+            routine));
+    }
+
+    ## exec_parse_message.
+    safe modifier func execParse(edits m: MsgBuf): void {
+        let stmtName = pq_getmsgstring(edits: m);
+        let queryString = pq_getmsgstring(edits: m);
+        let numParams = pq_getmsgint(edits: m, 2);
+        var types: list[int] = [];
+        for (var i = 0; i < numParams; i = i + 1) { types.push(pq_getmsgint(edits: m, 4)); }
+        pq_getmsgend(m);
+        self.xact.setStatementStartTimestamp(GetCurrentTimestamp());
+        self.startXactCommand();
+        let isNamed = stmtName != "";
+        if (not isNamed) { self.unnamedStmt = None; }
+        let acts = NodeActions();
+        var parser = GramParser(queryString, acts, 0);
+        var top = GramNode();
+        try {
+            top = parser.parse();
+        } catch (PgError as pe) {
+            for (n in parser.scanner.core.notices) { self.notices.emit(n); }
+            throw pe;
+        }
+        for (n in parser.scanner.core.notices) { self.notices.emit(n); }
+        let stmts = listCells(asList(top.node));
+        if (stmts.length() > 1) {
+            throw PgError(makeError(ERRCODE_SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement",
+                "postgres.c", 1489, "exec_parse_message"));
+        }
+        var src = CachedPlanSource(None, queryString, "");
+        if (stmts.length() == 1) {
+            let raw: RawStmt = stmts[0]! as RawStmt;
+            if (self.xact.IsAbortedTransactionBlockState() and not IsTransactionExitStmt(raw.stmt)) {
+                throw self.abortedError(1509, "exec_parse_message");
+            }
+            src = CachedPlanSource(Some(raw), queryString, CreateCommandTag(raw.stmt));
+            let dts = self.installSessionGlobals();
+            if (self.xact.attached) { self.xact.beginStatement(); }
+            if (requiresSnapshot(raw.stmt)) { self.pushSnapshot(); }
+            let env = self.statementEnv(dts);
+            let rawCopy: RawStmt = copyObject(Some(raw))! as RawStmt;
+            let res = self.analyzeVarparams(env, rawCopy, queryString, types);
+            self.xact.popStatementSnapshots();
+            let hooks = SessionPlanHooks(self, env);
+            CompleteCachedPlan(src, res.queries, res.paramTypes, CURSOR_OPT_PARALLEL_OK, true, hooks);
+        } else {
+            let none: list[Query] = [];
+            let env = analysisEnv(self.catalog, self.activeSearchPath());
+            let hooks = SessionPlanHooks(self, env);
+            CompleteCachedPlan(src, none, types, CURSOR_OPT_PARALLEL_OK, true, hooks);
+        }
+        if (isNamed) {
+            var prep = self.prepared;
+            prep.store(stmtName, src, false, self.xact.stmtStartTimestamp);
+        } else {
+            self.unnamedStmt = Some(src);
+        }
+        self.flushNotices();
+        emitMessage(emptyMessage("1"));
+    }
+
+    ## exec_bind_message.
+    safe modifier func execBind(edits m: MsgBuf): void {
+        let portalName = pq_getmsgstring(edits: m);
+        let stmtName = pq_getmsgstring(edits: m);
+        self.xact.setStatementStartTimestamp(GetCurrentTimestamp());
+        let src = self.fetchStatement(stmtName, 1685, "exec_bind_message");
+        self.startXactCommand();
+        let numPFormats = pq_getmsgint(edits: m, 2);
+        var pformats: list[int] = [];
+        for (var i = 0; i < numPFormats; i = i + 1) { pformats.push(pq_getmsgint(edits: m, 2)); }
+        let numParams = pq_getmsgint(edits: m, 2);
+        if (numPFormats > 1 and numPFormats != numParams) {
+            throw PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, "bind message has " + numPFormats.to_string()
+                + " parameter formats but " + numParams.to_string() + " parameters", "postgres.c", 1737,
+                "exec_bind_message"));
+        }
+        if (numParams != src.numParams()) {
+            throw PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, "bind message supplies " + numParams.to_string()
+                + " parameters, but prepared statement \"" + stmtName + "\" requires "
+                + src.numParams().to_string(), "postgres.c", 1743, "exec_bind_message"));
+        }
+        var isExit = false;
+        match (src.rawStmt) {
+            Some(r) => { isExit = IsTransactionExitStmt(r.stmt); }
+            None => {}
+        }
+        if (self.xact.IsAbortedTransactionBlockState() and (not isExit or numParams != 0)) {
+            throw self.abortedError(1760, "exec_bind_message");
+        }
+        var pt = self.portals;
+        var warnings: list[ErrorData] = [];
+        let prt = pt.create(portalName, portalName == "", portalName == "", edits: warnings,
+            self.xact.stack.length());
+        var analyzeSnapshot = false;
+        match (src.rawStmt) {
+            Some(r) => { analyzeSnapshot = requiresSnapshot(r.stmt); }
+            None => {}
+        }
+        let dts = self.installSessionGlobals();
+        if (self.xact.attached) { self.xact.beginStatement(); }
+        if (numParams > 0 or analyzeSnapshot) { self.pushSnapshot(); }
+        let env = self.statementEnv(dts);
+        var params: ParamListInfo? = None;
+        if (numParams > 0) { params = Some(self.bindParams(edits: m, src, portalName, pformats)); }
+        let numRFormats = pq_getmsgint(edits: m, 2);
+        var rformats: list[int] = [];
+        for (var i = 0; i < numRFormats; i = i + 1) { rformats.push(pq_getmsgint(edits: m, 2)); }
+        pq_getmsgend(m);
+        let hooks = SessionPlanHooks(self, env);
+        let cplan = GetCachedPlan(src, params, hooks);
+        # PortalDefineQuery
+        var p = prt;
+        p.prepStmtName = stmtName;
+        p.sourceText = src.queryString;
+        p.commandTag = src.commandTag;
+        p.stmts = cplan.stmts;
+        p.cplan = Some(cplan);
+        p.portalParams = params;
+        p.status = PORTAL_DEFINED;
+        match (src.rawStmt) {
+            Some(r) => { p.needsSnapshot = requiresSnapshot(r.stmt) or utilityRequiresSnapshot(r.stmt); }
+            None => {}
+        }
+        self.xact.popStatementSnapshots();
+        self.portalStart(prt, src, hooks);
+        self.portalSetResultFormat(prt, rformats);
+        self.flushNotices();
+        emitMessage(emptyMessage("2"));
+    }
+
+    ## Bind's parameter values (the per-parameter error context names the portal and parameter).
+    safe modifier func bindParams(edits m: MsgBuf, src: CachedPlanSource, portalName: string,
+            pformats: list[int]): ParamListInfo {
+        var params = ParamListInfo();
+        let maxlen = self.gucs.intValue("log_parameter_max_length_on_error");
+        for (var paramno = 0; paramno < src.numParams(); paramno = paramno + 1) {
+            let ptype = src.paramTypes[paramno];
+            let plength = pq_getmsgint32(edits: m);
+            let isNull = plength == -1;
+            let noBytes: list[int] = [];
+            var pbuf = bytesFromInts(noBytes);
+            if (not isNull) { pbuf = pq_getmsgbytes(edits: m, plength); }
+            var pformat = 0;
+            if (pformats.length() > 1) { pformat = pformats[paramno]; }
+            else if (pformats.length() > 0) { pformat = pformats[0]; }
+            var shownValue = "";
+            var hasShown = false;
+            try {
+                let trow = typeRow(ptype);
+                if (pformat == 0) {
+                    let io = getTypeInputInfo(ptype);
+                    var str: Option[string] = None;
+                    if (not isNull) {
+                        var vb = MsgBuf(pbuf);
+                        let text = pq_getmsgtext(edits: vb, plength);
+                        str = Some(text);
+                        shownValue = text;
+                        hasShown = true;
+                    }
+                    let r = InputFunctionCall(fmgr_info(io.procOid), str, io.typioparam, -1);
+                    hasShown = false;
+                    if (r.isnull) {
+                        params.add(ptype, 0, noRef(), true);
+                    } else if (trow.typbyval) {
+                        params.add(ptype, r.word, noRef(), false);
+                    } else {
+                        params.add(ptype, 0, r.value, false);
+                    }
+                } else if (pformat == 1) {
+                    let io = getTypeBinaryInputInfo(ptype);
+                    let flinfo = fmgr_info(io.procOid);
+                    if (isNull) {
+                        params.add(ptype, 0, noRef(), true);
+                    } else {
+                        var fc = FunctionCallInfo(flinfo, 3, InvalidOid, None, None);
+                        setArgRef(edits: fc, 0, Datum.Bytes(pbuf));
+                        setArg(edits: fc, 1, io.typioparam);
+                        setArg(edits: fc, 2, -1);
+                        let w = FunctionCallInvoke(edits: fc);
+                        # the receive function must use the whole value (a fixed-length type takes typlen bytes)
+                        if (trow.typbyval and trow.typlen > 0 and plength != trow.typlen) {
+                            throw PgError(makeError(ERRCODE_INVALID_BINARY_REPRESENTATION,
+                                "incorrect binary data format in bind parameter " + (paramno + 1).to_string(),
+                                "postgres.c", 1958, "exec_bind_message"));
+                        }
+                        if (fc.isnull) {
+                            params.add(ptype, 0, noRef(), true);
+                        } else if (trow.typbyval) {
+                            params.add(ptype, w, noRef(), false);
+                        } else {
+                            params.add(ptype, 0, resultValue(fc, w), false);
+                        }
+                    }
+                } else {
+                    throw PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "unsupported format code: "
+                        + pformat.to_string(), "postgres.c", 1965, "exec_bind_message"));
+                }
+            } catch (PgError as e) {
+                var line = "";
+                var val = "";
+                if (hasShown) { val = " = " + quotedParamValue(shownValue, maxlen); }
+                if (portalName != "") {
+                    line = "portal \"" + portalName + "\" parameter $" + (paramno + 1).to_string() + val;
+                } else {
+                    line = "unnamed portal parameter $" + (paramno + 1).to_string() + val;
+                }
+                throw PgError(withBindContext(e.edata, line));
+            }
+        }
+        return params;
+    }
+
+    ## PortalStart: the portal's strategy and result type; a PORTAL_ONE_SELECT portal's executor starts under a
+    ## snapshot it keeps.
+    safe modifier func portalStart(prt: Portal, src: CachedPlanSource, hooks: SessionPlanHooks): void {
+        var p = prt;
+        var utilTuples = false;
+        if (p.stmts.length() == 1 and p.stmts[0].commandType == CMD_UTILITY) {
+            utilTuples = sessionUtilityReturnsTuples(p.stmts[0].utilityStmt);
+        }
+        p.strategy = ChoosePortalStrategyPlanned(p.stmts, utilTuples);
+        p.atStart = true;
+        p.atEnd = false;
+        if (p.strategy == PORTAL_MULTI_QUERY) {
+            p.tupDesc = None;
+        } else {
+            p.tupDesc = src.resultDesc;
+            match (PortalListGetPrimaryStmt(p.stmts)) {
+                Some(ps) => {
+                    if (ps.commandType == CMD_UTILITY) {
+                        p.targetList = None;
+                    } else {
+                        p.targetList = PlannedStmtTargetList(ps);
+                    }
+                }
+                None => {}
+            }
+        }
+        if (p.strategy == PORTAL_ONE_SELECT) {
+            self.pushSnapshot();
+            if (self.xact.attached) {
+                p.snapshot = GetActiveSnapshot();
+                p.hasSnapshot = true;
+            }
+            let qd = ExecutorStart(p.stmts[0], self.catalog, p.portalParams);
+            p.queryDesc = Some(qd);
+            p.tupDesc = Some(qd.tupDesc);
+            self.xact.popStatementSnapshots();
+        }
+        p.status = PORTAL_READY;
+    }
+
+    ## PortalSetResultFormat.
+    safe modifier func portalSetResultFormat(prt: Portal, rformats: list[int]): void {
+        var p = prt;
+        match (p.tupDesc) {
+            None => { return; }
+            Some(d) => {
+                let natts = d.natts;
+                var f: list[int] = [];
+                if (rformats.length() > 1) {
+                    if (rformats.length() != natts) {
+                        throw PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, "bind message has "
+                            + rformats.length().to_string() + " result formats but query has " + natts.to_string()
+                            + " columns", "pquery.c", 640, "PortalSetResultFormat"));
+                    }
+                    f = rformats;
+                } else if (rformats.length() > 0) {
+                    for (var i = 0; i < natts; i = i + 1) { f.push(rformats[0]); }
+                } else {
+                    for (var i = 0; i < natts; i = i + 1) { f.push(0); }
+                }
+                p.formats = f;
+            }
+        }
+    }
+
+    ## exec_describe_statement_message / exec_describe_portal_message.
+    safe modifier func execDescribe(edits m: MsgBuf): void {
+        let kind = pq_getmsgbyte(edits: m);
+        let target = pq_getmsgstring(edits: m);
+        pq_getmsgend(m);
+        self.xact.setStatementStartTimestamp(GetCurrentTimestamp());
+        if (kind == 83) {
+            self.startXactCommand();
+            let src = self.fetchStatement(target, 2671, "exec_describe_statement_message");
+            var hasResult = false;
+            match (src.resultDesc) {
+                Some(d) => { hasResult = true; }
+                None => {}
+            }
+            if (self.xact.IsAbortedTransactionBlockState() and hasResult) {
+                throw self.abortedError(2690, "exec_describe_statement_message");
+            }
+            let pd = OutMsg("t");
+            pd.int16(src.numParams());
+            for (t in src.paramTypes) { pd.int32(t); }
+            emitMessage(pd.finish());
+            if (not hasResult) {
+                emitMessage(emptyMessage("n"));
+                return;
+            }
+            let dts = self.installSessionGlobals();
+            if (self.xact.attached) { self.xact.beginStatement(); }
+            self.pushSnapshot();
+            let env = self.statementEnv(dts);
+            let hooks = SessionPlanHooks(self, env);
+            let tl = CachedPlanGetTargetList(src, hooks);
+            self.xact.popStatementSnapshots();
+            match (src.resultDesc) {
+                Some(d) => {
+                    let none: list[int] = [];
+                    emitMessage(SendRowDescriptionMessage(d, tl, none));
+                }
+                None => { emitMessage(emptyMessage("n")); }
+            }
+        } else if (kind == 80) {
+            self.startXactCommand();
+            match (self.portals.get(target)) {
+                None => {
+                    throw PgError(makeError(ERRCODE_UNDEFINED_CURSOR, "portal \"" + target + "\" does not exist",
+                        "postgres.c", 2752, "exec_describe_portal_message"));
+                }
+                Some(p) => {
+                    match (p.tupDesc) {
+                        Some(d) => {
+                            if (self.xact.IsAbortedTransactionBlockState()) {
+                                throw self.abortedError(2766, "exec_describe_portal_message");
+                            }
+                            emitMessage(SendRowDescriptionMessage(d, p.targetList, p.formats));
+                        }
+                        None => { emitMessage(emptyMessage("n")); }
+                    }
+                }
+            }
+        } else {
+            throw PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, "invalid DESCRIBE message subtype " + kind.to_string(),
+                "postgres.c", 5037, "PostgresMain"));
+        }
+    }
+
+    ## exec_execute_message.
+    safe modifier func execExecute(edits m: MsgBuf): void {
+        let portalName = pq_getmsgstring(edits: m);
+        let maxRows = pq_getmsgint32(edits: m);
+        pq_getmsgend(m);
+        self.xact.setStatementStartTimestamp(GetCurrentTimestamp());
+        var prt = Portal("");
+        match (self.portals.get(portalName)) {
+            Some(p) => { prt = p; }
+            None => {
+                throw PgError(makeError(ERRCODE_UNDEFINED_CURSOR, "portal \"" + portalName + "\" does not exist",
+                    "postgres.c", 2154, "exec_execute_message"));
+            }
+        }
+        if (prt.commandTag == "") {
+            # an empty query string: NullCommand
+            emitMessage(emptyMessage("I"));
+            return;
+        }
+        let isXactCommand = isTransactionStmtList(prt.stmts);
+        self.startXactCommand();
+        if (self.xact.IsAbortedTransactionBlockState() and not isTransactionExitStmtList(prt.stmts)) {
+            throw self.abortedError(2268, "exec_execute_message");
+        }
+        var count = maxRows;
+        if (count < 0) { count = 0; }
+        let r = self.portalRun(prt, count);
+        if (r.completed) {
+            if (isXactCommand or self.xact.needImmediateCommit) {
+                self.finishXactCommand();
+            } else {
+                self.xact.CommandCounterIncrement();
+                self.xact.pipelining = true;
+            }
+            self.flushNotices();
+            emitMessage(commandComplete(r.tag));
+        } else {
+            self.flushNotices();
+            emitMessage(emptyMessage("s"));
+            self.xact.pipelining = true;
+        }
+    }
+
+    ## PortalRun: `count` rows (0: all) of the portal's result, or its statements run to completion.
+    safe modifier func portalRun(prt: Portal, count: int): PortalRunResult {
+        var p = prt;
+        if (p.status != PORTAL_READY) {
+            throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "portal \"" + p.name
+                + "\" cannot be run", "portalmem.c", 400, "MarkPortalActive"));
+        }
+        p.status = PORTAL_ACTIVE;
+        let dts = self.installSessionGlobals();
+        if (self.xact.attached) { self.xact.beginStatement(); }
+        let env = self.statementEnv(dts);
+        var completed = true;
+        var tag = "";
+        if (p.strategy == PORTAL_ONE_SELECT) {
+            var n = 0;
+            if (not p.atEnd) {
+                if (p.hasSnapshot) { self.xact.pushSavedSnapshot(p.snapshot); } else { self.xact.noteSnapshot(); }
+                let q: QueryDesc = p.queryDesc!;
+                var qd = q;
+                var dest: DestReceiver = PrinttupReceiver(emitMessage, false, p.formats);
+                n = ExecutorRun(edits: qd, edits: dest, count, true);
+                self.xact.popStatementSnapshots();
+                if (count == 0 or n < count) {
+                    p.atEnd = true;
+                    PortalCleanupExecutor(p);
+                }
+            }
+            p.atStart = false;
+            completed = p.atEnd;
+            tag = completionWithCount(p.commandTag, n);
+        } else if (p.strategy == PORTAL_MULTI_QUERY) {
+            if (p.needsSnapshot) { self.pushSnapshot(); }
+            let out = RowOut(false, false, p.formats);
+            tag = self.runPlannedList(env, p.stmts, p.sourceText, p.portalParams, out, p.commandTag);
+            self.xact.popStatementSnapshots();
+            p.status = PORTAL_DONE;
+            return PortalRunResult(completed = true, tag = tag);
+        } else {
+            # FillPortalStore, then RunFromStore
+            if (not p.hasHoldStore) {
+                takeStore();
+                if (p.needsSnapshot) { self.pushSnapshot(); }
+                let out = RowOut(false, true, p.formats);
+                let t = self.runPlannedList(env, p.stmts, p.sourceText, p.portalParams, out, p.commandTag);
+                self.xact.popStatementSnapshots();
+                p.holdStore = takeStore();
+                p.holdTag = tagCommandName(t);
+                p.hasHoldStore = true;
+            }
+            var n = 0;
+            let total = p.holdStore.length();
+            let store = p.holdStore;
+            while (p.holdPos < total and (count == 0 or n < count)) {
+                emitMessage(store[p.holdPos]);
+                p.holdPos = p.holdPos + 1;
+                n = n + 1;
+            }
+            if (count == 0 or n < count) { p.atEnd = true; }
+            p.atStart = false;
+            completed = p.atEnd;
+            var name = p.holdTag;
+            if (name == "") { name = p.commandTag; }
+            tag = completionWithCount(name, n);
+        }
+        p.status = PORTAL_READY;
+        return PortalRunResult(completed = completed, tag = tag);
+    }
+
+    ## Close.
+    safe modifier func execClose(edits m: MsgBuf): void {
+        let kind = pq_getmsgbyte(edits: m);
+        let target = pq_getmsgstring(edits: m);
+        pq_getmsgend(m);
+        if (kind == 83) {
+            if (target != "") {
+                var prep = self.prepared;
+                prep.drop(target, false);
+            } else {
+                self.unnamedStmt = None;
+            }
+        } else if (kind == 80) {
+            self.dropPortalNamed(target);
+        } else {
+            throw PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, "invalid CLOSE message subtype " + kind.to_string(),
+                "postgres.c", 5000, "PostgresMain"));
+        }
+        emitMessage(emptyMessage("3"));
     }
 
     ## ExecCreateTableAs: CREATE TABLE AS / SELECT INTO (the relation is made when the executor starts the
@@ -693,6 +1706,9 @@ pub class BackendSession {
         if (CreateTableAsRelExists(env, ctas, notices)) { return tag; }
         let into = intoOf(ctas);
         let q: Query = ctas.query! as Query;
+        if (q.commandType == CMD_UTILITY and nodeTag(q.utilityStmt) == T_ExecuteStmt) {
+            return self.execCreateTableAsExecute(env, q.utilityStmt, sql, into);
+        }
         if (into.skipData) {
             create_ctas_nodata(env, sql, q, into, notices);
             return tag;
@@ -702,6 +1718,47 @@ pub class BackendSession {
         let pstmt = standard_planner(penv, rewritten[0], CURSOR_OPT_PARALLEL_OK);
         SetExecutorMemorySettings(penv.settings.work_mem, penv.settings.hash_mem_multiplier);
         var qd = ExecutorStart(pstmt, self.catalog, None);
+        var dest: DestReceiver = IntoRelReceiver(env, sql, into, notices);
+        let n = ExecutorRun(edits: qd, edits: dest, 0, true);
+        ExecutorEnd(edits: qd, edits: dest);
+        return "SELECT " + n.to_string();
+    }
+
+    ## CREATE TABLE ... AS EXECUTE (ExecuteQuery with an intoClause): the prepared statement must be one SELECT.
+    safe modifier func execCreateTableAsExecute(env: ParseEnv, u: Node?, sql: string, into: IntoClause): string {
+        let stmt: ExecuteStmt = u! as ExecuteStmt;
+        var name = "";
+        match (stmt.name) {
+            Some(n) => { name = n; }
+            None => {}
+        }
+        let entry: PreparedStatement = self.prepared.fetch(name, true)!;
+        let ps = entry.plansource;
+        var params: ParamListInfo? = None;
+        if (ps.paramTypes.length() > 0) {
+            let pstate = make_parsestate(None, env);
+            pstate.p_sourcetext = Some(sql);
+            params = EvaluateParams(pstate, self.plannerEnvNow(), entry, stmt.params);
+        }
+        let hooks = SessionPlanHooks(self, env);
+        let cplan = GetCachedPlan(ps, params, hooks);
+        if (cplan.stmts.length() != 1) {
+            throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "prepared statement is not a SELECT", "prepare.c", 230,
+                "ExecuteQuery"));
+        }
+        let pstmt = cplan.stmts[0];
+        if (pstmt.commandType != CMD_SELECT) {
+            throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "prepared statement is not a SELECT", "prepare.c", 235,
+                "ExecuteQuery"));
+        }
+        let notices = self.ctx.notices;
+        if (into.skipData) {
+            create_ctas_nodata(env, ps.queryString, ps.queryList[0], into, notices);
+            return "SELECT 0";
+        }
+        let penv = self.plannerEnvNow();
+        SetExecutorMemorySettings(penv.settings.work_mem, penv.settings.hash_mem_multiplier);
+        var qd = ExecutorStart(pstmt, self.catalog, params);
         var dest: DestReceiver = IntoRelReceiver(env, sql, into, notices);
         let n = ExecutorRun(edits: qd, edits: dest, 0, true);
         ExecutorEnd(edits: qd, edits: dest);
@@ -721,5 +1778,159 @@ pub class BackendSession {
         }
         self.flushNotices();
         emitMessage(commandComplete(completion));
+    }
+}
+
+## UtilityReturnsTuples for the statements this server runs (SHOW, EXPLAIN, and EXECUTE of a statement that
+## returns rows: the session's own part of utility.c's list).
+func sessionUtilityReturnsTuples(stmt: Node?): bool {
+    let t = nodeTag(stmt);
+    return t == T_VariableShowStmt or t == T_ExplainStmt or t == T_ExecuteStmt;
+}
+
+## The plan cache's view of the session (analysis and planning with the session's settings). Made per message:
+## it refers to the session, which does not keep it.
+## The planner sees `boundParams` (a custom plan's parameter values: eval_const_expressions folds them in as
+## constants).
+safe func setPlannerBoundParams(penv: PlannerEnv, boundParams: ParamListInfo?): void {
+    var types: list[int] = [];
+    var images: list[list[int]] = [];
+    var nulls: list[bool] = [];
+    match (boundParams) {
+        Some(bp) => {
+            for (var i = 0; i < bp.numParams; i = i + 1) {
+                let ptype = bp.ptype[i];
+                var img: list[int] = [];
+                var ok = true;
+                if (not bp.isnull[i]) {
+                    try {
+                        let ti = typeRow(ptype);
+                        if (ti.typbyval) {
+                            img = datumImageOf(ptype, ti.typlen, true, Datum.Word(bp.values[i]));
+                        } else {
+                            img = datumImageOf(ptype, ti.typlen, false, bp.refs[i]);
+                        }
+                    } catch (Exception as x) {
+                        ok = false;
+                    }
+                }
+                if (ok) { types.push(ptype); } else { types.push(0); }
+                images.push(img);
+                nulls.push(bp.isnull[i]);
+            }
+        }
+        None => {}
+    }
+    var pe = penv;
+    pe.boundTypes = types;
+    pe.boundImages = images;
+    pe.boundNulls = nulls;
+}
+
+safe func clearPlannerBoundParams(penv: PlannerEnv): void {
+    let noTypes: list[int] = [];
+    let noImages: list[list[int]] = [];
+    let noNulls: list[bool] = [];
+    var pe = penv;
+    pe.boundTypes = noTypes;
+    pe.boundImages = noImages;
+    pe.boundNulls = noNulls;
+}
+
+## EXPLAIN EXECUTE through the session (prepare.c's ExplainExecuteQuery).
+class SessionExplainExecute : ExplainExecuteHook {
+    let sess: BackendSession;
+    let env: ParseEnv;
+
+    pub func constructor(sess: BackendSession, env: ParseEnv) {
+        super();
+        self.sess = sess;
+        self.env = env;
+    }
+
+    override pub func explainExecute(stmt: Node?, pstate: ParseState): ExplainExecutePlan {
+        var s = self.sess;
+        let none: list[PlannedStmt] = [];
+        var plans = ExplainExecutePlan(none, None, 0.0);
+        safe { plans = s.explainExecutePlans(self.env, stmt, pstate); }
+        return plans;
+    }
+}
+
+class SessionPlanHooks : PlanCacheHooks {
+    let sess: BackendSession;
+    let env: ParseEnv;
+
+    pub func constructor(sess: BackendSession, env: ParseEnv) {
+        super();
+        self.sess = sess;
+        self.env = env;
+    }
+
+    override pub func analyzeAndRewrite(raw: RawStmt, sql: string, paramTypes: list[int]): list[Query] {
+        var e = self.env;
+        let none: list[int] = [];
+        safe { e.paramTypes = paramTypes; }
+        var q = Query();
+        try {
+            safe { q = parse_analyze_fixedparams(raw, sql, e); }
+        } catch (PgError as err) {
+            safe { e.paramTypes = none; }
+            throw err;
+        }
+        safe { e.paramTypes = none; }
+        if (q.commandType == CMD_UTILITY) {
+            let one: list[Query] = [q];
+            return one;
+        }
+        var rewritten: list[Query] = [];
+        safe { rewritten = QueryRewrite(e, q); }
+        return rewritten;
+    }
+
+    override pub func planQuery(q: Query, cursorOptions: int, boundParams: ParamListInfo?): PlannedStmt {
+        var s = self.sess;
+        var penv = PlannerEnv(s.catalog);
+        safe { penv = s.plannerEnvNow(); }
+        safe { setPlannerBoundParams(penv, boundParams); }
+        var p = PlannedStmt();
+        try {
+            safe { p = standard_planner(penv, q, cursorOptions); }
+        } catch (PgError as e) {
+            safe { clearPlannerBoundParams(penv); }
+            throw e;
+        }
+        safe { clearPlannerBoundParams(penv); }
+        return p;
+    }
+
+    override pub func utilityReturnsTuples(stmt: Node?): bool { return sessionUtilityReturnsTuples(stmt); }
+
+    override pub func utilityTupleDescriptor(stmt: Node?): TupleDesc? {
+        var s = self.sess;
+        var d: TupleDesc? = None;
+        safe { d = s.utilityTupleDesc(stmt); }
+        return d;
+    }
+
+    override pub func searchPath(): list[int] {
+        var s = self.sess;
+        var sp: list[int] = [];
+        safe { sp = s.activeSearchPath(); }
+        return sp;
+    }
+
+    override pub func planCacheMode(): int {
+        let m = self.sess.gucs.showOption("plan_cache_mode");
+        if (m == "force_generic_plan") { return PLAN_CACHE_MODE_FORCE_GENERIC_PLAN; }
+        if (m == "force_custom_plan") { return PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN; }
+        return PLAN_CACHE_MODE_AUTO;
+    }
+
+    override pub func cpuOperatorCost(): float {
+        var s = self.sess;
+        var c = 0.0025;
+        safe { c = s.plannerEnvNow().settings.cpu_operator_cost; }
+        return c;
     }
 }
