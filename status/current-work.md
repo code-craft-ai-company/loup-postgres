@@ -45,7 +45,7 @@
   (platform-dependent); modelled, 8/1,089 reference cases excluded from the data. Open: pg_sleep (no Loup sleep
   primitive), TRUNCATE, CREATE CAST / base types, avg(interval), GiST/SP-GiST inet, hash AM, inet_client_*/
   inet_server_*. New Loup ask written: status/loup-asks/native-bytelength-if-expression.md (not filed).
-  Verification of bbe8cf9 running (logs $LOUP_PG_SCRATCH/lead/verify-bbe8cf9/).
+  Verified on main bbe8cf9: 217/217 unit files, native build, 18/19 wire corpora identical (indexes 59 lines).
 - Running: (d) extended query protocol + startup time (ports 554xx, scratch wave11-extproto); (e) trigger
   machinery, then foreign keys on it (ports 555xx, scratch wave11-triggers-fk).
 - Wave 11 from NEXT below, at most 2 agents (worktree isolation, brief as in wave 10: build lock, ports 55xxx,
