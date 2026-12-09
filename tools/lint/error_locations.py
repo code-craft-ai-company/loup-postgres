@@ -84,19 +84,25 @@ class CFile:
         # Function-like macros whose body makes a report: a use of one inside a routine reports at the line of
         # the use (__LINE__ expands there), e.g. readfuncs.c's READ_SCALAR_ARRAY(readIntCols, ...).
         self.report_macros = set()
+        object_macros = set()
         i = 0
         while i < len(self.lines):
-            m = re.match(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\(", self.lines[i])
+            m = re.match(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\(|\s)", self.lines[i])
             if m:
                 body = self.lines[i]
                 while body.endswith("\\") and i + 1 < len(self.lines):
                     i += 1
                     body += self.lines[i]
                 if REPORT_RE.search(body):
-                    self.report_macros.add(m.group(1))
+                    if m.group(2) == "(":
+                        self.report_macros.add(m.group(1))
+                    else:
+                        object_macros.add(m.group(1))
             i += 1
-        self.macro_use_re = re.compile(r"\b(%s)\s*\(" % "|".join(sorted(self.report_macros))) \
-            if self.report_macros else None
+        # object-like ones too (formatting.c's INVALID_FOR_INTERVAL): a use is the bare name
+        uses = [r"\b%s\s*\(" % re.escape(n) for n in sorted(self.report_macros)] + \
+            [r"\b%s\b" % re.escape(n) for n in sorted(object_macros)]
+        self.macro_use_re = re.compile("|".join(uses)) if uses else None
 
     def _name_before(self, brace_line):
         for j in range(brace_line - 1, max(0, brace_line - 60), -1):
