@@ -1,0 +1,535 @@
+@mode(host.dual)
+
+# The physical size of the system catalogs: what upstream's catalog heaps and btree indexes would occupy, for
+# RelationGetNumberOfBlocks and the btree root level the planner reads (plancat.c estimate_rel_size,
+# _bt_getrootheight).
+#
+# The catalog store keeps catalog rows in memory (specs/catalog-store.md), so catalogs have no pages. Upstream's
+# catalogs after initdb have the sizes its bootstrap and SQL scripts left, frozen by vacuum_db; those are taken
+# from a fresh PostgreSQL 19.0 cluster (initdb_stats_rows.loup, tools/catalog/gen_catalog_stats.py): block
+# count, the free space of each heap page as VACUUM records it in the free space map, and per btree its root
+# level, leaf pages and leaf free space. From there every catalog row written (CatalogTupleInsert and
+# CatalogTupleUpdate, committed or not: upstream's relation extension is not undone at abort) is placed the
+# way upstream's heap places it:
+#
+# - heap (hio.c RelationGetBufferForTuple): the tuple's MAXALIGN'd length (heap_compute_data_size: alignment,
+#   short varlena headers, the null bitmap; a tuple past TOAST_TUPLE_THRESHOLD counts as compressed to it)
+#   goes to the relation's target block if it fits, else to the first page whose free-space-map category
+#   (free / 32) covers it, else to a new page;
+# - btree: every index of the catalog gets an entry (MAXALIGN(8 + key data) + a line pointer) unless the
+#   update is HOT (no key column changed). An OID-keyed index appends at its rightmost leaf, whose free space
+#   it uses; other indexes draw on half of their leaves' free space. When an entry does not fit, the leaf
+#   splits: one new page (two, with a new root, when the root was the only leaf), and the split leaves 90%
+#   of a page free on an OID index (a rightmost split at the 90% fillfactor), half a page on the others.
+#
+# Deleted rows free no space (there is no VACUUM of catalogs here), as upstream until VACUUM runs. The heap
+# placement follows upstream's rules exactly but the btree one is approximate (no keys, no page images), and
+# the rows written since initdb are this server's, so the figures stay close to upstream's rather than equal.
+#
+# Every database has its own catalog files upstream (CREATE DATABASE copies them), the shared catalogs one
+# set: CatPhysical is one database's figures (copied by CREATE DATABASE), and the server keeps one for the
+# shared catalogs (backend/catalog/catxact.loup).
+
+from backend.catalog.catstore import (Datum, AclItem);
+from backend.catalog.catalog_defs import (CatalogDef, CatalogColumn, CatalogIndex);
+from backend.catalog.generated.catalog_schema import (catalogDefs);
+from backend.catalog.initdb_stats_rows import (initdbRelStatsRows);
+
+const BLCKSZ: int = 8192;
+## SizeOfPageHeaderData
+const PAGE_HEADER: int = 24;
+## TOAST_TUPLE_THRESHOLD for 8 kB pages
+const TOAST_THRESHOLD: int = 2032;
+## usable bytes of a btree page: BLCKSZ - page header - BTPageOpaqueData
+const BT_USABLE: int = 8152;
+
+## One column of a catalog as heap_compute_data_size sees it.
+class PhysColumn {
+    pub let typeOid: int;
+    pub let typlen: int;
+    pub let align: int;
+    ## attlen -1 and attstorage != 'p' (ATT_IS_PACKABLE): a short value takes a 1-byte header, unaligned
+    pub let packable: bool;
+    ## the element size of an array type stored here as IntArray / TextArray / Acl (0: varlena elements)
+    pub let elemLen: int;
+
+    pub func constructor(typeOid: int, typlen: int, align: int, packable: bool, elemLen: int) {
+        self.typeOid = typeOid;
+        self.typlen = typlen;
+        self.align = align;
+        self.packable = packable;
+        self.elemLen = elemLen;
+    }
+}
+
+## One btree index of a catalog: its key columns (attnums) and their layout in the index tuple.
+class PhysIndex {
+    pub let oid: int;
+    pub let attnums: list[int];
+    ## per key column: the column's type stored as cstring (name_ops' key type), else the heap column's
+    pub let cstring: list[bool];
+    pub let oidKeyed: bool;
+
+    pub func constructor(oid: int, attnums: list[int], cstring: list[bool], oidKeyed: bool) {
+        self.oid = oid;
+        self.attnums = attnums;
+        self.cstring = cstring;
+        self.oidKeyed = oidKeyed;
+    }
+}
+
+## A catalog's tuple layout and indexes.
+class PhysLayout {
+    pub let relid: int;
+    pub let columns: list[PhysColumn];
+    pub let indexes: list[PhysIndex];
+
+    pub func constructor(relid: int, columns: list[PhysColumn], indexes: list[PhysIndex]) {
+        self.relid = relid;
+        self.columns = columns;
+        self.indexes = indexes;
+    }
+}
+
+class PhysLayouts {
+    pub var byRelid: dict[int, PhysLayout] = {};
+
+    pub func constructor() { }
+}
+
+var LAYOUTS: list[PhysLayouts] = [];
+
+func alignOf(a: string): int {
+    if (a == "d") { return 8; }
+    if (a == "i") { return 4; }
+    if (a == "s") { return 2; }
+    return 1;
+}
+
+## The element size of the array-of-fixed types the catalogs store as IntArray / TextArray / Acl.
+func elemLenOf(typeOid: int): int {
+    # int2vector, int2[]
+    if (typeOid == 22 or typeOid == 1005) { return 2; }
+    # oidvector, oid[], int4[], float4[]
+    if (typeOid == 30 or typeOid == 1028 or typeOid == 1007 or typeOid == 1021) { return 4; }
+    # "char"[]
+    if (typeOid == 1002) { return 1; }
+    # aclitem[]
+    if (typeOid == 1034) { return 16; }
+    return 0;
+}
+
+func columnIndex(def: CatalogDef, name: string): int {
+    var i = 0;
+    for (c in def.columns) {
+        if (c.name == name) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func buildLayouts(): PhysLayouts {
+    var out = PhysLayouts();
+    for (def in catalogDefs()) {
+        var cols: list[PhysColumn] = [];
+        for (c in def.columns) {
+            cols.push(PhysColumn(c.typeOid, c.typlen, alignOf(c.typalign), c.typlen == -1 and c.typstorage != "p",
+                elemLenOf(c.typeOid)));
+        }
+        var ixs: list[PhysIndex] = [];
+        for (ix in def.indexes) {
+            var atts: list[int] = [];
+            var cstr: list[bool] = [];
+            var k = 0;
+            for (kc in ix.keyColumns) {
+                atts.push(columnIndex(def, kc) + 1);
+                var isName = false;
+                if (k < ix.opclasses.length()) { isName = ix.opclasses[k] == "name_ops"; }
+                cstr.push(isName);
+                k = k + 1;
+            }
+            var oidKeyed = false;
+            if (ix.keyColumns.length() > 0) { oidKeyed = ix.keyColumns[0] == "oid"; }
+            ixs.push(PhysIndex(ix.oid, atts, cstr, oidKeyed));
+        }
+        out.byRelid[def.relationOid] = PhysLayout(def.relationOid, cols, ixs);
+    }
+    return out;
+}
+
+safe func layouts(): PhysLayouts {
+    if (LAYOUTS.length() == 0) { LAYOUTS.push(buildLayouts()); }
+    return LAYOUTS[0];
+}
+
+## The UTF-8 length of a string (a helper taking a plain string: byteLength on a match-bound string does not
+## lower natively, status/loup-asks/native-unlowered-list-string-methods.md).
+func strBytes(s: string): int { return s.byteLength(); }
+
+func alignTo(off: int, a: int): int { return (off + a - 1) / a * a; }
+
+func maxAlign(n: int): int { return (n + 7) / 8 * 8; }
+
+## The full size (4-byte header included) of a varlena value of column `c`.
+func varlenaSize(c: PhysColumn, d: Datum): int {
+    match d {
+        Datum.Text(s) => { return 4 + strBytes(s); }
+        Datum.IntArray(xs) => {
+            if (xs.length() == 0 and c.typeOid != 22 and c.typeOid != 30) { return 16; }
+            var el = c.elemLen;
+            if (el == 0) { el = 4; }
+            return 24 + el * xs.length();
+        }
+        Datum.TextArray(xs) => {
+            if (xs.length() == 0) { return 16; }
+            if (c.elemLen > 0) { return 24 + c.elemLen * xs.length(); }
+            var n = 24;
+            for (x in xs) { n = alignTo(n, 4) + 4 + strBytes(x); }
+            return n;
+        }
+        Datum.Acl(items) => {
+            if (items.length() == 0) { return 16; }
+            return 24 + 16 * items.length();
+        }
+        Datum.AnyArray(et, text) => { return 24 + strBytes(text); }
+        _ => { return 4; }
+    }
+}
+
+## The length of a value of column `c` placed at `off` (alignment padding included).
+func addColumn(off: int, c: PhysColumn, d: Datum): int {
+    if (c.typlen > 0) { return alignTo(off, c.align) + c.typlen; }
+    if (c.typlen == -2) {
+        match d {
+            Datum.Text(s) => { return off + strBytes(s) + 1; }
+            _ => { return off + 1; }
+        }
+    }
+    let size = varlenaSize(c, d);
+    if (c.packable and size - 4 + 1 <= 127) { return off + size - 3; }
+    return alignTo(off, c.align) + size;
+}
+
+## heap_form_tuple's t_len for a row of the catalog.
+func heapTupleLen(lay: PhysLayout, values: list[Datum]): int {
+    let cols = lay.columns;
+    var hasNull = false;
+    for (v in values) {
+        if (v is Datum.Null) { hasNull = true; }
+    }
+    var hoff = 23;
+    if (hasNull) { hoff = hoff + (values.length() + 7) / 8; }
+    hoff = maxAlign(hoff);
+    var off = 0;
+    var i = 0;
+    for (v in values) {
+        if (i >= cols.length()) { break; }
+        if (not (v is Datum.Null)) { off = addColumn(off, cols[i], v); }
+        i = i + 1;
+    }
+    var len = hoff + off;
+    if (len > TOAST_THRESHOLD) { len = TOAST_THRESHOLD; }
+    return len;
+}
+
+## The page space of an index entry for `values` (index_form_tuple: 8-byte header, MAXALIGN'd, plus its line
+## pointer).
+func indexEntrySize(lay: PhysLayout, ix: PhysIndex, values: list[Datum]): int {
+    let cols = lay.columns;
+    var off = 0;
+    var hasNull = false;
+    var k = 0;
+    for (a in ix.attnums) {
+        if (a < 1 or a > values.length()) {
+            k = k + 1;
+            continue;
+        }
+        let v = values[a - 1];
+        if (v is Datum.Null) {
+            hasNull = true;
+        } else if (ix.cstring[k]) {
+            match v {
+                Datum.Text(s) => { off = off + strBytes(s) + 1; }
+                _ => { off = off + 1; }
+            }
+        } else {
+            off = addColumn(off, cols[a - 1], v);
+        }
+        k = k + 1;
+    }
+    var hdr = 8;
+    if (hasNull) { hdr = maxAlign(8 + 4); }
+    return maxAlign(hdr + off) + 4;
+}
+
+## The modelled size of one catalog heap or btree index.
+pub class CatPhysRel {
+    pub var nblocks: int = 0;
+    pub var isIndex: bool = false;
+    ## heap: each page's free space (PageGetHeapFreeSpace) and the backend's insertion target block
+    pub var pageFree: list[int] = [];
+    pub var target: int = -1;
+    ## btree: root level, leaf pages, free bytes the next entries can use, OID-keyed (appends at the right)
+    pub var height: int = 0;
+    pub var leaves: int = 0;
+    pub var free: int = 0;
+    pub var oidKeyed: bool = false;
+
+    pub func constructor() { }
+
+    pub func copy(): CatPhysRel {
+        var c = CatPhysRel();
+        safe {
+            c.nblocks = self.nblocks;
+            c.isIndex = self.isIndex;
+            c.pageFree = self.pageFree;
+            c.target = self.target;
+            c.height = self.height;
+            c.leaves = self.leaves;
+            c.free = self.free;
+            c.oidKeyed = self.oidKeyed;
+        }
+        return c;
+    }
+
+    ## The free space map's category test (fsm_space_avail_to_cat >= fsm_space_needed_to_cat).
+    func fsmFits(avail: int, need: int): bool {
+        var cat = avail / 32;
+        if (avail >= 8160) { cat = 255; } else if (cat > 254) { cat = 254; }
+        var needCat = (need + 31) / 32;
+        if (need == 0) { needCat = 1; }
+        return cat >= needCat;
+    }
+
+    ## RelationGetBufferForTuple + PageAddItem for a heap tuple of length `len`.
+    pub modifier func heapInsert(len: int): void {
+        let need = maxAlign(len);
+        var pf = self.pageFree;
+        var blk = self.target;
+        if (blk < 0 or blk >= pf.length() or pf[blk] < need) {
+            blk = -1;
+            var i = 0;
+            while (i < pf.length()) {
+                if (self.fsmFits(pf[i], need) and pf[i] >= need) {
+                    blk = i;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        if (blk < 0) {
+            pf.push(BLCKSZ - PAGE_HEADER - 4);
+            blk = pf.length() - 1;
+            self.nblocks = pf.length();
+        }
+        var left = pf[blk] - need - 4;
+        if (left < 0) { left = 0; }
+        pf[blk] = left;
+        self.pageFree = pf;
+        self.target = blk;
+    }
+
+    ## _bt_doinsert of one entry of `size` bytes (see the header for the split model).
+    pub modifier func indexInsert(size: int): void {
+        if (size <= self.free) {
+            self.free = self.free - size;
+            return;
+        }
+        if (self.leaves <= 1) {
+            self.nblocks = self.nblocks + 2;
+            if (self.height < 1) { self.height = 1; }
+        } else {
+            self.nblocks = self.nblocks + 1;
+        }
+        self.leaves = self.leaves + 1;
+        if (self.oidKeyed) {
+            self.free = BT_USABLE * 9 / 10 - size;
+        } else {
+            self.free = self.free + BT_USABLE / 2 - size;
+        }
+        if (self.free < 0) { self.free = 0; }
+    }
+}
+
+## The modelled catalog sizes of one database (or of the shared catalogs), by relation OID.
+pub class CatPhysical {
+    pub var rels: dict[int, CatPhysRel] = {};
+
+    pub func constructor() { }
+
+    pub func copy(): CatPhysical {
+        var c = CatPhysical();
+        for (k in self.rels.keys()) {
+            let r = self.rels[k];
+            let rc = r.copy();
+            safe { c.rels[k] = rc; }
+        }
+        return c;
+    }
+
+    ## RelationGetNumberOfBlocks of catalog relation or index `relid`; -1 when it is not modelled.
+    pub func blocks(relid: int): int {
+        match (self.rels.get(relid)) {
+            Some(r) => { return r.nblocks; }
+            None => { return -1; }
+        }
+    }
+
+    ## _bt_getrootheight of catalog index `relid`; -1 when it is not modelled.
+    pub func rootHeight(relid: int): int {
+        match (self.rels.get(relid)) {
+            Some(r) => {
+                if (r.isIndex) { return r.height; }
+                return -1;
+            }
+            None => { return -1; }
+        }
+    }
+}
+
+## The sizes initdb leaves: the relations of `isShared` (true: the shared catalogs and their indexes and TOAST
+## tables, false: the others) from the reference cluster's figures.
+pub safe func initdbCatPhysical(isShared: bool): CatPhysical {
+    var out = CatPhysical();
+    let lays = layouts();
+    # the shared relations: the shared catalogs, their indexes and TOAST tables
+    var sharedOids: dict[int, bool] = {};
+    for (def in catalogDefs()) {
+        if (not def.isShared) { continue; }
+        sharedOids[def.relationOid] = true;
+        for (ix in def.indexes) { sharedOids[ix.oid] = true; }
+        for (t in def.toasts) {
+            sharedOids[t.toastOid] = true;
+            sharedOids[t.toastIndexOid] = true;
+        }
+    }
+    var oidKeyedIx: dict[int, bool] = {};
+    for (k in lays.byRelid.keys()) {
+        let lay = lays.byRelid[k];
+        for (ix in lay.indexes) { oidKeyedIx[ix.oid] = ix.oidKeyed; }
+    }
+    for (row in initdbRelStatsRows()) {
+        let f = row.split("\t");
+        let oid = f[0].toInt();
+        if (sharedOids.contains(oid) != isShared) { continue; }
+        var r = CatPhysRel();
+        r.nblocks = f[6].toInt();
+        if (f[1] == "i") {
+            r.isIndex = true;
+            r.height = f[7].toInt();
+            r.leaves = f[8].toInt();
+            r.oidKeyed = oidKeyedIx.get(oid) ?? false;
+            if (r.oidKeyed) { r.free = f[10].toInt(); } else { r.free = f[9].toInt() / 2; }
+        } else {
+            var pf: list[int] = [];
+            if (f.length() > 11 and f[11] != "") {
+                for (x in f[11].split(",")) { pf.push(x.toInt()); }
+            }
+            r.pageFree = pf;
+        }
+        out.rels[oid] = r;
+    }
+    return out;
+}
+
+## A catalog row of `relid` was written: `values` the new row, `oldValues` the row it replaces (an update; []
+## for an insert). Grows the heap and the indexes that get an entry in `phys`.
+pub safe func catPhysWrite(phys: CatPhysical, relid: int, values: list[Datum], oldValues: list[Datum]): void {
+    let lays = layouts();
+    match (lays.byRelid.get(relid)) {
+        Some(lay) => {
+            match (phys.rels.get(relid)) {
+                Some(h) => {
+                    var hh = h;
+                    hh.heapInsert(heapTupleLen(lay, values));
+                }
+                None => { }
+            }
+            # heap_update is HOT when no indexed column changes (and the new version fits on the page)
+            var hot = false;
+            if (oldValues.length() == values.length()) {
+                hot = true;
+                for (ix in lay.indexes) {
+                    for (a in ix.attnums) {
+                        if (a >= 1 and a <= values.length()) {
+                            let o = oldValues[a - 1];
+                            let n = values[a - 1];
+                            if (not sameDatum(o, n)) { hot = false; }
+                        }
+                    }
+                }
+            }
+            if (hot) { return; }
+            for (ix in lay.indexes) {
+                match (phys.rels.get(ix.oid)) {
+                    Some(r) => {
+                        var rr = r;
+                        rr.indexInsert(indexEntrySize(lay, ix, values));
+                    }
+                    None => { }
+                }
+            }
+        }
+        None => { }
+    }
+}
+
+func sameDatum(a: Datum, b: Datum): bool {
+    match a {
+        Datum.Null => { return b is Datum.Null; }
+        Datum.Int(x) => {
+            match b {
+                Datum.Int(y) => { return x == y; }
+                _ => { return false; }
+            }
+        }
+        Datum.Bool(x) => {
+            match b {
+                Datum.Bool(y) => { return x == y; }
+                _ => { return false; }
+            }
+        }
+        Datum.Text(x) => {
+            match b {
+                Datum.Text(y) => { return x == y; }
+                _ => { return false; }
+            }
+        }
+        Datum.IntArray(xs) => {
+            match b {
+                Datum.IntArray(ys) => {
+                    if (xs.length() != ys.length()) { return false; }
+                    var i = 0;
+                    while (i < xs.length()) {
+                        if (xs[i] != ys[i]) { return false; }
+                        i = i + 1;
+                    }
+                    return true;
+                }
+                _ => { return false; }
+            }
+        }
+        _ => { return false; }
+    }
+}
+
+## heap_form_tuple's t_len for a row of catalog `relid` (-1 for an unknown catalog), and the page space of
+## its entry in index `indexoid` (-1 when that is not an index of it): for tests.
+pub safe func catalogTupleLen(relid: int, values: list[Datum]): int {
+    match (layouts().byRelid.get(relid)) {
+        Some(lay) => { return heapTupleLen(lay, values); }
+        None => { return -1; }
+    }
+}
+
+pub safe func catalogIndexEntrySize(relid: int, indexoid: int, values: list[Datum]): int {
+    match (layouts().byRelid.get(relid)) {
+        Some(lay) => {
+            for (ix in lay.indexes) {
+                if (ix.oid == indexoid) { return indexEntrySize(lay, ix, values); }
+            }
+            return -1;
+        }
+        None => { return -1; }
+    }
+}
