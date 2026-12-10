@@ -68,7 +68,10 @@ The server runs for a long time, and these patterns make native code grow on eve
 - Never pass a class's struct field straight to a method: `s.f(self.tok)` leaks every struct stored in that
   field. Write `let t = self.tok; s.f(t)`.
 - Bind a call's result before using it: `let x = f()! as T`, `(f()! as T).x` and `for (t in f().items)` all
-  leak what f returned. Write `let v = f();` first.
+  leak what f returned. Write `let v = f();` first. EXCEPT a cast whose result escapes (returned, assigned to
+  an outer `var`, stored in a field): there `let r = f(); let x: T = r! as T;` frees it while still in use
+  (crashed the server, status/loup-asks/native-bound-cast-of-call-result-freed.md). Keep `let x: T = f()! as T;`
+  for those: the leak is the lesser evil.
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
