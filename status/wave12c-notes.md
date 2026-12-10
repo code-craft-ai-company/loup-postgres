@@ -78,9 +78,21 @@ triggers.out is mostly partitions, views, MERGE, ON CONFLICT.
 Before b9 the call was 190 us / 5.3 KB: format_procedure ran on every call (105 us alone) and every call
 rebuilt its simple expressions' ExprStates. Now the signature and the plpgsql.* settings are read only
 when compiling, and a simple expression's state lives with its plan (a recursive evaluation gets its own,
-as expr_simple_in_use). The remaining per-call growth has not been located (no profiler: perf is not
-allowed and the binary has no symbols); the Datum.Text payloads that are never freed natively
-(status/loup-asks/native-result-payload-release-disabled.md) are a part of it.
+as expr_simple_in_use). The remaining per-call growth (3.3 KB for a function that returns NULL) has not
+been located: perf is not allowed here, the binary has no symbols, and each experiment is a 95-minute
+build. A leakcheck program for PL/pgSQL would need a whole session, so tools/leakcheck.sh was not extended.
+
+## Unit tests
+
+tests/unit/pl/ (plpgsql_test, plpgsql_cursor_test) bootstrap a catalog each; tests/unit/pl/loup-test.toml
+gives them 1500 s. Under this week's load every session-bootstrapping file exceeds the default 300 s, on
+main as well: tcop/sequences_test took 508 s on main's tree and 629 s on this branch side by side (the
+branch imports the PL/pgSQL modules into every session).
+
+Verification at 531a852 + notes: every unit file passes (JOBS=2 by directory, then the 27 that hit 300 s
+again with --timeout 1800: all pass); error_locations and import_cycles lints clean; native build b9; every
+wire corpus identical to the reference except indexes (unchanged from main: hash and expression indexes);
+regress numbers above. Logs: $LOUP_PG_SCRATCH/wave12-plpgsql/{ut/,wire9-*.diff,regress5-out/,build9.log}.
 
 ## Not done yet
 
