@@ -10,7 +10,15 @@
   (a: per-statement RSS growth, session leak harness; ports 551xx, scratch wave12-session-leaks) and
   worktree-agent-acd2731023b1f62c2 (b: predtest, partial/expression/hash indexes, TRUNCATE; ports 552xx, scratch
   wave12-predtest-indexes). To resume: read the notes files on each branch, then either continue on the branch or
-  review + merge --no-ff + verify as usual. Agent (a) note: `byteLength()` on a match-bound string does not lower
+  review + merge --no-ff + verify as usual.
+  (b) state: afe0551 WIP UNVERIFIED (only `loup check`): full predtest.c port, partial + expression indexes,
+  relation_excluded_by_constraints; hash AM not started; notes a8a3cb4. Its TRUNCATE fork is a THIRD branch,
+  worktree-agent-a844533ea9db50b8e (fb0395b, native build + unit 5/5 + truncate.cases OK; open: count(*) on a
+  truncated inheritance parent hits "parallel bitmap heap scans is not supported yet"); merge it into (b) (expect a
+  utility.loup conflict). Regress baselines on main: create_index 1830, hash_index 74, predicate 104, truncate 595,
+  indexing 2384, foreign_key 3031, alter_table 2538.
+  LESSON: never wrap `loup build` (or tools/build.sh) in an outer flock on native-build.lock: tools/bin/loup takes
+  the same lock and deadlocks (agent b held it ~2 h on 2026-12-09). Run tools/build.sh bare. Agent (a) note: `byteLength()` on a match-bound string does not lower
   natively (status/loup-asks/native-unlowered-list-string-methods.md); `loup check` has no native/lowering mode, so
   it does not catch such errors before a build.
 - Wave 10 merged at 93a560d (below).
