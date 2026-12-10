@@ -1,6 +1,13 @@
 # Current work — 2026-12-08
 
 ## HANDOFF (2026-12-09, lead)
+- RAM UPGRADED (2026-12-09): 60 GB visible (`free -g`), 3 GB swap; CPU i5-6500T, 4 cores, the new limit. User
+  decisions: at most TWO native builds at a time (tools/bin/loup: slots native-build.lock + native-build-2.lock),
+  at most 3 agents (JOBS=2 each), full pg_regress run now on 1.36.1. The interim "everything heavy takes the build
+  lock" rule is dropped: unit tests, `loup check`, servers run without a lock. Full pg_regress on a9004b0 started
+  2026-12-09 (port 54390, binary + rss.log + regress.log in $LOUP_PG_SCRATCH/lead/regress-full-a9004b0/).
+- Wave 12 RESUMED (user, 2026-12-09) with 3 agents: (a) and (b) continue on their branches/worktrees after merging
+  main; (b) merges the TRUNCATE fork; (c) PL/pgSQL in a new worktree (ports 553xx, scratch wave12-plpgsql).
 - State: main 1bf1677 (waves 11d+e merged), no worktrees, no agents, no test servers.
 - Verified on main 1bf1677 (2026-12-09): 221/221 unit files, native build, 22/23 wire corpora identical; indexes
   differs only by the known gaps (hash/expression/partial indexes, one pg_class_oid_index column (t vs f),
@@ -57,7 +64,7 @@
   rule's queries, non_strict(NULL) in alter_table gives "arithmetic overflow" (pre-existing).
   Verified on main bfbf46a: 212/212 unit files, native build, all 17 wire corpora identical except indexes (same
   74 lines).
-- Memory rule until the RAM upgrade (lead, 2026-12-09): everything heavy takes the build lock, not only builds:
+- (Superseded by the RAM upgrade, see HANDOFF.) Memory rule until the RAM upgrade (lead, 2026-12-09): everything heavy took the build lock, not only builds:
   unit tests, `loup check`/`loup run`, test servers with their diff_psql/regress runs (start+queries+stop in one
   locked command): `flock $LOUP_PG_SCRATCH/native-build.lock <cmd>`. Builds peak ~10 GB (loup-llbe); two were
   OOM-killed on 2026-12-09 (00:10, 06:55) by tests, a `loup check` and a server running beside them.
@@ -103,8 +110,7 @@
   native build, wire corpora), removes the worktree.
 - Unchanged and waiting on the user: Link-AI monitor off (restart only when asked); native-and-guard-clobbers-var.md
   not filed; full pg_regress waits for Loup 1.36.2.
-- RAM: user installs 2x32 GB on 2026-12-09 (from 15 GB). After that, check `free -g`, then propose more agents /
-  pg_regress beside builds; relaxing one-build-at-a-time is the user's call.
+- RAM: upgraded 2026-12-09 to 64 GB (60 visible); decisions in HANDOFF.
 
 ## NOW
 - 2026-12-06 (lead): toolchain Loup Lite 1.36.1 (user: better perf and memory; 1.36.0 kept in ~/.loup-1.36.0),
@@ -270,7 +276,7 @@ part by part and libOS has no TCP_NODELAY (40 ms delayed-ACK stall per response 
   tcop/simple_query.loup GetCurrentTimestamp() feeds now() / statement_timestamp() / 'now' (verified on the native server).
 
 ## NEXT
-Wave 12 (lead, 2026-12-09; at most 2 agents until the RAM upgrade):
+Wave 12 (lead, 2026-12-09; resumed with 3 agents after the RAM upgrade: a, b, c = PL/pgSQL):
 a. Server RSS grows per statement (simple query ~77 KB, unnamed extended round ~116 KB): a session-level leak
    harness (repeat N statements against build/postgres, RSS before/after) and the fixes it finds.
 b. predtest.c (operator predicate proofs: partial-index use, "predicate proofs not supported" in pg_depend quals
