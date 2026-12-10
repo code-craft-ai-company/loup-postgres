@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Run pg_regress tests one at a time, each as test_setup + <test> against a fresh Loup server, under a memory cap.
+# Prints "<test> <diff lines|NA> <peak RSS MB> <seconds> <ok|OOM|DEAD|TIMEOUT>" per test and appends it to
+# <outdir>/summary.txt. Does not touch tests/compat/ (the scoreboard JSON is run_regress.py's job).
+#   tests/harness/regress_each.sh [--port P] [--mem-max 16G] [--timeout 900] [--out DIR] test...
+# LOUP_POSTGRES_BIN overrides the binary (default build/postgres; copy it first if a build may replace it).
+# The cap is a systemd user scope (MemoryMax, no swap): a runaway server is killed alone instead of the
+# kernel's global OOM killer picking among builds and agents.
+set -u
+cd "$(dirname "$0")/../.."
+. tools/env.sh
+port=54392; mem=16G; tmo=900; out="$LOUP_PG_SCRATCH/regress-each"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --port) port="$2"; shift 2 ;;
+        --mem-max) mem="$2"; shift 2 ;;
+        --timeout) tmo="$2"; shift 2 ;;
+        --out) out="$2"; shift 2 ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || { echo "usage: $0 [--port P] [--mem-max 16G] [--timeout S] [--out DIR] test..." >&2; exit 2; }
+R="$PWD/third_party/pg-ref"
+IN="$PWD/tests/upstream/src/test/regress"
+pidfile="tests/harness/tmp_check/loup-$port.pid"
+mkdir -p "$out"
+for t in "$@"; do
+    o="$out/$t"; rm -rf "$o"; mkdir -p "$o"
+    systemd-run --user --scope -q -p MemoryMax="$mem" -p MemorySwapMax=0 \
+        tests/harness/loup_server.sh start "$port" > "$o/server-start.txt" 2>&1 || { echo "$t NA 0 0 NOSTART" | tee -a "$out/summary.txt"; continue; }
+    pid=$(cat "$pidfile")
+    start=$(date +%s)
+    ( cd "$o" && PGTZ=America/Los_Angeles PGDATESTYLE="Postgres, MDY" timeout "$tmo" "$R/bin/pg_regress" \
+        --host 127.0.0.1 --port "$port" --bindir "$R/bin" --dlpath "$R/lib" --inputdir "$IN" --outputdir "$o" \
+        --expecteddir "$IN" --max-connections 20 test_setup "$t" > "$o/pg_regress.stdout" 2>&1 )
+    rc=$?
+    secs=$(( $(date +%s) - start ))
+    if kill -0 "$pid" 2>/dev/null; then
+        hwm=$(awk '/VmHWM/{print int($2/1024)}' "/proc/$pid/status")
+        verdict=ok; [ "$rc" -eq 124 ] && verdict=TIMEOUT
+    else
+        hwm="$mem"; verdict=DEAD
+        journalctl --user -q --since "-$((secs + 30))s" 2>/dev/null | grep -q "oom" && verdict=OOM
+        dmesg 2>/dev/null | tail -20 | grep -q "Killed process $pid" && verdict=OOM
+    fi
+    tests/harness/loup_server.sh stop "$port" > /dev/null
+    n=NA
+    [ -f "$o/results/$t.out" ] && n=$(diff "$IN/expected/$t.out" "$o/results/$t.out" | wc -l)
+    echo "$t $n $hwm $secs $verdict" | tee -a "$out/summary.txt"
+done
