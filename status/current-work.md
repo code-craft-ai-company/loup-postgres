@@ -21,6 +21,12 @@
   per-statement growth: parse (raw tree kept, 8 KB), executor start (plan-state trees), planner, and the Result/Datum
   payload bug (1.36.2). CLAUDE.md leak rule amended (escaping casts; loup-ask native-bound-cast-of-call-result-freed).
   Worktrees a, b and the TRUNCATE fork removed.
+- 2026-12-10: wave 12c (PL/pgSQL) MERGED (4ada49b; utility.loup import conflict): plpgsql 5335->606, triggers
+  4190->2960, plancache 319->235 regress diff lines; PL call 89 us, row trigger 248 us. Open: ~3.3 KB leaked per PL
+  call (not located), event triggers, CALL/COMMIT in procedures, transition tables, INSTEAD OF triggers, WHERE
+  CURRENT OF, real plpgsql.* GUCs; unit files that bootstrap a catalog are slower (PL loads per session). Lead verify
+  running ($LOUP_PG_SCRATCH/lead/verify-4ada49b/summary.txt). Wave 12f (catalog sizes + statistics, ports 556xx,
+  scratch wave12-catalog-stats, notes wave12f-notes.md) started in its slot.
 - 2026-12-10 OOM CAUSE FOUND (lead, regress_each.sh 16 G cap, binary 1fb5e90, $LOUP_PG_SCRATCH/lead/regress-each-1fb5e90/group):
   of the 19 tests of the group, 17 peak 1.2-1.7 GB; type_sanity peaks 11 GB (311 s); opr_sanity hits 16 G and is killed
   on the pg_proc self-join `p1.prosrc = p2.prosrc AND p1.oid < p2.oid ...`. Our plan: Nested Loop of two Seq Scans
