@@ -49,8 +49,9 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Module modes: logic shared by the server and unit tests is `@mode(host.dual)` (runs interpreted under `loup test` and
   compiles native); `portable` forbids lists/classes; only I/O glue (postmaster, pqcomm, main) is `host.native`.
   Unit tests: `tests/unit/<area>/*_test.lpscr`, `@mode(host.scripted)`, `from debug.assert import (expectEq, expect, ...)`.
-- One native build at a time (user decision): `tools/env.sh` puts `tools/bin/loup` first on PATH, which runs `loup build`
-  under flock on `$LOUP_PG_SCRATCH/native-build.lock`. Agents wait on it instead of polling `free`.
+- At most two native builds at a time (user decision 2026-12-09, 64 GB RAM, 4 cores): `tools/env.sh` puts `tools/bin/loup`
+  first on PATH, which runs `loup build` in a free slot (`$LOUP_PG_SCRATCH/native-build.lock`, `native-build-2.lock`).
+  Run `tools/build.sh` bare; tests, `loup check` and test servers need no lock. At most 3 agents.
 - On-disk format is ours (user decision 2026-12-06): file/WAL bytes need not match upstream; everything client-visible,
   incl. the heap page layout seen via ctid/relpages/pageinspect, must (specs/compatibility-target.md, specs/storage.md).
 - Test servers: `tests/harness/loup_server.sh start|stop [PORT]` (pid file); never pgrep/pkill — a pattern can match

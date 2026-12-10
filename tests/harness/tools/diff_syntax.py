@@ -320,7 +320,7 @@ def check_mutations(variants):
 
 def loup_env():
     env = dict(os.environ)
-    # tools/bin first: its `loup build` waits for the project-wide native-build lock (one native build at a time)
+    # tools/bin first: its `loup build` waits for a native-build slot (at most two at a time)
     env["PATH"] = (os.path.join(ROOT, "tools", "bin") + os.pathsep + os.path.join(os.path.expanduser("~"), ".loup", "bin")
                    + os.pathsep + env.get("PATH", ""))
     env["LOUPPATH"] = os.path.join(ROOT, "source")

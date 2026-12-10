@@ -16,7 +16,7 @@ export LOUPPATH="${_LOUP_PG_ROOT}/source${LOUPPATH:+:${LOUPPATH}}"
 export LOUP_PG_SCRATCH="${LOUP_PG_SCRATCH:-/mnt/data/myron/scratch/loup-postgresql}"
 mkdir -p "$LOUP_PG_SCRATCH/tmp"
 export TMPDIR="$LOUP_PG_SCRATCH/tmp"
-# One native build at a time across all agents and the lead (user decision 2026-12-06): tools/bin/loup wraps
-# `loup build` in flock on $LOUP_PG_SCRATCH/native-build.lock. Scripts that call the real binary directly must use
-# `flock "$LOUP_PG_SCRATCH/native-build.lock" <build command>` themselves.
+# At most two native builds at a time across all agents and the lead (user decision 2026-12-09): tools/bin/loup
+# runs `loup build` in one of two flock slots under $LOUP_PG_SCRATCH. Scripts that call the real binary directly
+# must go through tools/bin/loup instead.
 export PATH="${_LOUP_PG_ROOT}/tools/bin:$PATH"
