@@ -5,8 +5,8 @@
 - Verified on main 1bf1677 (2026-12-09): 221/221 unit files, native build, 22/23 wire corpora identical; indexes
   differs only by the known gaps (hash/expression/partial indexes, one pg_class_oid_index column (t vs f),
   predtest). Logs in $LOUP_PG_SCRATCH/lead/verify-1bf1677/.
-- PAUSED (user, 2026-12-09): wave 12 agents told to stop, commit WIP on their branches and write
-  status/wave12a-notes.md / status/wave12b-notes.md there. NOT merged: branches worktree-agent-a7b36b404c550e47f
+- PAUSED (user, 2026-12-09): wave 12 agents stopped; WIP committed on their branches with notes in
+  status/wave12a-notes.md / status/wave12b-notes.md there. No agents, servers or build-lock holders running. NOT merged: branches worktree-agent-a7b36b404c550e47f
   (a: per-statement RSS growth, session leak harness; ports 551xx, scratch wave12-session-leaks) and
   worktree-agent-acd2731023b1f62c2 (b: predtest, partial/expression/hash indexes, TRUNCATE; ports 552xx, scratch
   wave12-predtest-indexes). To resume: read the notes files on each branch, then either continue on the branch or
@@ -17,6 +17,14 @@
   truncated inheritance parent hits "parallel bitmap heap scans is not supported yet"); merge it into (b) (expect a
   utility.loup conflict). Regress baselines on main: create_index 1830, hash_index 74, predicate 104, truncate 595,
   indexing 2384, foreign_key 3031, alter_table 2538.
+  (a) state: 445f40a WIP UNVERIFIED (no unit/wire run; only the planner teardown was built + measured: SELECT 1
+  46.3 -> 37.9 KB/stmt, join 524 -> 486 KB, insert 126 -> 117 KB; named Bind/Execute 11 KB, per connection 174 KB
+  unchanged). tools/leakcheck/session.py (28 modes, --probe, --repeat), leakprobe.loup hooks (env
+  LOUP_PG_LEAK_PROBE/REPEAT). NOT merge-ready: postgres.loup calls loup_arc_live()/__loup_runtime_vobj_live_count(),
+  which `loup check` rejects (decide: RSS only, a leak-build patch, or a Loup census API). Main suspected cause: the
+  known Loup bug (fixed in 1.36.2) that disables payload freeing for Result / fmgr Datum / catalog Datum program-wide
+  -> re-measure on 1.36.2 before chasing call sites. Also: ServerContext.unregister only marks pid -1, so its lists
+  grow per connection (fix written, not built). Data: $LOUP_PG_SCRATCH/wave12-session-leaks/.
   LESSON: never wrap `loup build` (or tools/build.sh) in an outer flock on native-build.lock: tools/bin/loup takes
   the same lock and deadlocks (agent b held it ~2 h on 2026-12-09). Run tools/build.sh bare. Agent (a) note: `byteLength()` on a match-bound string does not lower
   natively (status/loup-asks/native-unlowered-list-string-methods.md); `loup check` has no native/lowering mode, so
