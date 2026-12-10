@@ -1,0 +1,355 @@
+@mode(host.dual)
+
+# Tuple routing for INSERT into a partitioned table: the leaf partition of a row (ExecFindPartition with its
+# PartitionDispatch per partitioned table met, FormPartitionKeyDatum, the failing-row key description), the
+# row's conversion between the layouts of a parent and a partition (execute_attr_map_slot), and a partition's
+# constraint as an executable check (ExecPartitionCheck's ExecPrepareCheck).
+# Upstream: src/backend/executor/execPartition.c (ExecFindPartition, ExecInitPartitionDispatchInfo,
+# FormPartitionKeyDatum, ExecBuildSlotPartitionKeyDescription), execMain.c (ExecPartitionCheck),
+# access/common/tupconvert.c (execute_attr_map_slot).
+
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.list import (makeList);
+from backend.nodes.nodeFuncs import (fix_opfuncids);
+from backend.nodes.makefuncs import (makeBoolExpr);
+from backend.nodes.generated.node_enums import (AND_EXPR);
+from backend.executor.execnodes import (EState, TupleDesc, TupleTableSlot, ExprState, ExprContext,
+    slot_getallattrs);
+from backend.access.heap.heapam import (HeapScan);
+from backend.utils.time.snapmgr import (GetActiveSnapshot);
+from backend.executor.execExpr import (ExecInitExpr, ExprBuildContext);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.common.printtup import (OutputFuncs);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation, errtable);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.partcache import (PartitionKey, RelationGetPartitionKey);
+from backend.partitioning.partbounds import (PartitionDesc, RelationGetPartitionDesc, get_partition_for_tuple,
+    partitionAttrMap, attrMapIsIdentity, RelationGetPartitionQual);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.errcodes import (ERRCODE_CHECK_VIOLATION);
+
+## A row's columns in one relation's layout.
+pub class RowImage {
+    pub var values: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var nulls: list[bool] = [];
+
+    pub func constructor() { }
+}
+
+## execute_attr_map_slot: the row `values/refs/nulls` of the source layout in the target layout; `map` gives
+## for each target column the source column (1-based; 0: none, NULL).
+pub func convertRow(map: list[int], values: list[int], refs: list[Datum], nulls: list[bool]): RowImage {
+    var out = RowImage();
+    for (m in map) {
+        if (m > 0) {
+            out.values.push(values[m - 1]);
+            out.refs.push(refs[m - 1]);
+            out.nulls.push(nulls[m - 1]);
+        } else {
+            out.values.push(0);
+            out.refs.push(Datum.Word(0));
+            out.nulls.push(true);
+        }
+    }
+    return out;
+}
+
+## The map that converts rows of `fromRelid` into rows of `toRelid` (columns matched by name): for each column
+## of `toRelid` the column of `fromRelid`.
+pub safe func rowConversionMap(cache: SysCache, fromRelid: int, toRelid: int): list[int] {
+    return partitionAttrMap(cache, toRelid, fromRelid);
+}
+
+## Whether a conversion map changes nothing (`n`: the source's column count).
+pub func conversionIsIdentity(map: list[int], n: int): bool { return attrMapIsIdentity(map, n); }
+
+## One partitioned table of the tree a row is routed through (PartitionDispatch): its key, its partitions,
+## the compiled key expressions and, when its layout is not its parent's, the map from its parent's.
+pub class PartitionDispatch {
+    pub var relid: int;
+    pub var rel: Relation;
+    pub var key: PartitionKey;
+    pub var pdesc: PartitionDesc;
+    pub var desc: TupleDesc;
+    pub var keyExprs: list[ExprState] = [];
+    pub var slot: TupleTableSlot;
+    pub var econtext: ExprContext;
+    ## The map from the parent's layout (none for the root), and whether it is the identity.
+    pub var fromParent: list[int] = [];
+    pub var identity: bool = true;
+    ## The dispatch index of each partition that is partitioned itself (-1: none built yet or a leaf).
+    pub var subIndexes: list[int] = [];
+
+    pub func constructor(cache: SysCache, relid: int, estate: EState) {
+        self.relid = relid;
+        self.rel = RelationIdGetRelation(cache, relid);
+        self.key = RelationGetPartitionKey(cache, relid);
+        self.pdesc = RelationGetPartitionDesc(cache, relid, self.key, true);
+        self.desc = heapTupleDesc(self.rel);
+        self.slot = TupleTableSlot(self.desc);
+        self.econtext = ExprContext(estate);
+        for (e in self.key.partexprs) {
+            fix_opfuncids(e);
+            let es = ExecInitExpr(e, ExprBuildContext(estate, false));
+            self.keyExprs.push(es);
+        }
+        for (var i = 0; i < self.pdesc.nparts; i = i + 1) { self.subIndexes.push(-1); }
+    }
+}
+
+## PartitionTupleRouting: the dispatch information of the partitioned tables met so far, the root first.
+pub class PartitionTupleRouting {
+    pub var cache: SysCache;
+    pub var estate: EState;
+    pub var dispatches: list[PartitionDispatch] = [];
+    ## FormPartitionKeyDatum's outputs.
+    var keyValues: list[Datum] = [];
+    var keyNulls: list[bool] = [];
+
+    pub func constructor(cache: SysCache, estate: EState, rootRelid: int) {
+        self.cache = cache;
+        self.estate = estate;
+        let d = PartitionDispatch(cache, rootRelid, estate);
+        self.dispatches.push(d);
+    }
+
+    ## FormPartitionKeyDatum: the key values of a row of `pd`'s layout.
+    safe modifier func formKey(pd: PartitionDispatch, row: RowImage): void {
+        var kv: list[Datum] = [];
+        var kn: list[bool] = [];
+        let key = pd.key;
+        var ei = 0;
+        var slotFilled = false;
+        for (var i = 0; i < key.partnatts; i = i + 1) {
+            let a = key.partattrs[i];
+            if (a != 0) {
+                if (row.nulls[a - 1]) {
+                    kv.push(Datum.Word(0));
+                    kn.push(true);
+                } else if (key.parttypbyval[i]) {
+                    kv.push(Datum.Word(row.values[a - 1]));
+                    kn.push(false);
+                } else {
+                    kv.push(row.refs[a - 1]);
+                    kn.push(false);
+                }
+            } else {
+                var s = pd.slot;
+                if (not slotFilled) {
+                    s.clear();
+                    for (var c = 0; c < row.values.length(); c = c + 1) {
+                        s.values[c] = row.values[c];
+                        s.refs[c] = row.refs[c];
+                        s.isnull[c] = row.nulls[c];
+                    }
+                    s.storeVirtual();
+                    slotFilled = true;
+                }
+                var ec = pd.econtext;
+                ec.ecxt_scantuple = s;
+                var es = pd.keyExprs[ei];
+                let w = ExecEvalExpr(edits: es, edits: ec);
+                if (es.regnull[0]) {
+                    kv.push(Datum.Word(0));
+                    kn.push(true);
+                } else if (key.parttypbyval[i]) {
+                    kv.push(Datum.Word(w));
+                    kn.push(false);
+                } else {
+                    kv.push(es.regref[0]);
+                    kn.push(false);
+                }
+                ei = ei + 1;
+            }
+        }
+        self.keyValues = kv;
+        self.keyNulls = kn;
+    }
+
+    ## ExecFindPartition: the OID of the leaf partition for a row of the root's layout.
+    pub safe modifier func findPartition(values: list[int], refs: list[Datum], nulls: list[bool]): int {
+        var row = RowImage();
+        row.values = values;
+        row.refs = refs;
+        row.nulls = nulls;
+        var di = 0;
+        while (true) {
+            let pd = self.dispatches[di];
+            self.formKey(pd, row);
+            var partidx = -1;
+            if (pd.pdesc.nparts > 0) {
+                partidx = get_partition_for_tuple(pd.key, pd.pdesc, self.keyValues, self.keyNulls);
+            }
+            if (partidx < 0) {
+                let vd = self.keyDescription(pd);
+                var detail = "";
+                if (vd != "") { detail = "Partition key of the failing row contains " + vd + "."; }
+                let e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_CHECK_VIOLATION,
+                    message = "no partition of relation \"" + pd.rel.relname + "\" found for row", detail = detail,
+                    file = "execPartition.c", line = 331, routine = "ExecFindPartition");
+                throw PgError(errtable(e, self.cache, pd.rel));
+            }
+            let childOid = pd.pdesc.oids[partidx];
+            if (pd.pdesc.is_leaf[partidx]) { return childOid; }
+            var sub = pd.subIndexes[partidx];
+            if (sub < 0) {
+                var nd = PartitionDispatch(self.cache, childOid, self.estate);
+                nd.fromParent = rowConversionMap(self.cache, pd.relid, childOid);
+                nd.identity = conversionIsIdentity(nd.fromParent, pd.desc.natts);
+                self.dispatches.push(nd);
+                sub = self.dispatches.length() - 1;
+                var ix = pd.subIndexes;
+                var nix: list[int] = [];
+                for (var k = 0; k < ix.length(); k = k + 1) { if (k == partidx) { nix.push(sub); } else { nix.push(ix[k]); } }
+                var pdm = pd;
+                pdm.subIndexes = nix;
+            }
+            let nextd = self.dispatches[sub];
+            if (not nextd.identity) {
+                let conv = convertRow(nextd.fromParent, row.values, row.refs, row.nulls);
+                row = conv;
+            }
+            di = sub;
+        }
+        return 0;
+    }
+
+    ## ExecBuildSlotPartitionKeyDescription: "(key columns) = (values)", each value cut to 64 bytes.
+    safe func keyDescription(pd: PartitionDispatch): string {
+        var cols = "";
+        match runningFmgrSession() {
+            Some(sess) => {
+                match sess.pgGetPartkeydefColumns(pd.relid) {
+                    Some(c) => { cols = c; }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        let key = pd.key;
+        var kd = TupleDesc();
+        for (var i = 0; i < key.partnatts; i = i + 1) {
+            kd.addAttrRaw("k", key.parttypid[i], key.parttypmod[i], key.partcollation[i], key.parttyplen[i],
+                key.parttypbyval[i]);
+        }
+        var s = TupleTableSlot(kd);
+        for (var i = 0; i < key.partnatts; i = i + 1) {
+            s.isnull[i] = self.keyNulls[i];
+            match self.keyValues[i] {
+                Datum.Word(w) => {
+                    s.values[i] = w;
+                    s.refs[i] = Datum.Word(0);
+                }
+                _ => { s.refs[i] = self.keyValues[i]; }
+            }
+        }
+        s.storeVirtual();
+        var out = OutputFuncs(kd);
+        var vals = "";
+        for (var i = 0; i < key.partnatts; i = i + 1) {
+            if (i > 0) { vals = vals + ", "; }
+            if (self.keyNulls[i]) {
+                vals = vals + "null";
+            } else {
+                let v = out.output(i, edits: s);
+                if (v.byteLength() <= 64) { vals = vals + v; } else { vals = vals + clipUtf8(v, 64) + "..."; }
+            }
+        }
+        return "(" + cols + ") = (" + vals + ")";
+    }
+}
+
+## The first `maxlen` bytes of `s`, cut at a character boundary (pg_mbcliplen).
+func clipUtf8(s: string, maxlen: int): string {
+    if (s.byteLength() <= maxlen) { return s; }
+    var n = maxlen;
+    while (n > 0 and (s.byteAt(n) & 192) == 128) { n = n - 1; }
+    return s.substring(0, n);
+}
+
+## A partition's constraint compiled for ExecPartitionCheck (ExecPrepareCheck: a NULL result passes).
+pub class PartitionCheckState {
+    pub var any: bool = false;
+    pub var expr: ExprState;
+    pub var econtext: ExprContext;
+    pub var slot: TupleTableSlot;
+
+    pub func constructor(estate: EState, desc: TupleDesc) {
+        self.expr = ExprState();
+        self.econtext = ExprContext(estate);
+        self.slot = TupleTableSlot(desc);
+    }
+}
+
+## ExecPartitionCheck's set-up for partition `relid` of layout `desc`.
+pub safe func ExecInitPartitionCheck(cache: SysCache, relid: int, desc: TupleDesc, estate: EState): PartitionCheckState {
+    let quals = RelationGetPartitionQual(cache, relid);
+    return ExecInitQualCheck(quals, desc, estate);
+}
+
+## The check of an implicitly ANDed qual (Vars of varno 1) against rows of layout `desc`.
+pub safe func ExecInitQualCheck(quals: list[Node?], desc: TupleDesc, estate: EState): PartitionCheckState {
+    var st = PartitionCheckState(estate, desc);
+    if (quals.length() == 0) { return st; }
+    var expr: Node? = quals[0];
+    if (quals.length() > 1) {
+        let l = makeList(quals);
+        let be = makeBoolExpr(AND_EXPR, l, -1);
+        let bn: Node = be;
+        expr = Some(bn);
+    }
+    fix_opfuncids(expr);
+    st.expr = ExecInitExpr(expr, ExprBuildContext(estate, false));
+    st.any = true;
+    return st;
+}
+
+## ExecPartitionCheck: whether the row satisfies the partition constraint (NULL counts as satisfied).
+pub safe func ExecPartitionCheckPasses(edits st: PartitionCheckState, values: list[int], refs: list[Datum],
+        nulls: list[bool]): bool {
+    if (not st.any) { return true; }
+    var s = st.slot;
+    s.clear();
+    for (var i = 0; i < values.length(); i = i + 1) {
+        s.values[i] = values[i];
+        s.refs[i] = refs[i];
+        s.isnull[i] = nulls[i];
+    }
+    s.storeVirtual();
+    var ec = st.econtext;
+    ec.ecxt_scantuple = s;
+    let w = ExecEvalExpr(edits: st.expr, edits: ec);
+    if (st.expr.regnull[0]) { return true; }
+    return w != 0;
+}
+
+## Whether some row of table `relid` fails the implicitly ANDed qual `quals` (ExecCheck: NULL passes), the scan
+## of ATRewriteTable's partition constraint check and check_default_partition_contents.
+pub safe func relationRowsViolateQual(cache: SysCache, relid: int, quals: list[Node?]): bool {
+    if (quals.length() == 0) { return false; }
+    let rel = RelationIdGetRelation(cache, relid);
+    let desc = heapTupleDesc(rel);
+    var estate = EState(cache);
+    var st = ExecInitQualCheck(quals, desc, estate);
+    var slot = TupleTableSlot(desc);
+    var scan = HeapScan(rel, GetActiveSnapshot());
+    slot.setDeformer(scan.deformer);
+    slot.tableOid = relid;
+    var ec = st.econtext;
+    var failed = false;
+    while (scan.next(edits: slot)) {
+        slot_getallattrs(edits: slot);
+        ec.ecxt_scantuple = slot;
+        let w = ExecEvalExpr(edits: st.expr, edits: ec);
+        if (not st.expr.regnull[0] and w == 0) {
+            failed = true;
+            break;
+        }
+    }
+    scan.end();
+    return failed;
+}
