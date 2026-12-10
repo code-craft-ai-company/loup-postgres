@@ -1,6 +1,12 @@
 # Wave 12b notes: predtest, partial and expression indexes, TRUNCATE, hash AM (branch worktree-agent-acd2731023b1f62c2)
 
-## Merge-ready point: commit 7f676a7 (verified 2026-12-10)
+## Merge-ready points
+
+- **84b42a6** (latest, verified 2026-12-10): 7f676a7 plus ANALYZE expression statistics and the hash AM; see
+  "After the merge-ready point" for its verification. Merge this one unless a smaller step is wanted.
+- **7f676a7** (verified 2026-12-10): the wave 12b work, the TRUNCATE fork and the verification fixes.
+
+## Commit 7f676a7
 
 7f676a7 = main (merged at cca17c0) + the wave 12b work + the TRUNCATE fork (fb0395b, merged at 4e85a7a) + the
 fixes the verification needed. It is the commit to merge. The commits after it are later increments; see
