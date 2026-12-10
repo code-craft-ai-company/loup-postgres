@@ -21,6 +21,9 @@
   per-statement growth: parse (raw tree kept, 8 KB), executor start (plan-state trees), planner, and the Result/Datum
   payload bug (1.36.2). CLAUDE.md leak rule amended (escaping casts; loup-ask native-bound-cast-of-call-result-freed).
   Worktrees a, b and the TRUNCATE fork removed.
+- 2026-12-10: running agents: (c) PL/pgSQL (553xx), (d) partitioning (554xx, scratch wave12-partitioning,
+  notes status/wave12d-notes.md), (e) roles/privileges (555xx, wave12-roles, wave12e-notes.md). Lead: capped per-test
+  run of the OOM group (tests/harness/regress_each.sh, 16 G cap) in $LOUP_PG_SCRATCH/lead/regress-each-1fb5e90/group.
 - Wave 12 RESUMED (user, 2026-12-09) with 3 agents: (a) and (b) continue on their branches/worktrees after merging
   main; (b) merges the TRUNCATE fork; (c) PL/pgSQL in a new worktree (ports 553xx, scratch wave12-plpgsql).
 - State: main 1bf1677 (waves 11d+e merged), no worktrees, no agents, no test servers.
