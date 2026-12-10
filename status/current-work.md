@@ -21,6 +21,15 @@
   per-statement growth: parse (raw tree kept, 8 KB), executor start (plan-state trees), planner, and the Result/Datum
   payload bug (1.36.2). CLAUDE.md leak rule amended (escaping casts; loup-ask native-bound-cast-of-call-result-freed).
   Worktrees a, b and the TRUNCATE fork removed.
+- 2026-12-10 OOM CAUSE FOUND (lead, regress_each.sh 16 G cap, binary 1fb5e90, $LOUP_PG_SCRATCH/lead/regress-each-1fb5e90/group):
+  of the 19 tests of the group, 17 peak 1.2-1.7 GB; type_sanity peaks 11 GB (311 s); opr_sanity hits 16 G and is killed
+  on the pg_proc self-join `p1.prosrc = p2.prosrc AND p1.oid < p2.oid ...`. Our plan: Nested Loop of two Seq Scans
+  estimated rows=1 (cost 0.00..0.04) -> ~3,300^2 join-qual evaluations, each leaking (Result/Datum payload bug).
+  Root cause: catalogs report 0 pages to the planner (relcache RelationGetNumberOfBlocksById returns the fallback
+  relpages=0 for in-memory catalog relations; catboot "relpages is physical and not replicated"), while upstream
+  catalogs have relpages/reltuples/relallvisible and pg_statistic from initdb's ANALYZE + VACUUM FREEZE. NEXT item
+  (top priority, agent when a slot frees): catalog sizes and statistics as after upstream initdb; fixes these plans,
+  the indexes wire relpages line, and catalog EXPLAIN costs. The per-row leak itself waits for Loup 1.36.2.
 - 2026-12-10: running agents: (c) PL/pgSQL (553xx), (d) partitioning (554xx, scratch wave12-partitioning,
   notes status/wave12d-notes.md), (e) roles/privileges (555xx, wave12-roles, wave12e-notes.md). Lead: capped per-test
   run of the OOM group (tests/harness/regress_each.sh, 16 G cap) in $LOUP_PG_SCRATCH/lead/regress-each-1fb5e90/group.
