@@ -57,14 +57,30 @@ SQL functions with non-constant arguments overflowed int64 in murmurhash32 (also
 
 | test | main | b7 | final |
 |---|---|---|---|
-| plpgsql | 5335 | 1070 | FINAL_PL |
-| triggers | 4190 | 2960 | FINAL_TG |
-| plancache | 319 | 235 | FINAL_PC |
+| plpgsql | 5335 | 1070 | 606 |
+| triggers | 4190 | 2960 | 2960 |
+| plancache | 319 | 235 | 235 |
 
 What is left in plpgsql.out: COMMENT, partitions, CREATE DOMAIN, CREATE CAST, CREATE TABLE AS,
 debug_parallel_query, WHERE CURRENT OF (planner selectivity + execCurrentOf), SQL-level DECLARE/FETCH of a
 refcursor returned by a function, transition tables (REFERENCING NEW/OLD TABLE), INSTEAD OF triggers on views.
 triggers.out is mostly partitions, views, MERGE, ON CONFLICT.
+
+## Native cost (b9, measured over psql on one server)
+
+| work | time | RSS growth |
+|---|---|---|
+| PL function call (`RETURN NULL`), per call | 89 us | 3.3 KB |
+| row trigger (BEFORE INSERT, `NEW.a := NEW.a + 1`), per row | 248 us | |
+| DO loop iteration (`s := s + i % 7; t := 'x' \|\| i`) | 9 us | |
+| for comparison: non-inlined SQL function call (main's code) | 880 us | 129 KB |
+
+Before b9 the call was 190 us / 5.3 KB: format_procedure ran on every call (105 us alone) and every call
+rebuilt its simple expressions' ExprStates. Now the signature and the plpgsql.* settings are read only
+when compiling, and a simple expression's state lives with its plan (a recursive evaluation gets its own,
+as expr_simple_in_use). The remaining per-call growth has not been located (no profiler: perf is not
+allowed and the binary has no symbols); the Datum.Text payloads that are never freed natively
+(status/loup-asks/native-result-payload-release-disabled.md) are a part of it.
 
 ## Not done yet
 
