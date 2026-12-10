@@ -47,6 +47,9 @@ Privileges:
   SET ROLE to the new owner, who needs CREATE on the schema.
 - getObjectDescription of pg_default_acl entries (DROP SCHEMA ... CASCADE drops them through their AUTO
   dependency).
+- CREATE DATABASE needs CREATEDB and the right to SET ROLE to the OWNER (now honoured); CREATE SCHEMA needs
+  CREATE on the database and the right to SET ROLE to the AUTHORIZATION role; CREATE TYPE ... AS RANGE needs
+  USAGE on the subtype; DISCARD ALL resets the session authorization; has_function_privilege by name.
 
 ## Verification
 
@@ -55,10 +58,17 @@ Privileges:
   values taken from the reference cluster). Full suite (unit-full2.log): 190 passed, fmgr_test's implemented
   count updated (19 new built-ins), 34 timeouts under the machine's load, rerun with `--timeout 600`
   (unit-rerun1.log).
-- Native build (build4.log) and the wire corpora through tests/harness/diff_psql.sh: roles.cases (138 cases) and
-  privileges.cases (121 cases) identical to the reference; every other corpus identical, except the known
-  pg_class_oid_index relpages line of indexes.cases (as on main) (wire-b3/).
-- Regress before (main's binary) and after: regress-before/ and regress-after/ (summary.txt each).
+- Native build (build7.log, binary copied to postgres-b7) and every wire corpus through
+  tests/harness/diff_psql.sh (wire-b7/, wire-b7.summary): 24 of 25 identical, roles.cases and privileges.cases
+  included; indexes.cases differs only in the known pg_class_oid_index relpages line (as on main).
+- Regress, one test at a time (tests/harness/regress_each.sh), main's binary at e9e23b7 (regress-before/)
+  against this branch (regress-after/ with postgres-b4, then regress-b7/ for the tests the last fixes touched).
+  Diff lines: create_role 430 -> 32, privileges 4640 -> 2322, init_privs 8 -> 0, roleattributes 384 -> 0,
+  rowsecurity 5905 -> 5399, dependency 171 -> 93, create_schema 84 -> 4, database 55 -> 39, updatable_views
+  3410 -> 2921, stats_ext 5793 -> 5627, guc 264 -> 254; no test got worse except rangetypes 409 -> 415: its
+  role section now runs, and the DROP TYPE ... CASCADE it reaches failed before too ("describing objects of
+  catalog 2605"), so DROP ROLE now reports the leftover type; its other changed lines are the arithmetic
+  overflow errors that move between runs on main as well. join and lock die under the 16G cap before and after.
 
 ## Loup note (not filed)
 
