@@ -1,0 +1,367 @@
+@mode(host.dual)
+
+# Dependencies of objects on roles (owners, roles named in ACLs, policy targets), as DROP ROLE checks them.
+# Upstream: src/backend/catalog/pg_shdepend.c (checkSharedDependencies, shared_dependency_comparator,
+# storeObjectDescription, recordDependencyOnOwner, updateAclDependencies).
+#
+# This server does not write pg_shdepend rows: the dependencies a pg_shdepend scan would find are derived from
+# the catalogs that hold them (owner columns, ACL columns, pg_auth_members grantors, pg_policy roles), with
+# upstream's rules for which rows record them: no dependency on a pinned role (OID below
+# FirstUnpinnedObjectId), none on the owner from its own object's ACL, none for indexes, TOAST tables, composite
+# types' pg_class rows, implicit array types, multirange types and tables' row types. Local and shared objects
+# are reported sorted by OID as upstream sorts them, then one line per other database with dependent objects.
+
+from backend.catalog.catstore import (CatTuple, AclItem, Datum, ACL_ID_PUBLIC);
+from backend.catalog.heap import (catalogTuples);
+from backend.catalog.catxact import (catalogStore, hasCatalogStore);
+from backend.catalog.objectaddress import (getObjectDescriptionMissingOk, getRelationDescription);
+from backend.catalog.generated.pg_authid_d import (AuthIdRelationId, Anum_pg_authid_rolname);
+from backend.catalog.generated.syscache_ids import (AUTHOID, RELOID, NAMESPACEOID);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.fmgr.fmgrsession import (FmgrSession, runningFmgrSession);
+from backend.utils.time.snapmgr import (MyProc);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_INTERNAL_ERROR);
+
+## SharedDependencyType.
+pub const SHARED_DEPENDENCY_OWNER: int = 111;
+pub const SHARED_DEPENDENCY_ACL: int = 97;
+pub const SHARED_DEPENDENCY_INITACL: int = 105;
+pub const SHARED_DEPENDENCY_POLICY: int = 114;
+pub const SHARED_DEPENDENCY_TABLESPACE: int = 116;
+
+const FirstUnpinnedObjectId: int = 12000;
+const MAX_REPORTED_DEPS: int = 100;
+
+const RelationRelationId: int = 1259;
+const TypeRelationId: int = 1247;
+const ProcedureRelationId: int = 1255;
+const NamespaceRelationId: int = 2615;
+const LanguageRelationId: int = 2612;
+const DatabaseRelationId: int = 1262;
+const TableSpaceRelationId: int = 1213;
+const AuthMemRelationId: int = 1261;
+const DefaultAclRelationId: int = 826;
+const PolicyRelationId: int = 3256;
+const AttributeRelationId: int = 1249;
+
+## One dependency found: the dependent object and the dependency type.
+pub struct ShDependObject {
+    pub let classid: int;
+    pub let objid: int;
+    pub let objsubid: int;
+    pub let deptype: int;
+}
+
+## The catalogs (other than pg_class, pg_type, pg_attribute and pg_policy) whose rows depend on their owner:
+## [classid, oid column, owner column, ACL column (0: none)].
+func ownedCatalogs(): list[list[int]] {
+    return [[ProcedureRelationId, 1, 4, 30], [NamespaceRelationId, 1, 3, 4], [LanguageRelationId, 1, 3, 9],
+        [2617, 1, 4, 0], [2616, 1, 5, 0], [2753, 1, 5, 0], [3456, 1, 4, 0], [2607, 1, 4, 0], [3602, 1, 4, 0],
+        [3600, 1, 4, 0], [3381, 1, 5, 0], [3466, 1, 4, 0], [3079, 1, 3, 0], [2328, 1, 3, 7], [1417, 1, 3, 7],
+        [6104, 1, 3, 0], [2995, 1, 2, 3]];
+}
+
+## The shared catalogs whose rows depend on their owner: [classid, oid column, owner column, ACL column].
+func sharedOwnedCatalogs(): list[list[int]] {
+    return [[DatabaseRelationId, 1, 3, 18], [TableSpaceRelationId, 1, 3, 4], [6100, 1, 5, 0]];
+}
+
+func isPinnedRole(roleid: int): bool { return roleid < FirstUnpinnedObjectId; }
+
+## Whether `roleid` is among the ACL's members (grantees and grantors, aclmembers) other than the owner.
+func aclMentions(acl: list[AclItem], ownerId: int, roleid: int): bool {
+    if (roleid == ownerId) { return false; }
+    for (a in acl) {
+        if (a.grantee == roleid or a.grantor == roleid) { return true; }
+    }
+    return false;
+}
+
+func aclOf(t: CatTuple, att: int): list[AclItem] {
+    if (att == 0 or t.isNull(att)) { return []; }
+    return t.getAcl(att);
+}
+
+## The rows of catalog `relid` in the current database (dbOid 0) or the committed rows of database `dbOid`.
+safe func shdepRows(cache: SysCache, dbOid: int, relid: int): list[CatTuple] {
+    if (dbOid == 0) { return catalogTuples(cache, relid); }
+    let rel = catalogStore(dbOid).current.relation(relid);
+    var out: list[CatTuple] = [];
+    for (t in rel.tuples) { out.push(t); }
+    return out;
+}
+
+## The objects of one database (the current one for dbOid 0) that depend on role `roleid`.
+safe func localDependents(cache: SysCache, dbOid: int, roleid: int): list[ShDependObject] {
+    var out: list[ShDependObject] = [];
+    # pg_class (no owner dependency for indexes, TOAST tables and composite types' rows)
+    var compositeRels: list[int] = [];
+    var nonCompositeRels: list[int] = [];
+    for (t in shdepRows(cache, dbOid, RelationRelationId)) {
+        let relkind = t.getText(18);
+        let oid = t.getOid(1);
+        if (relkind == "c") { compositeRels.push(oid); } else { nonCompositeRels.push(oid); }
+        if (relkind == "c" or relkind == "t" or relkind == "i" or relkind == "I") { continue; }
+        let owner = t.getOid(6);
+        if (owner == roleid) {
+            out.push(ShDependObject(classid = RelationRelationId, objid = oid, objsubid = 0,
+                deptype = SHARED_DEPENDENCY_OWNER));
+        }
+        if (aclMentions(aclOf(t, 32), owner, roleid)) {
+            out.push(ShDependObject(classid = RelationRelationId, objid = oid, objsubid = 0,
+                deptype = SHARED_DEPENDENCY_ACL));
+        }
+    }
+    # column privileges (pg_attribute.attacl), the relation's owner excluded
+    for (t in shdepRows(cache, dbOid, AttributeRelationId)) {
+        if (t.isNull(22)) { continue; }
+        let relid = t.getOid(1);
+        var owner = 0;
+        for (c in shdepRows(cache, dbOid, RelationRelationId)) {
+            if (c.getOid(1) == relid) { owner = c.getOid(6); }
+        }
+        if (aclMentions(t.getAcl(22), owner, roleid)) {
+            out.push(ShDependObject(classid = RelationRelationId, objid = relid, objsubid = t.getInt(5),
+                deptype = SHARED_DEPENDENCY_ACL));
+        }
+    }
+    # pg_type (not for implicit arrays, multiranges and tables' row types)
+    for (t in shdepRows(cache, dbOid, TypeRelationId)) {
+        if (t.getText(7) == "m") { continue; }
+        if (t.getOid(14) != 0 and t.getOid(13) == 6179) { continue; }
+        let typrelid = t.getOid(12);
+        if (typrelid != 0) {
+            var composite = false;
+            for (r in compositeRels) { if (r == typrelid) { composite = true; } }
+            if (not composite) { continue; }
+        }
+        let owner = t.getOid(4);
+        let oid = t.getOid(1);
+        if (owner == roleid) {
+            out.push(ShDependObject(classid = TypeRelationId, objid = oid, objsubid = 0,
+                deptype = SHARED_DEPENDENCY_OWNER));
+        }
+        if (aclMentions(aclOf(t, 32), owner, roleid)) {
+            out.push(ShDependObject(classid = TypeRelationId, objid = oid, objsubid = 0,
+                deptype = SHARED_DEPENDENCY_ACL));
+        }
+    }
+    for (spec in ownedCatalogs()) {
+        for (t in shdepRows(cache, dbOid, spec[0])) {
+            let owner = t.getOid(spec[2]);
+            let oid = t.getOid(spec[1]);
+            if (owner == roleid) {
+                out.push(ShDependObject(classid = spec[0], objid = oid, objsubid = 0,
+                    deptype = SHARED_DEPENDENCY_OWNER));
+            }
+            if (aclMentions(aclOf(t, spec[3]), owner, roleid)) {
+                out.push(ShDependObject(classid = spec[0], objid = oid, objsubid = 0,
+                    deptype = SHARED_DEPENDENCY_ACL));
+            }
+        }
+    }
+    # pg_default_acl: the role the entry belongs to (owner) and the roles in its ACL
+    for (t in shdepRows(cache, dbOid, DefaultAclRelationId)) {
+        let owner = t.getOid(2);
+        let oid = t.getOid(1);
+        if (owner == roleid) {
+            out.push(ShDependObject(classid = DefaultAclRelationId, objid = oid, objsubid = 0,
+                deptype = SHARED_DEPENDENCY_OWNER));
+        }
+        if (aclMentions(aclOf(t, 5), owner, roleid)) {
+            out.push(ShDependObject(classid = DefaultAclRelationId, objid = oid, objsubid = 0,
+                deptype = SHARED_DEPENDENCY_ACL));
+        }
+    }
+    # pg_policy: the roles a policy applies to
+    for (t in shdepRows(cache, dbOid, PolicyRelationId)) {
+        if (t.isNull(6)) { continue; }
+        for (r in t.getIntArray(6)) {
+            if (r == roleid) {
+                out.push(ShDependObject(classid = PolicyRelationId, objid = t.getOid(1), objsubid = 0,
+                    deptype = SHARED_DEPENDENCY_POLICY));
+            }
+        }
+    }
+    return out;
+}
+
+## The shared objects that depend on role `roleid`.
+safe func sharedDependents(cache: SysCache, roleid: int): list[ShDependObject] {
+    var out: list[ShDependObject] = [];
+    for (spec in sharedOwnedCatalogs()) {
+        for (t in catalogTuples(cache, spec[0])) {
+            let owner = t.getOid(spec[2]);
+            let oid = t.getOid(spec[1]);
+            if (owner == roleid) {
+                out.push(ShDependObject(classid = spec[0], objid = oid, objsubid = 0,
+                    deptype = SHARED_DEPENDENCY_OWNER));
+            }
+            if (aclMentions(aclOf(t, spec[3]), owner, roleid)) {
+                out.push(ShDependObject(classid = spec[0], objid = oid, objsubid = 0,
+                    deptype = SHARED_DEPENDENCY_ACL));
+            }
+        }
+    }
+    # pg_auth_members: a grant depends on its grantor
+    for (t in catalogTuples(cache, AuthMemRelationId)) {
+        if (t.getOid(4) == roleid) {
+            out.push(ShDependObject(classid = AuthMemRelationId, objid = t.getOid(1), objsubid = 0,
+                deptype = SHARED_DEPENDENCY_ACL));
+        }
+    }
+    return out;
+}
+
+## shared_dependency_comparator: OID, then catalog, then sub-ID, then dependency type.
+func shdepLess(a: ShDependObject, b: ShDependObject): bool {
+    if (a.objid != b.objid) { return a.objid < b.objid; }
+    if (a.classid != b.classid) { return a.classid < b.classid; }
+    if (a.objsubid != b.objsubid) { return a.objsubid < b.objsubid; }
+    return a.deptype < b.deptype;
+}
+
+## The objects sorted with shdepLess (an insertion sort; no comparator closure).
+func sortShDepend(xs: list[ShDependObject]): list[ShDependObject] {
+    var out: list[ShDependObject] = [];
+    for (x in xs) {
+        var pos = out.length();
+        while (pos > 0 and shdepLess(x, out[pos - 1])) { pos = pos - 1; }
+        var next: list[ShDependObject] = [];
+        for (var i = 0; i < pos; i = i + 1) { next.push(out[i]); }
+        next.push(x);
+        for (var i = pos; i < out.length(); i = i + 1) { next.push(out[i]); }
+        out = next;
+    }
+    return out;
+}
+
+func roleName(cache: SysCache, roleid: int): string {
+    match SearchSysCache1(cache, AUTHOID, Datum.Int(roleid)) {
+        Some(t) => { return t.getText(Anum_pg_authid_rolname); }
+        None => { return ""; }
+    }
+}
+
+## getObjectDescription for the classes objectaddress.loup does not describe yet (pg_auth_members,
+## pg_default_acl, pg_policy), else its description.
+safe func shdepObjectDescription(sess: FmgrSession, classid: int, objid: int, objsubid: int): string {
+    let cache = sess.cache;
+    if (classid == AuthMemRelationId) {
+        for (t in catalogTuples(cache, AuthMemRelationId)) {
+            if (t.getOid(1) == objid) {
+                return "membership of role " + roleName(cache, t.getOid(3)) + " in role " + roleName(cache, t.getOid(2));
+            }
+        }
+        return "";
+    }
+    if (classid == PolicyRelationId) {
+        for (t in catalogTuples(cache, PolicyRelationId)) {
+            if (t.getOid(1) == objid) {
+                return "policy " + t.getText(2) + " on " + getRelationDescription(sess, t.getOid(3), false);
+            }
+        }
+        return "";
+    }
+    if (classid == DefaultAclRelationId) {
+        for (t in catalogTuples(cache, DefaultAclRelationId)) {
+            if (t.getOid(1) == objid) { return defaultAclDescription(cache, t); }
+        }
+        return "";
+    }
+    return getObjectDescriptionMissingOk(sess, classid, objid, objsubid);
+}
+
+## getObjectDescription of a pg_default_acl row.
+func defaultAclDescription(cache: SysCache, t: CatTuple): string {
+    let rolename = roleName(cache, t.getOid(2));
+    let nsp = t.getOid(3);
+    let objtype = t.getText(4);
+    var what = "new relations";
+    if (objtype == "S") { what = "new sequences"; }
+    if (objtype == "f") { what = "new functions"; }
+    if (objtype == "T") { what = "new types"; }
+    if (objtype == "n") { what = "new schemas"; }
+    if (objtype == "L") { what = "new large objects"; }
+    if (nsp != 0) {
+        var nspname = "";
+        match get_namespace_name(cache, nsp) {
+            Some(n) => { nspname = n; }
+            None => {}
+        }
+        return "default privileges on " + what + " belonging to role " + rolename + " in schema " + nspname;
+    }
+    return "default privileges on " + what + " belonging to role " + rolename;
+}
+
+## storeObjectDescription for a local or shared object.
+func depLine(deptype: int, objdesc: string): string {
+    if (deptype == SHARED_DEPENDENCY_OWNER) { return "owner of " + objdesc; }
+    if (deptype == SHARED_DEPENDENCY_ACL) { return "privileges for " + objdesc; }
+    if (deptype == SHARED_DEPENDENCY_INITACL) { return "initial privileges for " + objdesc; }
+    if (deptype == SHARED_DEPENDENCY_POLICY) { return "target of " + objdesc; }
+    return "tablespace for " + objdesc;
+}
+
+## checkSharedDependencies(classId, objectId): the DETAIL listing the objects that depend on the shared object
+## (only roles here), "" when none. A pinned role cannot be dropped at all.
+pub safe func checkSharedDependencies(cache: SysCache, classid: int, objid: int): string {
+    let sess: FmgrSession = runningSession();
+    if (classid == AuthIdRelationId and isPinnedRole(objid)) {
+        throw PgError(makeError(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop role " + roleName(cache, objid) +
+            " because it is required by the database system", "pg_shdepend.c", 703, "checkSharedDependencies"));
+    }
+    var objects = localDependents(cache, 0, objid);
+    for (o in sharedDependents(cache, objid)) { objects.push(o); }
+    let sorted = sortShDepend(objects);
+    var lines: list[string] = [];
+    var notReported = 0;
+    for (o in sorted) {
+        let desc = shdepObjectDescription(sess, o.classid, o.objid, o.objsubid);
+        if (desc == "") { continue; }
+        if (lines.length() < MAX_REPORTED_DEPS) { lines.push(depLine(o.deptype, desc)); } else {
+            notReported = notReported + 1;
+        }
+    }
+    # the other databases: one count each, in pg_database order
+    let myDb = MyProc().databaseId;
+    var notReportedDbs = 0;
+    for (d in catalogTuples(cache, DatabaseRelationId)) {
+        let dbOid = d.getOid(1);
+        if (dbOid == myDb or not hasCatalogStore(dbOid)) { continue; }
+        let n = localDependents(cache, dbOid, objid).length();
+        if (n == 0) { continue; }
+        if (lines.length() < MAX_REPORTED_DEPS) {
+            var word = "objects";
+            if (n == 1) { word = "object"; }
+            lines.push(n.to_string() + " " + word + " in database " + d.getText(2));
+        } else {
+            notReportedDbs = notReportedDbs + 1;
+        }
+    }
+    var detail = lines.join("\n");
+    if (notReported > 0) {
+        var word = "objects";
+        if (notReported == 1) { word = "object"; }
+        detail = detail + "\nand " + notReported.to_string() + " other " + word + " (see server log for list)";
+    }
+    if (notReportedDbs > 0) {
+        var word = "databases";
+        if (notReportedDbs == 1) { word = "database"; }
+        detail = detail + "\nand objects in " + notReportedDbs.to_string() + " other " + word +
+            " (see server log for list)";
+    }
+    return detail;
+}
+
+func runningSession(): FmgrSession {
+    match runningFmgrSession() {
+        Some(s) => { return s; }
+        None => {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "no running session for object descriptions",
+                "pg_shdepend.loup", 0, "checkSharedDependencies"));
+        }
+    }
+}
