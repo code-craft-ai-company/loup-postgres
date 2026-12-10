@@ -98,12 +98,28 @@ binary of this commit, `final2/postgres`). Run-to-run noise is a few bytes.
 | prepare-deallocate | 11928 | 11928 | +0% |
 | connect | 174699 | 892 | -99% |
 
+- After merging main at 1fb5e90 (wave 12b), the merged build (`logs/session-merged.txt`) gives the same
+  numbers within 1.5 KB (select-index 121.7 KB), and `connect` 146 B per connection.
 - `connect`: 99% less. The remaining ~0.9 KB per connection is in the postmaster's or backend's list/string
   growth that no census counts.
 - The planned-statement modes: 6-19% less, from the planner and executor teardowns and the GUC fixes.
+- `tools/leakcheck.sh` (`logs/leakcheck-final.log`, `logs/leakcheck-main.log`): `datetime` 188.7 MB per pass
+  on main → 40.9 MB (DateTkn, item 3); `backend` 26.9 MB, `numeric` 83.5 MB and `float` 98 KB per pass are
+  unchanged; `parse` passes (4 KB). README's older numbers were updated.
 - Build p2, which also had the 16 cast rewrites reverted below, measured ext-unnamed 86.6 KB, ext-parse 13.5 KB
   and prepare-deallocate 8.5 KB. Those gains went away with the revert, so they probably came from objects freed
   too early, not from a real fix.
+
+## Verification (merged with main at 1fb5e90; logs under `$LOUP_PG_SCRATCH/wave12-session-leaks/logs/`)
+
+- `loup check`: clean (`check-merged.log`).
+- Native build: `tools/build.sh` succeeds (`build-merged.log`, binary kept as `merged/postgres`).
+- Unit suite, `JOBS=2 tools/test.sh`: 204 passed, 0 failed, 20 over the 300 s per-file cap on the loaded machine
+  (`unit-merged.log`); those 20 rerun with `--timeout 2400`: 20 passed (`unit-merged-reruns.log`).
+- Wire corpora, all 24 through diff_psql.sh (`wire-merged/summary.txt`): identical except indexes, whose 2
+  lines (pg_class_oid_index relpages) are the ones wave 12b reports for main. Before the merge, all 23 matched
+  main's binary (`wire-final2/` vs `wire-main/`, indexes identical to main's 24 lines).
+- `tools/leakcheck.sh`: see "Measured".
 
 ## Where the bytes are (build p2, `logs/repeat-p2.txt`, `logs/probe-repeat-p2.txt`)
 

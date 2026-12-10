@@ -239,15 +239,16 @@ allocator's pools. Each build takes 1-3 minutes and up to about 1.5 GB, so run o
 `tools/leakcheck/wrap.py` turns a program's `main` into one pass of that loop. That is how the existing
 checkers are reused unchanged.
 
-Status at the time of writing (5 passes):
-- `parse` passes: 4 KB over passes 2-5.
+Status on 2026-12-10 (5 passes, Loup 1.36.1; main at cc2906e vs the wave 12a branch, status/wave12a-notes.md):
+- `parse` passes: 4 KB over passes 2-5 (branch; main not re-run).
 - The other four fail, because loup-llvm never frees the payloads of `Result` or fmgr's `Datum` in these
   programs (status/loup-asks/native-result-payload-release-disabled.md):
-  - `backend`: 21 MB per pass. About 18 MB of that is the catalog bootstrap. Measured one at a time, its
-    lookups and fmgr calls are 0 bytes a call, except `lower()` at 72 bytes, the result string.
-  - `numeric`: 68 MB per pass.
-  - `datetime`: 96 MB per pass.
-  - `float`: 66 KB per pass.
+  - `backend`: 26.9 MB per pass on both. Most of it is the catalog bootstrap. Measured one at a time (earlier),
+    its lookups and fmgr calls are 0 bytes a call, except `lower()` at 72 bytes, the result string.
+  - `numeric`: 83.5 MB per pass on both.
+  - `datetime`: 188.7 MB per pass on main, 40.9 MB on the branch (datetime's keyword table entry `DateTkn` is
+    a class there: natively every lookup copied the cached table's structs and never freed the copies).
+  - `float`: 98 KB per pass on both.
 
 Re-run them when that is fixed in Loup. Until then, use them to compare a change against the numbers above.
 
