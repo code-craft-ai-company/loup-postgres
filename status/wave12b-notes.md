@@ -78,4 +78,21 @@ natively, not unit-tested and not wire-checked**. Only `loup check` has been run
    - ANALYZE statistics for expression index columns (examine_variable / examine_indexcol_variable already read the index's pg_statistic, but ANALYZE does not write them yet);
    - the hash AM (hash.c, hashpage, hashinsert, hashovfl, hashsearch, hashutil, hashsort; about 4-5k C lines). The dispatch points are index.loup (build), execIndexing (insert), indexam.loup (beginscan), vacuumlazy (bulkdelete) and plancat_index (AM flags), and relcache_index still refuses relam != btree;
    - performance: RelationGetIndexExpressions/Predicate re-parse on every call, so cache them per index if it shows up.
-6. TRUNCATE was done by a fork on branch `worktree-agent-a844533ea9db50b8e`; see its report and commits. It needs merging into this branch. Likely overlap: `tcop/utility.loup`, and index build calls in `catalog/index.loup`.
+6. TRUNCATE: done by a fork on branch `worktree-agent-a844533ea9db50b8e`, commit fb0395b (WIP).
+   - Files:
+     - new `commands/tablecmds_truncate.loup`;
+     - `tcop/utility.loup` (dispatch);
+     - `sequence.loup` (ResetSequence);
+     - `trigger_exec.loup` (BS/AS TRUNCATE triggers);
+     - `storage.loup` (RelationStorageCreatedAt);
+     - `tests/unit/tcop/truncate_test.lpscr` and `tests/compat/wire/truncate.cases` (both new).
+   - What it covers:
+     - ONLY and inheritance;
+     - the check errors, with upstream LOCATION lines;
+     - RESTRICT (heap.c:4138 error) and CASCADE (its NOTICE);
+     - a new relfilenode for the table, its TOAST table and its indexes (rollback-safe), and in-place truncation for storage created in the same subtransaction;
+     - RESTART IDENTITY;
+     - statement-level TRUNCATE triggers.
+   - Verified: native build OK in that worktree, truncate_test 5/5, and truncate.cases identical except 3 lines. Two were dropped as unrelated gaps (pg_relation_size, information_schema). One is a real gap: after `TRUNCATE wtr_f*` on an inheritance tree, `SELECT count(*) FROM wtr_f` hits "parallel bitmap heap scans is not supported yet". The likely cause is the estimate from relpages 0 / reltuples -1. The repro is `$LOUP_PG_SCRATCH/wave12-truncate/q1.sql`.
+   - Unverified: full unit suite, regress truncate (baseline 595), leakcheck.
+   - To merge: fb0395b into this branch. The only overlap is utility.loup, a small conflict. The fork calls `index_build(cache, heapoid, indexoid)`, so check that signature still matches here.
