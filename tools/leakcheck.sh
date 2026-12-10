@@ -24,7 +24,7 @@ cd "$(dirname "$0")/.."
 . tools/env.sh
 ulimit -c 0
 repo="$(pwd)"
-work="$LOUP_PG_SCRATCH/leakcheck"
+work="${LEAKCHECK_WORK:-$LOUP_PG_SCRATCH/leakcheck}"   # LEAKCHECK_WORK: another build directory (agents running at once)
 passes="${PASSES:-5}"
 max_kb="${MAX_KB:-64}"
 all=(parse backend numeric datetime float)
