@@ -5,8 +5,14 @@
 - Verified on main 1bf1677 (2026-12-09): 221/221 unit files, native build, 22/23 wire corpora identical; indexes
   differs only by the known gaps (hash/expression/partial indexes, one pg_class_oid_index column (t vs f),
   predtest). Logs in $LOUP_PG_SCRATCH/lead/verify-1bf1677/.
-- Running: wave 12 (NEXT): (a) per-statement RSS growth (ports 551xx, scratch wave12-session-leaks);
-  (b) predtest + partial/expression/hash indexes + TRUNCATE (ports 552xx, scratch wave12-predtest-indexes).
+- PAUSED (user, 2026-12-09): wave 12 agents told to stop, commit WIP on their branches and write
+  status/wave12a-notes.md / status/wave12b-notes.md there. NOT merged: branches worktree-agent-a7b36b404c550e47f
+  (a: per-statement RSS growth, session leak harness; ports 551xx, scratch wave12-session-leaks) and
+  worktree-agent-acd2731023b1f62c2 (b: predtest, partial/expression/hash indexes, TRUNCATE; ports 552xx, scratch
+  wave12-predtest-indexes). To resume: read the notes files on each branch, then either continue on the branch or
+  review + merge --no-ff + verify as usual. Agent (a) note: `byteLength()` on a match-bound string does not lower
+  natively (status/loup-asks/native-unlowered-list-string-methods.md); `loup check` has no native/lowering mode, so
+  it does not catch such errors before a build.
 - Wave 10 merged at 93a560d (below).
 - Verified on main 93a560d (2026-12-08 18:53): 208/208 unit files, native build (47.3 MB), all 15 wire corpora
   identical except indexes (74 lines, unchanged from 19e9d1d: MIN/MAX via index, hash AM). Logs in
