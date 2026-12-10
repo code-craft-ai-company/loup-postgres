@@ -6,6 +6,10 @@
   at most 3 agents (JOBS=2 each), full pg_regress run now on 1.36.1. The interim "everything heavy takes the build
   lock" rule is dropped: unit tests, `loup check`, servers run without a lock. Full pg_regress on a9004b0 started
   2026-12-09 (port 54390, binary + rss.log + regress.log in $LOUP_PG_SCRATCH/lead/regress-full-a9004b0/).
+  RESULT: 18/243 in 530 s. The server was OOM-KILLED by the kernel at 20:25 at 51 GB anon RSS, during the
+  20-test group geometry..encoding (it grows ~7 GB/min from ~20:18, same group that hit 12.9 GB on 15 GB). Every test from
+  copy (61) on got "connection refused". Only postgres was killed (agents unharmed). Do NOT rerun the full
+  schedule without a memory cap; next: find the test(s) in that group that balloon (single tests, capped, RSS logged).
 - Wave 12 RESUMED (user, 2026-12-09) with 3 agents: (a) and (b) continue on their branches/worktrees after merging
   main; (b) merges the TRUNCATE fork; (c) PL/pgSQL in a new worktree (ports 553xx, scratch wave12-plpgsql).
 - State: main 1bf1677 (waves 11d+e merged), no worktrees, no agents, no test servers.
