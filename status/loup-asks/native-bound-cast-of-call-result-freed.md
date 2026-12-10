@@ -14,8 +14,8 @@ con = cp;                      # con is a `var con: Const` the function goes on 
 on the libOS lane, every constant-folded CASE or COALESCE failed with `unrecognized node type: 0` in exprType
 (clauses.loup applyRelabelType, eceMutate), every UNION ALL with `unrecognized node type: 6` in
 pull_up_union_leaf_queries, and ALTER TABLE / foreign key / rule / trigger / view corpora crashed the backend.
-`loup run` and the unit tests (interpreted) were fine. Reverting the 16 sites to `let x: T = f()! as T;` (which
-leaks, per the other ask) restored the wire corpora (`tests/compat/wire/`, build of WAVE12A_FIX_COMMIT).
+The interpreted unit suite showed no failure with them. Reverting the 16 sites to `let x: T = f()! as T;` (which
+leaks, per the other ask) restored the wire corpora (`tests/compat/wire/`, the build of commit d071f37).
 
 The sites (all reverted): optimizer/path/pathkeys.loup (1), plan/initsplan.loup (1), plan/planagg.loup (1),
 util/clauses.loup (2), parser/analyze.loup (1), analyze_dml.loup (1), parse_expr.loup (3),

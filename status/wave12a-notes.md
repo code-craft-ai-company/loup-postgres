@@ -1,11 +1,11 @@
-# Wave 12a: session memory growth (notes, 2026-12-09)
+# Wave 12a: session memory growth (notes, 2026-12-10)
 
 Goal: the native server's RSS grows with every statement and every connection; it should grow by about 0.
 Branch `worktree-agent-a7b36b404c550e47f`. Scratch: `$LOUP_PG_SCRATCH/wave12-session-leaks/` (`logs/` has
 every run quoted below; `base/postgres` is main's binary at cc2906e, whose source/ is main's today).
 
-Result: the harness, the probes and a first round of fixes. Growth is down 7-40% depending on the statement
-(table below), but most of it is still there. What remains is mostly whole-program release decisions of
+Result: the harness, the probes and a first round of fixes. Per connection, growth is down 99% (174.7 KB to
+0.9 KB). Per planned statement it is down 6-19% (table below), so most of it is still there. What remains is mostly whole-program release decisions of
 loup-llvm 1.36.1 that the server cannot change per site (see "What is left").
 
 ## The harness (tests/README.md, "Session-level leak check")
@@ -32,8 +32,8 @@ loup-llvm 1.36.1 that the server cannot change per site (see "What is left").
 2. Connection: `GVal` (a GUC's value, held three times by each of ~430 `GucVar`s) is a class instead of a
    struct, and `GucSession.copy()` no longer builds a full default session first (`GucSession(false)`).
    Natively in the server the struct values were never freed: 852 value blocks per `GucSession()`, 1278 per
-   copy (status/loup-asks/native-struct-values-in-server-not-freed.md, not filed). `connect` probe: value
-   blocks per connection 2123 → about 0 objects / 1270 left (build p2, before the next two items).
+   copy (status/loup-asks/native-struct-values-in-server-not-freed.md, not filed). `connect`: 174.7 KB per
+   connection → 0.9 KB (with items 1 and 3).
 3. SET: `setConfigOption` binds the new value once (`newValueFor`) instead of reassigning a `var GVal`; and
    `UnitConv` (the memory/time unit table) and datetime's `DateTkn` (datetktbl, deltatktbl) are classes:
    returning the cached `list[UnitConv]` copied its 25 structs and never freed the copies (25 value blocks
@@ -44,10 +44,18 @@ loup-llvm 1.36.1 that the server cannot change per site (see "What is left").
 5. Executor: `ExecutorEnd` ends with `EState.releasePlanStates()` (empties es_subplanstates, es_subplanExec,
    es_param_nodes, es_instrumented, the EState → PlanState references); `ExecutorStart` releases them when
    InitPlanStates throws, and execPlanned calls `ExecutorAbortTeardown` when Run/End throws.
-6. CLAUDE.md rule sites: call results bound before a cast or a field read (16 `let x: T = call()! as T` sites
-   in the analyzer/planner; `raw_parser` (`rawParser(...).tree`), `getBaseType`, `TypeCategory`,
-   `typCategory`, `select_common_type`, `IsBinaryCoercible`, `typenameTypeId`, the INSERT target expansion),
-   `for (t in X.relation(n).tuples)` bound first (4 sites), `var ps: PlanState = result!` typed.
+6. CLAUDE.md rule sites: `for (t in X.relation(n).tuples)` bound first (4 sites), `var ps: PlanState =
+   result!` typed (execProcnode).
+
+   Tried and reverted:
+   - 16 `let x: T = call()! as T` sites rewritten as `let r = call(); let x: T = r! as T;` (CLAUDE.md's
+     "bind the call result first"). Natively the object was freed while still in use where `x` escaped the
+     function: constant-folded CASE/COALESCE failed with "unrecognized node type: 0", UNION ALL with "node
+     type 6", and ALTER TABLE, foreign keys, rules, triggers and views crashed the backend (wire corpora of
+     the first final build, `wire-final/`). Bisected to these sites (build p1 passed, p2 failed); the revert
+     passes every corpus. status/loup-asks/native-bound-cast-of-call-result-freed.md (not filed).
+   - Binding `rawParser(...)` before `.tree`, and six similar `f(...).field` reads in the analyzer: no
+     measurable change (raw_parser still leaves 8 KB per SELECT 1).
 7. Catalog `Datum`'s list payloads: the `for` over a payload inside a match arm made loup-llvm give up releasing
    them for the whole program; moved into helpers in catcache `keyPart` (confirmed by build p2's verdicts) and
    `CatalogSlotDeformer.deform` (the next rejection p2 reported; not yet confirmed by a build).
@@ -55,11 +63,52 @@ loup-llvm 1.36.1 that the server cannot change per site (see "What is left").
 
 ## Measured
 
-RESULTS_TABLE
+Bytes per statement (per connection for `connect`): RSS growth over 3 x 300 rounds after 200 warm-up rounds,
+`session.py all`. main: `logs/session-main.txt` (main's binary); branch: `logs/session-final2.txt` (the
+binary of this commit, `final2/postgres`). Run-to-run noise is a few bytes.
+
+| mode | main (cc2906e) | branch | change |
+| --- | ---: | ---: | ---: |
+| empty | 0 | 0 |  |
+| sync | 0 | 0 |  |
+| syntax-error | 0 | 0 |  |
+| error | 30019 | 30019 | +0% |
+| undefined | 9525 | 9530 | +0% |
+| select1 | 46339 | 37934 | -18% |
+| select-expr | 78771 | 70360 | -11% |
+| select-func | 79007 | 70328 | -11% |
+| select-catalog | 204140 | 176551 | -14% |
+| select-table | 108394 | 102154 | -6% |
+| select-index | 131268 | 120199 | -8% |
+| select-join | 523819 | 486163 | -7% |
+| insert | 126421 | 116813 | -8% |
+| insert-rollback | 44443 | 41271 | -7% |
+| update | 180056 | 167772 | -7% |
+| set | 8583 | 7200 | -16% |
+| show | 4920 | 3600 | -27% |
+| begin-commit | 3520 | 3520 | +0% |
+| multi | 45684 | 37196 | -19% |
+| savepoint | 2599 | 2599 | +0% |
+| ext-unnamed | 119244 | 110678 | -7% |
+| ext-parse | 20407 | 20412 | +0% |
+| ext-named | 11451 | 11441 | -0% |
+| ext-portal | 11492 | 11501 | +0% |
+| ext-error | 0 | 0 |  |
+| sql-execute | 22305 | 22291 | -0% |
+| prepare-deallocate | 11928 | 11928 | +0% |
+| connect | 174699 | 892 | -99% |
+
+- `connect`: 99% less. The remaining ~0.9 KB per connection is in the postmaster's or backend's list/string
+  growth that no census counts.
+- The planned-statement modes: 6-19% less, from the planner and executor teardowns and the GUC fixes.
+- Build p2, which also had the 16 cast rewrites reverted below, measured ext-unnamed 86.6 KB, ext-parse 13.5 KB
+  and prepare-deallocate 8.5 KB. Those gains went away with the revert, so they probably came from objects freed
+  too early, not from a real fix.
 
 ## Where the bytes are (build p2, `logs/repeat-p2.txt`, `logs/probe-repeat-p2.txt`)
 
-Bytes per run of a phase, from `--repeat` (p2 = fixes 1, 4, 5 and part of 6):
+Bytes per run of a phase, from `--repeat` (p2 = fixes 1, 4, 5, 7 (keyPart), plus the cast rewrites reverted later; the
+first final build, with items 2 and 3 added, gave the same numbers, `logs/repeat-final.txt`):
 
 | phase | select1 | select-join |
 | --- | ---: | ---: |
@@ -73,12 +122,13 @@ Bytes per run of a phase, from `--repeat` (p2 = fixes 1, 4, 5 and part of 6):
 
 - raw_parser left the whole raw tree per run (7 objects for SELECT 1, 34 for the join), although the lexer and
   the grammar alone leave nothing, and the same parse in a small native program leaves 0 bytes over 20,000 runs
-  (`parsemicro/`). `raw_parser` read `.tree` off the RawParse it got from `rawParser` (a CLAUDE.md
-  rule); fixed in item 6, effect in the final table.
+  (`parsemicro/`). Binding the RawParse before reading `.tree` changed nothing. Whole-program verdict;
+  not found.
 - ExecInitNode's PlanState trees are still alive after ExecutorEnd and releasePlanStates (5 objects per run for
   SELECT 1, 109 for the join). No remaining cycle was found by reading execnodes (ExprContext → EState is one
   way, ExprState.parent is set only by TableFuncScan). Not found.
-- The planner leaves 26-139 objects per run even with every root torn down; `subquery`/`createplan` alone
+- The planner leaves 20 (SELECT 1) to 143 (join) objects per statement (S:plan probe) even with every root torn
+  down; `subquery`/`createplan` alone
   (leakcheck_planner_phase) leave more than the whole `plan` phase, so the teardown there misses something.
 - loup-llvm 1.36.1's whole-program verdicts (build p2, `LOUP_LLVM_P2_DEBUG=@`, `p2/build-p2debug.log`):
   - `Result`: rejected (`in_range_timestamp_interval`): its object and struct payloads are never freed;
