@@ -1,98 +1,81 @@
-# Wave 12b notes: predtest, partial and expression indexes (branch worktree-agent-acd2731023b1f62c2)
+# Wave 12b notes: predtest, partial and expression indexes, TRUNCATE, hash AM (branch worktree-agent-acd2731023b1f62c2)
 
-Stopped at the lead's request (2026-12-09). Everything below is committed as WIP. It is **not built
-natively, not unit-tested and not wire-checked**. Only `loup check` has been run on it.
+## Merge-ready point: commit 7f676a7 (verified 2026-12-10)
 
-## Implemented
+7f676a7 = main (merged at cca17c0) + the wave 12b work + the TRUNCATE fork (fb0395b, merged at 4e85a7a) + the
+fixes the verification needed. It is the commit to merge. The commits after it are later increments; see
+"After the merge-ready point".
 
-- **predtest.c, ported in full** (`source/backend/optimizer/util/predtest.loup`):
-  - `predicate_implied_by(cache, preds, clauses, weak)` and `predicate_refuted_by(...)`;
-  - predicate_classify, including ScalarArrayOpExpr expansion up to 100 elements;
-  - the implied and refuted recursion, and the simple-clause proofs;
-  - extract_not_arg / extract_strong_not_arg and clause_is_strict_for;
-  - operator_predicate_proof, using the btree strategy tables and evaluating the test expression;
-  - the proof cache, keyed by catalog version, and used only when there are no uncommitted catalog changes.
-  - The callers moved to the new API: createplan and like_support_test.
-- **CREATE INDEX ... WHERE and indexes on expressions** (indexcmds, catalog/index):
-  - transformIndexStmt and CheckPredicate;
-  - ComputeIndexAttrs for expressions and COLLATE, including the immutability, collation and INCLUDE errors;
-  - ASC/DESC/NULLS rejected for access methods that cannot order;
-  - reloptions validation: the fillfactor bounds, and invalid int and invalid boolean values;
-  - the checks for a hash index: unique, INCLUDE and multicolumn;
-  - indexprs and indpred stored in pg_index;
-  - expression-column pg_attribute rows, using opckeytype, and int4 for hash;
-  - the dependencies (recordDependencyOnSingleRelExpr).
-- **Index entries** (all new code):
-  - `catalog/index_form.loup`: RelationGetIndexExpressions and RelationGetIndexPredicate (const-folded), IndexExprState, FormIndexDatum and IndexPredicateOK;
-  - `access/heap/heapam_handler.loup`: heapam_index_build_range_scan, holding the visibility logic moved out of nbtsort. It skips rows the predicate rejects and computes the expression columns. btbuild uses it.
-  - `execIndexing.loup`: ExecInsertIndexTuples checks the predicate and forms the expression values through a slot. indexedAttrs includes the columns the expressions and the predicate read.
-  - `relcache_index.loup` no longer refuses indexes with indexprs.
-  - nbtinsert BuildIndexValueDescription: expression columns are described through pg_get_indexdef_worker (as pg_get_indexdef_columns does), so the key detail reads e.g. `Key (lower(t))=(x)`.
-- **Planner**:
-  - plancat_index: indexprs and indpred are taken from the relation cache, with ChangeVarNodes to the relation's varno. The index tlist includes the expressions.
-  - plancat: estimate_index_rel_size, the table-style size of a partial index (capped at rel->tuples), and get_relation_constraints.
-  - indxpath:
-    - check_index_predicates (called from set_rel_size, as set_plain_rel_size does), with predOK and indrestrictinfo, and find_childrel_parents;
-    - build_paths_for_OR useful_predicate;
-    - choose_bitmap_and's redundant-predicate test;
-    - match_index_to_operand for expression columns.
-  - createplan: fix_indexqual_operand for expressions (with the upstream elog lines 5208/5218/5235/5242). create_bitmap_subplan adds the predicate clauses.
-  - selfuncs_index: add_predicate_to_index_quals.
-  - allpaths: the full relation_excluded_by_constraints (constraint_exclusion on/partition/off, self-refuting quals, CHECK and NOT NULL constraint refutation).
+Verified on an export of exactly 7f676a7 (`$LOUP_PG_SCRATCH/wave12-predtest-indexes/mr-7f676a7`, git archive):
 
-## Verified
+- Native build OK (`logs/build-mr.log`).
+- Unit suite: the full run (`logs/unit2.log`) had 197 passed, 1 failed (partial_indexes_test: missing
+  `setup()`, fixed in 7f676a7) and 25 TIMEOUT at 300 s from machine load. The 25 timed-out files rerun with
+  `--timeout 1500`: 25/25 pass (`logs/unit3.log`). partial_indexes_test 5/5 (`logs/unit-mr-partial.log`).
+  truncate_test and partial_indexes_test expectations were checked against the reference server.
+- `error_locations.py --check` and `import_cycles.py` clean (`logs/mr-lint.log`).
+- Wire corpora (all 23, `wire-mr/summary.txt`): identical to the reference except indexes (8 lines: the hash
+  CREATE INDEX case, pg_class_oid_index relpages > 0, and a partial index's reltuples after ANALYZE).
+  main's binary: identical except indexes (233 lines) and truncate (361 lines).
+- The TRUNCATE gap (`$LOUP_PG_SCRATCH/wave12-truncate/q1.sql`, "parallel bitmap heap scans is not supported
+  yet" after TRUNCATE of an inheritance tree) is fixed: output byte-identical to the reference
+  (`ref/q1.mr.out`). Cause: create_partial_bitmap_paths built a partial bitmap path for an inheritance child
+  (compute_parallel_worker gives children at least one worker), which our executor cannot run. It now returns
+  early for such children below min_parallel_table_scan_size, as the seqscan stub in set_rel_pathlist does.
+  main has the same bug.
+- Regress (test_setup + the test alone, `regress-before/` = main, `regress-mr/` = 7f676a7), diff lines:
 
-- `loup check` is clean for these files:
-  - predtest, createplan, nbtsort, indexcmds, index, index_form, heapam_handler;
-  - execIndexing, plancat, indxpath, selfuncs_index, allpaths, nbtinsert.
-- No import cycles (`python3 -I tools/lint/import_cycles.py`).
-- The regress baseline, measured with main's binary (test_setup plus the one test), is in
-  `$LOUP_PG_SCRATCH/wave12-predtest-indexes/regress-before/summary.txt`:
+  | test | main | 7f676a7 |
+  | --- | --- | --- |
+  | create_index | 1830 | 1453 |
+  | hash_index | 74 | 48 |
+  | predicate | 104 | 104 |
+  | truncate | 595 | 226 |
+  | indexing | 2384 | 2560 |
+  | foreign_key | 3031 | 3021 |
+  | alter_table | 2538 | 2491 |
 
-  | test | diff lines |
-  | --- | --- |
-  | create_index | 1830 |
-  | hash_index | 74 |
-  | predicate | 104 |
-  | truncate | 595 |
-  | indexing | 2384 |
-  | foreign_key | 3031 |
-  | alter_table | 2538 |
+  indexing grows: partial and expression indexes are now created, so the later partitioned-index steps
+  (ALTER INDEX ATTACH PARTITION etc., not implemented) diverge on more rows. predicate stays at 104 here; the
+  next increment fixes its NullTest cases.
 
-## Unverified
+Fixes made during verification (in 7f676a7): error_locations lint (index.c line passed per call site),
+partial_indexes_test setup and its Index Only Scan expectation, `deduplicate_items = maybe` (defGetString on
+a TypeName), the hash refusal message ("index access method "hash"" instead of "405"), the TRUNCATE plan
+fix above.
 
-- The native build.
-- The unit suite, and the new `tests/unit/tcop/partial_indexes_test.lpscr`. Its expected strings are written from upstream behaviour and have not been compared with the reference.
-- The new wire cases at the end of `tests/compat/wire/indexes.cases`.
-- The regress "after" numbers.
+## After the merge-ready point
 
-## Next steps
+### ANALYZE statistics for expression-index columns (uncommitted when these notes were written; see git log)
 
-1. Native build. Run `tools/build.sh` directly: it takes the lock itself. **Do not** wrap `loup build` in an outer flock. `tools/bin/loup` takes the same lock, and my `chk_build.sh` deadlocked on itself that way for about 2 hours.
-2. Run `JOBS=2 flock $LOUP_PG_SCRATCH/native-build.lock tools/test.sh` and fix failures, starting with partial_indexes_test.
-3. Run `DIFF_PSQL_LOUPPORT=552xx DIFF_PSQL_WORK=$LOUP_PG_SCRATCH/wave12-predtest-indexes/diff flock ... tests/harness/diff_psql.sh tests/compat/wire/indexes.cases`, then the other affected corpora (planner, explain, constraints, foreign-keys).
-   - Fix the expected values in the unit test against the reference.
-   - Remaining known gaps: the hash cases, and pg_class_oid_index `relpages > 0`. Catalog indexes keep relpages 0 by design (catboot "relpages is physical and not replicated"). Changing that moves catalog plan costs through plancat_index's relpages fallback, so it needs care.
-4. Measure regress "after": `scripts/regress_lines.sh build/postgres after 552xx create_index hash_index predicate truncate indexing foreign_key alter_table`, under the lock.
-5. Still to do:
-   - ANALYZE statistics for expression index columns (examine_variable / examine_indexcol_variable already read the index's pg_statistic, but ANALYZE does not write them yet);
-   - the hash AM (hash.c, hashpage, hashinsert, hashovfl, hashsearch, hashutil, hashsort; about 4-5k C lines). The dispatch points are index.loup (build), execIndexing (insert), indexam.loup (beginscan), vacuumlazy (bulkdelete) and plancat_index (AM flags), and relcache_index still refuses relam != btree;
-   - performance: RelationGetIndexExpressions/Predicate re-parse on every call, so cache them per index if it shows up.
-6. TRUNCATE: done by a fork on branch `worktree-agent-a844533ea9db50b8e`, commit fb0395b (WIP).
-   - Files:
-     - new `commands/tablecmds_truncate.loup`;
-     - `tcop/utility.loup` (dispatch);
-     - `sequence.loup` (ResetSequence);
-     - `trigger_exec.loup` (BS/AS TRUNCATE triggers);
-     - `storage.loup` (RelationStorageCreatedAt);
-     - `tests/unit/tcop/truncate_test.lpscr` and `tests/compat/wire/truncate.cases` (both new).
-   - What it covers:
-     - ONLY and inheritance;
-     - the check errors, with upstream LOCATION lines;
-     - RESTRICT (heap.c:4138 error) and CASCADE (its NOTICE);
-     - a new relfilenode for the table, its TOAST table and its indexes (rollback-safe), and in-place truncation for storage created in the same subtransaction;
-     - RESTART IDENTITY;
-     - statement-level TRUNCATE triggers.
-   - Verified: native build OK in that worktree, truncate_test 5/5, and truncate.cases identical except 3 lines. Two were dropped as unrelated gaps (pg_relation_size, information_schema). One is a real gap: after `TRUNCATE wtr_f*` on an inheritance tree, `SELECT count(*) FROM wtr_f` hits "parallel bitmap heap scans is not supported yet". The likely cause is the estimate from relpages 0 / reltuples -1. The repro is `$LOUP_PG_SCRATCH/wave12-truncate/q1.sql`.
-   - Unverified: full unit suite, regress truncate (baseline 595), leakcheck.
-   - To merge: fb0395b into this branch. The only overlap is utility.loup, a small conflict. The fork calls `index_build(cache, heapoid, indexoid)`, so check that signature still matches here.
+- analyze.loup: compute_index_stats, examine_attribute for index expressions (expression type, typmod,
+  collation), the per-index pg_statistic rows, partial indexes' tupleFract (index reltuples =
+  ceil(fract * totalrows)).
+- plancat_index: the index expressions and predicate are folded again with the query's root, so NullTests of
+  NOT NULL columns reduce (predicate regress pred_tab_*_idx cases).
+- partial_indexes_test: test_expression_index_statistics (values from the reference); 6/6 interpreted.
+  analyze_cmd, indexes, planner, explain unit tests pass on that state (`logs/unit-anl.log`).
+- indexes.cases: three new cases (expression statistics through pg_statistic: our pg_stats view needs
+  row_security_active, not implemented).
+- Not yet built natively (its build was stopped to keep to one build per agent).
+
+### Hash access method (in progress)
+
+New `source/backend/access/hash/`: hashutil (page/metapage layout as upstream, bucket and splitpoint
+arithmetic, HashRel), hashovfl (overflow pages, bitmap, squeeze), hashpage (_hash_init, expandtable,
+splitbucket, hashbucketcleanup), hashinsert, hashsearch (HashScanDesc, xs_recheck), hash (build with the
+sorted path, insert, beginscan, bulkdelete). Dispatch: relcache_index (relam, hash proc), index.loup,
+indexam, execIndexing, vacuumlazy, plancat_index (AM flags, no canreturn, tree_height -1), execIndexKeys (no
+btree comparator for hash), executor recheck of indexqualorig / bitmapqualorig (nodeIndexscan,
+nodeBitmapHeapscan), session settings for the sort threshold (simple_query installSessionGlobals). The
+DefineIndex refusal is removed. tests/unit/tcop/hash_index_test.lpscr: values from the reference.
+
+## Open items
+
+- pg_class_oid_index relpages: catalog indexes keep relpages 0 by design (catboot); changing it moves catalog
+  plan costs through plancat_index's relpages fallback.
+- pg_relation_size is not implemented in the unit-test environment (wire truncate cases dropped it too).
+- indexing regress: partitioned indexes (ATTACH PARTITION and friends).
+- performance: RelationGetIndexExpressions/Predicate re-parse on every call.
+- Loup: `loup check` accepted `Datum.Int(...)` on fmgr's Datum (which has no Int variant); it failed only at
+  run time ("no method 'Int' on a value of type 'None'"). Not yet written up as a loup-ask.
