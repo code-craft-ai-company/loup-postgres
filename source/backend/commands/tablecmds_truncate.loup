@@ -1,0 +1,432 @@
+@mode(host.dual)
+
+# TRUNCATE [TABLE] [ONLY] name [*] [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT].
+#
+# Each table gets new, empty storage (a new relfilenode, the old storage dropped at commit, the new one at
+# abort), so a rollback brings the rows back; its TOAST table too, and every index is rebuilt empty in new
+# storage (reindex_relation). A table created, or given new storage, in the current (sub)transaction is
+# truncated in place instead, as upstream does (a rollback throws that storage away anyway). Foreign keys:
+# RESTRICT refuses to truncate a table that a table outside the list references; CASCADE adds the referencing
+# tables, with a notice for each. RESTART IDENTITY resets the sequences the tables own, also in new storage.
+# BEFORE and AFTER STATEMENT TRUNCATE triggers fire.
+#
+# Not modelled: privileges (pg_class_aclcheck: every role passes, as elsewhere in this server), partitioned
+# and foreign tables (this server has none yet), the logical decoding WAL record, the statistics counters.
+#
+# Upstream: src/backend/commands/tablecmds.c (ExecuteTruncate, ExecuteTruncateGuts, truncate_check_rel,
+# truncate_check_activity, RangeVarCallbackForTruncate, CheckTableNotInUse), src/backend/catalog/heap.c
+# (heap_truncate_one_rel, RelationTruncateIndexes, heap_truncate_check_FKs, heap_truncate_find_FKs),
+# src/backend/utils/cache/relcache.c (RelationSetNewRelfilenumber), src/backend/catalog/index.c
+# (reindex_relation, reindex_index), src/backend/access/heap/heapam_handler.c
+# (heapam_relation_set_new_filelocator).
+
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.parsenodes import (TruncateStmt);
+from backend.nodes.generated.primnodes import (RangeVar);
+from backend.nodes.generated.node_enums import (DROP_CASCADE, DROP_RESTRICT);
+from backend.parser.parse_node import (ParseEnv);
+from backend.catalog.catstore import (CatTuple, Datum);
+from backend.catalog.catxact import (CatalogTupleUpdate);
+from backend.catalog.heap import (classTuple, catalogTuples, ownedSequencesOf);
+from backend.catalog.index import (index_build);
+from backend.catalog.relnames import (RangeVarGetRelid);
+from backend.catalog.pg_inherits import (find_all_inheritors);
+from backend.catalog.storage import (RelationCreateStorage, RelationDropStorage, RelationStorageCreatedAt);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relkind,
+    Anum_pg_class_relnamespace, Anum_pg_class_relpersistence, Anum_pg_class_reltoastrelid,
+    Anum_pg_class_relhastriggers, Anum_pg_class_relfilenode, Anum_pg_class_relpages, Anum_pg_class_reltuples,
+    Anum_pg_class_relallvisible, Anum_pg_class_relallfrozen, Anum_pg_class_relfrozenxid,
+    Anum_pg_class_relminmxid);
+from backend.catalog.generated.pg_constraint_d import (ConstraintRelationId, Anum_pg_constraint_oid,
+    Anum_pg_constraint_contype, Anum_pg_constraint_conrelid, Anum_pg_constraint_conparentid,
+    Anum_pg_constraint_confrelid);
+from backend.commands.sequence import (ResetSequence);
+from backend.commands.tablecmds import (myTempNamespace);
+from backend.commands.trigger_exec import (ResultRelTriggers, relationTriggers, AfterTriggerBeginQuery,
+    AfterTriggerEndQuery, AfterTriggerPendingOnRel);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.heap.vacuumlazy import (RelationTruncateMain);
+from backend.access.transam.xact import (CommandCounterIncrement, GetCurrentTransactionNestLevel);
+from backend.access.transam.transam import (GetNewObjectId, ReadNextTransactionId);
+from backend.executor.execnodes import (EState);
+from backend.storage.buffer.bufmgr import (DropRelationBuffers);
+from backend.storage.smgr.smgr import (RelFileLocator, smgr, MAIN_FORKNUM);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation, RelationForgetTargetBlocks);
+from backend.utils.cache.relcache_index import (RelationGetIndexList);
+from backend.utils.time.snapmgr import (MyProc, ActiveSnapshotSet, GetActiveSnapshot, Snapshot);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.errcodes import (ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_OBJECT_IN_USE,
+    ERRCODE_SUCCESSFUL_COMPLETION);
+
+## FirstUnpinnedObjectId: OIDs below it belong to the system catalogs (IsCatalogRelationOid).
+const FirstUnpinnedObjectId: int = 12000;
+const PG_TOAST_NAMESPACE: int = 99;
+
+func truncError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "tablecmds.c", line, routine));
+}
+
+func truncStr(s: string?): string {
+    match (s) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+
+func containsOid(l: list[int], x: int): bool {
+    for (y in l) { if (y == x) { return true; } }
+    return false;
+}
+
+## RELATION_IS_OTHER_TEMP: a temporary relation of another session.
+safe func isOtherTempRel(cache: SysCache, ct: CatTuple): bool {
+    if (ct.getText(Anum_pg_class_relpersistence) != "t") { return false; }
+    return ct.getOid(Anum_pg_class_relnamespace) != myTempNamespace(cache);
+}
+
+## truncate_check_rel: only tables (and partitioned tables), and no system catalog.
+safe func truncate_check_rel(relid: int, ct: CatTuple): void {
+    let relname = ct.getText(Anum_pg_class_relname);
+    let kind = ct.getText(Anum_pg_class_relkind);
+    if (kind == "f") {
+        throw truncError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot truncate foreign table \"" + relname + "\"", 2432,
+            "truncate_check_rel");
+    }
+    if (kind != "r" and kind != "p") {
+        throw truncError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + relname + "\" is not a table", 2439,
+            "truncate_check_rel");
+    }
+    # IsSystemClass: a catalog relation or a TOAST table
+    if (relid < FirstUnpinnedObjectId or ct.getOid(Anum_pg_class_relnamespace) == PG_TOAST_NAMESPACE) {
+        throw truncError(ERRCODE_INSUFFICIENT_PRIVILEGE, "permission denied: \"" + relname +
+            "\" is a system catalog", 2455, "truncate_check_rel");
+    }
+}
+
+## truncate_check_activity: no temporary table of another session, no table with after-trigger events still
+## to fire in this transaction (CheckTableNotInUse).
+safe func truncate_check_activity(cache: SysCache, relid: int, ct: CatTuple): void {
+    if (isOtherTempRel(cache, ct)) {
+        throw truncError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot truncate temporary tables of other sessions", 2492,
+            "truncate_check_activity");
+    }
+    if (AfterTriggerPendingOnRel(relid)) {
+        throw truncError(ERRCODE_OBJECT_IN_USE, "cannot TRUNCATE \"" + ct.getText(Anum_pg_class_relname) +
+            "\" because it has pending trigger events", 4477, "CheckTableNotInUse");
+    }
+}
+
+## ExecuteTruncate: open and check the relations the statement names (and, without ONLY, their inheritance
+## children), then truncate them.
+pub safe func ExecuteTruncate(env: ParseEnv, stmt: TruncateStmt, notices: NoticeSink): void {
+    let cache = env.cache;
+    var relids: list[int] = [];
+    for (c in listCells(stmt.relations)) {
+        let rv: RangeVar = c! as RangeVar;
+        let relname = truncStr(rv.relname);
+        let myrelid = RangeVarGetRelid(cache, env.searchPath, env.dbname, rv.catalogname, rv.schemaname, relname,
+            false);
+        if (myrelid == 0) {
+            match (rv.schemaname) {
+                Some(s) => {
+                    throw PgError(makeError(ERRCODE_UNDEFINED_TABLE, "relation \"" + s + "." + relname +
+                        "\" does not exist", "namespace.c", 632, "RangeVarGetRelidExtended"));
+                }
+                None => {}
+            }
+            throw PgError(makeError(ERRCODE_UNDEFINED_TABLE, "relation \"" + relname + "\" does not exist",
+                "namespace.c", 637, "RangeVarGetRelidExtended"));
+        }
+        # RangeVarCallbackForTruncate
+        let ct = classTuple(cache, myrelid);
+        truncate_check_rel(myrelid, ct);
+        # "TRUNCATE foo, foo" is no error
+        if (containsOid(relids, myrelid)) { continue; }
+        truncate_check_activity(cache, myrelid, ct);
+        relids.push(myrelid);
+        if (rv.inh) {
+            let children = find_all_inheritors(cache, myrelid);
+            for (child in children) {
+                if (containsOid(relids, child)) { continue; }
+                let cct = classTuple(cache, child);
+                # another session's temporary children are skipped silently
+                if (isOtherTempRel(cache, cct)) { continue; }
+                truncate_check_rel(child, cct);
+                truncate_check_activity(cache, child, cct);
+                relids.push(child);
+            }
+        } else if (ct.getText(Anum_pg_class_relkind) == "p") {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_WRONG_OBJECT_TYPE,
+                message = "cannot truncate only a partitioned table",
+                hint = "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.",
+                file = "tablecmds.c", line = 1997, routine = "ExecuteTruncate"));
+        }
+    }
+    ExecuteTruncateGuts(cache, relids, stmt.behavior, stmt.restart_seqs, notices);
+}
+
+## ExecuteTruncateGuts: the CASCADE closure or the RESTRICT check, the BEFORE triggers, the truncation, the
+## sequence restarts and the AFTER triggers.
+pub safe func ExecuteTruncateGuts(cache: SysCache, explicitRelids: list[int], behavior: int, restartSeqs: bool,
+        notices: NoticeSink): void {
+    var rels: list[int] = [];
+    for (r in explicitRelids) { rels.push(r); }
+    if (behavior == DROP_CASCADE) {
+        while (true) {
+            let newrelids = heap_truncate_find_FKs(cache, rels);
+            if (newrelids.length() == 0) { break; }
+            for (relid in newrelids) {
+                let ct = classTuple(cache, relid);
+                var ns = notices;
+                ns.emit(ErrorData(severity = "NOTICE", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION,
+                    message = "truncate cascades to table \"" + ct.getText(Anum_pg_class_relname) + "\"",
+                    file = "tablecmds.c", line = 2072, routine = "ExecuteTruncateGuts"));
+                truncate_check_rel(relid, ct);
+                truncate_check_activity(cache, relid, ct);
+                rels.push(relid);
+            }
+        }
+    }
+    if (behavior == DROP_RESTRICT) { heap_truncate_check_FKs(cache, rels); }
+    # the owned sequences to restart (found before any truncation)
+    var seqRelids: list[int] = [];
+    if (restartSeqs) {
+        for (relid in rels) {
+            let seqs = ownedSequencesOf(cache, relid);
+            for (s in seqs) { seqRelids.push(s); }
+        }
+    }
+    let level = AfterTriggerBeginQuery();
+    var estate = EState(cache);
+    var trigRels: list[ResultRelTriggers] = [];
+    for (relid in rels) {
+        let trigdesc = relationTriggers(cache, relid);
+        if (not trigdesc.any()) { continue; }
+        let rel = RelationIdGetRelation(cache, relid);
+        let desc = heapTupleDesc(rel);
+        trigRels.push(ResultRelTriggers(cache, rel, desc, trigdesc, estate));
+    }
+    # BEFORE STATEMENT triggers first: one of them may fail
+    for (t in trigRels) {
+        var tt = t;
+        tt.ExecBSTruncateTriggers();
+    }
+    let pid = MyProc().pid;
+    let nest = GetCurrentTransactionNestLevel();
+    for (relid in rels) {
+        let ct = classTuple(cache, relid);
+        if (ct.getText(Anum_pg_class_relkind) == "p") { continue; }
+        let rel = RelationIdGetRelation(cache, relid);
+        let loc = rel.loc;
+        if (RelationStorageCreatedAt(pid, nest, loc)) {
+            # created or given new storage in this subtransaction: truncate in place
+            heap_truncate_one_rel(cache, rel, ct);
+        } else {
+            RelationSetNewRelfilenumber(cache, relid);
+            let toastRelid = ct.getOid(Anum_pg_class_reltoastrelid);
+            if (toastRelid != 0) { RelationSetNewRelfilenumber(cache, toastRelid); }
+            reindex_relation(cache, relid);
+        }
+    }
+    for (s in seqRelids) { ResetSequence(cache, s); }
+    for (t in trigRels) {
+        var tt = t;
+        tt.ExecASTruncateTriggers();
+    }
+    AfterTriggerEndQuery(level);
+}
+
+# ---------------------------------------------------------------- foreign keys
+
+## heap_truncate_find_FKs: the relations whose foreign keys reference one of `relationIds` (none of those
+## themselves), in OID order, each once.
+pub safe func heap_truncate_find_FKs(cache: SysCache, relationIds: list[int]): list[int] {
+    var result: list[int] = [];
+    var oids: list[int] = [];
+    for (r in relationIds) { oids.push(r); }
+    let cons = catalogTuples(cache, ConstraintRelationId);
+    var restart = true;
+    while (restart) {
+        restart = false;
+        var parentCons: list[int] = [];
+        for (t in cons) {
+            if (t.getText(Anum_pg_constraint_contype) != "f") { continue; }
+            if (not containsOid(oids, t.getOid(Anum_pg_constraint_confrelid))) { continue; }
+            let parent = t.getOid(Anum_pg_constraint_conparentid);
+            if (parent != 0 and not containsOid(parentCons, parent)) { parentCons.push(parent); }
+            let conrelid = t.getOid(Anum_pg_constraint_conrelid);
+            if (not containsOid(relationIds, conrelid)) { result.push(conrelid); }
+        }
+        # a partition's constraint: climb to the top-most one and add the table it references
+        var i = 0;
+        while (i < parentCons.length()) {
+            let parent = parentCons[i];
+            for (t in cons) {
+                if (t.getOid(Anum_pg_constraint_oid) != parent) { continue; }
+                let pp = t.getOid(Anum_pg_constraint_conparentid);
+                if (pp != 0) {
+                    if (not containsOid(parentCons, pp)) { parentCons.push(pp); }
+                } else if (not containsOid(oids, t.getOid(Anum_pg_constraint_confrelid))) {
+                    oids.push(t.getOid(Anum_pg_constraint_confrelid));
+                    restart = true;
+                }
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    # sort and remove duplicates
+    var sorted: list[int] = [];
+    for (o in result) {
+        if (containsOid(sorted, o)) { continue; }
+        var out: list[int] = [];
+        var placed = false;
+        for (x in sorted) {
+            if (not placed and o < x) {
+                out.push(o);
+                placed = true;
+            }
+            out.push(x);
+        }
+        if (not placed) { out.push(o); }
+        sorted = out;
+    }
+    return sorted;
+}
+
+## heap_truncate_check_FKs: no relation of the list may be referenced by a foreign key of a relation outside
+## it (self-references are fine).
+pub safe func heap_truncate_check_FKs(cache: SysCache, relations: list[int]): void {
+    # a relation without triggers has no foreign keys and is referenced by none
+    var oids: list[int] = [];
+    for (relid in relations) {
+        let ct = classTuple(cache, relid);
+        if (ct.getBool(Anum_pg_class_relhastriggers) or ct.getText(Anum_pg_class_relkind) == "p") {
+            oids.push(relid);
+        }
+    }
+    if (oids.length() == 0) { return; }
+    let dependents = heap_truncate_find_FKs(cache, oids);
+    if (dependents.length() == 0) { return; }
+    # once per relation, so that the message names a stable pair
+    for (relid in oids) {
+        let one: list[int] = [relid];
+        let deps = heap_truncate_find_FKs(cache, one);
+        for (relid2 in deps) {
+            if (containsOid(oids, relid2)) { continue; }
+            let ct1 = classTuple(cache, relid);
+            let ct2 = classTuple(cache, relid2);
+            let relname = ct1.getText(Anum_pg_class_relname);
+            let relname2 = ct2.getText(Anum_pg_class_relname);
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                message = "cannot truncate a table referenced in a foreign key constraint",
+                detail = "Table \"" + relname2 + "\" references \"" + relname + "\".",
+                hint = "Truncate table \"" + relname2 + "\" at the same time, or use TRUNCATE ... CASCADE.",
+                file = "heap.c", line = 4138, routine = "heap_truncate_check_FKs"));
+        }
+    }
+}
+
+# ---------------------------------------------------------------- storage
+
+## RecentXmin as heapam_relation_set_new_filelocator sees it: the xmin of the statement's snapshot.
+safe func truncRecentXmin(): int {
+    if (ActiveSnapshotSet()) {
+        let snap: Snapshot = GetActiveSnapshot();
+        return snap.xmin;
+    }
+    return ReadNextTransactionId();
+}
+
+## RelationSetNewRelfilenumber: new, empty storage for the relation now (removed if the transaction aborts),
+## the old storage removed at commit, and pg_class pointing at the new one (an empty table or index: relpages
+## 0, reltuples -1).
+pub safe func RelationSetNewRelfilenumber(cache: SysCache, relid: int): void {
+    let pid = MyProc().pid;
+    let nest = GetCurrentTransactionNestLevel();
+    let ct = classTuple(cache, relid);
+    let rel = RelationIdGetRelation(cache, relid);
+    let old = rel.loc;
+    let newnum = GetNewObjectId();
+    RelationDropStorage(pid, nest, old);
+    RelationCreateStorage(pid, nest, RelFileLocator(old.spcOid, old.dbOid, newnum, old.backend));
+    let kind = ct.getText(Anum_pg_class_relkind);
+    var freezeXid = 0;
+    var minmulti = 0;
+    if (kind == "r" or kind == "t" or kind == "m") {
+        freezeXid = truncRecentXmin();
+        minmulti = 1;
+    }
+    var vals: list[Datum] = [];
+    var n = 1;
+    for (x in ct.values) {
+        if (n == Anum_pg_class_relfilenode) {
+            vals.push(Datum.Int(newnum));
+        } else if (kind != "S" and n == Anum_pg_class_relpages) {
+            vals.push(Datum.Int(0));
+        } else if (kind != "S" and n == Anum_pg_class_reltuples) {
+            vals.push(Datum.Float(-1.0));
+        } else if (kind != "S" and (n == Anum_pg_class_relallvisible or n == Anum_pg_class_relallfrozen)) {
+            vals.push(Datum.Int(0));
+        } else if (n == Anum_pg_class_relfrozenxid) {
+            vals.push(Datum.Int(freezeXid));
+        } else if (n == Anum_pg_class_relminmxid) {
+            vals.push(Datum.Int(minmulti));
+        } else {
+            vals.push(x);
+        }
+        n = n + 1;
+    }
+    CatalogTupleUpdate(cache, pid, ct, vals);
+    CommandCounterIncrement();
+}
+
+## reindex_relation(relid, REINDEX_REL_PROCESS_TOAST): every index of the relation (its TOAST table's first)
+## rebuilt in new storage.
+safe func reindex_relation(cache: SysCache, relid: int): void {
+    let ct = classTuple(cache, relid);
+    let indexIds = RelationGetIndexList(cache, relid);
+    let toastRelid = ct.getOid(Anum_pg_class_reltoastrelid);
+    if (toastRelid != 0) { reindex_relation(cache, toastRelid); }
+    for (indexoid in indexIds) {
+        # reindex_index
+        RelationSetNewRelfilenumber(cache, indexoid);
+        index_build(cache, relid, indexoid);
+        CommandCounterIncrement();
+    }
+}
+
+## RelationTruncate(rel, 0) for an index: its blocks and buffers go.
+safe func truncateIndexStorage(index: Relation): void {
+    let br = index.br;
+    DropRelationBuffers(br, 0);
+    var s = smgr();
+    s.truncate(br.key, MAIN_FORKNUM, 0);
+    RelationForgetTargetBlocks(index);
+}
+
+## RelationTruncateIndexes: every index of the relation truncated and built again (empty).
+safe func RelationTruncateIndexes(cache: SysCache, heapRelid: int): void {
+    let indexIds = RelationGetIndexList(cache, heapRelid);
+    for (indexoid in indexIds) {
+        let index = RelationIdGetRelation(cache, indexoid);
+        truncateIndexStorage(index);
+        index_build(cache, heapRelid, indexoid);
+    }
+}
+
+## heap_truncate_one_rel: truncate the relation, its indexes and its TOAST table in place (not undone by a
+## rollback).
+safe func heap_truncate_one_rel(cache: SysCache, rel: Relation, ct: CatTuple): void {
+    RelationTruncateMain(rel, 0);
+    RelationTruncateIndexes(cache, rel.relid);
+    let toastRelid = ct.getOid(Anum_pg_class_reltoastrelid);
+    if (toastRelid != 0) {
+        let toastrel = RelationIdGetRelation(cache, toastRelid);
+        RelationTruncateMain(toastrel, 0);
+        RelationTruncateIndexes(cache, toastRelid);
+    }
+}
