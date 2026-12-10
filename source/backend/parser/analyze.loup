@@ -19,7 +19,16 @@ from backend.nodes.nodes import (Node, NodeList, Bitmapset, isA, nodeTag, listLe
 from backend.nodes.list import (lappend, lappend_int, lappend_oid, listCells, listInts, makeList, makeScalarList);
 from backend.nodes.generated.nodetags import (T_SelectStmt, T_DeclareCursorStmt, T_ExplainStmt, T_CreateTableAsStmt,
     T_RangeTblRef, T_SetOperationStmt, T_Const, T_Param, T_RawStmt, T_OidList, T_IntList, T_DefElem, T_Query,
-    T_ReturnStmt);
+    T_ReturnStmt, T_PLAssignStmt, T_String);
+from backend.nodes.generated.node_enums import (COERCION_PLPGSQL, COERCE_IMPLICIT_CAST);
+from backend.nodes.generated.parsenodes import (PLAssignStmt, ColumnRef);
+from backend.nodes.nodeFuncs import (exprTypmod, exprCollation);
+from backend.parser.parse_coerce import (coerce_to_target_type);
+from backend.parser.parse_type import (typeOrDomainTypeRelid);
+from backend.parser.analyze_dml import (transformAssignmentIndirection);
+from backend.parser.parse_node import (EXPR_KIND_UPDATE_TARGET, EXPR_KIND_NONE, ParserRefHooks);
+from backend.utils.adt.format_type import (format_type_be);
+from backend.utils.errcodes import (ERRCODE_DATATYPE_MISMATCH);
 from backend.nodes.generated.node_enums import (CMD_SELECT, CMD_UTILITY, QSRC_ORIGINAL, SETOP_NONE, SETOP_UNION,
     SETOP_INTERSECT, OBJECT_TABLE, OBJECT_MATVIEW, LCS_FORKEYSHARE, LCS_FORSHARE, LCS_FORNOKEYUPDATE, LCS_FORUPDATE,
     RTE_RELATION, RTE_SUBQUERY, RTE_JOIN, RTE_FUNCTION, RTE_TABLEFUNC, RTE_VALUES, RTE_CTE, RTE_NAMEDTUPLESTORE,
@@ -127,6 +136,27 @@ pub safe func sql_fn_transform_stmt(stmt: Node?, sourceText: string, env: ParseE
     let query = transformStmt(pstate, stmt);
     free_parsestate(pstate);
     return query;
+}
+
+## parse_analyze_withcb with plpgsql_parser_setup: analyze one raw statement of a PL/pgSQL function, its
+## variables resolved by `hooks` (p_param_mode 4).
+pub safe func plpgsql_parse_analyze(parseTree: RawStmt, sourceText: string, env: ParseEnv,
+        hooks: ParserRefHooks): Query {
+    var e = env;
+    let saved = e.refHooks;
+    e.refHooks = Some(hooks);
+    let pstate = make_parsestate(None, env);
+    pstate.p_sourcetext = Some(sourceText);
+    pstate.p_param_mode = 4;
+    try {
+        let query = transformTopLevelStmt(pstate, parseTree);
+        free_parsestate(pstate);
+        e.refHooks = saved;
+        return query;
+    } catch (PgError as err) {
+        e.refHooks = saved;
+        throw err;
+    }
 }
 
 ## parse_analyze_varparams: analyze one raw statement deducing the $n types from context (the extended
@@ -275,6 +305,9 @@ pub safe func transformStmt(pstate: ParseState, parseTree: Node?): Query {
     } else if (tag == T_ReturnStmt) {
         let r: ReturnStmt = parseTree! as ReturnStmt;
         result = transformReturnStmt(pstate, r);
+    } else if (tag == T_PLAssignStmt) {
+        let a: PLAssignStmt = parseTree! as PLAssignStmt;
+        result = transformPLAssignStmt(pstate, a);
     } else {
         result.commandType = CMD_UTILITY;
         result.utilityStmt = parseTree;
@@ -325,8 +358,103 @@ safe func transformReturnStmt(pstate: ParseState, stmt: ReturnStmt): Query {
     return qry;
 }
 
+## SelectStmtPassthrough: what transformPLAssignStmt hands transformSelectStmt.
+class SelectStmtPassthrough {
+    pub let stmt: PLAssignStmt;
+    pub let target: Node?;
+    pub let indirection: list[Node?];
+
+    pub func constructor(stmt: PLAssignStmt, target: Node?, indirection: list[Node?]) {
+        self.stmt = stmt;
+        self.target = target;
+        self.indirection = indirection;
+    }
+}
+
+## transformPLAssignStmt: a PL/pgSQL assignment "target := expression" as a SELECT of the expression coerced
+## to the target's type.
+safe func transformPLAssignStmt(pstate: ParseState, stmt: PLAssignStmt): Query {
+    let cref = ColumnRef();
+    var fields: list[Node?] = [Some(makeString(stmt.name!))];
+    cref.location = stmt.location;
+    var indirection = listCells(stmt.indirection);
+    var nnames = stmt.nnames;
+    if (nnames > 1) {
+        # nnames > 1 means the leading indirection items are field names of a record target
+        nnames = nnames - 1;
+        while (nnames > 0 and indirection.length() > 0) {
+            let ind = indirection[0];
+            if (not isA(ind, T_String)) {
+                throw internalError("invalid name count in PLAssignStmt", "analyze.c", 2872,
+                    "transformPLAssignStmt");
+            }
+            fields.push(ind);
+            var rest: list[Node?] = [];
+            for (var k = 1; k < indirection.length(); k = k + 1) { rest.push(indirection[k]); }
+            indirection = rest;
+            nnames = nnames - 1;
+        }
+    }
+    cref.fields = makeList(fields);
+    # Transform the target reference.  Typically we will get back a Param node, but there's no reason to be
+    # too picky about its type.
+    let target = transformExpr(pstate, Some(cref), EXPR_KIND_UPDATE_TARGET);
+    let passthru = SelectStmtPassthrough(stmt, target, indirection);
+    # To avoid duplicating a lot of code, we use transformSelectStmt to do the work.
+    let save_resolve_unknowns = pstate.p_resolve_unknowns;
+    var ps = pstate;
+    ps.p_resolve_unknowns = false;
+    let sel: SelectStmt = stmt.val! as SelectStmt;
+    let qry = transformSelectStmt(pstate, sel, Some(passthru));
+    ps.p_resolve_unknowns = save_resolve_unknowns;
+    return qry;
+}
+
+## transformPLAssignStmtTarget: the one target entry of the assignment's SELECT, coerced to the target.
+safe func transformPLAssignStmtTarget(pstate: ParseState, tlist: NodeList?, passthru: SelectStmtPassthrough): NodeList? {
+    let stmt = passthru.stmt;
+    let target = passthru.target;
+    let indirection = passthru.indirection;
+    let targettype = exprType(target);
+    let targettypmod = exprTypmod(target);
+    let targetcollation = exprCollation(target);
+    let cells = listCells(tlist);
+    if (cells.length() != 1) {
+        var msg = "assignment source returned " + cells.length().to_string() + " columns";
+        if (cells.length() == 1) { msg = "assignment source returned 1 column"; }
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_SYNTAX_ERROR, message = msg,
+            file = "analyze.c", line = 2939, routine = "transformPLAssignStmtTarget"));
+    }
+    let tle: TargetEntry = cells[0]! as TargetEntry;
+    # This next bit is similar to transformAssignedExpr; the key difference is we use COERCION_PLPGSQL not
+    # COERCION_ASSIGNMENT.
+    let type_id = exprType(tle.expr);
+    var ps = pstate;
+    ps.p_expr_kind = EXPR_KIND_UPDATE_TARGET;
+    if (indirection.length() > 0) {
+        tle.expr = transformAssignmentIndirection(pstate, target, stmt.name!, false, targettype, targettypmod,
+            targetcollation, indirection, 0, tle.expr, COERCION_PLPGSQL, exprLocation(target));
+    } else if (targettype != type_id and (targettype == RECORDOID or typeOrDomainTypeRelid(pstate, targettype) != 0)
+            and (type_id == RECORDOID or typeOrDomainTypeRelid(pstate, type_id) != 0)) {
+        # For RECORD or composite targets, the coercion is left to PL/pgSQL.
+    } else {
+        let orig_expr = tle.expr;
+        tle.expr = coerce_to_target_type(pstate, orig_expr, type_id, targettype, targettypmod, COERCION_PLPGSQL,
+            COERCE_IMPLICIT_CAST, -1);
+        if (tle.expr == None) {
+            throw parseError(Some(pstate), ERRCODE_DATATYPE_MISMATCH, "variable \"" + stmt.name! +
+                "\" is of type " + format_type_be(pstate.cache(), pstate.env.searchPath, targettype) + " but expression is of type " +
+                format_type_be(pstate.cache(), pstate.env.searchPath, type_id), exprLocation(orig_expr), "analyze.c", 3000,
+                "transformPLAssignStmtTarget", "", "You will need to rewrite or cast the expression.");
+        }
+    }
+    ps.p_expr_kind = EXPR_KIND_NONE;
+    let t: Node = tle;
+    return makeList([Some(t)]);
+}
+
 ## transformSelectStmt.
-safe func transformSelectStmt(pstate: ParseState, stmt: SelectStmt): Query {
+safe func transformSelectStmt(pstate: ParseState, stmt: SelectStmt, passthru: SelectStmtPassthrough? = None): Query {
     let qry = Query();
     qry.commandType = CMD_SELECT;
     transformWithInto(pstate, qry, stmt.withClause);
@@ -339,6 +467,11 @@ safe func transformSelectStmt(pstate: ParseState, stmt: SelectStmt): Query {
     ps.p_windowdefs = stmt.windowClause;
     transformFromClause(pstate, stmt.fromClause);
     let tl = TargetListRef(transformTargetList(pstate, stmt.targetList, EXPR_KIND_SELECT_TARGET));
+    # If we're within a PLAssignStmt, do further transformation of the targetlist.
+    match (passthru) {
+        Some(pt) => { tl.tl = transformPLAssignStmtTarget(pstate, tl.tl, pt); }
+        None => {}
+    }
     markTargetListOrigins(pstate, tl.tl);
     let qual = transformWhereClause(pstate, stmt.whereClause, EXPR_KIND_WHERE, "WHERE");
     qry.havingQual = transformWhereClause(pstate, stmt.havingClause, EXPR_KIND_HAVING, "HAVING");
