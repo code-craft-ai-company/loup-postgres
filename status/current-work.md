@@ -10,6 +10,17 @@
   20-test group geometry..encoding (it grows ~7 GB/min from ~20:18, same group that hit 12.9 GB on 15 GB). Every test from
   copy (61) on got "connection refused". Only postgres was killed (agents unharmed). Do NOT rerun the full
   schedule without a memory cap; next: find the test(s) in that group that balloon (single tests, capped, RSS logged).
+- 2026-12-10: wave 12b MERGED (1fb5e90): predtest, partial/expression indexes, hash AM, expression-index ANALYZE
+  stats, TRUNCATE. Lead verify on main 1fb5e90: native build OK, wire 22/23 identical + indexes (relpages line only),
+  unit 199 + 25 timeouts under load (rerun with --timeout 600 in $LOUP_PG_SCRATCH/lead/verify-1fb5e90/). Regress diff
+  lines: create_index 1830->1393, hash_index 74->18, predicate 104->84, truncate 595->226, indexing 2384->2594
+  (partitioning now gates it). Open: pg_relation_size, pg_stats (row_security_active), hash dead-tuple marking,
+  leakcheck on hash.
+- 2026-12-10: wave 12a MERGED (ef7b95f; tree identical to agent-verified 805e79c): per-connection growth 174 KB -> ~0.9
+  KB, per-statement -6..-19% (select1 46 -> 38 KB, join 524 -> 486 KB); session.py harness + census.patch. Remaining
+  per-statement growth: parse (raw tree kept, 8 KB), executor start (plan-state trees), planner, and the Result/Datum
+  payload bug (1.36.2). CLAUDE.md leak rule amended (escaping casts; loup-ask native-bound-cast-of-call-result-freed).
+  Worktrees a, b and the TRUNCATE fork removed.
 - Wave 12 RESUMED (user, 2026-12-09) with 3 agents: (a) and (b) continue on their branches/worktrees after merging
   main; (b) merges the TRUNCATE fork; (c) PL/pgSQL in a new worktree (ports 553xx, scratch wave12-plpgsql).
 - State: main 1bf1677 (waves 11d+e merged), no worktrees, no agents, no test servers.
