@@ -218,6 +218,7 @@ nothing (CLAUDE.md, "Native leaks"). To check:
 ```
 tools/leakcheck.sh                     # every subsystem: parse backend numeric datetime float
 tools/leakcheck.sh parse backend       # just those
+LEAKCHECK_WORK=$LOUP_PG_SCRATCH/my-leakcheck tools/leakcheck.sh   # a build directory of your own
 PASSES=8 MAX_KB=128 tools/leakcheck.sh # more passes or another limit (defaults: 5 passes, 64 KB)
 NOBUILD=1 tools/leakcheck.sh parse     # reuse the last build
 ```
@@ -258,3 +259,41 @@ The script finds growth but does not say where it comes from. To locate a leak, 
 `LOUP_ARC_LIVE=1`: at exit it prints `[arc-live] total=<objects> vobj=<value blocks>`, the counts still
 alive. Then cut the work down: run one query or one call per pass and find the one that leaves objects
 behind.
+
+### Session-level leak check
+
+`tools/leakcheck/session.py` measures the running server: how many bytes its resident set grows per
+statement, mode by mode, over one connection. It starts `build/postgres` (or `LOUP_POSTGRES_BIN`) with
+`tests/harness/loup_server.sh` on `--port`, a fresh server per mode, runs `--warmup` rounds, then `--segments`
+segments of `--rounds` rounds, and reads VmRSS from `/proc/<pid>/status` after each.
+
+```
+python3 -I tools/leakcheck/session.py --port 55100 all            # every mode (--list lists them)
+python3 -I tools/leakcheck/session.py --port 55100 select1 connect
+python3 -I tools/leakcheck/session.py --port 55100 --repeat parse,analyze,plan,execstart --repeat-count 10 select1
+python3 -I tools/leakcheck/session.py --build-probe                 # once per change of source/
+python3 -I tools/leakcheck/session.py --port 55100 --probe --warmup 50 --rounds 100 --segments 1 select1
+```
+
+- The modes cut the server by layer: `empty` and `sync` reach only the message loop, `syntax-error` the parser
+  and the error path, `select1` the analyzer, planner and executor without tables, `select-catalog`,
+  `select-table`, `select-index` and `select-join` add catalog and heap access, then DML, SET/SHOW,
+  transaction control, the extended protocol (`ext-*`), PREPARE/EXECUTE, and `connect` (one connection per
+  round, bytes per connection).
+- `--repeat phase,...` runs one phase of each simple-query statement `--repeat-count` extra times and throws the
+  results away (`LOUP_PG_LEAK_REPEAT=phase=N`, utils/misc/leakprobe.loup). The phase's bytes per run are
+  (growth with − growth without) / N, so the phases that leak most stand out. Phases: parse, copyraw,
+  analyze, env, globals, plannerenv, copyquery, rewrite, plan, execstart, execrun, printtup
+  (tcop/simple_query.loup; the ones after rewrite are for SELECT only), and the finer lex, gramtree,
+  rawparser, pstate, planglob, subquery, createplan, estate, initnode, execstartonly (tcop/leakrepeat.loup).
+- `--probe` counts, per probe point (`leakProbe(label)`: Q:*, S:*, X:* in simple_query.loup, conn:* and
+  session:end in postgres.loup, R:<phase> around repeated phases), the live objects and value blocks each round
+  leaves behind. Those counts come from libOS builtins that `loup check` rejects, so they are not in source/:
+  `postgres.loup`'s `censusCount` returns 0, and `--build-probe` copies source/ to
+  `$LOUP_PG_SCRATCH/leakcheck-probe/src`, applies `tools/leakcheck/census.patch` there and builds
+  `$LOUP_PG_SCRATCH/leakcheck-probe/postgres`, which `--probe` uses. Lists and strings are not counted, so a
+  phase can grow by kilobytes while leaving no object.
+
+Numbers and findings so far: status/wave12a-notes.md. On Loup 1.36.1 every mode that plans a statement still
+grows (38 KB per `SELECT 1`, about 0.5 MB per hash join with an aggregate); `empty`, `sync`, `syntax-error` and
+`ext-error` grow by 0.

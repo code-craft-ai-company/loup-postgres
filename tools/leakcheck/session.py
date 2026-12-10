@@ -6,11 +6,18 @@ each workload ("mode") over one connection: a warm-up, then SEGMENTS segments of
 from /proc/<pid>/status (the pid from the server's pid file) after the warm-up and after every segment. Prints
 the growth per round in bytes. Each mode gets a fresh server unless --one-server is given.
 
-Run it under the build lock, start to stop in one command (status/current-work.md, memory rule):
+Run it from a shell that sourced tools/env.sh (it needs LOUP_PG_SCRATCH, and `loup` for --build-probe):
 
-    flock $LOUP_PG_SCRATCH/native-build.lock python3 -I tools/leakcheck/session.py --port 55100
-    flock ... python3 -I tools/leakcheck/session.py --port 55100 --rounds 1000 select1 ext-unnamed
+    python3 -I tools/leakcheck/session.py --port 55100
+    python3 -I tools/leakcheck/session.py --port 55100 --rounds 1000 select1 ext-unnamed
     python3 -I tools/leakcheck/session.py --list
+    python3 -I tools/leakcheck/session.py --build-probe          # once per change of source/
+    python3 -I tools/leakcheck/session.py --probe --warmup 50 --rounds 100 --segments 1 select1
+
+Plain runs measure RSS only. --probe needs the probe binary: --build-probe copies source/ to
+$LOUP_PG_SCRATCH/leakcheck-probe/src, applies tools/leakcheck/census.patch there (the runtime's live object and
+value-block counts, which `loup check` does not accept, so they never go into source/) and builds it into
+$LOUP_PG_SCRATCH/leakcheck-probe/postgres (`loup build` waits for a native-build slot).
 
 A round is one protocol exchange (up to ReadyForQuery); some modes send several statements per round (see
 --list). The modes are cut so that the layer that leaks shows: an empty query and a Sync reach only the message
@@ -18,6 +25,7 @@ loop, a syntax error the parser and error path, SELECT 1 the analyzer/planner/ex
 """
 import argparse
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -299,6 +307,39 @@ def probe_report(port, start, rounds):
             print('      %-22s %9.2f %9.2f   (%d hits)' % (label, o / rounds, v / rounds, n))
 
 
+def probe_dir():
+    scratch = os.environ.get('LOUP_PG_SCRATCH')
+    if not scratch:
+        raise SystemExit('LOUP_PG_SCRATCH is not set (source tools/env.sh first)')
+    return os.path.join(scratch, 'leakcheck-probe')
+
+
+def build_probe():
+    """Build the census-patched server into probe_dir()/postgres from a copy of this tree."""
+    d = probe_dir()
+    src = os.path.join(d, 'src')
+    if os.path.exists(src):
+        shutil.rmtree(src)
+    os.makedirs(src)
+    shutil.copytree(os.path.join(ROOT, 'source'), os.path.join(src, 'source'))
+    shutil.copy(os.path.join(ROOT, 'loup-postgresql.lppkg'), src)
+    with open(os.path.join(ROOT, 'tools/leakcheck/census.patch'), 'rb') as f:
+        subprocess.run(['patch', '-p1', '--quiet'], cwd=src, stdin=f, check=True)
+    env = dict(os.environ)
+    env['LOUPPATH'] = os.path.join(src, 'source')
+    out = os.path.join(d, 'postgres')
+    print('building %s (log %s)' % (out, os.path.join(d, 'build.log')), flush=True)
+    with open(os.path.join(d, 'build.log'), 'w') as log:
+        r = subprocess.run(['loup', 'build', '--runtime', 'libos', '-o', out], cwd=src, env=env,
+                           stdout=log, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        raise SystemExit('probe build failed (log %s)' % os.path.join(d, 'build.log'))
+    # the initdb catalog cache belongs to the previous binary (tools/build.sh)
+    cache = out + '.initdb-cache'
+    if os.path.exists(cache):
+        os.remove(cache)
+
+
 def run_mode(name, spec, port, user, warmup, rounds, segments, probe=False):
     per, desc, setup, fn = spec
     pid = server_pid(port)
@@ -352,17 +393,30 @@ def main():
                          'per run of the phase')
     ap.add_argument('--repeat-count', type=int, default=10)
     ap.add_argument('--probe', action='store_true',
-                    help='start the server with LOUP_PG_LEAK_PROBE=1 and report, per probe point of the statement '
-                         'path (backend/utils/misc/leakprobe.loup), the live objects and value blocks each round '
-                         'leaves behind (use fewer rounds: every probe point writes a log line)')
+                    help='run the probe binary (--build-probe; LOUP_POSTGRES_BIN overrides it) with '
+                         'LOUP_PG_LEAK_PROBE=1 and report, per probe point of the statement path '
+                         '(backend/utils/misc/leakprobe.loup), the live objects and value blocks each round leaves '
+                         'behind (use fewer rounds: every probe point writes a log line)')
+    ap.add_argument('--build-probe', action='store_true',
+                    help='build the census-patched probe binary (tools/leakcheck/census.patch) into '
+                         '$LOUP_PG_SCRATCH/leakcheck-probe/postgres, then run the modes given, if any')
     a = ap.parse_args()
     table = modes(a.port, a.user)
     if a.list:
         for k, (per, desc, _, _) in table.items():
             print('%-18s %d stmt/round  %s' % (k, per, desc))
         return
+    if a.build_probe:
+        build_probe()
+        if not a.modes:
+            return
     if a.probe:
         os.environ['LOUP_PG_LEAK_PROBE'] = '1'
+        if 'LOUP_POSTGRES_BIN' not in os.environ:
+            binary = os.path.join(probe_dir(), 'postgres')
+            if not os.path.exists(binary):
+                raise SystemExit('no probe binary %s: run --build-probe first' % binary)
+            os.environ['LOUP_POSTGRES_BIN'] = binary
     names = a.modes or DEFAULT
     if names == ['all']:
         names = list(table)
