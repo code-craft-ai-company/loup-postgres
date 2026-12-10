@@ -1,0 +1,195 @@
+@mode(host.dual)
+
+# The hash access method's entry points: build, insert, scans, and VACUUM's removal of the entries that point
+# to dead heap tuples.
+# Upstream: src/backend/access/hash/hash.c (hashbuild, hashbuildCallback, hashinsert, hashbeginscan,
+# hashbulkdelete, hashvacuumcleanup), hashsort.c (_h_spoolinit, _h_spool, _h_indexbuild),
+# hashutil.c (_hash_convert_tuple), utils/sort/tuplesortvariants.c (comparetup_index_hash).
+
+from backend.storage.page.bufpage import (PageData);
+from backend.storage.buffer.bufmgr import (BufferGetPage, MarkBufferDirty);
+from backend.access.hash.hashutil import (HashRel, HASH_METAPAGE, LH_META_PAGE, LH_BUCKET_PAGE,
+    LH_BUCKET_NEEDS_SPLIT_CLEANUP, hFlag, mMaxbucket, mHighmask, mLowmask, mSetNtuples, BUCKET_TO_BLKNO,
+    _hash_hashkey2bucket, hashNextPower2, hashFormTuple, hashSortThreshold);
+from backend.access.hash.hashpage import (_hash_init, hashbucketcleanup);
+from backend.access.hash.hashinsert import (_hash_doinsert);
+from backend.access.hash.hashsearch import (HashScanDesc);
+from backend.access.nbtree.nbtsort import (IndexBuildResult);
+from backend.access.nbtree.nbtree import (IndexBulkDeleteResult);
+from backend.access.index.genam import (IndexScanDesc);
+from backend.access.heap.heapam import (HeapSlotDeformer);
+from backend.access.heap.heapam_handler import (heapam_index_build_range_scan);
+from backend.catalog.generated.syscache_ids import (RELOID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relhassubclass);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.time.snapmgr import (Snapshot);
+from backend.utils.fmgr.datum import (Datum);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.optimizer.util.plancat import (estimate_rel_size);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+
+## The sort order of the build's spool (comparetup_index_hash): bucket, then hash code, then heap TID.
+class HashSpoolKey {
+    pub let major: int;
+    pub let tid: int;
+
+    pub func constructor(major: int, tid: int) {
+        self.major = major;
+        self.tid = tid;
+    }
+}
+
+func spoolLess(a: HashSpoolKey, b: HashSpoolKey): bool {
+    if (a.major != b.major) { return a.major < b.major; }
+    return a.tid < b.tid;
+}
+
+## A merge sort of the positions of `keys` (no closure).
+func sortSpool(keys: list[HashSpoolKey]): list[int] {
+    var order: list[int] = [];
+    for (var i = 0; i < keys.length(); i = i + 1) { order.push(i); }
+    var width = 1;
+    let n = order.length();
+    while (width < n) {
+        var out: list[int] = [];
+        var lo = 0;
+        while (lo < n) {
+            var mid = lo + width;
+            if (mid > n) { mid = n; }
+            var hi = lo + 2 * width;
+            if (hi > n) { hi = n; }
+            var i = lo;
+            var j = mid;
+            while (i < mid and j < hi) {
+                let ki = keys[order[i]];
+                let kj = keys[order[j]];
+                if (spoolLess(kj, ki)) {
+                    out.push(order[j]);
+                    j = j + 1;
+                } else {
+                    out.push(order[i]);
+                    i = i + 1;
+                }
+            }
+            while (i < mid) { out.push(order[i]); i = i + 1; }
+            while (j < hi) { out.push(order[j]); j = j + 1; }
+            lo = hi;
+        }
+        order = out;
+        width = width * 2;
+    }
+    return order;
+}
+
+## hashbuild: fill an empty index from its table.
+pub safe func hashbuild(cache: SysCache, info: IndexRelInfo, heap: Relation, index: Relation): IndexBuildResult {
+    var hr = HashRel(index, info);
+    if (index.br.nblocks != 0) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "index \"" + index.relname + "\" already contains data",
+            "hash.c", 150, "hashbuild"));
+    }
+    var hassubclass = false;
+    match (SearchSysCache1(cache, RELOID, CatDatum.Int(heap.relid))) {
+        Some(t) => { hassubclass = t.getBool(Anum_pg_class_relhassubclass); }
+        None => {}
+    }
+    let env = PlannerEnv(cache);
+    let est = estimate_rel_size(env, heap.relid, hassubclass, heap.natts);
+    let numBuckets = _hash_init(hr, est.tuples, hr.procid);
+    let useSpool = numBuckets >= hashSortThreshold(index.relpersistence == "t");
+    let highMask = hashNextPower2(numBuckets + 1) - 1;
+    let lowMask = highMask >> 1;
+    let maxBuckets = numBuckets - 1;
+    var res = IndexBuildResult();
+    var indtuples = 0.0;
+    var spoolKeys: list[HashSpoolKey] = [];
+    var spoolHashes: list[int] = [];
+    let scan = heapam_index_build_range_scan(cache, heap, info);
+    let entries = scan.entries;
+    for (e in entries) {
+        let v = e.values;
+        let vals = v.vals;
+        let refs = v.refs;
+        let nulls = v.nulls;
+        # _hash_convert_tuple: a NULL key is not indexed
+        if (nulls[0]) { continue; }
+        let h = hr.datum2hashkey(vals[0], refs[0]);
+        if (useSpool) {
+            let bucket = _hash_hashkey2bucket(h, maxBuckets, highMask, lowMask);
+            spoolKeys.push(HashSpoolKey(bucket * 4294967296 + h, e.tid));
+            spoolHashes.push(h);
+        } else {
+            let itup = hashFormTuple(h, e.tid, false);
+            _hash_doinsert(hr, itup, false);
+        }
+        indtuples = indtuples + 1.0;
+    }
+    if (useSpool) {
+        # _h_indexbuild
+        let order = sortSpool(spoolKeys);
+        for (i in order) {
+            let k = spoolKeys[i];
+            let itup = hashFormTuple(spoolHashes[i], k.tid, false);
+            _hash_doinsert(hr, itup, true);
+        }
+    }
+    res.heapTuples = scan.reltuples;
+    res.indexTuples = indtuples;
+    return res;
+}
+
+## hashinsert: the entry for heap tuple `tid` (none for a NULL key).
+pub safe func hashinsert(info: IndexRelInfo, index: Relation, values: list[int], refs: list[Datum],
+        isnull: list[bool], tid: int): bool {
+    if (isnull[0]) { return false; }
+    var hr = HashRel(index, info);
+    let h = hr.datum2hashkey(values[0], refs[0]);
+    let itup = hashFormTuple(h, tid, false);
+    _hash_doinsert(hr, itup, false);
+    return false;
+}
+
+## hashbeginscan: a scan of `index` whose heap tuples go into `slot`.
+pub safe func hashbeginscan(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, heap: Relation,
+        index: Relation, snapshot: Snapshot, edits slot: TupleTableSlot): IndexScanDesc {
+    let hr = HashRel(index, info);
+    let d = HeapSlotDeformer(heap.desc, heap.relid);
+    slot.setDeformer(d);
+    return HashScanDesc(cache, info, itupDesc, hr, heap, snapshot, d);
+}
+
+## hashbulkdelete + hashvacuumcleanup: remove the entries pointing at the heap TIDs `dead` (sorted) from every
+## bucket, and count what remains (the metapage's hashm_ntuples is set to it).
+pub safe func hashbulkdelete(info: IndexRelInfo, index: Relation, dead: list[int]): IndexBulkDeleteResult {
+    let hr = HashRel(index, info);
+    var stats = IndexBulkDeleteResult();
+    let metabuf = hr.getbuf(HASH_METAPAGE, LH_META_PAGE);
+    var meta = BufferGetPage(metabuf);
+    let maxbucket = mMaxbucket(meta);
+    let highmask = mHighmask(meta);
+    let lowmask = mLowmask(meta);
+    var tuplesRemoved = 0.0;
+    var numIndexTuples = 0.0;
+    for (var bucket = 0; bucket <= maxbucket; bucket = bucket + 1) {
+        let bucketBlkno = BUCKET_TO_BLKNO(meta, bucket);
+        let buf = hr.getbuf(bucketBlkno, LH_BUCKET_PAGE);
+        let page = BufferGetPage(buf);
+        let splitCleanup = (hFlag(page) & LH_BUCKET_NEEDS_SPLIT_CLEANUP) != 0;
+        let r = hashbucketcleanup(hr, bucket, buf, bucketBlkno, maxbucket, highmask, lowmask, splitCleanup, dead);
+        tuplesRemoved = tuplesRemoved + r.tuplesRemoved;
+        numIndexTuples = numIndexTuples + r.numIndexTuples;
+        hr.relbuf(buf);
+    }
+    mSetNtuples(edits: meta, numIndexTuples as int);
+    MarkBufferDirty(metabuf);
+    hr.relbuf(metabuf);
+    stats.tuplesRemoved = tuplesRemoved;
+    stats.numIndexTuples = numIndexTuples;
+    stats.numPages = index.br.nblocks;
+    return stats;
+}

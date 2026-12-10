@@ -1,0 +1,248 @@
+@mode(host.dual)
+
+# Hash index page management: the new index's metapage, bucket pages and first bitmap page; finding a hash
+# code's bucket; growing the table by one bucket (splitting a bucket's tuples between it and the new bucket)
+# and removing the tuples a split moved, or VACUUM deletes, from a bucket.
+# Upstream: src/backend/access/hash/hashpage.c (_hash_init, _hash_initbuf, _hash_expandtable,
+# _hash_alloc_buckets, _hash_splitbucket, _hash_getbucketbuf_from_hashkey), hash.c (hashbucketcleanup).
+#
+# A split runs to its end in one go and the old bucket is cleaned up at once (nobody else holds a pin on it:
+# IsBufferCleanupOK always holds), so _hash_finish_split is never needed and LH_BUCKET_NEEDS_SPLIT_CLEANUP is
+# cleared before the split returns.
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageGetFreeSpaceForMultipleTuples,
+    PageIndexMultiDelete, ItemIdGetOffset, ItemIdIsDead, MAXALIGN);
+from backend.storage.buffer.bufmgr import (BufferGetPage, BufferGetBlockNumber, MarkBufferDirty);
+from backend.access.hash.hashutil import (HashRel, hashError, HASH_METAPAGE, LH_META_PAGE, LH_BUCKET_PAGE,
+    LH_OVERFLOW_PAGE, LH_UNUSED_PAGE, LH_BUCKET_BEING_SPLIT, LH_BUCKET_BEING_POPULATED,
+    LH_BUCKET_NEEDS_SPLIT_CLEANUP, LH_PAGE_HAS_DEAD_TUPLES, InvalidBlockNumber, InvalidBucket, HASH_MAX_BITMAPS,
+    HASH_TUPLE_SIZE, BlockNumberIsValid, hNext, hBucket, hFlag, hSetFlag, hSetPrev, hSetOpaque,
+    _hash_init_metabuffer, _hash_initbitmapbuffer, mNtuples, mFfactor, mMaxbucket, mHighmask, mLowmask,
+    mOvflpoint, mSpares, mNmaps, mBmsize, mSetMaxbucket, mSetHighmask, mSetLowmask, mSetOvflpoint, mSetSpares,
+    mSetMapp, mSetNmaps, BUCKET_TO_BLKNO, _hash_hashkey2bucket, _hash_spareindex, _hash_get_totalbuckets,
+    _hash_get_newbucket_from_oldbucket, _hash_pgaddmultitup, tupleHashkey, tupleTid, copyHashTuple);
+from backend.access.hash.hashovfl import (_hash_addovflpage, _hash_squeezebucket);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+
+## _hash_init: the metapage, the bucket pages and the first bitmap page of an empty index sized for
+## `numTuples` entries. Returns the number of buckets.
+pub safe func _hash_init(hr: HashRel, numTuples: float, procid: int): int {
+    if (hr.index.br.nblocks != 0) {
+        throw hashError("cannot initialize non-empty hash index \"" + hr.relname() + "\"", "hashpage.c", 345,
+            "_hash_init");
+    }
+    # item_width: MAXALIGN(sizeof(IndexTupleData)) + MAXALIGN(sizeof(uint32)) + sizeof(ItemIdData)
+    var ffactor = (8192 * hr.fillfactor / 100) / 20;
+    if (ffactor < 10) { ffactor = 10; }
+    let metabuf = hr.getnewbuf(HASH_METAPAGE);
+    var meta = BufferGetPage(metabuf);
+    _hash_init_metabuffer(edits: meta, numTuples, procid, ffactor);
+    MarkBufferDirty(metabuf);
+    let numBuckets = mMaxbucket(meta) + 1;
+    for (var i = 0; i < numBuckets; i = i + 1) {
+        let buf = hr.getnewbuf(BUCKET_TO_BLKNO(meta, i));
+        var p = BufferGetPage(buf);
+        hSetOpaque(edits: p, mMaxbucket(meta), InvalidBlockNumber, i, LH_BUCKET_PAGE);
+        MarkBufferDirty(buf);
+        hr.relbuf(buf);
+    }
+    let bitmapbuf = hr.getnewbuf(numBuckets + 1);
+    var bm = BufferGetPage(bitmapbuf);
+    _hash_initbitmapbuffer(edits: bm, mBmsize(meta));
+    MarkBufferDirty(bitmapbuf);
+    if (mNmaps(meta) >= HASH_MAX_BITMAPS) {
+        throw PgError(makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "out of overflow pages in hash index \"" +
+            hr.relname() + "\"", "hashpage.c", 453, "_hash_init"));
+    }
+    mSetMapp(edits: meta, mNmaps(meta), numBuckets + 1);
+    mSetNmaps(edits: meta, mNmaps(meta) + 1);
+    MarkBufferDirty(metabuf);
+    hr.relbuf(bitmapbuf);
+    hr.relbuf(metabuf);
+    return numBuckets;
+}
+
+## _hash_getbucketbuf_from_hashkey: the primary page of the bucket that hash code `hashkey` maps to.
+pub safe func _hash_getbucketbuf_from_hashkey(hr: HashRel, metabuf: int, hashkey: int): int {
+    let meta = BufferGetPage(metabuf);
+    let bucket = _hash_hashkey2bucket(hashkey, mMaxbucket(meta), mHighmask(meta), mLowmask(meta));
+    return hr.getbuf(BUCKET_TO_BLKNO(meta, bucket), LH_BUCKET_PAGE);
+}
+
+## _hash_expandtable: add one bucket, splitting the bucket that shares its low bits, when the fill factor is
+## exceeded.
+pub safe func _hash_expandtable(hr: HashRel, metabuf: int): void {
+    hr.checkpage(metabuf, LH_META_PAGE);
+    var meta = BufferGetPage(metabuf);
+    if ((mNtuples(meta) as float) <= (mFfactor(meta) as float) * ((mMaxbucket(meta) + 1) as float)) { return; }
+    if (mMaxbucket(meta) >= 2147483646) { return; }
+    let newBucket = mMaxbucket(meta) + 1;
+    let oldBucket = newBucket & mLowmask(meta);
+    let startOblkno = BUCKET_TO_BLKNO(meta, oldBucket);
+    let bufOblkno = hr.getbuf(startOblkno, LH_BUCKET_PAGE);
+    let startNblkno = BUCKET_TO_BLKNO(meta, newBucket);
+    let spareNdx = _hash_spareindex(newBucket + 1);
+    if (spareNdx > mOvflpoint(meta)) {
+        # the first bucket of a new splitpoint phase: reserve the phase's blocks
+        let bucketsToAdd = _hash_get_totalbuckets(spareNdx) - newBucket;
+        hr.extendTo(startNblkno + bucketsToAdd - 1);
+        let last = startNblkno + bucketsToAdd - 1;
+        let lb = hr.getinitbuf(last);
+        var lp = BufferGetPage(lb);
+        hSetOpaque(edits: lp, InvalidBlockNumber, InvalidBlockNumber, InvalidBucket, LH_UNUSED_PAGE);
+        MarkBufferDirty(lb);
+        hr.relbuf(lb);
+    }
+    let bufNblkno = hr.getnewbuf(startNblkno);
+    mSetMaxbucket(edits: meta, newBucket);
+    if (newBucket > mHighmask(meta)) {
+        mSetLowmask(edits: meta, mHighmask(meta));
+        mSetHighmask(edits: meta, newBucket | mLowmask(meta));
+    }
+    if (spareNdx > mOvflpoint(meta)) {
+        mSetSpares(edits: meta, spareNdx, mSpares(meta, mOvflpoint(meta)));
+        mSetOvflpoint(edits: meta, spareNdx);
+    }
+    MarkBufferDirty(metabuf);
+    let maxbucket = mMaxbucket(meta);
+    let highmask = mHighmask(meta);
+    let lowmask = mLowmask(meta);
+    var opage = BufferGetPage(bufOblkno);
+    hSetFlag(edits: opage, hFlag(opage) | LH_BUCKET_BEING_SPLIT);
+    hSetPrev(edits: opage, maxbucket);
+    MarkBufferDirty(bufOblkno);
+    var npage = BufferGetPage(bufNblkno);
+    hSetOpaque(edits: npage, maxbucket, InvalidBlockNumber, newBucket, LH_BUCKET_PAGE | LH_BUCKET_BEING_POPULATED);
+    MarkBufferDirty(bufNblkno);
+    _hash_splitbucket(hr, metabuf, oldBucket, newBucket, bufOblkno, bufNblkno, maxbucket, highmask, lowmask);
+    hr.relbuf(bufOblkno);
+    hr.relbuf(bufNblkno);
+}
+
+## _hash_splitbucket: copy the tuples of bucket `obucket` that now map to `nbucket` into it (marked moved by
+## split), then remove them from the old bucket (hashbucketcleanup).
+safe func _hash_splitbucket(hr: HashRel, metabuf: int, obucket: int, nbucket: int, obuf0: int, nbuf0: int,
+        maxbucket: int, highmask: int, lowmask: int): void {
+    let bucketObuf = obuf0;
+    let bucketNbuf = nbuf0;
+    var obuf = obuf0;
+    var nbuf = nbuf0;
+    var opage = BufferGetPage(obuf);
+    var npage = BufferGetPage(nbuf);
+    var itups: list[PageData] = [];
+    var allTupsSize = 0;
+    while (true) {
+        let omaxoffnum = PageGetMaxOffsetNumber(opage);
+        for (var ooffnum = 1; ooffnum <= omaxoffnum; ooffnum = ooffnum + 1) {
+            if (ItemIdIsDead(opage, ooffnum)) { continue; }
+            let o = ItemIdGetOffset(opage, ooffnum);
+            let bucket = _hash_hashkey2bucket(tupleHashkey(opage, o), maxbucket, highmask, lowmask);
+            if (bucket == nbucket) {
+                let newItup = copyHashTuple(opage, o, true);
+                let itemsz = MAXALIGN(HASH_TUPLE_SIZE);
+                if (PageGetFreeSpaceForMultipleTuples(npage, itups.length() + 1) < allTupsSize + itemsz) {
+                    _hash_pgaddmultitup(edits: npage, itups, hr.relname());
+                    MarkBufferDirty(nbuf);
+                    itups = [];
+                    allTupsSize = 0;
+                    nbuf = _hash_addovflpage(hr, metabuf, nbuf, nbuf == bucketNbuf);
+                    npage = BufferGetPage(nbuf);
+                }
+                itups.push(newItup);
+                allTupsSize = allTupsSize + itemsz;
+            }
+        }
+        let oblkno = hNext(opage);
+        if (obuf != bucketObuf) { hr.relbuf(obuf); }
+        if (not BlockNumberIsValid(oblkno)) {
+            _hash_pgaddmultitup(edits: npage, itups, hr.relname());
+            MarkBufferDirty(nbuf);
+            if (nbuf != bucketNbuf) { hr.relbuf(nbuf); }
+            break;
+        }
+        obuf = hr.getbuf(oblkno, LH_OVERFLOW_PAGE);
+        opage = BufferGetPage(obuf);
+    }
+    var bopage = BufferGetPage(bucketObuf);
+    var bnpage = BufferGetPage(bucketNbuf);
+    hSetFlag(edits: bopage, (hFlag(bopage) & (65535 - LH_BUCKET_BEING_SPLIT)) | LH_BUCKET_NEEDS_SPLIT_CLEANUP);
+    hSetFlag(edits: bnpage, hFlag(bnpage) & (65535 - LH_BUCKET_BEING_POPULATED));
+    MarkBufferDirty(bucketObuf);
+    MarkBufferDirty(bucketNbuf);
+    let noDead: list[int] = [];
+    hashbucketcleanup(hr, obucket, bucketObuf, BufferGetBlockNumber(bucketObuf), maxbucket, highmask, lowmask, true,
+        noDead);
+}
+
+## What hashbucketcleanup removed and kept.
+pub class BucketCleanupResult {
+    pub var tuplesRemoved: float = 0.0;
+    pub var numIndexTuples: float = 0.0;
+
+    pub func constructor() { }
+}
+
+## Whether sorted list `xs` holds `x`.
+func sortedContains(xs: list[int], x: int): bool {
+    var lo = 0;
+    var hi = xs.length();
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (xs[mid] < x) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo < xs.length() and xs[lo] == x;
+}
+
+## hashbucketcleanup: remove from the bucket the tuples whose heap TID is in `dead` (sorted; VACUUM's
+## callback) and, for `splitCleanup`, those a split moved to the new bucket; then squeeze the bucket.
+pub safe func hashbucketcleanup(hr: HashRel, curBucket: int, bucketBuf: int, bucketBlkno: int, maxbucket: int,
+        highmask: int, lowmask: int, splitCleanup: bool, dead: list[int]): BucketCleanupResult {
+    var res = BucketCleanupResult();
+    var blkno = bucketBlkno;
+    var buf = bucketBuf;
+    var bucketDirty = false;
+    while (true) {
+        var page = BufferGetPage(buf);
+        var deletable: list[int] = [];
+        let maxoffno = PageGetMaxOffsetNumber(page);
+        for (var offno = 1; offno <= maxoffno; offno = offno + 1) {
+            let o = ItemIdGetOffset(page, offno);
+            var kill = false;
+            if (dead.length() > 0 and sortedContains(dead, tupleTid(page, o))) {
+                kill = true;
+                res.tuplesRemoved = res.tuplesRemoved + 1.0;
+            } else if (splitCleanup) {
+                let bucket = _hash_hashkey2bucket(tupleHashkey(page, o), maxbucket, highmask, lowmask);
+                if (bucket != curBucket) { kill = true; }
+            }
+            if (kill) {
+                deletable.push(offno);
+            } else {
+                res.numIndexTuples = res.numIndexTuples + 1.0;
+            }
+        }
+        let retainPin = blkno == bucketBlkno;
+        blkno = hNext(page);
+        if (deletable.length() > 0) {
+            PageIndexMultiDelete(edits: page, deletable);
+            bucketDirty = true;
+            if (res.tuplesRemoved > 0.0 and (hFlag(page) & LH_PAGE_HAS_DEAD_TUPLES) != 0) {
+                hSetFlag(edits: page, hFlag(page) & (65535 - LH_PAGE_HAS_DEAD_TUPLES));
+            }
+            MarkBufferDirty(buf);
+        }
+        if (not BlockNumberIsValid(blkno)) { break; }
+        let nextBuf = hr.getbuf(blkno, LH_OVERFLOW_PAGE);
+        if (not retainPin) { hr.relbuf(buf); }
+        buf = nextBuf;
+    }
+    if (buf != bucketBuf) { hr.relbuf(buf); }
+    if (splitCleanup) {
+        var bpage = BufferGetPage(bucketBuf);
+        hSetFlag(edits: bpage, hFlag(bpage) & (65535 - LH_BUCKET_NEEDS_SPLIT_CLEANUP));
+        MarkBufferDirty(bucketBuf);
+    }
+    if (bucketDirty) { _hash_squeezebucket(hr, curBucket, bucketBlkno, bucketBuf); }
+    return res;
+}

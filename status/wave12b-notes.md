@@ -44,31 +44,39 @@ partial_indexes_test setup and its Index Only Scan expectation, `deduplicate_ite
 a TypeName), the hash refusal message ("index access method "hash"" instead of "405"), the TRUNCATE plan
 fix above.
 
-## After the merge-ready point
+## After the merge-ready point: ANALYZE expression statistics and the hash access method (one commit)
 
-### ANALYZE statistics for expression-index columns (uncommitted when these notes were written; see git log)
+Verified on a snapshot identical to the commit's source (`wt-hash`):
+- Native build OK (`logs/build-hash.log`).
+- Unit suite: 224/224 (`logs/unit-hash-full.log`), lints clean.
+- Wire: all 23 corpora identical to the reference except indexes, 2 lines (pg_class_oid_index relpages, open
+  item below). The new indexes.cases lines (expression statistics, NullTest folding, hash build / splits /
+  VACUUM / scans / costs / EXPLAIN ANALYZE / scan order / refusals) are identical.
+- A 20 000-row hash scenario (`ref/hash.sql`: splits, overflow pages, VACUUM, sorted and unsorted builds,
+  cross-type keys, `= ANY` bitmap scans, duplicate-key scan order) matches the reference except the
+  `pg_relation_size` calls (not implemented on this server).
+- Regress (`regress-hash/`): create_index 1393, hash_index 18, predicate 84, truncate 226, indexing 2594,
+  foreign_key 3021, alter_table 2491. hash_index's remaining lines are DECLARE CURSOR, REINDEX and CHECKPOINT
+  (not implemented). indexing rises by 34 because idxpart1's hash index is now created; that test is
+  dominated by partitioned tables, which are not implemented.
 
-- analyze.loup: compute_index_stats, examine_attribute for index expressions (expression type, typmod,
-  collation), the per-index pg_statistic rows, partial indexes' tupleFract (index reltuples =
-  ceil(fract * totalrows)).
-- plancat_index: the index expressions and predicate are folded again with the query's root, so NullTests of
-  NOT NULL columns reduce (predicate regress pred_tab_*_idx cases).
-- partial_indexes_test: test_expression_index_statistics (values from the reference); 6/6 interpreted.
-  analyze_cmd, indexes, planner, explain unit tests pass on that state (`logs/unit-anl.log`).
-- indexes.cases: three new cases (expression statistics through pg_statistic: our pg_stats view needs
-  row_security_active, not implemented).
-- Not yet built natively (its build was stopped to keep to one build per agent).
+ANALYZE (analyze.loup): compute_index_stats, examine_attribute for index expressions (expression type,
+typmod, collation), the per-index pg_statistic rows, partial indexes' tupleFract (index reltuples =
+ceil(fract * totalrows)). plancat_index folds the index expressions and predicate again with the query's root
+so NullTests of NOT NULL columns reduce. Our pg_stats view needs row_security_active (not implemented), so
+the wire cases read pg_statistic.
 
-### Hash access method (in progress)
-
-New `source/backend/access/hash/`: hashutil (page/metapage layout as upstream, bucket and splitpoint
-arithmetic, HashRel), hashovfl (overflow pages, bitmap, squeeze), hashpage (_hash_init, expandtable,
-splitbucket, hashbucketcleanup), hashinsert, hashsearch (HashScanDesc, xs_recheck), hash (build with the
-sorted path, insert, beginscan, bulkdelete). Dispatch: relcache_index (relam, hash proc), index.loup,
-indexam, execIndexing, vacuumlazy, plancat_index (AM flags, no canreturn, tree_height -1), execIndexKeys (no
-btree comparator for hash), executor recheck of indexqualorig / bitmapqualorig (nodeIndexscan,
-nodeBitmapHeapscan), session settings for the sort threshold (simple_query installSessionGlobals). The
-DefineIndex refusal is removed. tests/unit/tcop/hash_index_test.lpscr: values from the reference.
+Hash AM: new `source/backend/access/hash/`: hashutil (page and metapage layout as upstream, bucket and
+splitpoint arithmetic, HashRel), hashovfl (overflow pages, bitmap pages, squeeze), hashpage (_hash_init,
+_hash_expandtable, _hash_splitbucket, hashbucketcleanup), hashinsert, hashsearch (HashScanDesc, xs_recheck),
+hash (build with the sorted path, insert, beginscan, bulkdelete). A split runs to its end and the old bucket
+is cleaned at once (one backend per index), so _hash_finish_split is not needed. Dispatch: relcache_index
+(relam, hash proc), index.loup, indexam, execIndexing, vacuumlazy, plancat_index (AM flags, no canreturn,
+tree_height -1), execIndexKeys (no btree comparator for hash keys), executor recheck of indexqualorig /
+bitmapqualorig (nodeIndexscan, nodeBitmapHeapscan), session settings for the sort threshold (simple_query).
+The DefineIndex refusal is gone. Not done: LH_PAGE_HAS_DEAD_TUPLES / _hash_vacuum_one_page (no
+kill_prior_tuple here); "Index Searches" of a hash bitmap scan with an array key counts 1 (upstream: one per
+element).
 
 ## Open items
 
@@ -77,5 +85,5 @@ DefineIndex refusal is removed. tests/unit/tcop/hash_index_test.lpscr: values fr
 - pg_relation_size is not implemented in the unit-test environment (wire truncate cases dropped it too).
 - indexing regress: partitioned indexes (ATTACH PARTITION and friends).
 - performance: RelationGetIndexExpressions/Predicate re-parse on every call.
-- Loup: `loup check` accepted `Datum.Int(...)` on fmgr's Datum (which has no Int variant); it failed only at
-  run time ("no method 'Int' on a value of type 'None'"). Not yet written up as a loup-ask.
+- Loup: `loup check` accepted `Datum.Int(...)` on fmgr's Datum (no Int variant) in hash.loup; it failed only
+  at run time. Already known: status/loup-asks/check-accepts-missing-enum-variant.md.
