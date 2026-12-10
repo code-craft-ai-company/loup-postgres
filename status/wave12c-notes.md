@@ -33,11 +33,44 @@ Main's failures: 224x `language "plpgsql" does not exist`, 29x DO not supported.
 
 ## State
 
-In progress: first end-to-end build of the executor.
+Works end to end (native build, wire corpus tests/compat/wire/plpgsql.cases):
+- CREATE FUNCTION/PROCEDURE ... LANGUAGE plpgsql (validator: compile errors as upstream), DO, CREATE LANGUAGE.
+- DECLARE (defaults, CONSTANT, NOT NULL, %TYPE/%ROWTYPE, ALIAS), assignment, IF/CASE, LOOP/WHILE/FOR (integer,
+  query, EXECUTE, cursor), FOREACH (SLICE), EXIT/CONTINUE, PERFORM, SELECT/INSERT ... INTO [STRICT],
+  RETURN/RETURN NEXT/RETURN QUERY (dropped columns mapped), RAISE (all options, re-throw), ASSERT, exceptions
+  (internal subtransactions, SQLSTATE/SQLERRM, GET [STACKED] DIAGNOSTICS), FOUND/ROW_COUNT, EXECUTE ... USING,
+  OUT parameters, records/rows.
+- Trigger functions (NEW/OLD/TG_*, row and statement level, BEFORE/AFTER), pg_trigger_depth().
+- Cursors: OPEN (bound/unbound, args, SCROLL/NO SCROLL, EXECUTE), FETCH/MOVE in every direction, CLOSE, FOR over
+  a bound cursor; portals live in the session PortalTable (rows materialized at OPEN).
+- plpgsql.print_strict_params (DETAIL parameters: ...), extra_warnings/extra_errors (shadowed_variables,
+  too_many_rows, strict_multi_assignment), check_asserts, variable_conflict. The GUCs are placeholders (SET
+  works; no DefineCustom*Variable, no reserved prefix).
+- Plans are cached per expression and replanned after catalog changes (catalogGeneration).
+- Simple expressions run without the executor; a volatile function pushes a fresh snapshot for one that calls
+  stable/volatile functions (sees its own updates), as exec_eval_simple_expr.
+
+Fixed on the way (outside PL/pgSQL): ExpandColumnRefStar calls the PL column-ref hooks (`row(old.*)`); inlining
+SQL functions with non-constant arguments overflowed int64 in murmurhash32 (also on main: fipshash in regress).
+
+## Measurements (regress diff lines, `diff -u | wc -l`)
+
+| test | main | b7 | final |
+|---|---|---|---|
+| plpgsql | 5335 | 1070 | FINAL_PL |
+| triggers | 4190 | 2960 | FINAL_TG |
+| plancache | 319 | 235 | FINAL_PC |
+
+What is left in plpgsql.out: COMMENT, partitions, CREATE DOMAIN, CREATE CAST, CREATE TABLE AS,
+debug_parallel_query, WHERE CURRENT OF (planner selectivity + execCurrentOf), SQL-level DECLARE/FETCH of a
+refcursor returned by a function, transition tables (REFERENCING NEW/OLD TABLE), INSTEAD OF triggers on views.
+triggers.out is mostly partitions, views, MERGE, ON CONFLICT.
 
 ## Not done yet
 
+- SQL-level DECLARE/FETCH/MOVE/CLOSE (portal fetch with a RowDescription per FETCH) and WHERE CURRENT OF.
+- Transition tables, INSTEAD OF triggers, event triggers.
+- CALL and COMMIT/ROLLBACK inside procedures.
 - pg_extension row for plpgsql and its pg_depend 'e' rows (CREATE EXTENSION machinery).
-- Cursors (OPEN/FETCH/MOVE/CLOSE, FOR over cursor), FOREACH, CALL, COMMIT/ROLLBACK in procedures.
-- Trigger functions (NEW/OLD/TG_*), event triggers.
-- plpgsql.extra_checks, plan invalidation after DDL.
+- plpgsql.* as real custom GUCs (DefineCustom*Variable, MarkGUCPrefixReserved, LOAD).
+- Portals opened inside a subtransaction that rolls back are not closed (upstream AtSubAbort_Portals).
