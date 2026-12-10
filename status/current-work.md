@@ -12,7 +12,7 @@
   schedule without a memory cap; next: find the test(s) in that group that balloon (single tests, capped, RSS logged).
 - 2026-12-10: wave 12b MERGED (1fb5e90): predtest, partial/expression indexes, hash AM, expression-index ANALYZE
   stats, TRUNCATE. Lead verify on main 1fb5e90: native build OK, wire 22/23 identical + indexes (relpages line only),
-  unit 199 + 25 timeouts under load (rerun with --timeout 600 in $LOUP_PG_SCRATCH/lead/verify-1fb5e90/). Regress diff
+  unit 224/224 (25 timed out under load; all pass with --timeout 600/2400, $LOUP_PG_SCRATCH/lead/verify-1fb5e90/). Regress diff
   lines: create_index 1830->1393, hash_index 74->18, predicate 104->84, truncate 595->226, indexing 2384->2594
   (partitioning now gates it). Open: pg_relation_size, pg_stats (row_security_active), hash dead-tuple marking,
   leakcheck on hash.
