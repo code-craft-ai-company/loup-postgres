@@ -30,6 +30,13 @@
   ($LOUP_PG_SCRATCH/lead/verify-4b8d66e/summary.txt); when green: fast-forward main, remove worktrees of 12d/12e/12f.
   12f: opr_sanity 750 MB (was OOM), type_sanity 423 MB (was 10 GB), all wire corpora identical incl. indexes; open:
   6 indexing statements now hit the param-nestloop notYet; Memoize always misses (EXPLAIN ANALYZE counts differ).
+- 2026-12-11: wave 13a DONE (branch worktree-agent-ac624fd78dbafebb9, merge-ready 6ad1221, includes the integration
+  branch): root cause of the param-nestloop crash = Loup native miscompile, `let x = o.f` of an INHERITED field takes no
+  reference (one-file repro in the ask; not on the Loup tracker as of 2026-12-11). Fix: bms_copy in
+  create_nestloop_plan; notYet removed. diff_plan 13747 -> 13761/15328; param-nestloop errors 0 (indexing, join, psql).
+  NEW SERVER BUG (pre-existing, kills regress join at 16 G): after `select * from int4_tbl, int4_tbl;` fails ("table
+  name specified more than once"), the next "column does not exist" error (`select nosuchcol from xx1;`) makes the
+  server's memory run away. Repro $LOUP_PG_SCRATCH/wave13-param-nestloop/xx4.sql. Next agent item.
 - Wave 13 started (agents merge lead-integrate-12de first): 13a param-nestloop native crash (557xx,
   wave13-param-nestloop), 13b DDL gaps COMMENT/LIKE/DOMAIN/CAST/CTAS (558xx, wave13-ddl), 13c partition DML
   UPDATE/DELETE/ON CONFLICT/COPY/clone triggers+FKs/run-time pruning (559xx, wave13-partition-dml).
