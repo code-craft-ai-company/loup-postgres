@@ -15,9 +15,10 @@ if [ ! -f "$data/PG_VERSION" ]; then
     "$R/initdb" -D "$data" --no-locale -E UTF8 -A trust >/dev/null
     printf "listen_addresses='127.0.0.1'\nport=%s\nunix_socket_directories=''\n" "$refport" >> "$data/postgresql.conf"
 fi
+# the trap first: a Loup server that fails to start must not leave the reference cluster running
+trap 'tests/harness/loup_server.sh stop "$loupport" >/dev/null 2>&1; "$R/pg_ctl" -D "$data" -w stop >/dev/null 2>&1 || true' EXIT
 "$R/pg_ctl" -D "$data" -o "-p $refport" -l "$work/ref.log" -w start >/dev/null
 tests/harness/loup_server.sh start "$loupport" >/dev/null
-trap 'tests/harness/loup_server.sh stop "$loupport" >/dev/null; "$R/pg_ctl" -D "$data" -w stop >/dev/null' EXIT
 run() {
     local block="" inblock=0
     while IFS= read -r q || [ -n "$q" ]; do

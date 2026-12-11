@@ -21,6 +21,25 @@
   per-statement growth: parse (raw tree kept, 8 KB), executor start (plan-state trees), planner, and the Result/Datum
   payload bug (1.36.2). CLAUDE.md leak rule amended (escaping casts; loup-ask native-bound-cast-of-call-result-freed).
   Worktrees a, b and the TRUNCATE fork removed.
+- 2026-12-10/11 (lead): main 4ada49b (12c) VERIFIED: build, unit 226/226 (27 needed --timeout 2400), wire 23/24 +
+  indexes relpages line; regress plpgsql 451, triggers 2419, plancache 219 diff lines.
+- INTEGRATION branch lead-integrate-12de (worktree $LOUP_PG_SCRATCH/lead/integrate) = main + 12d partitioning + 12e
+  roles + an integration fix (partition routing called ExecBRInsertTriggers without `edits:`, broken by 12c's
+  signature change; caught by `loup check`) + 12f catalog sizes/statistics. Merge conflicts resolved: DROP checks in
+  upstream order, initdb privileges then plpgsql, fmgr count 1896, main.lphc imports. Verification of 4b8d66e running
+  ($LOUP_PG_SCRATCH/lead/verify-4b8d66e/summary.txt); when green: fast-forward main, remove worktrees of 12d/12e/12f.
+  12f: opr_sanity 750 MB (was OOM), type_sanity 423 MB (was 10 GB), all wire corpora identical incl. indexes; open:
+  6 indexing statements now hit the param-nestloop notYet; Memoize always misses (EXPLAIN ANALYZE counts differ).
+- 2026-12-11: wave 13a DONE (branch worktree-agent-ac624fd78dbafebb9, merge-ready 6ad1221, includes the integration
+  branch): root cause of the param-nestloop crash = Loup native miscompile, `let x = o.f` of an INHERITED field takes no
+  reference (one-file repro in the ask; not on the Loup tracker as of 2026-12-11). Fix: bms_copy in
+  create_nestloop_plan; notYet removed. diff_plan 13747 -> 13761/15328; param-nestloop errors 0 (indexing, join, psql).
+  NEW SERVER BUG (pre-existing, kills regress join at 16 G): after `select * from int4_tbl, int4_tbl;` fails ("table
+  name specified more than once"), the next "column does not exist" error (`select nosuchcol from xx1;`) makes the
+  server's memory run away. Repro $LOUP_PG_SCRATCH/wave13-param-nestloop/xx4.sql. Next agent item.
+- Wave 13 started (agents merge lead-integrate-12de first): 13a param-nestloop native crash (557xx,
+  wave13-param-nestloop), 13b DDL gaps COMMENT/LIKE/DOMAIN/CAST/CTAS (558xx, wave13-ddl), 13c partition DML
+  UPDATE/DELETE/ON CONFLICT/COPY/clone triggers+FKs/run-time pruning (559xx, wave13-partition-dml).
 - 2026-12-10: wave 12c (PL/pgSQL) MERGED (4ada49b; utility.loup import conflict): plpgsql 5335->606, triggers
   4190->2960, plancache 319->235 regress diff lines; PL call 89 us, row trigger 248 us. Open: ~3.3 KB leaked per PL
   call (not located), event triggers, CALL/COMMIT in procedures, transition tables, INSTEAD OF triggers, WHERE
