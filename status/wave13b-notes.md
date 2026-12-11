@@ -1,8 +1,9 @@
 # Wave 13b: DDL gaps (notes, 2026-12-11)
 
-Branch `worktree-agent-a36b9eaf07256d3b8` (on top of `lead-integrate-12de`, 4b8d66e). Scratch:
-`$LOUP_PG_SCRATCH/wave13-ddl/` (`regress-before/`, `regress-after/`: the pg_regress runs; `*.log`: every check,
-test and build quoted below; `ddl-ref.out`: the reference output of tests/compat/wire/ddl.cases).
+Branch `worktree-agent-a36b9eaf07256d3b8` (on top of `lead-integrate-12de` 74a6f55). Scratch:
+`$LOUP_PG_SCRATCH/wave13-ddl/`: `regress-before/` (the lead's verify-4b8d66e binary), `regress-after/` (this
+branch's final binary), `wire-after/` (every wire corpus), `check.log`, `unit-ddl.log`, `unit-all.log`,
+`build2.log`.
 
 ## What is on the branch
 
@@ -12,12 +13,15 @@ COMMENT ON (commands/comment.loup, catalog/objectaddress_get.loup, catalog/pg_de
   schemas, databases, tablespaces, roles, languages, extensions, foreign-data wrappers and servers, event
   triggers, access methods, publications, subscriptions, parameters; collations, conversions, operator classes
   and families, casts, transforms, large objects, text search objects, statistics) and check_object_ownership.
+  Object types whose CREATE does not exist yet (statistics, foreign servers, ...) give upstream's "does not
+  exist" errors.
 - pg_description / pg_shdescription rows (CreateComments, CreateSharedComments, DeleteComments, GetComment) by
   index lookup; comments go with their objects (heap.loup deleteDependsOf, dependency_delete, dropdb).
 - initdb's setup_description: the "implementation of <op> operator" rows for operator functions without a
-  description (bin/initdb/initdb.loup setupDescription, run on the bootstrap catalog), and COMMENT ON LANGUAGE
-  plpgsql. obj_description / col_description / shobj_description are the SQL functions of pg_proc.dat.
-- CREATE INDEX ... with an idxcomment (from LIKE ... INCLUDING COMMENTS) stores it (DefineIndex).
+  description (bin/initdb/initdb.loup setupDescription), and COMMENT ON LANGUAGE plpgsql. opr_sanity's
+  description checks now pass.
+- CREATE INDEX with an idxcomment (from LIKE ... INCLUDING COMMENTS) stores it (DefineIndex).
+- getObjectDescription of casts ("cast from integer to ddl_pair": DROP ... CASCADE notices).
 
 CREATE TABLE ... LIKE (parser/parse_utilcmd_like.loup, commands/tablecmds_like.loup):
 - transformTableLikeClause: the columns (type, typmod, collation; INCLUDING IDENTITY with the sequence's options,
@@ -26,11 +30,15 @@ CREATE TABLE ... LIKE (parser/parse_utilcmd_like.loup, commands/tablecmds_like.l
 - expandTableLikeClause, run after the table's own indexes and before its foreign keys: INCLUDING DEFAULTS
   (renumbered, whole-row error), CONSTRAINTS (CHECK constraints by name, one ALTER TABLE), INDEXES (each index
   cloned as ALTER TABLE ADD INDEX would, with its comment), and the constraint comments.
-- Not yet: INCLUDING STATISTICS (there is no CREATE STATISTICS), GENERATED (no generated columns).
+- Also: CREATE TABLE column STORAGE (GetAttributeStorage, moved from tablecmds_alter.loup), MergeAttributes'
+  storage parameter conflicts, NO INHERIT not-null / CHECK constraints refused on partitioned tables
+  (StoreRelNotNull, StoreRelCheck).
+- Not yet: INCLUDING STATISTICS (there is no CREATE STATISTICS), GENERATED (no generated columns), column
+  COMPRESSION in CREATE TABLE, foreign tables.
 
 CREATE / DROP CAST (commands/functioncmds_cast.loup, commands/dropcmds.loup): CreateCast with every check and
 CastCreate with its dependencies; the coercion machinery reads pg_cast, so a new cast is used at once. DROP CAST
-[IF EXISTS] through RemoveObjects.
+[IF EXISTS] through RemoveObjects. create_cast itself still fails on CREATE TYPE with a base type definition.
 
 Domains (commands/typecmds_domain.loup, executor/execExpr.loup, executor/execExprInterp.loup):
 - CREATE DOMAIN with COLLATE, DEFAULT, NULL / NOT NULL, CHECK (VALUE through a parser hook), every error of
@@ -44,9 +52,15 @@ Domains (commands/typecmds_domain.loup, executor/execExpr.loup, executor/execExp
 - domain_in (utils/adt/domains.loup): the base type's input, then domain_check_input
   (utils/adt/domains_check.loup), reached through FmgrSession.domainCheckInput because the generated function
   table cannot import the executor; soft errors for pg_input_is_valid / pg_input_error_info. Used by COPY and by
-  array and record input.
-- Not yet: domain_recv, domain_check; the compiled constraints of domain_in are not cached across calls (each
-  input value compiles the CHECK expressions again: slow for a large COPY); a composite type's columns of the
-  domain are not checked by ALTER DOMAIN (get_rels_with_domain follows only table columns).
+  array input.
+- A domain value is stored, folded and sent as its base type: the typcache rows carry typbasetype
+  (typcacheBaseType); storageKindOf, imageDatum / datumImageOf and the executor's Const reader strip domains;
+  RowDescription carries the base type and typmod (printtup). Domains sort, compare and hash as their base type.
+- Not yet: domains over composite types (record_in is not implemented; "type ... is not composite"),
+  domain_recv, domain_check; the compiled constraints of domain_in are not cached across calls (each input value
+  compiles the CHECK expressions again: slow for a large COPY); a composite type's columns of the domain are
+  not checked by ALTER DOMAIN (get_rels_with_domain follows only table columns); json/jsonpath/range code that
+  dispatches on the type OID does not strip domains.
 
-Not done: CREATE MATERIALIZED VIEW / REFRESH (task 5).
+Not done: CREATE MATERIALIZED VIEW / REFRESH MATERIALIZED VIEW (task 5). CREATE TABLE AS / SELECT INTO were
+already there (select_into's remaining diff is unrelated).
