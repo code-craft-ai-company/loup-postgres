@@ -44,7 +44,12 @@ Domains (commands/typecmds_domain.loup, executor/execExpr.loup, executor/execExp
 - CREATE DOMAIN with COLLATE, DEFAULT, NULL / NOT NULL, CHECK (VALUE through a parser hook), every error of
   DefineDomain; the domain's and its array type's pg_type rows, the pg_constraint rows (contypid), dependencies.
 - ALTER DOMAIN SET / DROP DEFAULT, SET / DROP NOT NULL, ADD [NOT VALID] / DROP [IF EXISTS] / VALIDATE
-  CONSTRAINT, with the checks of the existing column values (get_rels_with_domain, validateDomain*Constraint).
+  CONSTRAINT, with the checks of the existing column values (get_rels_with_domain, validateDomain*Constraint);
+  a composite, array or range type over the domain used by a table column stops the change
+  (find_composite_type_dependencies, columns only). ALTER DOMAIN / ALTER TYPE ... RENAME TO (RenameType) and
+  ALTER DOMAIN ... RENAME CONSTRAINT.
+- EXECUTE of a prepared statement with a domain parameter checks the domain (EvaluateParams runs the
+  CoerceToDomain through the executor).
 - CoerceToDomain is executed (EEOP_DOMAIN_NOTNULL / EEOP_DOMAIN_CHECK, CoerceToDomainValue as
   EEOP_DOMAIN_TESTVAL[_EXT]): the NOT NULL check first, then the CHECK constraints, a base domain's before its
   derived domain's, each domain's by name (load_domaintype_info); the errors carry the data type and constraint
@@ -56,7 +61,9 @@ Domains (commands/typecmds_domain.loup, executor/execExpr.loup, executor/execExp
 - A domain value is stored, folded and sent as its base type: the typcache rows carry typbasetype
   (typcacheBaseType); storageKindOf, imageDatum / datumImageOf and the executor's Const reader strip domains;
   RowDescription carries the base type and typmod (printtup). Domains sort, compare and hash as their base type.
+- Also: ResolveOpClass accepts a binary-coercible column type (an int4 partition key column with oid_ops).
 - Not yet: domains over composite types (record_in is not implemented; "type ... is not composite"),
+  pg_basetype, information_schema (domains, domain_constraints, column_domain_usage, check_constraints),
   domain_recv, domain_check; the compiled constraints of domain_in are not cached across calls (each input value
   compiles the CHECK expressions again: slow for a large COPY); a composite type's columns of the domain are
   not checked by ALTER DOMAIN (get_rels_with_domain follows only table columns); json/jsonpath/range code that
