@@ -659,6 +659,8 @@ def emit_fmgrtypes(types):
     w("    pub let typstorage: string = \"p\";")
     w("    pub let typreceive: int = 0;")
     w("    pub let typsend: int = 0;")
+    w("    ## typbasetype: a domain's base type (0 for every bootstrap type: none is a domain)")
+    w("    pub let typbasetype: int = 0;")
     w("}")
     w("")
     w("pub func fmgrTypeRows(): list[FmgrTypeRow] {")
