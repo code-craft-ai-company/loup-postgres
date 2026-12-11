@@ -7,8 +7,9 @@
 # (ExecConstraints, ExecRelCheck, ExecBuildSlotValueDescription), src/backend/executor/execJunk.c
 # (ExecFindJunkAttributeInTlist).
 #
-# One result relation (no inherited UPDATE / DELETE), no ON CONFLICT or MERGE yet. An INSERT into a partitioned
-# table routes each row to its leaf partition (backend.executor.execPartition). Its triggers fire through
+# An INSERT into a partitioned table routes each row to its leaf partition (backend.executor.execPartition); an
+# inherited UPDATE / DELETE has one result relation per leaf target, picked by the subplan's junk tableoid, and an
+# UPDATE whose new row leaves its partition moves it (ExecCrossPartitionUpdate). No ON CONFLICT or MERGE yet. Its triggers fire through
 # backend.commands.trigger_exec (ExecBR*/ExecAR*/ExecBS*/ExecAS* Triggers). Rows updated or deleted concurrently by another session's open transaction need tuple locks
 # (E04.10 / E05.11): heap_update / heap_delete report them as not supported. A row this command already
 # changed is skipped (TM_SelfModified), one a later command of the transaction changed is an error, as
@@ -36,7 +37,7 @@ from backend.catalog.generated.pg_class_d import (Anum_pg_class_relchecks);
 from backend.access.common.heaptuple import (HeapDesc, HeapTuple, heap_form_tuple);
 from backend.access.common.printtup import (OutputFuncs);
 from backend.executor.execIndexing import (IndexTargets, ExecOpenIndices, ExecInsertIndexTuples,
-    ExecIndexedColumnsUnchanged);
+    ExecIndexedColumnsUnchanged, ExecCheckIndexConstraints);
 from backend.access.heap.heapam import (heap_insert, heap_update, heap_delete, heap_fetch, HeapSlotDeformer,
     TM_FailureData);
 from backend.access.heap.hio import (BulkInsertState);
@@ -45,7 +46,11 @@ from backend.access.table.tableam import (heapTupleDesc);
 from backend.access.transam.xact import (GetCurrentCommandId);
 from backend.utils.cache.relcache import (Relation, RelationIdGetRelation, errtablecol, errtableconstraint, errtable);
 from backend.utils.cache.syscache import (SysCache);
-from backend.utils.time.snapmgr import (GetActiveSnapshot);
+from backend.utils.time.snapmgr import (GetActiveSnapshot, Snapshot, SNAPSHOT_DIRTY, TransactionIdIsCurrentTransactionId);
+from backend.access.heap.heapam_visibility import (HeapTupleHeaderGetCmin);
+from backend.nodes.generated.node_enums import (ONCONFLICT_NOTHING, ONCONFLICT_UPDATE, ONCONFLICT_SELECT);
+from backend.nodes.makefuncs import (makeTargetEntry);
+from backend.catalog.pg_inherits import (get_partition_ancestors);
 from backend.utils.fmgr.datum import (Datum, noRef);
 from backend.utils.error.elog import (ErrorData, PgError, makeError);
 from backend.access.common.heaptuple import (htXmin);
@@ -56,7 +61,8 @@ from backend.catalog.generated.pg_class_d import (Anum_pg_class_relispartition);
 from backend.commands.trigger_types import (TRIGGER_EVENT_INSERT, TRIGGER_EVENT_UPDATE, TRIGGER_EVENT_DELETE,
     TRIGGER_TYPE_INSERT, TRIGGER_TYPE_UPDATE, TRIGGER_TYPE_DELETE);
 from backend.utils.errcodes import (ERRCODE_NOT_NULL_VIOLATION, ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
-    ERRCODE_INTERNAL_ERROR, ERRCODE_CHECK_VIOLATION, ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_WITH_CHECK_OPTION_VIOLATION);
+    ERRCODE_INTERNAL_ERROR, ERRCODE_CHECK_VIOLATION, ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_WITH_CHECK_OPTION_VIOLATION,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_CARDINALITY_VIOLATION);
 
 # ---------------------------------------------------------------- row routines
 
@@ -229,6 +235,9 @@ pub safe func ExecPartitionCheck(cache: SysCache, rel: Relation, desc: TupleDesc
 
 ## A leaf partition rows are routed to (the ResultRelInfo ExecInitPartitionInfo makes).
 class LeafTarget {
+    ## ON CONFLICT: the partition's indexes attached to the statement's arbiter indexes (built with the first row).
+    pub var arbiters: list[int] = [];
+    pub var arbitersBuilt: bool = false;
     pub var relid: int;
     pub var rel: Relation;
     pub var desc: TupleDesc;
@@ -273,6 +282,8 @@ class LeafTarget {
             if (t.hasBeforeRow) {
                 self.checkPartition = true;
                 self.partCheck = ExecInitPartitionCheck(cache, relid, self.desc, estate);
+                var tt = t;
+                safe { tt.setPartitionCheck(self.partCheck); }
             }
         }
     }
@@ -305,78 +316,225 @@ func notExpected(what: string): PgError {
 
 # ---------------------------------------------------------------- the ModifyTable node
 
-pub class ModifyTableState : PlanState {
-    var operation: int = 0;
-    var rel: Relation;
-    var desc: TupleDesc;
-    var subplan: PlanState;
-    var cid: int = 0;
-    var ctidCol: int = -1;
-    var updateColnos: list[int] = [];
+## One result relation of the ModifyTable (ResultRelInfo): the statement's target, or one leaf target of an
+## inherited UPDATE / DELETE. Its indexes, CHECK constraints and partition constraint are set up with the first
+## row that needs them.
+pub class ResultRel {
+    pub var relid: int;
+    pub var rel: Relation;
+    pub var desc: TupleDesc;
+    pub var deformer: HeapSlotDeformer;
+    pub var oldSlot: TupleTableSlot;
+    ## The changed row, the scan tuple of RETURNING.
+    pub var rowSlot: TupleTableSlot;
+    pub var updateColnos: list[int] = [];
     ## RETURNING: the projection, evaluated with the changed row as the scan tuple and the subplan's row as
     ## the outer tuple.
-    var hasReturning: bool = false;
-    var returning: ExprState;
-    var rowSlot: TupleTableSlot;
-    var oldSlot: TupleTableSlot;
-    var deformer: HeapSlotDeformer;
-    var bistate: Option[BulkInsertState] = None;
-    var done: bool = false;
-    ## The target's indexes (ExecOpenIndices), opened when the first row is stored.
-    var indexTargets: IndexTargets;
-    var indexesOpen: bool = false;
-    ## The target's CHECK constraints, compiled when the first row is stored.
-    var checks: CheckConstraintState;
-    var checksBuilt: bool = false;
+    pub var hasReturning: bool = false;
+    pub var returning: ExprState;
     ## WITH CHECK OPTION of the views the row was changed through (ri_WithCheckOptions / ri_WithCheckOptionExprs):
     ## the view names and their compiled quals, checked with the new row as the scan tuple.
-    var wcoNames: list[string] = [];
-    var wcoExprs: list[ExprState] = [];
-    var wcoSlot: TupleTableSlot;
-    ## The result relation's triggers (ri_TrigDesc), when it has any.
-    var hasTriggers: bool = false;
-    var triggers: Option[ResultRelTriggers] = None;
+    pub var wcoNames: list[string] = [];
+    pub var wcoExprs: list[ExprState] = [];
+    pub var wcoSlot: TupleTableSlot;
+    pub var indexTargets: IndexTargets;
+    pub var indexesOpen: bool = false;
+    pub var checks: CheckConstraintState;
+    pub var checksBuilt: bool = false;
+    ## The relation's triggers (ri_TrigDesc), when it has any.
+    pub var hasTriggers: bool = false;
+    pub var triggers: Option[ResultRelTriggers] = None;
+    ## The relation is a partition: its partition constraint (built with the first row).
+    pub var isPartition: bool = false;
+    pub var partCheck: PartitionCheckState;
+    pub var partCheckBuilt: bool = false;
+    ## Failing rows are described in the root's layout when this is a child of an inherited target
+    ## (ri_RootResultRelInfo); view.toRoot maps this relation's rows to the root's.
+    pub var view: RootRowView;
+    ## For row movement's RETURNING: the map from the root's layout to this relation's.
+    pub var fromRoot: list[int] = [];
+    pub var fromRootBuilt: bool = false;
     ## The inserting transaction of the old row fetchOld read (for RI_FKey_fk_upd_check_required).
-    var oldXmin: int = 0;
-    ## Tuple routing (an INSERT into a partitioned table): the dispatch state and the leaves met so far.
-    var routing: Option[PartitionTupleRouting] = None;
-    var leafOids: list[int] = [];
-    var leaves: list[LeafTarget] = [];
-    ## The result relation is a partition: its partition constraint (built with the first row).
-    var isPartition: bool = false;
-    var partCheck: PartitionCheckState;
-    var partCheckBuilt: bool = false;
-    var rootView: RootRowView;
+    pub var oldXmin: int = 0;
 
-    pub func constructor(plan: Node?, estate: EState, rel: Relation, desc: TupleDesc, subplan: PlanState) {
-        super(plan, estate);
+    pub func constructor(cache: SysCache, rel: Relation, estate: EState) {
+        self.relid = rel.relid;
         self.rel = rel;
-        self.desc = desc;
-        self.subplan = subplan;
+        self.desc = heapTupleDesc(rel);
+        let d = HeapSlotDeformer(rel.desc, rel.relid);
+        self.deformer = d;
+        var os = TupleTableSlot(self.desc);
+        safe { os.setDeformer(d); }
+        self.oldSlot = os;
+        self.rowSlot = TupleTableSlot(self.desc);
         self.returning = ExprState();
-        self.rowSlot = TupleTableSlot(desc);
-        self.oldSlot = TupleTableSlot(desc);
-        self.deformer = HeapSlotDeformer(rel.desc, rel.relid);
+        self.wcoSlot = TupleTableSlot(self.desc);
         self.indexTargets = IndexTargets(rel);
-        self.checks = CheckConstraintState(estate, desc);
-        self.wcoSlot = TupleTableSlot(desc);
-        self.partCheck = PartitionCheckState(estate, desc);
-        self.rootView = RootRowView(desc);
+        self.checks = CheckConstraintState(estate, self.desc);
+        self.partCheck = PartitionCheckState(estate, self.desc);
+        self.view = RootRowView(self.desc);
     }
 
-    pub modifier func setRouting(r: PartitionTupleRouting): void { self.routing = Some(r); }
+    ## The CHECK constraints, compiled once per statement.
+    pub safe modifier func checkConstraints(estate: EState): CheckConstraintState {
+        if (not self.checksBuilt) {
+            self.checks = ExecInitCheckConstraints(estate.es_catalog, self.rel, self.desc, estate);
+            self.checksBuilt = true;
+        }
+        return self.checks;
+    }
+
+    ## ExecOpenIndices, once per statement.
+    pub safe modifier func indexes(estate: EState): IndexTargets {
+        if (not self.indexesOpen) {
+            self.indexTargets = ExecOpenIndices(estate.es_catalog, self.rel);
+            self.indexesOpen = true;
+        }
+        return self.indexTargets;
+    }
+
+    ## The partition constraint, compiled once per statement.
+    pub safe modifier func partitionCheck(estate: EState): PartitionCheckState {
+        if (not self.partCheckBuilt) {
+            self.partCheck = ExecInitPartitionCheck(estate.es_catalog, self.relid, self.desc, estate);
+            self.partCheckBuilt = true;
+        }
+        return self.partCheck;
+    }
+
+    ## The map from the root `rootRelid`'s layout to this relation's.
+    pub safe modifier func mapFromRoot(cache: SysCache, rootRelid: int): list[int] {
+        if (not self.fromRootBuilt) {
+            self.fromRoot = rowConversionMap(cache, rootRelid, self.relid);
+            self.fromRootBuilt = true;
+        }
+        return self.fromRoot;
+    }
+
+    pub modifier func setTriggers(t: ResultRelTriggers): void {
+        self.triggers = Some(t);
+        self.hasTriggers = true;
+    }
+
+    pub modifier func setReturning(st: ExprState): void {
+        self.returning = st;
+        self.hasReturning = true;
+    }
+
+    pub modifier func addWithCheckOption(relname: string, st: ExprState): void {
+        self.wcoNames.push(relname);
+        self.wcoExprs.push(st);
+    }
+
+    pub modifier func setUpdateColnos(c: list[int]): void { self.updateColnos = c; }
 
     pub modifier func setIsPartition(b: bool): void { self.isPartition = b; }
 
-    ## ExecPartitionCheck of the result relation itself, compiled once per statement.
+    pub modifier func setOldXmin(x: int): void { self.oldXmin = x; }
+
+    ## The rows of this child of the inherited target `rootRelid` are described in the root's layout.
+    pub safe modifier func setRoot(cache: SysCache, rootRelid: int, rootDesc: TupleDesc): void {
+        var v = RootRowView(rootDesc);
+        v.routed = true;
+        v.toRoot = rowConversionMap(cache, self.relid, rootRelid);
+        self.view = v;
+    }
+
+    ## The row in `values/refs/nulls` stored in rowSlot (the scan tuple of RETURNING).
+    pub safe modifier func storeRow(values: list[int], refs: list[Datum], nulls: list[bool], tableOid: int): void {
+        var s = self.rowSlot;
+        s.clear();
+        for (var i = 0; i < self.desc.natts; i = i + 1) {
+            s.values[i] = values[i];
+            s.refs[i] = refs[i];
+            s.isnull[i] = nulls[i];
+        }
+        s.storeVirtual();
+        s.tableOid = tableOid;
+    }
+}
+
+## Rows inserted through a partitioned root (ExecFindPartition / ExecPrepareTupleRouting, then ExecInsert on the
+## leaf's ResultRelInfo): the dispatch state, the leaves met so far and, when the root is a partition itself,
+## its own partition constraint. COPY FROM into a partitioned table uses it too.
+pub class PartitionRouter {
+    var cache: SysCache;
+    var state: EState;
+    var rootRel: Relation;
+    var rootDesc: TupleDesc;
+    var cid: int;
+    var bistate: Option[BulkInsertState] = None;
+    var routing: PartitionTupleRouting;
+    var leafOids: list[int] = [];
+    var leaves: list[LeafTarget] = [];
+    var rootIsPartition: bool = false;
+    var partCheck: PartitionCheckState;
+    var partCheckBuilt: bool = false;
+    var rootView: RootRowView;
+    ## The row execInsertRouted stored, in the root's layout, and its leaf partition.
+    pub var routedValues: list[int] = [];
+    pub var routedRefs: list[Datum] = [];
+    pub var routedNulls: list[bool] = [];
+    pub var routedLeaf: int = 0;
+    ## INSERT ... ON CONFLICT: the statement's arbiter indexes; a routed row that conflicts is not inserted, and
+    ## the conflicting row's TID and partition are left in conflictTid / conflictLeaf (the proposed row, in the
+    ## partition's layout, in routedValues/...).
+    var ocEnabled: bool = false;
+    var ocArbiters: list[int] = [];
+    pub var conflictTid: int = -1;
+    pub var conflictLeaf: int = 0;
+
+    pub func constructor(cache: SysCache, estate: EState, rootRel: Relation, cid: int) {
+        self.cache = cache;
+        self.state = estate;
+        self.rootRel = rootRel;
+        self.rootDesc = heapTupleDesc(rootRel);
+        self.cid = cid;
+        self.routing = PartitionTupleRouting(cache, estate, rootRel.relid);
+        self.partCheck = PartitionCheckState(estate, self.rootDesc);
+        self.rootView = RootRowView(self.rootDesc);
+        let ct = classTuple(cache, rootRel.relid);
+        self.rootIsPartition = ct.getBool(Anum_pg_class_relispartition);
+    }
+
+    pub modifier func setOnConflict(arbiters: list[int]): void {
+        self.ocEnabled = true;
+        self.ocArbiters = arbiters;
+    }
+
+    ## The arbiter indexes of partition `leaf` (ExecInitPartitionInfo: its indexes whose ancestors include one of
+    ## the statement's arbiters; none when the statement names none: every unique index then).
+    safe modifier func leafArbiters(leaf: LeafTarget): list[int] {
+        if (leaf.arbitersBuilt) { return leaf.arbiters; }
+        var out: list[int] = [];
+        if (self.ocArbiters.length() > 0) {
+            for (info in leaf.indexTargets.infos) {
+                var hit = false;
+                for (anc in get_partition_ancestors(self.cache, info.indexoid)) {
+                    for (a in self.ocArbiters) { if (a == anc) { hit = true; } }
+                }
+                for (a in self.ocArbiters) { if (a == info.indexoid) { hit = true; } }
+                if (hit) { out.push(info.indexoid); }
+            }
+        }
+        var lt = leaf;
+        lt.arbiters = out;
+        lt.arbitersBuilt = true;
+        return out;
+    }
+
+    ## ExecPartitionCheck of the root itself (ExecFindPartition), compiled once per statement.
     safe modifier func checkOwnPartition(values: list[int], refs: list[Datum], nulls: list[bool]): void {
         if (not self.partCheckBuilt) {
-            self.partCheck = ExecInitPartitionCheck(self.state.es_catalog, self.rel.relid, self.desc, self.state);
+            self.partCheck = ExecInitPartitionCheck(self.cache, self.rootRel.relid, self.rootDesc,
+                self.state);
             self.partCheckBuilt = true;
         }
         var pc = self.partCheck;
         let view = self.rootView;
-        ExecPartitionCheck(self.state.es_catalog, self.rel, self.desc, values, refs, nulls, edits: pc, view);
+        let rel = self.rootRel;
+        let desc = self.rootDesc;
+        ExecPartitionCheck(self.cache, rel, desc, values, refs, nulls, edits: pc, view);
     }
 
     ## The leaf partition `relid`'s result relation, set up when the first row is routed to it.
@@ -384,26 +542,23 @@ pub class ModifyTableState : PlanState {
         for (var i = 0; i < self.leafOids.length(); i = i + 1) {
             if (self.leafOids[i] == relid) { return self.leaves[i]; }
         }
-        let lt = LeafTarget(self.state.es_catalog, relid, self.rel.relid, self.desc, self.state);
+        let rootDesc = self.rootDesc;
+        let lt = LeafTarget(self.cache, relid, self.rootRel.relid, rootDesc, self.state);
         self.leafOids.push(relid);
         self.leaves.push(lt);
         return lt;
     }
 
-    ## ExecInsert of a row routed from the partitioned result relation (ExecPrepareTupleRouting and
-    ## ExecInsert on the leaf's ResultRelInfo).
-    safe modifier func execInsertRouted(values: list[int], refs: list[Datum], nulls: list[bool]): bool {
-        let cache = self.state.es_catalog;
+    ## ExecInsert of a row routed from the partitioned root (ExecPrepareTupleRouting and ExecInsert on the
+    ## leaf's ResultRelInfo), up to its AFTER ROW triggers: false when a BEFORE ROW trigger skipped it. The
+    ## stored row, in the root's layout, and its leaf are left in routedValues/... and routedLeaf.
+    pub safe modifier func execInsertRouted(values: list[int], refs: list[Datum], nulls: list[bool]): bool {
+        let cache = self.cache;
+        self.conflictTid = -1;
         # ExecFindPartition: first the root's own partition constraint
-        if (self.isPartition) { self.checkOwnPartition(values, refs, nulls); }
-        var leafOid = 0;
-        match (self.routing) {
-            Some(r) => {
-                var rr = r;
-                leafOid = rr.findPartition(values, refs, nulls);
-            }
-            None => {}
-        }
+        if (self.rootIsPartition) { self.checkOwnPartition(values, refs, nulls); }
+        var rt = self.routing;
+        let leafOid = rt.findPartition(values, refs, nulls);
         let leaf = self.leafFor(leafOid);
         var lv = values;
         var lr = refs;
@@ -432,6 +587,22 @@ pub class ModifyTableState : PlanState {
             var pc = leaf.partCheck;
             ExecPartitionCheck(cache, lrel, ldesc, lv, lr, ln, edits: pc, view);
         }
+        if (self.ocEnabled) {
+            # ON CONFLICT's pre-check, in the partition's arbiter indexes
+            let oix = leaf.indexTargets;
+            if (oix.any()) {
+                let arb = self.leafArbiters(leaf);
+                let ctid = ExecCheckIndexConstraints(cache, oix, lv, lr, ln, arb);
+                if (ctid >= 0) {
+                    self.conflictTid = ctid;
+                    self.conflictLeaf = leafOid;
+                    self.routedValues = lv;
+                    self.routedRefs = lr;
+                    self.routedNulls = ln;
+                    return false;
+                }
+            }
+        }
         let tup = heap_form_tuple(lrel.desc, lv, lr, ln);
         heap_insert(lrel, tup, self.cid, 0, self.bistate);
         var ix = leaf.indexTargets;
@@ -450,36 +621,311 @@ pub class ModifyTableState : PlanState {
             }
         }
         # WITH CHECK OPTION and RETURNING see the row in the root's layout
-        var rv = lv;
-        var rref = lr;
-        var rn = ln;
         if (not leaf.identity) {
             let back = convertRow(view.toRoot, lv, lr, ln);
-            rv = back.values;
-            rref = back.refs;
-            rn = back.nulls;
+            self.routedValues = back.values;
+            self.routedRefs = back.refs;
+            self.routedNulls = back.nulls;
+        } else {
+            self.routedValues = lv;
+            self.routedRefs = lr;
+            self.routedNulls = ln;
         }
-        self.execWithCheckOptions(rv, rref, rn);
-        if (self.hasReturning) {
-            self.storeRow(rv, rref, rn);
-            var rs = self.rowSlot;
-            rs.tableOid = leafOid;
+        self.routedLeaf = leafOid;
+        return true;
+    }
+}
+
+pub class ModifyTableState : PlanState {
+    var operation: int = 0;
+    var subplan: PlanState;
+    var cid: int = 0;
+    var ctidCol: int = -1;
+    ## The junk tableoid of an inherited UPDATE / DELETE (mt_resultOidAttno): which result relation a row is for.
+    var tableoidCol: int = -1;
+    var resultRels: list[ResultRel] = [];
+    var resultOids: list[int] = [];
+    var lastRel: int = 0;
+    ## The root target (rootResultRelInfo): the partitioned table or inheritance parent of an inherited UPDATE /
+    ## DELETE, else the only result relation. Statement triggers fire on it, rows are routed from it.
+    var rootRel: Relation;
+    var rootDesc: TupleDesc;
+    var rootIsResult: bool = true;
+    var rootHasTriggers: bool = false;
+    var rootTriggers: Option[ResultRelTriggers] = None;
+    var bistate: Option[BulkInsertState] = None;
+    var done: bool = false;
+    ## Tuple routing (an INSERT into a partitioned table, or an UPDATE moving rows between partitions).
+    var router: Option[PartitionRouter] = None;
+    ## INSERT ... ON CONFLICT (ri_onConflictArbiterIndexes, ri_onConflict): the action, the arbiter indexes, DO
+    ## UPDATE's SET projection (its entries for the columns ocCols) and the WHERE of DO UPDATE / DO SELECT, over
+    ## the existing row (the scan tuple) and the proposed row, EXCLUDED (the inner tuple), both in the layout of
+    ## the statement's target. The partitions a conflicting row was routed to get a result relation each.
+    var ocAction: int = 0;
+    var ocArbiters: list[int] = [];
+    var ocCols: list[int] = [];
+    var ocSet: ExprState;
+    var ocHasWhere: bool = false;
+    var ocWhere: ExprState;
+    var ocExisting: TupleTableSlot;
+    var ocExcluded: TupleTableSlot;
+    var ocLeafOids: list[int] = [];
+    var ocLeafRels: list[ResultRel] = [];
+
+    pub func constructor(plan: Node?, estate: EState, rootRel: Relation, subplan: PlanState) {
+        super(plan, estate);
+        self.rootRel = rootRel;
+        self.rootDesc = heapTupleDesc(rootRel);
+        self.subplan = subplan;
+        self.ocSet = ExprState();
+        self.ocWhere = ExprState();
+        self.ocExisting = TupleTableSlot(self.rootDesc);
+        self.ocExcluded = TupleTableSlot(self.rootDesc);
+    }
+
+    ## ExecInitModifyTable's ON CONFLICT part.
+    pub safe modifier func initOnConflict(mt: ModifyTable): void {
+        self.ocAction = mt.onConflictAction;
+        self.ocArbiters = listInts(mt.arbiterIndexes);
+        let ctx = buildContext(self);
+        let rootDesc = self.rootDesc;
+        if (mt.onConflictAction == ONCONFLICT_UPDATE) {
+            self.ocCols = listInts(mt.onConflictCols);
+            # the SET entries' resnos are the columns they assign: the projection numbers them in order
+            var tl: list[Node?] = [];
+            var k = 1;
+            for (n in listCells(mt.onConflictSet)) {
+                let tle: TargetEntry = n! as TargetEntry;
+                tl.push(Some(makeTargetEntry(tle.expr, k, None, false)));
+                k = k + 1;
+            }
+            let setList = makeList(tl);
+            let setSlot = TupleTableSlot(ExecTypeFromTL(setList));
+            self.ocSet = ExecBuildProjectionInfo(setList, setSlot, ctx, Some(rootDesc), None, Some(rootDesc));
+        }
+        match (mt.onConflictWhere) {
+            Some(w) => {
+                var ql: NodeList? = None;
+                if (w.tag == T_List) {
+                    let l: NodeList = w as NodeList;
+                    ql = Some(l);
+                } else {
+                    let one: list[Node?] = [Some(w)];
+                    ql = makeList(one);
+                }
+                self.ocWhere = ExecInitQual(ql, ctx);
+                self.ocHasWhere = true;
+            }
+            None => {}
+        }
+        match (self.router) {
+            Some(rt0) => {
+                var rt = rt0;
+                let arb = self.ocArbiters;
+                rt.setOnConflict(arb);
+            }
+            None => {}
+        }
+    }
+
+    ## The result relation of partition `relid` for a routed row's ON CONFLICT DO UPDATE / DO SELECT.
+    safe modifier func conflictTarget(relid: int): ResultRel {
+        for (var i = 0; i < self.ocLeafOids.length(); i = i + 1) {
+            if (self.ocLeafOids[i] == relid) { return self.ocLeafRels[i]; }
+        }
+        let cache = self.state.es_catalog;
+        let rel = RelationIdGetRelation(cache, relid);
+        var rr = ResultRel(cache, rel, self.state);
+        let rootDesc = self.rootDesc;
+        rr.setRoot(cache, self.rootRel.relid, rootDesc);
+        rr.setIsPartition(true);
+        let trigdesc = relationTriggers(cache, relid);
+        if (trigdesc.any()) {
+            let desc = rr.desc;
+            rr.setTriggers(ResultRelTriggers(cache, rel, desc, trigdesc, self.state));
+        }
+        self.ocLeafOids.push(relid);
+        self.ocLeafRels.push(rr);
+        return rr;
+    }
+
+    ## ExecOnConflictUpdate / ExecOnConflictSelect (DO NOTHING just skips the row): the proposed row, in
+    ## `target`'s layout, conflicts with the row at `ctid` of `target` (the statement's target `rr`, or the
+    ## partition the row was routed to). Whether a row was updated or selected (RETURNING sees it).
+    safe modifier func onConflict(rr: ResultRel, target: ResultRel, ctid: int, values: list[int], refs: list[Datum],
+            nulls: list[bool]): bool {
+        self.countTuples2();
+        if (self.ocAction == ONCONFLICT_NOTHING) { return false; }
+        let cache = self.state.es_catalog;
+        var t = target;
+        var os = target.oldSlot;
+        os.clear();
+        let deformer = target.deformer;
+        if (not heap_fetch(target.rel, ctid / 65536, ctid % 65536, Snapshot(SNAPSHOT_DIRTY), deformer, edits: os)) {
+            return false;
+        }
+        # ExecOnConflictLockRow: a row this command inserted (or updated) cannot be changed again
+        let xmin = htXmin(deformer.page, deformer.off);
+        if (TransactionIdIsCurrentTransactionId(xmin) and
+            HeapTupleHeaderGetCmin(deformer.page, deformer.off) >= self.cid) {
+            var what = "ON CONFLICT DO SELECT";
+            if (self.ocAction == ONCONFLICT_UPDATE) { what = "ON CONFLICT DO UPDATE"; }
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CARDINALITY_VIOLATION,
+                message = what + " command cannot affect row a second time",
+                hint = "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+                file = "nodeModifyTable.c", line = 2833, routine = "ExecOnConflictLockRow"));
+        }
+        if (target.hasTriggers) { t.setOldXmin(xmin); }
+        slot_getallattrs(edits: os);
+        var oldv: list[int] = [];
+        var oldr: list[Datum] = [];
+        var oldn: list[bool] = [];
+        for (var i = 0; i < target.desc.natts; i = i + 1) {
+            oldv.push(os.values[i]);
+            oldr.push(os.refs[i]);
+            oldn.push(os.isnull[i]);
+        }
+        # the existing row and EXCLUDED in the statement target's layout
+        let routed = target.view.routed;
+        var ev = oldv;
+        var er = oldr;
+        var en = oldn;
+        var xv = values;
+        var xr = refs;
+        var xn = nulls;
+        if (routed) {
+            let toRoot = target.view.toRoot;
+            let c1 = convertRow(toRoot, oldv, oldr, oldn);
+            ev = c1.values;
+            er = c1.refs;
+            en = c1.nulls;
+            let c2 = convertRow(toRoot, values, refs, nulls);
+            xv = c2.values;
+            xr = c2.refs;
+            xn = c2.nulls;
+        }
+        let natts = self.rootDesc.natts;
+        var ex = self.ocExisting;
+        ex.clear();
+        var exc = self.ocExcluded;
+        exc.clear();
+        for (var i = 0; i < natts; i = i + 1) {
+            ex.values[i] = ev[i];
+            ex.refs[i] = er[i];
+            ex.isnull[i] = en[i];
+            exc.values[i] = xv[i];
+            exc.refs[i] = xr[i];
+            exc.isnull[i] = xn[i];
+        }
+        ex.storeVirtual();
+        ex.tableOid = target.relid;
+        exc.storeVirtual();
+        exc.tableOid = target.relid;
+        var ec = self.ps_ExprContext;
+        ec.ecxt_scantuple = ex;
+        ec.ecxt_innertuple = exc;
+        if (self.ocHasWhere) {
+            var w = self.ocWhere;
+            if (not ExecQual(edits: w, edits: ec)) {
+                self.countFiltered1();
+                return false;
+            }
+        }
+        var r = rr;
+        if (self.ocAction == ONCONFLICT_SELECT) {
+            if (rr.hasReturning) {
+                r.storeRow(ev, er, en, target.relid);
+                self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+            }
+            return true;
+        }
+        # DO UPDATE: the SET list over the existing row and EXCLUDED
+        var sp = self.ocSet;
+        let ss = ExecProject(edits: sp, edits: ec);
+        var nv = ev;
+        var nr = er;
+        var nn = en;
+        var k = 0;
+        for (attno in self.ocCols) {
+            nv[attno - 1] = ss.values[k];
+            nr[attno - 1] = ss.refs[k];
+            nn[attno - 1] = ss.isnull[k];
+            k = k + 1;
+        }
+        var cols = self.ocCols;
+        if (routed) {
+            let fromRoot = t.mapFromRoot(cache, self.rootRel.relid);
+            let c3 = convertRow(fromRoot, nv, nr, nn);
+            nv = c3.values;
+            nr = c3.refs;
+            nn = c3.nulls;
+            var tc: list[int] = [];
+            for (var j = 0; j < fromRoot.length(); j = j + 1) {
+                for (a in self.ocCols) { if (fromRoot[j] == a) { tc.push(j + 1); } }
+            }
+            cols = tc;
+        }
+        let tid = [ctid / 65536, ctid % 65536];
+        let res = self.updateRow(target, tid, edits: nv, edits: nr, edits: nn, cols, true);
+        if (res == 0) { return false; }
+        # WITH CHECK OPTION and RETURNING of the new row, in the statement target's layout
+        var bv = nv;
+        var br = nr;
+        var bn = nn;
+        if (routed) {
+            let backMap = target.view.toRoot;
+            let c4 = convertRow(backMap, nv, nr, nn);
+            bv = c4.values;
+            br = c4.refs;
+            bn = c4.nulls;
+        }
+        self.execWithCheckOptions(rr, bv, br, bn);
+        if (rr.hasReturning) {
+            r.storeRow(bv, br, bn, target.relid);
+            self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
         }
         return true;
     }
 
-    pub modifier func addWithCheckOption(relname: string, st: ExprState): void {
-        self.wcoNames.push(relname);
-        self.wcoExprs.push(st);
+    pub modifier func addResultRel(rr: ResultRel): void {
+        self.resultRels.push(rr);
+        self.resultOids.push(rr.relid);
+    }
+
+    pub modifier func setRouter(r: PartitionRouter): void { self.router = Some(r); }
+
+    pub modifier func setRootIsResult(b: bool): void { self.rootIsResult = b; }
+
+    pub func firstRel(): ResultRel { return self.resultRels[0]; }
+
+    ## The RETURNING projection of each result relation, built from its own list.
+    pub safe modifier func initReturning(returningLists: NodeList?): void {
+        let rl0 = list_nth(returningLists, 0) as NodeList?;
+        self.setResultType(ExecTypeFromTL(rl0));
+        for (var i = 0; i < self.resultRels.length(); i = i + 1) {
+            let rl = list_nth(returningLists, i) as NodeList?;
+            let ctx = buildContext(self);
+            var r = self.resultRels[i];
+            let rdesc = r.desc;
+            let slot = self.ps_ResultTupleSlot;
+            r.setReturning(ExecBuildProjectionInfo(rl, slot, ctx, Some(rdesc), None, None));
+        }
+    }
+
+
+    pub modifier func setRootTriggers(t: ResultRelTriggers): void {
+        self.rootTriggers = Some(t);
+        self.rootHasTriggers = true;
     }
 
     ## ExecWithCheckOptions(WCO_VIEW_CHECK): the new row must satisfy every view's check option.
-    safe modifier func execWithCheckOptions(values: list[int], refs: list[Datum], nulls: list[bool]): void {
-        if (self.wcoNames.length() == 0) { return; }
-        var s = self.wcoSlot;
+    safe modifier func execWithCheckOptions(rr: ResultRel, values: list[int], refs: list[Datum],
+            nulls: list[bool]): void {
+        if (rr.wcoNames.length() == 0) { return; }
+        var s = rr.wcoSlot;
         s.clear();
-        s.tableOid = self.rel.relid;
-        for (var i = 0; i < self.desc.natts; i = i + 1) {
+        s.tableOid = rr.relid;
+        for (var i = 0; i < rr.desc.natts; i = i + 1) {
             s.values[i] = values[i];
             s.refs[i] = refs[i];
             s.isnull[i] = nulls[i];
@@ -488,21 +934,18 @@ pub class ModifyTableState : PlanState {
         var econtext = self.ps_ExprContext;
         let savedScan = econtext.ecxt_scantuple;
         econtext.ecxt_scantuple = s;
-        for (var k = 0; k < self.wcoNames.length(); k = k + 1) {
-            var st = self.wcoExprs[k];
+        for (var k = 0; k < rr.wcoNames.length(); k = k + 1) {
+            var st = rr.wcoExprs[k];
             if (not ExecQual(edits: st, edits: econtext)) {
+                let rdesc = rr.desc;
+                let view = rr.view;
                 throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_WITH_CHECK_OPTION_VIOLATION,
-                    message = "new row violates check option for view \"" + self.wcoNames[k] + "\"",
-                    detail = "Failing row contains " + ExecBuildSlotValueDescription(self.desc, values, refs, nulls) +
-                        ".", file = "execMain.c", line = 2349, routine = "ExecWithCheckOptions"));
+                    message = "new row violates check option for view \"" + rr.wcoNames[k] + "\"",
+                    detail = "Failing row contains " + failingRow(rdesc, values, refs, nulls, view) + ".",
+                    file = "execMain.c", line = 2349, routine = "ExecWithCheckOptions"));
             }
         }
         econtext.ecxt_scantuple = savedScan;
-    }
-
-    pub modifier func setTriggers(t: ResultRelTriggers): void {
-        self.triggers = Some(t);
-        self.hasTriggers = true;
     }
 
     ## The trigger event and tgtype event bits of the statement's operation.
@@ -512,28 +955,38 @@ pub class ModifyTableState : PlanState {
         return [TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE];
     }
 
-    pub safe modifier func setup(operation: int, cid: int, ctidCol: int, updateColnos: list[int]): void {
+    pub safe modifier func setup(operation: int, cid: int, ctidCol: int, tableoidCol: int): void {
         self.operation = operation;
         self.cid = cid;
         self.ctidCol = ctidCol;
-        self.updateColnos = updateColnos;
-        self.oldSlot.setDeformer(self.deformer);
+        self.tableoidCol = tableoidCol;
     }
 
-    pub modifier func setReturning(st: ExprState): void {
-        self.returning = st;
-        self.hasReturning = true;
+    ## ExecLookupResultRelByOid: the result relation a row of the inherited target is for.
+    safe modifier func resultRelFor(planSlot: TupleTableSlot): ResultRel {
+        if (self.tableoidCol < 0) { return self.resultRels[0]; }
+        if (planSlot.isnull[self.tableoidCol]) { throw notExpected("tableoid is NULL"); }
+        let oid = planSlot.values[self.tableoidCol];
+        if (self.resultOids[self.lastRel] == oid) { return self.resultRels[self.lastRel]; }
+        for (var i = 0; i < self.resultOids.length(); i = i + 1) {
+            if (self.resultOids[i] == oid) {
+                self.lastRel = i;
+                return self.resultRels[i];
+            }
+        }
+        throw notExpected("incorrect result relation OID " + oid.to_string());
     }
 
     ## ExecModifyTable: process subplan rows until one produces a RETURNING row (or all are done).
     override pub safe modifier func exec(): TupleTableSlot {
-        if (self.hasTriggers and not self.done) {
+        if (self.rootHasTriggers and not self.done) {
             # fireBSTriggers
             let ev = self.triggerEvent();
-            match (self.triggers) {
+            match (self.rootTriggers) {
                 Some(t) => {
                     var tt = t;
                     tt.ExecBSTriggers(ev[0], ev[1]);
+                    if (self.ocAction == ONCONFLICT_UPDATE) { tt.ExecBSTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE); }
                 }
                 None => {}
             }
@@ -542,12 +995,15 @@ pub class ModifyTableState : PlanState {
             let planSlot = ExecProcNode(self.subplan);
             if (planSlot.empty) {
                 self.done = true;
-                if (self.hasTriggers) {
+                if (self.rootHasTriggers) {
                     # fireASTriggers
                     let ev = self.triggerEvent();
-                    match (self.triggers) {
+                    match (self.rootTriggers) {
                         Some(t) => {
                             var tt = t;
+                            if (self.ocAction == ONCONFLICT_UPDATE) {
+                                tt.ExecASTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE);
+                            }
                             tt.ExecASTriggers(ev[0], ev[1]);
                         }
                         None => {}
@@ -556,19 +1012,21 @@ pub class ModifyTableState : PlanState {
                 break;
             }
             slot_getallattrs(edits: planSlot);
+            let rr = self.resultRelFor(planSlot);
             var changed = false;
             if (self.operation == CMD_INSERT) {
-                changed = self.execInsert(planSlot);
+                changed = self.execInsert(rr, planSlot);
             } else if (self.operation == CMD_UPDATE) {
-                changed = self.execUpdate(planSlot);
+                changed = self.execUpdate(rr, planSlot);
             } else {
-                changed = self.execDelete(planSlot);
+                changed = self.execDelete(rr, planSlot, true);
             }
             if (changed) {
                 self.state.es_processed = self.state.es_processed + 1;
-                if (self.hasReturning) {
+                if (rr.hasReturning) {
                     self.ps_ExprContext.ecxt_outertuple = planSlot;
-                    return ExecProject(edits: self.returning, edits: self.ps_ExprContext);
+                    var ret = rr.returning;
+                    return ExecProject(edits: ret, edits: self.ps_ExprContext);
                 }
             }
         }
@@ -577,8 +1035,8 @@ pub class ModifyTableState : PlanState {
     }
 
     ## ExecInsert: the subplan's row is the new row.
-    safe modifier func execInsert(planSlot: TupleTableSlot): bool {
-        let n = self.desc.natts;
+    safe modifier func execInsert(rr: ResultRel, planSlot: TupleTableSlot): bool {
+        let n = rr.desc.natts;
         var values: list[int] = [];
         var refs: list[Datum] = [];
         var nulls: list[bool] = [];
@@ -587,10 +1045,35 @@ pub class ModifyTableState : PlanState {
             refs.push(planSlot.refs[i]);
             nulls.push(planSlot.isnull[i]);
         }
-        if (self.routing != None) { return self.execInsertRouted(values, refs, nulls); }
+        var r = rr;
+        match (self.router) {
+            Some(rt0) => {
+                var rt = rt0;
+                if (not rt.execInsertRouted(values, refs, nulls)) {
+                    if (rt.conflictTid >= 0) {
+                        let target = self.conflictTarget(rt.conflictLeaf);
+                        let pv = rt.routedValues;
+                        let pr = rt.routedRefs;
+                        let pn = rt.routedNulls;
+                        return self.onConflict(rr, target, rt.conflictTid, pv, pr, pn);
+                    }
+                    return false;
+                }
+                let rv = rt.routedValues;
+                let rref = rt.routedRefs;
+                let rn = rt.routedNulls;
+                self.execWithCheckOptions(rr, rv, rref, rn);
+                if (rr.hasReturning) {
+                    r.storeRow(rv, rref, rn, rt.routedLeaf);
+                    self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+                }
+                return true;
+            }
+            None => {}
+        }
         let cache = self.state.es_catalog;
-        if (self.hasTriggers) {
-            match (self.triggers) {
+        if (rr.hasTriggers) {
+            match (rr.triggers) {
                 Some(t) => {
                     var tt = t;
                     if (not tt.ExecBRInsertTriggers(edits: values, edits: refs, edits: nulls)) { return false; }
@@ -598,20 +1081,33 @@ pub class ModifyTableState : PlanState {
                 None => {}
             }
         }
-        var checks = self.checkConstraints();
-        if (self.isPartition) {
+        var checks = r.checkConstraints(self.state);
+        let rel = rr.rel;
+        let desc = rr.desc;
+        if (rr.isPartition) {
             # ExecConstraints, then the partition constraint, then the heap
-            ExecConstraints(cache, self.rel, self.desc, values, refs, nulls, edits: checks);
-            self.checkOwnPartition(values, refs, nulls);
+            ExecConstraints(cache, rel, desc, values, refs, nulls, edits: checks);
+            var pc = r.partitionCheck(self.state);
+            let view = rr.view;
+            ExecPartitionCheck(cache, rel, desc, values, refs, nulls, edits: pc, view);
         }
-        let tup = ExecInsertRow(cache, self.rel, self.desc, values, refs, nulls, self.cid, self.bistate,
-            edits: checks);
-        var ix = self.indexes();
+        if (self.ocAction != 0) {
+            # ON CONFLICT: the constraints first, then the pre-check in the arbiter indexes
+            if (not rr.isPartition) { ExecConstraints(cache, rel, desc, values, refs, nulls, edits: checks); }
+            let oix = r.indexes(self.state);
+            if (oix.any()) {
+                let arbs = self.ocArbiters;
+                let ctid = ExecCheckIndexConstraints(cache, oix, values, refs, nulls, arbs);
+                if (ctid >= 0) { return self.onConflict(rr, rr, ctid, values, refs, nulls); }
+            }
+        }
+        let tup = ExecInsertRow(cache, rel, desc, values, refs, nulls, self.cid, self.bistate, edits: checks);
+        var ix = r.indexes(self.state);
         if (ix.any()) {
             ExecInsertIndexTuples(cache, ix, values, refs, nulls, tup.blk * 65536 + tup.posid, false);
         }
-        if (self.hasTriggers) {
-            match (self.triggers) {
+        if (rr.hasTriggers) {
+            match (rr.triggers) {
                 Some(t) => {
                     var tt = t;
                     let none: list[int] = [];
@@ -621,55 +1117,30 @@ pub class ModifyTableState : PlanState {
                 None => {}
             }
         }
-        self.execWithCheckOptions(values, refs, nulls);
-        if (self.hasReturning) { self.storeRow(values, refs, nulls); }
+        self.execWithCheckOptions(rr, values, refs, nulls);
+        if (rr.hasReturning) {
+            r.storeRow(values, refs, nulls, rr.relid);
+            self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+        }
         return true;
     }
 
-    ## The CHECK constraints, compiled once per statement.
-    safe modifier func checkConstraints(): CheckConstraintState {
-        if (not self.checksBuilt) {
-            self.checks = ExecInitCheckConstraints(self.state.es_catalog, self.rel, self.desc, self.state);
-            self.checksBuilt = true;
-        }
-        return self.checks;
-    }
-
-    ## ExecOpenIndices, once per statement.
-    safe modifier func indexes(): IndexTargets {
-        if (not self.indexesOpen) {
-            self.indexTargets = ExecOpenIndices(self.state.es_catalog, self.rel);
-            self.indexesOpen = true;
-        }
-        return self.indexTargets;
-    }
-
-    safe modifier func storeRow(values: list[int], refs: list[Datum], nulls: list[bool]): void {
-        var s = self.rowSlot;
-        s.clear();
-        for (var i = 0; i < self.desc.natts; i = i + 1) {
-            s.values[i] = values[i];
-            s.refs[i] = refs[i];
-            s.isnull[i] = nulls[i];
-        }
-        s.storeVirtual();
-        self.ps_ExprContext.ecxt_scantuple = s;
-    }
-
-    ## The old row of `planSlot`'s ctid, deformed into oldSlot; false when it is gone.
-    safe modifier func fetchOld(planSlot: TupleTableSlot): list[int] {
+    ## The old row of `planSlot`'s ctid in `rr`, deformed into its oldSlot; [-1, 0] when it is gone.
+    safe modifier func fetchOld(rr: ResultRel, planSlot: TupleTableSlot): list[int] {
         if (self.ctidCol < 0 or planSlot.isnull[self.ctidCol]) {
             throw notExpected("ctid is NULL");
         }
         let tid = ctidOf(planSlot.refs[self.ctidCol]);
-        var os = self.oldSlot;
+        var os = rr.oldSlot;
         os.clear();
-        if (not heap_fetch(self.rel, tid[0], tid[1], GetActiveSnapshot(), self.deformer, edits: os)) {
+        let deformer = rr.deformer;
+        let rel = rr.rel;
+        if (not heap_fetch(rel, tid[0], tid[1], GetActiveSnapshot(), deformer, edits: os)) {
             return [-1, 0];
         }
-        if (self.hasTriggers) {
-            let d = self.deformer;
-            self.oldXmin = htXmin(d.page, d.off);
+        if (rr.hasTriggers) {
+            var r = rr;
+            r.setOldXmin(htXmin(deformer.page, deformer.off));
         }
         slot_getallattrs(edits: os);
         return tid;
@@ -698,183 +1169,312 @@ pub class ModifyTableState : PlanState {
         return false;
     }
 
-    ## ExecUpdate: the old row with the subplan's new values for the updated columns.
-    safe modifier func execUpdate(planSlot: TupleTableSlot): bool {
-        let tid = self.fetchOld(planSlot);
+    ## ExecUpdate: the old row with the subplan's new values for the updated columns. When the new row fails
+    ## the partition constraint of a partition updated through its partitioned root, it moves
+    ## (ExecCrossPartitionUpdate).
+    safe modifier func execUpdate(rr: ResultRel, planSlot: TupleTableSlot): bool {
+        let tid = self.fetchOld(rr, planSlot);
         if (tid[0] < 0) { return false; }
-        let n = self.desc.natts;
+        let n = rr.desc.natts;
         var values: list[int] = [];
         var refs: list[Datum] = [];
         var nulls: list[bool] = [];
+        let old = rr.oldSlot;
         for (var i = 0; i < n; i = i + 1) {
-            values.push(self.oldSlot.values[i]);
-            refs.push(self.oldSlot.refs[i]);
-            nulls.push(self.oldSlot.isnull[i]);
+            values.push(old.values[i]);
+            refs.push(old.refs[i]);
+            nulls.push(old.isnull[i]);
         }
         var k = 0;
-        for (attno in self.updateColnos) {
+        for (attno in rr.updateColnos) {
             values[attno - 1] = planSlot.values[k];
             refs[attno - 1] = planSlot.refs[k];
             nulls[attno - 1] = planSlot.isnull[k];
             k = k + 1;
         }
+        let res = self.updateRow(rr, tid, edits: values, edits: refs, edits: nulls, rr.updateColnos, false);
+        if (res == 0) { return false; }
+        if (res == 2) { return true; }
+        self.execWithCheckOptions(rr, values, refs, nulls);
+        if (rr.hasReturning) {
+            var r = rr;
+            r.storeRow(values, refs, nulls, rr.relid);
+            self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+        }
+        return true;
+    }
+
+    ## ExecUpdate's row part for the old row in rr.oldSlot at `tid` and the new row in values/refs/nulls (BEFORE
+    ## ROW triggers may change it): 0 when it was not updated, 1 when it was, 2 when it moved to another partition
+    ## (its WITH CHECK OPTION and RETURNING done). `onConflict`: ON CONFLICT DO UPDATE, which cannot move rows.
+    safe modifier func updateRow(rr: ResultRel, tid: list[int], edits values: list[int], edits refs: list[Datum],
+            edits nulls: list[bool], colnos: list[int], onConflict: bool): int {
+        let n = rr.desc.natts;
+        let old = rr.oldSlot;
         let cache = self.state.es_catalog;
-        if (self.hasTriggers) {
-            match (self.triggers) {
+        if (rr.hasTriggers) {
+            match (rr.triggers) {
                 Some(t) => {
                     var tt = t;
-                    if (not tt.ExecBRUpdateTriggers(self.oldSlot, edits: values, edits: refs, edits: nulls,
-                        self.updateColnos)) {
-                        return false;
+                    if (not tt.ExecBRUpdateTriggers(old, edits: values, edits: refs, edits: nulls, colnos)) {
+                        return 0;
                     }
                 }
                 None => {}
             }
         }
-        var checks = self.checkConstraints();
-        ExecConstraints(cache, self.rel, self.desc, values, refs, nulls, edits: checks);
-        let newtup = heap_form_tuple(self.rel.desc, values, refs, nulls);
-        var ix = self.indexes();
+        var r = rr;
+        let rel = rr.rel;
+        let desc = rr.desc;
+        let view = rr.view;
+        if (rr.isPartition) {
+            var pc = r.partitionCheck(self.state);
+            if (not ExecPartitionCheckPasses(edits: pc, values, refs, nulls)) {
+                # ExecCrossPartitionUpdate; a partition updated directly fails with the constraint error
+                # (a row routed to the partition by INSERT ... ON CONFLICT has a root: ri_RootResultRelInfo)
+                if (self.rootIsResult and not (onConflict and view.routed)) {
+                    ExecPartitionCheck(cache, rel, desc, values, refs, nulls, edits: pc, view);
+                }
+                if (onConflict) {
+                    throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                        message = "invalid ON UPDATE specification",
+                        detail = "The result tuple would appear in a different partition than the original tuple.",
+                        file = "nodeModifyTable.c", line = 2007, routine = "ExecCrossPartitionUpdate"));
+                }
+                if (self.crossPartitionUpdate(rr, tid, values, refs, nulls)) { return 2; }
+                return 0;
+            }
+        }
+        var checks = r.checkConstraints(self.state);
+        ExecConstraintsIn(cache, rel, desc, values, refs, nulls, edits: checks, view);
+        let newtup = heap_form_tuple(rel.desc, values, refs, nulls);
+        var ix = r.indexes(self.state);
         var hotOk = true;
         if (ix.any()) {
             var byval: list[bool] = [];
-            for (var i = 0; i < n; i = i + 1) { byval.push(self.rel.desc.attbyval[i]); }
-            hotOk = ExecIndexedColumnsUnchanged(ix, self.oldSlot.values, self.oldSlot.refs, self.oldSlot.isnull,
-                values, refs, nulls, byval);
+            for (var i = 0; i < n; i = i + 1) { byval.push(rel.desc.attbyval[i]); }
+            hotOk = ExecIndexedColumnsUnchanged(ix, old.values, old.refs, old.isnull, values, refs, nulls, byval);
         }
         var fd = TM_FailureData();
-        let r = heap_update(self.rel, tid[0], tid[1], newtup, self.cid, hotOk, edits: fd);
-        if (not self.checkResult(r, fd, "updated")) { return false; }
+        let res = heap_update(rel, tid[0], tid[1], newtup, self.cid, hotOk, edits: fd);
+        if (not self.checkResult(res, fd, "updated")) { return 0; }
         if (ix.any() and not (hotOk and newtup.blk == tid[0])) {
             ExecInsertIndexTuples(cache, ix, values, refs, nulls, newtup.blk * 65536 + newtup.posid, hotOk);
         }
-        if (self.hasTriggers) {
-            match (self.triggers) {
+        if (rr.hasTriggers) {
+            match (rr.triggers) {
                 Some(t) => {
                     var tt = t;
-                    tt.AfterTriggerSaveEvent(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE, self.oldSlot, tid[0], tid[1],
-                        self.oldXmin, tt.newRowSlot(values, refs, nulls), newtup.blk, newtup.posid, self.updateColnos);
+                    tt.AfterTriggerSaveEvent(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE, old, tid[0], tid[1],
+                        rr.oldXmin, tt.newRowSlot(values, refs, nulls), newtup.blk, newtup.posid, colnos);
                 }
                 None => {}
             }
         }
-        self.execWithCheckOptions(values, refs, nulls);
-        if (self.hasReturning) { self.storeRow(values, refs, nulls); }
+        return 1;
+    }
+
+    ## ExecCrossPartitionUpdate: delete the old row from its partition (its DELETE triggers fire, no RETURNING),
+    ## then insert the new row through the root, which routes it to its partition.
+    safe modifier func crossPartitionUpdate(rr: ResultRel, tid: list[int], values: list[int], refs: list[Datum],
+            nulls: list[bool]): bool {
+        if (not self.deleteRow(rr, tid)) { return false; }
+        let cache = self.state.es_catalog;
+        let toRoot = rr.view.toRoot;
+        let conv = convertRow(toRoot, values, refs, nulls);
+        if (self.router == None) {
+            let rootRel = self.rootRel;
+            self.router = Some(PartitionRouter(cache, self.state, rootRel, self.cid));
+        }
+        let rt0: PartitionRouter = self.router!;
+        var rt = rt0;
+        if (not rt.execInsertRouted(conv.values, conv.refs, conv.nulls)) { return true; }
+        # WITH CHECK OPTION and RETURNING see the row in the updated relation's layout
+        var r = rr;
+        let back = r.mapFromRoot(cache, self.rootRel.relid);
+        let rv = rt.routedValues;
+        let rref = rt.routedRefs;
+        let rn = rt.routedNulls;
+        let mine = convertRow(back, rv, rref, rn);
+        self.execWithCheckOptions(rr, mine.values, mine.refs, mine.nulls);
+        if (rr.hasReturning) {
+            r.storeRow(mine.values, mine.refs, mine.nulls, rt.routedLeaf);
+            self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+        }
+        return true;
+    }
+
+    ## ExecDelete's row part (BEFORE ROW triggers, heap_delete, AFTER ROW triggers) of the old row in oldSlot
+    ## at `tid`: whether it was deleted.
+    safe modifier func deleteRow(rr: ResultRel, tid: list[int]): bool {
+        let old = rr.oldSlot;
+        if (rr.hasTriggers) {
+            match (rr.triggers) {
+                Some(t) => {
+                    var tt = t;
+                    if (not tt.ExecBRDeleteTriggers(old)) { return false; }
+                }
+                None => {}
+            }
+        }
+        var fd = TM_FailureData();
+        let rel = rr.rel;
+        let res = heap_delete(rel, tid[0], tid[1], self.cid, edits: fd);
+        if (not self.checkResult(res, fd, "deleted")) { return false; }
+        if (rr.hasTriggers) {
+            match (rr.triggers) {
+                Some(t) => {
+                    var tt = t;
+                    let none: list[int] = [];
+                    tt.AfterTriggerSaveEvent(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE, old, tid[0], tid[1],
+                        rr.oldXmin, tt.emptySlot(), -1, 0, none);
+                }
+                None => {}
+            }
+        }
         return true;
     }
 
     ## ExecDelete.
-    safe modifier func execDelete(planSlot: TupleTableSlot): bool {
+    safe modifier func execDelete(rr: ResultRel, planSlot: TupleTableSlot, processReturning: bool): bool {
         var tid: list[int] = [];
-        if (self.hasReturning or self.hasTriggers) {
-            tid = self.fetchOld(planSlot);
+        if (rr.hasReturning or rr.hasTriggers) {
+            tid = self.fetchOld(rr, planSlot);
             if (tid[0] < 0) { return false; }
         } else {
             if (self.ctidCol < 0 or planSlot.isnull[self.ctidCol]) { throw notExpected("ctid is NULL"); }
             tid = ctidOf(planSlot.refs[self.ctidCol]);
         }
-        if (self.hasTriggers) {
-            match (self.triggers) {
-                Some(t) => {
-                    var tt = t;
-                    if (not tt.ExecBRDeleteTriggers(self.oldSlot)) { return false; }
-                }
-                None => {}
-            }
-        }
-        var fd = TM_FailureData();
-        let r = heap_delete(self.rel, tid[0], tid[1], self.cid, edits: fd);
-        if (not self.checkResult(r, fd, "deleted")) { return false; }
-        if (self.hasTriggers) {
-            match (self.triggers) {
-                Some(t) => {
-                    var tt = t;
-                    let none: list[int] = [];
-                    tt.AfterTriggerSaveEvent(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE, self.oldSlot, tid[0], tid[1],
-                        self.oldXmin, tt.emptySlot(), -1, 0, none);
-                }
-                None => {}
-            }
-        }
-        if (self.hasReturning) { self.ps_ExprContext.ecxt_scantuple = self.oldSlot; }
+        if (not self.deleteRow(rr, tid)) { return false; }
+        if (processReturning and rr.hasReturning) { self.ps_ExprContext.ecxt_scantuple = rr.oldSlot; }
         return true;
     }
 
     override pub safe modifier func end(): void { self.subplan.end(); }
 }
 
+## The position of the junk column `name` in a plan's target list, or -1 (ExecFindJunkAttributeInTlist).
+func junkColumn(tlist: NodeList?, name: string): int {
+    var i = 0;
+    for (c in listCells(tlist)) {
+        let tle = nodeOf(c) as TargetEntry;
+        match tle.resname {
+            Some(nm) => { if (tle.resjunk and nm == name) { return i; } }
+            None => {}
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+## The WITH CHECK OPTIONs of one result relation (views' check options only).
+safe func initWithCheckOptions(rr: ResultRel, wl: NodeList?, estate: EState): void {
+    var r = rr;
+    for (w in listCells(wl)) {
+        let wco: WithCheckOption = w! as WithCheckOption;
+        # (row-level security kinds are not made yet: only views' check options)
+        if (wco.kind != WCO_VIEW_CHECK) { continue; }
+        let qn = wco.qual;
+        var ql: NodeList? = None;
+        match (qn) {
+            Some(q) => {
+                if (q.tag == T_List) {
+                    let l: NodeList = q as NodeList;
+                    ql = Some(l);
+                } else {
+                    let one: list[Node?] = [qn];
+                    ql = makeList(one);
+                }
+            }
+            None => {}
+        }
+        let st = ExecInitQual(ql, ExprBuildContext(estate, false));
+        var rn = "";
+        match (wco.relname) { Some(x) => { rn = x; } None => {} }
+        r.addWithCheckOption(rn, st);
+    }
+}
+
+## CheckValidResultRel's relkind check.
+safe func checkResultRelKind(rel: Relation): void {
+    if (rel.relkind == "S") {
+        throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "cannot change sequence \"" + rel.relname + "\"",
+            "execMain.c", 1098, "CheckValidResultRel"));
+    }
+    if (rel.relkind != "r" and rel.relkind != "p") {
+        throw execNotSupported("modifying a relation of kind " + rel.relkind);
+    }
+}
+
 ## ExecInitModifyTable.
 pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): PlanState {
     let mt = node as ModifyTable;
     let rels = listInts(mt.resultRelations);
-    if (rels.length() != 1) { throw execNotSupported("modifying more than one relation"); }
-    if (mt.onConflictAction != 0) { throw execNotSupported("INSERT ... ON CONFLICT"); }
-    let rte = nodeOf(list_nth(estate.es_range_table, rels[0] - 1)) as RangeTblEntry;
-    let rel = RelationIdGetRelation(estate.es_catalog, rte.relid);
-    if (rel.relkind == "S") {
-        throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "cannot change sequence \"" + rel.relname + "\"", "execMain.c", 1098,
-            "CheckValidResultRel"));
-    }
-    let routed = rel.relkind == "p" and mt.operation == CMD_INSERT;
-    if (rel.relkind != "r" and not routed) { throw execNotSupported("modifying a relation of kind " + rel.relkind); }
-    let desc = heapTupleDesc(rel);
+    let cache = estate.es_catalog;
+    var rootRti = rels[0];
+    if (mt.rootRelation > 0) { rootRti = mt.rootRelation; }
+    let rootRte = nodeOf(list_nth(estate.es_range_table, rootRti - 1)) as RangeTblEntry;
+    let rootRel = RelationIdGetRelation(cache, rootRte.relid);
+    checkResultRelKind(rootRel);
     let p = node as Plan;
     let sub = estate.initNode(p.lefttree, estate, eflags);
-    var mts = ModifyTableState(Some(node), estate, rel, desc, sub);
-    # the junk ctid of UPDATE / DELETE
+    var mts = ModifyTableState(Some(node), estate, rootRel, sub);
+    let rootDesc = heapTupleDesc(rootRel);
+    var k = 0;
+    for (rti in rels) {
+        let rte = nodeOf(list_nth(estate.es_range_table, rti - 1)) as RangeTblEntry;
+        let rel = RelationIdGetRelation(cache, rte.relid);
+        checkResultRelKind(rel);
+        var rr = ResultRel(cache, rel, estate);
+        if (mt.rootRelation > 0) { rr.setRoot(cache, rootRel.relid, rootDesc); }
+        if (mt.operation == CMD_UPDATE) {
+            let ucl = list_nth(mt.updateColnosLists, k) as NodeList?;
+            rr.setUpdateColnos(listInts(ucl));
+        }
+        let relct = classTuple(cache, rel.relid);
+        if (relct.getBool(Anum_pg_class_relispartition)) { rr.setIsPartition(true); }
+        let trigdesc = relationTriggers(cache, rel.relid);
+        if (trigdesc.any()) {
+            let desc = rr.desc;
+            rr.setTriggers(ResultRelTriggers(cache, rel, desc, trigdesc, estate));
+        }
+        if (listLength(mt.withCheckOptionLists) > k) {
+            let wl = list_nth(mt.withCheckOptionLists, k) as NodeList?;
+            initWithCheckOptions(rr, wl, estate);
+        }
+        mts.addResultRel(rr);
+        k = k + 1;
+    }
+    # the junk ctid of UPDATE / DELETE, and the junk tableoid of an inherited one
     var ctidCol = -1;
+    var tableoidCol = -1;
     if (mt.operation != CMD_INSERT) {
         let sp = nodeOf(p.lefttree) as Plan;
-        var i = 0;
-        for (c in listCells(sp.targetlist)) {
-            let tle = nodeOf(c) as TargetEntry;
-            match tle.resname {
-                Some(nm) => { if (tle.resjunk and nm == "ctid") { ctidCol = i; } }
-                None => {}
-            }
-            i = i + 1;
-        }
+        ctidCol = junkColumn(sp.targetlist, "ctid");
         if (ctidCol < 0) { throw notExpected("could not find junk ctid column"); }
-    }
-    var colnos: list[int] = [];
-    if (mt.operation == CMD_UPDATE) { colnos = listInts(list_nth(mt.updateColnosLists, 0) as NodeList?); }
-    mts.setup(mt.operation, GetCurrentCommandId(true), ctidCol, colnos);
-    if (routed) { mts.setRouting(PartitionTupleRouting(estate.es_catalog, estate, rel.relid)); }
-    let relct = classTuple(estate.es_catalog, rel.relid);
-    if (relct.getBool(Anum_pg_class_relispartition)) { mts.setIsPartition(true); }
-    let trigdesc = relationTriggers(estate.es_catalog, rel.relid);
-    if (trigdesc.any()) { mts.setTriggers(ResultRelTriggers(estate.es_catalog, rel, desc, trigdesc, estate)); }
-    if (listLength(mt.withCheckOptionLists) > 0) {
-        let wl = list_nth(mt.withCheckOptionLists, 0) as NodeList?;
-        for (w in listCells(wl)) {
-            let wco: WithCheckOption = w! as WithCheckOption;
-            # (row-level security kinds are not made yet: only views' check options)
-            if (wco.kind != WCO_VIEW_CHECK) { continue; }
-            let qn = wco.qual;
-            var ql: NodeList? = None;
-            match (qn) {
-                Some(q) => {
-                    if (q.tag == T_List) {
-                        let l: NodeList = q as NodeList;
-                        ql = Some(l);
-                    } else {
-                        let one: list[Node?] = [qn];
-                        ql = makeList(one);
-                    }
-                }
-                None => {}
-            }
-            let st = ExecInitQual(ql, ExprBuildContext(estate, false));
-            var rn = "";
-            match (wco.relname) { Some(x) => { rn = x; } None => {} }
-            mts.addWithCheckOption(rn, st);
+        if (rels.length() > 1) {
+            tableoidCol = junkColumn(sp.targetlist, "tableoid");
+            if (tableoidCol < 0) { throw notExpected("could not find junk tableoid column"); }
         }
     }
+    mts.setup(mt.operation, GetCurrentCommandId(true), ctidCol, tableoidCol);
+    let first = mts.firstRel();
+    if (mt.rootRelation > 0) {
+        mts.setRootIsResult(false);
+        let rootTrig = relationTriggers(cache, rootRel.relid);
+        if (rootTrig.any()) { mts.setRootTriggers(ResultRelTriggers(cache, rootRel, rootDesc, rootTrig, estate)); }
+    } else {
+        match (first.triggers) {
+            Some(t) => { mts.setRootTriggers(t); }
+            None => {}
+        }
+    }
+    if (rootRel.relkind == "p" and mt.operation == CMD_INSERT) {
+        mts.setRouter(PartitionRouter(cache, estate, rootRel, GetCurrentCommandId(true)));
+    }
+    if (mt.onConflictAction != 0) { mts.initOnConflict(mt); }
     if (listLength(mt.returningLists) > 0) {
-        let rl = list_nth(mt.returningLists, 0) as NodeList?;
-        mts.setResultType(ExecTypeFromTL(rl));
-        let ctx = buildContext(mts);
-        mts.setReturning(ExecBuildProjectionInfo(rl, mts.ps_ResultTupleSlot, ctx, Some(desc), None, None));
+        mts.initReturning(mt.returningLists);
     } else {
         mts.setResultType(TupleDesc());
     }
