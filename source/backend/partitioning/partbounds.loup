@@ -1,0 +1,1193 @@
+@mode(host.dual)
+
+# Partition bounds: the bound info of a partitioned table's partitions (sorted datums and the partition each
+# range maps to), the partition descriptor (its partitions in bound order), the search routines tuple routing
+# and pruning use, and the partition constraint expressions of a bound.
+# Upstream: src/backend/partitioning/partbounds.c (partition_bounds_create, create_hash/list/range_bounds,
+# partition_rbound_cmp, partition_*_bsearch, get_qual_from_partbound, get_qual_for_hash/list/range,
+# make_partition_op_expr, compute_partition_hash_value), partdesc.c (RelationBuildPartitionDesc),
+# utils/cache/partcache.c (generate_partition_qual), catalog/partition.c (get_partition_parent,
+# get_partition_ancestors, map_partition_varattnos), executor/execPartition.c (get_partition_for_tuple).
+#
+# Bound datums are function manager Datums (a Word for by-value types). The descriptor is built from the
+# statement's catalog snapshot each time it is asked for (there is no relcache entry to cache it in).
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (listCells, makeList, list_nth);
+from backend.nodes.generated.nodetags import (T_Const, T_Var, T_PartitionBoundSpec);
+from backend.nodes.generated.primnodes import (Const, Var, NullTest, ScalarArrayOpExpr, ArrayExpr, FuncExpr);
+from backend.nodes.generated.parsenodes import (PartitionBoundSpec, PartitionRangeDatum);
+from backend.nodes.generated.node_enums import (PARTITION_RANGE_DATUM_VALUE, PARTITION_RANGE_DATUM_MINVALUE,
+    PARTITION_RANGE_DATUM_MAXVALUE, IS_NULL, IS_NOT_NULL, AND_EXPR, OR_EXPR, NOT_EXPR, COERCE_EXPLICIT_CAST,
+    COERCE_EXPLICIT_CALL);
+from backend.nodes.makefuncs import (makeVar, makeConst, makeBoolConst, makeBoolExpr, makeRelabelType, makeFuncExpr,
+    make_opclause, make_ands_explicit);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.readfuncs import (stringToNode);
+from backend.nodes.nodeFuncs import (TreeWalker, expression_tree_walker);
+from backend.catalog.catstore import (CatTuple, Datum as CatDatum);
+from backend.catalog.pg_inherits import (inheritsRows, get_partition_parent, relIsPartition, get_partition_ancestors);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1, SearchSysCache2);
+from backend.catalog.generated.syscache_ids import (RELOID, ATTNUM, ATTNAME, PARTRELID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relkind, Anum_pg_class_relpartbound,
+    Anum_pg_class_relispartition, Anum_pg_class_relnatts, Anum_pg_class_relname);
+from backend.catalog.generated.pg_attribute_d import (Anum_pg_attribute_attname, Anum_pg_attribute_attisdropped,
+    Anum_pg_attribute_attnum);
+from backend.catalog.generated.pg_inherits_d import (Anum_pg_inherits_inhrelid, Anum_pg_inherits_inhparent,
+    Anum_pg_inherits_inhdetachpending);
+from backend.utils.cache.lsyscache import (get_opfamily_member, get_array_type, get_opcode, get_element_type);
+from backend.utils.cache.partcache import (PartitionKey, RelationGetPartitionKey, HASH_PARTITION_SEED);
+from backend.utils.fmgr.datum import (Datum);
+from backend.optimizer.util.datumimage import (constDatum, datumImageOf);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_UNDEFINED_TABLE);
+from backend.utils.fmgr.datum import (arrayRefs);
+from backend.utils.adt.format_type import (format_type_be);
+
+const BOOLOID: int = 16;
+const OIDOID: int = 26;
+const INT4OID: int = 23;
+const RECORDOID: int = 2249;
+const F_SATISFIES_HASH_PARTITION: int = 5028;
+pub const BTLessStrategyNumber: int = 1;
+pub const BTLessEqualStrategyNumber: int = 2;
+pub const BTEqualStrategyNumber: int = 3;
+pub const BTGreaterEqualStrategyNumber: int = 4;
+pub const BTGreaterStrategyNumber: int = 5;
+
+func partboundsError(msg: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, msg, "partbounds.c", line, routine));
+}
+
+# ---------------------------------------------------------------- bound info and descriptor
+
+## PartitionBoundInfoData.
+pub class PartitionBoundInfo {
+    pub var strategy: string = "";
+    pub var ndatums: int = 0;
+    ## hash: [modulus, remainder]; list: [value]; range: one datum per key column (unused for infinite kinds).
+    pub var datums: list[list[Datum]] = [];
+    ## range only: PartitionRangeDatumKind per key column.
+    pub var kind: list[list[int]] = [];
+    pub var indexes: list[int] = [];
+    pub var nindexes: int = 0;
+    pub var null_index: int = -1;
+    pub var default_index: int = -1;
+    ## the partition indexes whose values interleave with others (list partitioning).
+    pub var interleaved_parts: list[int] = [];
+
+    pub func constructor() { }
+
+    pub func has_default(): bool { return self.default_index != -1; }
+    pub func accepts_nulls(): bool { return self.null_index != -1; }
+}
+
+## PartitionDescData: the partitions in bound order.
+pub class PartitionDesc {
+    pub var nparts: int = 0;
+    pub var oids: list[int] = [];
+    pub var is_leaf: list[bool] = [];
+    pub var boundinfo: PartitionBoundInfo;
+    pub var hasBounds: bool = false;
+
+    pub func constructor() { self.boundinfo = PartitionBoundInfo(); }
+}
+
+## One range bound (PartitionRangeBound).
+class RangeBound {
+    pub var index: int;
+    pub var datums: list[Datum];
+    pub var kind: list[int];
+    pub var lower: bool;
+
+    pub func constructor(index: int, datums: list[Datum], kind: list[int], lower: bool) {
+        self.index = index;
+        self.datums = datums;
+        self.kind = kind;
+        self.lower = lower;
+    }
+}
+
+## The bound spec stored in a partition's pg_class.relpartbound.
+pub safe func partitionBoundOf(cache: SysCache, relid: int): PartitionBoundSpec {
+    match SearchSysCache1(cache, RELOID, CatDatum.Int(relid)) {
+        Some(t) => {
+            if (t.isNull(Anum_pg_class_relpartbound)) {
+                throw partboundsError("missing relpartbound for relation " + relid.to_string(), 0,
+                    "RelationBuildPartitionDesc");
+            }
+            let n = stringToNode(t.getText(Anum_pg_class_relpartbound));
+            if (n == None or n!.tag != T_PartitionBoundSpec) {
+                throw partboundsError("invalid relpartbound for relation " + relid.to_string(), 0,
+                    "RelationBuildPartitionDesc");
+            }
+            let spec: PartitionBoundSpec = n! as PartitionBoundSpec;
+            return spec;
+        }
+        None => {
+            throw partboundsError("cache lookup failed for relation " + relid.to_string(), 0,
+                "RelationBuildPartitionDesc");
+        }
+    }
+}
+
+## The direct partitions of `relid` (pg_inherits rows, by OID), without those being detached concurrently when
+## `omitDetached`.
+pub safe func partitionChildren(cache: SysCache, relid: int, omitDetached: bool): list[int] {
+    var out: list[int] = [];
+    for (t in inheritsRows(cache)) {
+        if (t.getOid(Anum_pg_inherits_inhparent) != relid) { continue; }
+        if (omitDetached and t.getBool(Anum_pg_inherits_inhdetachpending)) { continue; }
+        let child = t.getOid(Anum_pg_inherits_inhrelid);
+        var sorted: list[int] = [];
+        var placed = false;
+        for (o in out) {
+            if (not placed and child < o) {
+                sorted.push(child);
+                placed = true;
+            }
+            sorted.push(o);
+        }
+        if (not placed) { sorted.push(child); }
+        out = sorted;
+    }
+    return out;
+}
+
+## RelationBuildPartitionDesc(rel, omit_detached).
+pub safe func RelationGetPartitionDesc(cache: SysCache, relid: int, key: PartitionKey,
+        omitDetached: bool): PartitionDesc {
+    var desc = PartitionDesc();
+    let inhoids = partitionChildren(cache, relid, omitDetached);
+    var specs: list[PartitionBoundSpec] = [];
+    for (c in inhoids) { specs.push(partitionBoundOf(cache, c)); }
+    let nparts = inhoids.length();
+    desc.nparts = nparts;
+    if (nparts == 0) { return desc; }
+    var mapping: list[int] = [];
+    for (c in inhoids) { mapping.push(-1); }
+    let bi = partition_bounds_create(cache, specs, key, edits: mapping);
+    desc.boundinfo = bi;
+    desc.hasBounds = true;
+    var oids: list[int] = [];
+    var leaf: list[bool] = [];
+    for (c in inhoids) {
+        oids.push(0);
+        leaf.push(true);
+    }
+    for (var i = 0; i < nparts; i = i + 1) {
+        let index = mapping[i];
+        oids[index] = inhoids[i];
+        match SearchSysCache1(cache, RELOID, CatDatum.Int(inhoids[i])) {
+            Some(t) => { leaf[index] = t.getText(Anum_pg_class_relkind) != "p"; }
+            None => {}
+        }
+    }
+    desc.oids = oids;
+    desc.is_leaf = leaf;
+    return desc;
+}
+
+## get_default_oid_from_partdesc.
+pub func get_default_oid_from_partdesc(desc: PartitionDesc): int {
+    if (desc.hasBounds and desc.boundinfo.has_default()) { return desc.oids[desc.boundinfo.default_index]; }
+    return 0;
+}
+
+## partition_bounds_create: the bound info of `specs` (in pg_inherits order); `mapping[i]` becomes the
+## canonical index of specs[i].
+pub safe func partition_bounds_create(cache: SysCache, specs: list[PartitionBoundSpec], key: PartitionKey,
+        edits mapping: list[int]): PartitionBoundInfo {
+    if (key.isHash()) { return create_hash_bounds(cache, specs, key, edits: mapping); }
+    if (key.isList()) { return create_list_bounds(cache, specs, key, edits: mapping); }
+    return create_range_bounds(cache, specs, key, edits: mapping);
+}
+
+## partition_hbound_cmp.
+pub func partition_hbound_cmp(modulus1: int, remainder1: int, modulus2: int, remainder2: int): int {
+    if (modulus1 < modulus2) { return -1; }
+    if (modulus1 > modulus2) { return 1; }
+    if (remainder1 != remainder2) {
+        if (remainder1 > remainder2) { return 1; }
+        return -1;
+    }
+    return 0;
+}
+
+func pbWordOf(d: Datum): int {
+    match d {
+        Datum.Word(w) => { return w; }
+        _ => { return 0; }
+    }
+}
+
+safe func create_hash_bounds(cache: SysCache, specs: list[PartitionBoundSpec], key: PartitionKey,
+        edits mapping: list[int]): PartitionBoundInfo {
+    var bi = PartitionBoundInfo();
+    bi.strategy = key.strategy;
+    # insertion sort of (modulus, remainder, index)
+    var order: list[int] = [];
+    for (var i = 0; i < specs.length(); i = i + 1) {
+        var out: list[int] = [];
+        var placed = false;
+        for (o in order) {
+            if (not placed and partition_hbound_cmp(specs[i].modulus, specs[i].remainder, specs[o].modulus,
+                    specs[o].remainder) < 0) {
+                out.push(i);
+                placed = true;
+            }
+            out.push(o);
+        }
+        if (not placed) { out.push(i); }
+        order = out;
+    }
+    let nparts = specs.length();
+    let greatest = specs[order[nparts - 1]].modulus;
+    bi.ndatums = nparts;
+    bi.nindexes = greatest;
+    var indexes: list[int] = [];
+    for (var i = 0; i < greatest; i = i + 1) { indexes.push(-1); }
+    for (var i = 0; i < nparts; i = i + 1) {
+        let s = specs[order[i]];
+        bi.datums.push([Datum.Word(s.modulus), Datum.Word(s.remainder)]);
+        var r = s.remainder;
+        while (r < greatest) {
+            indexes[r] = i;
+            r = r + s.modulus;
+        }
+        mapping[order[i]] = i;
+    }
+    bi.indexes = indexes;
+    return bi;
+}
+
+safe func create_list_bounds(cache: SysCache, specs: list[PartitionBoundSpec], key: PartitionKey,
+        edits mapping: list[int]): PartitionBoundInfo {
+    var k = key;
+    var bi = PartitionBoundInfo();
+    bi.strategy = key.strategy;
+    var default_index = -1;
+    var null_index = -1;
+    var vals: list[Datum] = [];
+    var owners: list[int] = [];
+    for (var i = 0; i < specs.length(); i = i + 1) {
+        let spec = specs[i];
+        if (spec.is_default) {
+            default_index = i;
+            continue;
+        }
+        for (cell in listCells(spec.listdatums)) {
+            let c: Const = cell! as Const;
+            if (c.constisnull) {
+                if (null_index != -1) { throw partboundsError("found null more than once", 520, "create_list_bounds"); }
+                null_index = i;
+            } else {
+                # insertion into the sorted list of values
+                let d = constDatum(cache, c);
+                var nv: list[Datum] = [];
+                var no: list[int] = [];
+                var placed = false;
+                for (var j = 0; j < vals.length(); j = j + 1) {
+                    if (not placed) {
+                        var cmp = 0;
+                        safe { cmp = k.callSupport(0, d, vals[j]); }
+                        if (cmp < 0) {
+                            nv.push(d);
+                            no.push(i);
+                            placed = true;
+                        }
+                    }
+                    nv.push(vals[j]);
+                    no.push(owners[j]);
+                }
+                if (not placed) {
+                    nv.push(d);
+                    no.push(i);
+                }
+                vals = nv;
+                owners = no;
+            }
+        }
+    }
+    let ndatums = vals.length();
+    bi.ndatums = ndatums;
+    bi.nindexes = ndatums;
+    var next_index = 0;
+    var indexes: list[int] = [];
+    for (var i = 0; i < ndatums; i = i + 1) {
+        bi.datums.push([vals[i]]);
+        let orig = owners[i];
+        if (mapping[orig] == -1) {
+            mapping[orig] = next_index;
+            next_index = next_index + 1;
+        }
+        indexes.push(mapping[orig]);
+    }
+    bi.indexes = indexes;
+    if (null_index != -1) {
+        if (mapping[null_index] == -1) {
+            mapping[null_index] = next_index;
+            next_index = next_index + 1;
+        }
+        bi.null_index = mapping[null_index];
+    }
+    if (default_index != -1) {
+        mapping[default_index] = next_index;
+        next_index = next_index + 1;
+        bi.default_index = mapping[default_index];
+    }
+    let nparts = specs.length();
+    if (nparts > 1) {
+        var acc = 0;
+        if (bi.null_index != -1) { acc = acc + 1; }
+        if (bi.default_index != -1) { acc = acc + 1; }
+        if (bi.ndatums + acc != nparts) {
+            var last_index = -1;
+            for (var i = 0; i < bi.nindexes; i = i + 1) {
+                let index = bi.indexes[i];
+                if (index < last_index) {
+                    bi.interleaved_parts = addMember(bi.interleaved_parts, index);
+                } else if (bi.null_index != -1 and index == bi.null_index) {
+                    bi.interleaved_parts = addMember(bi.interleaved_parts, index);
+                }
+                last_index = index;
+            }
+        }
+        if (bi.default_index != -1) { bi.interleaved_parts = addMember(bi.interleaved_parts, bi.default_index); }
+    }
+    return bi;
+}
+
+func addMember(xs: list[int], v: int): list[int] {
+    for (x in xs) { if (x == v) { return xs; } }
+    var out: list[int] = [];
+    for (x in xs) { out.push(x); }
+    out.push(v);
+    return out;
+}
+
+## make_one_partition_rbound.
+safe func make_one_partition_rbound(cache: SysCache, key: PartitionKey, index: int, datums: NodeList?, lower: bool): RangeBound {
+    var ds: list[Datum] = [];
+    var kinds: list[int] = [];
+    for (cell in listCells(datums)) {
+        let prd: PartitionRangeDatum = cell! as PartitionRangeDatum;
+        kinds.push(prd.kind);
+        if (prd.kind == PARTITION_RANGE_DATUM_VALUE) {
+            let c: Const = prd.value! as Const;
+            if (c.constisnull) { throw partboundsError("invalid range bound datum", 3448, "make_one_partition_rbound"); }
+            ds.push(constDatum(cache, c));
+        } else {
+            ds.push(Datum.Word(0));
+        }
+    }
+    return RangeBound(index, ds, kinds, lower);
+}
+
+## partition_rbound_cmp: compare a bound given by (datums1, kind1, lower1) with b2; the result's sign is the
+## order, its magnitude the 1-based key column that decided it.
+pub safe func partition_rbound_cmp(key: PartitionKey, datums1: list[Datum], kind1: list[int], lower1: bool,
+        datums2: list[Datum], kind2: list[int], lower2: bool): int {
+    var k = key;
+    var colnum = 0;
+    var cmpval = 0;
+    for (var i = 0; i < key.partnatts; i = i + 1) {
+        colnum = colnum + 1;
+        if (kind1[i] < kind2[i]) { return -colnum; }
+        if (kind1[i] > kind2[i]) { return colnum; }
+        if (kind1[i] != PARTITION_RANGE_DATUM_VALUE) { break; }
+        safe { cmpval = k.callSupport(i, datums1[i], datums2[i]); }
+        if (cmpval != 0) { break; }
+    }
+    if (cmpval == 0 and lower1 != lower2) {
+        if (lower1) { cmpval = 1; } else { cmpval = -1; }
+    }
+    if (cmpval == 0) { return 0; }
+    if (cmpval < 0) { return -colnum; }
+    return colnum;
+}
+
+safe func rboundCmp(key: PartitionKey, a: RangeBound, b: RangeBound): int {
+    return partition_rbound_cmp(key, a.datums, a.kind, a.lower, b.datums, b.kind, b.lower);
+}
+
+safe func create_range_bounds(cache: SysCache, specs: list[PartitionBoundSpec], key: PartitionKey,
+        edits mapping: list[int]): PartitionBoundInfo {
+    var k = key;
+    var bi = PartitionBoundInfo();
+    bi.strategy = key.strategy;
+    var default_index = -1;
+    var all: list[RangeBound] = [];
+    for (var i = 0; i < specs.length(); i = i + 1) {
+        let spec = specs[i];
+        if (spec.is_default) {
+            default_index = i;
+            continue;
+        }
+        let lower = make_one_partition_rbound(cache, key, i, spec.lowerdatums, true);
+        let upper = make_one_partition_rbound(cache, key, i, spec.upperdatums, false);
+        all = insertBound(key, all, lower);
+        all = insertBound(key, all, upper);
+    }
+    # drop the bounds equal to the previous one (the upper bound of one partition and the lower bound of the
+    # next)
+    var rbounds: list[RangeBound] = [];
+    var hasPrev = false;
+    var prevIdx = 0;
+    for (var i = 0; i < all.length(); i = i + 1) {
+        let cur = all[i];
+        var distinct = false;
+        if (not hasPrev) {
+            distinct = true;
+        } else {
+            let prev = all[prevIdx];
+            for (var j = 0; j < key.partnatts; j = j + 1) {
+                if (cur.kind[j] != prev.kind[j]) {
+                    distinct = true;
+                    break;
+                }
+                if (cur.kind[j] != PARTITION_RANGE_DATUM_VALUE) { break; }
+                var c = 0;
+                safe { c = k.callSupport(j, cur.datums[j], prev.datums[j]); }
+                if (c != 0) {
+                    distinct = true;
+                    break;
+                }
+            }
+        }
+        if (distinct) { rbounds.push(cur); }
+        hasPrev = true;
+        prevIdx = i;
+    }
+    let ndatums = rbounds.length();
+    bi.ndatums = ndatums;
+    bi.nindexes = ndatums + 1;
+    var next_index = 0;
+    var indexes: list[int] = [];
+    for (var i = 0; i < ndatums; i = i + 1) {
+        let rb = rbounds[i];
+        bi.datums.push(rb.datums);
+        bi.kind.push(rb.kind);
+        if (rb.lower) {
+            indexes.push(-1);
+        } else {
+            let orig = rb.index;
+            if (mapping[orig] == -1) {
+                mapping[orig] = next_index;
+                next_index = next_index + 1;
+            }
+            indexes.push(mapping[orig]);
+        }
+    }
+    indexes.push(-1);
+    bi.indexes = indexes;
+    if (default_index != -1) {
+        mapping[default_index] = next_index;
+        next_index = next_index + 1;
+        bi.default_index = mapping[default_index];
+    }
+    return bi;
+}
+
+# Insert `b` into the sorted list (after equal ones: qsort order of distinct bounds does not depend on it).
+safe func insertBound(key: PartitionKey, xs: list[RangeBound], b: RangeBound): list[RangeBound] {
+    var out: list[RangeBound] = [];
+    var placed = false;
+    for (x in xs) {
+        if (not placed and rboundCmp(key, b, x) < 0) {
+            out.push(b);
+            placed = true;
+        }
+        out.push(x);
+    }
+    if (not placed) { out.push(b); }
+    return out;
+}
+
+# ---------------------------------------------------------------- searches
+
+## partition_list_bsearch: the greatest index whose datum is <= value (-1: none); is_equal[0] tells whether
+## it is equal.
+pub safe func partition_list_bsearch(key: PartitionKey, bi: PartitionBoundInfo, value: Datum,
+        edits is_equal: list[bool]): int {
+    var k = key;
+    var lo = -1;
+    var hi = bi.ndatums - 1;
+    is_equal[0] = false;
+    while (lo < hi) {
+        let mid = (lo + hi + 1) / 2;
+        var cmpval = 0;
+        safe { cmpval = k.callSupport(0, bi.datums[mid][0], value); }
+        if (cmpval <= 0) {
+            lo = mid;
+            is_equal[0] = cmpval == 0;
+            if (cmpval == 0) { break; }
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+## partition_range_bsearch: the greatest bound <= probe; cmpval[0] the last comparison.
+safe func partition_range_bsearch(key: PartitionKey, bi: PartitionBoundInfo, probe: RangeBound,
+        edits cmpval: list[int]): int {
+    var lo = -1;
+    var hi = bi.ndatums - 1;
+    while (lo < hi) {
+        let mid = (lo + hi + 1) / 2;
+        cmpval[0] = partition_rbound_cmp(key, bi.datums[mid], bi.kind[mid], bi.indexes[mid] == -1, probe.datums,
+            probe.kind, probe.lower);
+        if (cmpval[0] <= 0) {
+            lo = mid;
+            if (cmpval[0] == 0) { break; }
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+## partition_rbound_datum_cmp.
+pub safe func partition_rbound_datum_cmp(key: PartitionKey, rb_datums: list[Datum], rb_kind: list[int],
+        tuple_datums: list[Datum], n: int): int {
+    var k = key;
+    var cmpval = -1;
+    for (var i = 0; i < n; i = i + 1) {
+        if (rb_kind[i] == PARTITION_RANGE_DATUM_MINVALUE) { return -1; }
+        if (rb_kind[i] == PARTITION_RANGE_DATUM_MAXVALUE) { return 1; }
+        safe { cmpval = k.callSupport(i, rb_datums[i], tuple_datums[i]); }
+        if (cmpval != 0) { break; }
+    }
+    return cmpval;
+}
+
+## partition_range_datum_bsearch.
+pub safe func partition_range_datum_bsearch(key: PartitionKey, bi: PartitionBoundInfo, nvalues: int,
+        values: list[Datum], edits is_equal: list[bool]): int {
+    var lo = -1;
+    var hi = bi.ndatums - 1;
+    is_equal[0] = false;
+    while (lo < hi) {
+        let mid = (lo + hi + 1) / 2;
+        let cmpval = partition_rbound_datum_cmp(key, bi.datums[mid], bi.kind[mid], values, nvalues);
+        if (cmpval <= 0) {
+            lo = mid;
+            is_equal[0] = cmpval == 0;
+            if (cmpval == 0) { break; }
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+## partition_hash_bsearch.
+pub func partition_hash_bsearch(bi: PartitionBoundInfo, modulus: int, remainder: int): int {
+    var lo = -1;
+    var hi = bi.ndatums - 1;
+    while (lo < hi) {
+        let mid = (lo + hi + 1) / 2;
+        let cmpval = partition_hbound_cmp(pbWordOf(bi.datums[mid][0]), pbWordOf(bi.datums[mid][1]), modulus, remainder);
+        if (cmpval <= 0) {
+            lo = mid;
+            if (cmpval == 0) { break; }
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+# ---------------------------------------------------------------- hashing (uint64 arithmetic in halves)
+
+const M32: int = 4294967295;
+const TWO32: int = 4294967296;
+
+func hi32(x: int): int { return (x >> 32) & M32; }
+func lo32(x: int): int { return x & M32; }
+
+func join64(hi: int, lo: int): int {
+    if (hi >= 2147483648) { return (hi - TWO32) * TWO32 + lo; }
+    return hi * TWO32 + lo;
+}
+
+func pbAdd64(a: int, b: int): int {
+    let lo = lo32(a) + lo32(b);
+    let hi = (hi32(a) + hi32(b) + (lo >> 32)) & M32;
+    return join64(hi, lo & M32);
+}
+
+## hash_combine64(a, b): a ^ (b + 0x49a0f4dd15e5a8e3 + (a << 54) + (a >> 7)).
+pub func hash_combine64(a: int, b: int): int {
+    let shl = join64((lo32(a) << 22) & M32, 0);
+    let shr = join64(hi32(a) >> 7, ((lo32(a) >> 7) | (hi32(a) << 25)) & M32);
+    var s = pbAdd64(b, 5305509591434766563);
+    s = pbAdd64(s, shl);
+    s = pbAdd64(s, shr);
+    return a ^ s;
+}
+
+## The unsigned remainder of a uint64 (as its int64 bit pattern) by a positive modulus below 2^31.
+pub func umod64(x: int, m: int): int {
+    let h = hi32(x) % m;
+    return (h * TWO32 + lo32(x)) % m;
+}
+
+## compute_partition_hash_value.
+pub safe func compute_partition_hash_value(key: PartitionKey, values: list[Datum], isnull: list[bool]): int {
+    var k = key;
+    var rowHash = 0;
+    for (var i = 0; i < key.partnatts; i = i + 1) {
+        if (isnull[i]) { continue; }
+        var h = 0;
+        safe { h = k.callSupport(i, values[i], Datum.Word(HASH_PARTITION_SEED)); }
+        rowHash = hash_combine64(rowHash, h);
+    }
+    return rowHash;
+}
+
+func invalidParam(msg: string, line: int): PgError {
+    return PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, msg, "partbounds.c", line, "satisfies_hash_partition"));
+}
+
+## satisfies_hash_partition once its modulus and remainder are checked: the parent's key hashes the values
+## (the arguments after the third, or the elements of a VARIADIC array) to `remainder` modulo `modulus`.
+pub safe func satisfies_hash_partition_values(cache: SysCache, searchPath: list[int], parentId: int, modulus: int,
+        remainder: int, values: list[Datum], nulls: list[bool], argtypes: list[int], variadic: bool): bool {
+    var relname = "";
+    match SearchSysCache1(cache, RELOID, CatDatum.Int(parentId)) {
+        Some(t) => { relname = t.getText(Anum_pg_class_relname); }
+        None => {
+            throw PgError(makeError(ERRCODE_UNDEFINED_TABLE, "could not open relation with OID " +
+                parentId.to_string(), "relation.c", 62, "relation_open"));
+        }
+    }
+    var isHash = false;
+    match SearchSysCache1(cache, PARTRELID, CatDatum.Int(parentId)) {
+        Some(pt) => { isHash = pt.getText(2) == "h"; }
+        None => {}
+    }
+    if (not isHash) { throw invalidParam("\"" + relname + "\" is not a hash partitioned table", 4820); }
+    var key = RelationGetPartitionKey(cache, parentId);
+    var rowHash = 0;
+    if (not variadic) {
+        if (key.partnatts != values.length()) {
+            throw invalidParam("number of partitioning columns (" + key.partnatts.to_string() +
+                ") does not match number of partition keys provided (" + values.length().to_string() + ")", 4831);
+        }
+        for (var j = 0; j < key.partnatts; j = j + 1) {
+            if (argtypes[j] != key.parttypid[j]) {
+                throw invalidParam("column " + (j + 1).to_string() + " of the partition key has type " +
+                    format_type_be(cache, searchPath, key.parttypid[j]) + ", but supplied value is of type " +
+                    format_type_be(cache, searchPath, argtypes[j]), 4853);
+            }
+        }
+        for (var i = 0; i < key.partnatts; i = i + 1) {
+            if (nulls[i]) { continue; }
+            var h = 0;
+            safe { h = key.callSupport(i, values[i], Datum.Word(HASH_PARTITION_SEED)); }
+            rowHash = hash_combine64(rowHash, h);
+        }
+    } else {
+        if (nulls.length() == 0 or nulls[0]) { return false; }
+        var arr: list[Datum] = [];
+        var arrNulls: list[bool] = [];
+        var elemtype = 0;
+        match values[0] {
+            Datum.Array(a) => {
+                elemtype = a.elemtype;
+                let n = a.words.length() + arrayRefs(a).length();
+                for (var k = 0; k < n; k = k + 1) {
+                    if (a.elembyval) { arr.push(Datum.Word(a.words[k])); } else { arr.push(arrayRefs(a)[k]); }
+                    if (a.nulls.length() > k) { arrNulls.push(a.nulls[k]); } else { arrNulls.push(false); }
+                }
+            }
+            _ => {}
+        }
+        for (var j = 0; j < key.partnatts; j = j + 1) {
+            if (key.parttypid[j] != elemtype) {
+                throw invalidParam("column " + (j + 1).to_string() + " of the partition key has type \"" +
+                    format_type_be(cache, searchPath, key.parttypid[j]) + "\", but supplied value is of type \"" +
+                    format_type_be(cache, searchPath, elemtype) + "\"", 4891);
+            }
+        }
+        if (arr.length() != key.partnatts) {
+            throw invalidParam("number of partitioning columns (" + key.partnatts.to_string() +
+                ") does not match number of partition keys provided (" + arr.length().to_string() + ")", 4960);
+        }
+        for (var i = 0; i < arr.length(); i = i + 1) {
+            if (arrNulls[i]) { continue; }
+            var h = 0;
+            safe { h = key.callSupport(0, arr[i], Datum.Word(HASH_PARTITION_SEED)); }
+            rowHash = hash_combine64(rowHash, h);
+        }
+    }
+    return umod64(rowHash, modulus) == remainder;
+}
+
+## get_partition_for_tuple: the index in `desc` of the partition for the key values, or -1.
+pub safe func get_partition_for_tuple(key: PartitionKey, desc: PartitionDesc, values: list[Datum],
+        isnull: list[bool]): int {
+    if (not desc.hasBounds) { return -1; }
+    let bi = desc.boundinfo;
+    var part_index = -1;
+    if (key.isHash()) {
+        let rowHash = compute_partition_hash_value(key, values, isnull);
+        part_index = bi.indexes[umod64(rowHash, bi.nindexes)];
+    } else if (key.isList()) {
+        if (isnull[0]) {
+            if (bi.accepts_nulls()) { part_index = bi.null_index; }
+        } else {
+            var eq: list[bool] = [false];
+            let off = partition_list_bsearch(key, bi, values[0], edits: eq);
+            if (off >= 0 and eq[0]) { part_index = bi.indexes[off]; }
+        }
+    } else {
+        var anyNull = false;
+        for (var i = 0; i < key.partnatts; i = i + 1) { if (isnull[i]) { anyNull = true; } }
+        if (not anyNull) {
+            var eq: list[bool] = [false];
+            let off = partition_range_datum_bsearch(key, bi, key.partnatts, values, edits: eq);
+            part_index = bi.indexes[off + 1];
+        }
+    }
+    if (part_index < 0) { part_index = bi.default_index; }
+    return part_index;
+}
+
+# ---------------------------------------------------------------- partition constraint expressions
+
+## get_partition_operator: the operator of `strategy` in the column's opfamily; needRelabel[0] tells whether
+## the key column must be relabeled to the opclass input type.
+safe func get_partition_operator(cache: SysCache, key: PartitionKey, col: int, strategy: int,
+        edits needRelabel: list[bool]): int {
+    let opno = get_opfamily_member(cache, key.partopfamily[col], key.partopcintype[col], key.partopcintype[col],
+        strategy);
+    if (opno == 0) {
+        throw partboundsError("missing operator " + strategy.to_string() + "(" + key.partopcintype[col].to_string() +
+            "," + key.partopcintype[col].to_string() + ") in partition opfamily " +
+            key.partopfamily[col].to_string(), 3838, "get_partition_operator");
+    }
+    let opc = key.partopcintype[col];
+    # IsPolymorphicType: anyelement .. anycompatiblemultirange
+    let poly = opc == 2283 or opc == 2277 or opc == 2776 or opc == 3500 or opc == 3831 or opc == 5077 or
+        opc == 5078 or opc == 5079 or opc == 5080 or opc == 4537 or opc == 4538;
+    needRelabel[0] = key.parttypid[col] != opc and opc != RECORDOID and not poly;
+    return opno;
+}
+
+## make_partition_op_expr: for a list key `arg2` is a List of Consts.
+safe func make_partition_op_expr(cache: SysCache, key: PartitionKey, keynum: int, strategy: int, arg1: Node?,
+        arg2: Node?): Node? {
+    var nr: list[bool] = [false];
+    let operoid = get_partition_operator(cache, key, keynum, strategy, edits: nr);
+    var a1 = arg1;
+    if (a1 != None and a1!.tag != T_Const and (nr[0] or key.partcollation[keynum] != key.parttypcoll[keynum])) {
+        let rl = makeRelabelType(arg1, key.partopcintype[keynum], -1, key.partcollation[keynum],
+            COERCE_EXPLICIT_CAST);
+        let rn: Node = rl;
+        a1 = Some(rn);
+    }
+    if (key.isList()) {
+        let arg2l: NodeList = arg2! as NodeList;
+        let elems = listCells(Some(arg2l));
+        if (elems.length() > 1 and get_element_type(cache, key.parttypid[keynum]) == 0) {
+            var arr = ArrayExpr();
+            arr.array_typeid = get_array_type(cache, key.parttypid[keynum]);
+            arr.array_collid = key.parttypcoll[keynum];
+            arr.element_typeid = key.parttypid[keynum];
+            arr.elements = makeList(elems);
+            arr.multidims = false;
+            arr.location = -1;
+            var sao = ScalarArrayOpExpr();
+            sao.opno = operoid;
+            sao.opfuncid = get_opcode(cache, operoid);
+            sao.useOr = true;
+            sao.inputcollid = key.partcollation[keynum];
+            let an: Node = arr;
+            sao.args = makeList([a1, Some(an)]);
+            sao.location = -1;
+            let sn: Node = sao;
+            return Some(sn);
+        }
+        var ops: list[Node?] = [];
+        for (e in elems) {
+            let op = make_opclause(operoid, BOOLOID, false, a1, e, 0, key.partcollation[keynum]);
+            let on: Node = op;
+            ops.push(Some(on));
+        }
+        if (ops.length() > 1) {
+            let b = makeBoolExpr(OR_EXPR, makeList(ops), -1);
+            let bn: Node = b;
+            return Some(bn);
+        }
+        return ops[0];
+    }
+    let op = make_opclause(operoid, BOOLOID, false, a1, arg2, 0, key.partcollation[keynum]);
+    let on: Node = op;
+    return Some(on);
+}
+
+## The key column `i` as an expression over varno 1 (a Var, or a copy of its expression).
+safe func keyColumnExpr(key: PartitionKey, i: int): Node? {
+    if (key.partattrs[i] != 0) {
+        let v = makeVar(1, key.partattrs[i], key.parttypid[i], key.parttypmod[i], key.parttypcoll[i], 0);
+        let vn: Node = v;
+        return Some(vn);
+    }
+    var ei = 0;
+    for (var j = 0; j < i; j = j + 1) { if (key.partattrs[j] == 0) { ei = ei + 1; } }
+    return copyObject(key.partexprs[ei]);
+}
+
+safe func nullTestOf(arg: Node?, kind: int): Node? {
+    var nt = NullTest();
+    nt.arg = arg;
+    nt.nulltesttype = kind;
+    nt.argisrow = false;
+    nt.location = -1;
+    let n: Node = nt;
+    return Some(n);
+}
+
+safe func boolOf(op: int, args: list[Node?]): Node? {
+    let b = makeBoolExpr(op, makeList(args), -1);
+    let n: Node = b;
+    return Some(n);
+}
+
+## get_qual_from_partbound(parent, spec): the implicit-AND list of the partition constraint of `spec`.
+pub safe func get_qual_from_partbound(cache: SysCache, parentRelid: int, key: PartitionKey,
+        spec: PartitionBoundSpec): list[Node?] {
+    if (key.isHash()) { return get_qual_for_hash(parentRelid, key, spec); }
+    if (key.isList()) { return get_qual_for_list(cache, parentRelid, key, spec); }
+    return get_qual_for_range(cache, parentRelid, key, spec, false);
+}
+
+safe func get_qual_for_hash(parentRelid: int, key: PartitionKey, spec: PartitionBoundSpec): list[Node?] {
+    var args: list[Node?] = [];
+    let c1 = makeConst(OIDOID, -1, 0, 4, word8Image(parentRelid), false, true);
+    let c2 = makeConst(INT4OID, -1, 0, 4, word8Image(spec.modulus), false, true);
+    let c3 = makeConst(INT4OID, -1, 0, 4, word8Image(spec.remainder), false, true);
+    let n1: Node = c1;
+    let n2: Node = c2;
+    let n3: Node = c3;
+    args.push(Some(n1));
+    args.push(Some(n2));
+    args.push(Some(n3));
+    for (var i = 0; i < key.partnatts; i = i + 1) { args.push(keyColumnExpr(key, i)); }
+    let f = makeFuncExpr(F_SATISFIES_HASH_PARTITION, BOOLOID, makeList(args), 0, 0, COERCE_EXPLICIT_CALL);
+    let fn_: Node = f;
+    return [Some(fn_)];
+}
+
+## The 8-byte little-endian image of a non-negative int32 / oid word.
+func word8Image(v: int): list[int] {
+    var out: list[int] = [];
+    var x = v;
+    for (var i = 0; i < 8; i = i + 1) {
+        out.push(x & 255);
+        x = x >> 8;
+    }
+    return out;
+}
+
+safe func get_qual_for_list(cache: SysCache, parentRelid: int, key: PartitionKey,
+        spec: PartitionBoundSpec): list[Node?] {
+    let keyCol = keyColumnExpr(key, 0);
+    var elems: list[Node?] = [];
+    var list_has_null = false;
+    if (spec.is_default) {
+        let pdesc = RelationGetPartitionDesc(cache, parentRelid, key, false);
+        var ndatums = 0;
+        if (pdesc.hasBounds) {
+            ndatums = pdesc.boundinfo.ndatums;
+            if (pdesc.boundinfo.accepts_nulls()) { list_has_null = true; }
+        }
+        if (ndatums == 0 and not list_has_null) { return []; }
+        for (var i = 0; i < ndatums; i = i + 1) {
+            let d = pdesc.boundinfo.datums[i][0];
+            let img = datumImageOf(key.parttypid[0], key.parttyplen[0], key.parttypbyval[0], d);
+            let c = makeConst(key.parttypid[0], key.parttypmod[0], key.parttypcoll[0], key.parttyplen[0], img, false,
+                key.parttypbyval[0]);
+            let cn: Node = c;
+            elems.push(Some(cn));
+        }
+    } else {
+        for (cell in listCells(spec.listdatums)) {
+            let c: Const = cell! as Const;
+            if (c.constisnull) {
+                list_has_null = true;
+            } else {
+                elems.push(copyObject(cell));
+            }
+        }
+    }
+    var opexpr: Node? = None;
+    if (elems.length() > 0) {
+        let el = makeList(elems);
+        let eln: Node = el!;
+        opexpr = make_partition_op_expr(cache, key, 0, BTEqualStrategyNumber, keyCol, Some(eln));
+    }
+    var result: list[Node?] = [];
+    if (not list_has_null) {
+        let nt = nullTestOf(keyCol, IS_NOT_NULL);
+        result.push(nt);
+        if (opexpr != None) { result.push(opexpr); }
+    } else {
+        let nt = nullTestOf(keyCol, IS_NULL);
+        if (opexpr != None) {
+            result.push(boolOf(OR_EXPR, [nt, opexpr]));
+        } else {
+            result.push(nt);
+        }
+    }
+    if (spec.is_default) {
+        let anded = make_ands_explicit(makeList(result));
+        return [boolOf(NOT_EXPR, [anded])];
+    }
+    return result;
+}
+
+safe func get_range_nulltest(key: PartitionKey): list[Node?] {
+    var out: list[Node?] = [];
+    for (var i = 0; i < key.partnatts; i = i + 1) { out.push(nullTestOf(keyColumnExpr(key, i), IS_NOT_NULL)); }
+    return out;
+}
+
+safe func rangeDatumAt(datums: NodeList?, i: int): PartitionRangeDatum {
+    let n = list_nth(datums, i);
+    let prd: PartitionRangeDatum = n! as PartitionRangeDatum;
+    return prd;
+}
+
+safe func get_qual_for_range(cache: SysCache, parentRelid: int, key: PartitionKey, spec: PartitionBoundSpec,
+        for_default: bool): list[Node?] {
+    var k = key;
+    if (spec.is_default) {
+        var or_args: list[Node?] = [];
+        let pdesc = RelationGetPartitionDesc(cache, parentRelid, key, false);
+        for (var p = 0; p < pdesc.nparts; p = p + 1) {
+            let bspec = partitionBoundOf(cache, pdesc.oids[p]);
+            if (not bspec.is_default) {
+                let pq = get_qual_for_range(cache, parentRelid, key, bspec, true);
+                if (pq.length() > 1) { or_args.push(boolOf(AND_EXPR, pq)); } else { or_args.push(pq[0]); }
+            }
+        }
+        if (or_args.length() > 0) {
+            var andArgs = get_range_nulltest(key);
+            if (or_args.length() > 1) { andArgs.push(boolOf(OR_EXPR, or_args)); } else { andArgs.push(or_args[0]); }
+            let other = boolOf(AND_EXPR, andArgs);
+            return [boolOf(NOT_EXPR, [other])];
+        }
+        return [];
+    }
+    var result: list[Node?] = [];
+    if (not for_default) { result = get_range_nulltest(key); }
+    let n = key.partnatts;
+    # the leading columns whose lower and upper bounds are equal: col = value
+    var i = 0;
+    while (i < n) {
+        let ld = rangeDatumAt(spec.lowerdatums, i);
+        let ud = rangeDatumAt(spec.upperdatums, i);
+        if (ld.kind != PARTITION_RANGE_DATUM_VALUE or ud.kind != PARTITION_RANGE_DATUM_VALUE) { break; }
+        let lc: Const = ld.value! as Const;
+        let uc: Const = ud.value! as Const;
+        var eq = 0;
+        safe { eq = k.callSupport(i, constDatum(cache, lc), constDatum(cache, uc)); }
+        if (eq != 0) { break; }
+        if (i == n - 1) { throw partboundsError("invalid range bound specification", 4440, "get_qual_for_range"); }
+        result.push(make_partition_op_expr(cache, key, i, BTEqualStrategyNumber, keyColumnExpr(key, i), ld.value));
+        i = i + 1;
+    }
+    let num_or_arms = n - i;
+    var current_or_arm = 0;
+    var lower_or_arms: list[Node?] = [];
+    var upper_or_arms: list[Node?] = [];
+    var need_next_lower_arm = true;
+    var need_next_upper_arm = true;
+    while (current_or_arm < num_or_arms) {
+        var lower_args: list[Node?] = [];
+        var upper_args: list[Node?] = [];
+        var j = i;
+        while (j < n) {
+            let ldatum = rangeDatumAt(spec.lowerdatums, j);
+            let udatum = rangeDatumAt(spec.upperdatums, j);
+            var ldnextKind = -2;
+            var udnextKind = -2;
+            if (j + 1 < n) {
+                ldnextKind = rangeDatumAt(spec.lowerdatums, j + 1).kind;
+                udnextKind = rangeDatumAt(spec.upperdatums, j + 1).kind;
+            }
+            let keyCol = keyColumnExpr(key, j);
+            let hasLower = ldatum.kind == PARTITION_RANGE_DATUM_VALUE;
+            let hasUpper = udatum.kind == PARTITION_RANGE_DATUM_VALUE;
+            if (need_next_lower_arm and hasLower) {
+                var strategy = BTGreaterStrategyNumber;
+                if (j - i < current_or_arm) {
+                    strategy = BTEqualStrategyNumber;
+                } else if (j == n - 1 or ldnextKind == PARTITION_RANGE_DATUM_MINVALUE) {
+                    strategy = BTGreaterEqualStrategyNumber;
+                }
+                lower_args.push(make_partition_op_expr(cache, key, j, strategy, keyCol, ldatum.value));
+            }
+            if (need_next_upper_arm and hasUpper) {
+                var strategy = BTLessStrategyNumber;
+                if (j - i < current_or_arm) {
+                    strategy = BTEqualStrategyNumber;
+                } else if (udnextKind == PARTITION_RANGE_DATUM_MAXVALUE) {
+                    strategy = BTLessEqualStrategyNumber;
+                }
+                upper_args.push(make_partition_op_expr(cache, key, j, strategy, keyCol, udatum.value));
+            }
+            j = j + 1;
+            if (j - i > current_or_arm) {
+                if (not hasLower or ldnextKind == -2 or ldnextKind != PARTITION_RANGE_DATUM_VALUE) {
+                    need_next_lower_arm = false;
+                }
+                if (not hasUpper or udnextKind == -2 or udnextKind != PARTITION_RANGE_DATUM_VALUE) {
+                    need_next_upper_arm = false;
+                }
+                break;
+            }
+        }
+        if (lower_args.length() > 0) {
+            if (lower_args.length() > 1) { lower_or_arms.push(boolOf(AND_EXPR, lower_args)); }
+            else { lower_or_arms.push(lower_args[0]); }
+        }
+        if (upper_args.length() > 0) {
+            if (upper_args.length() > 1) { upper_or_arms.push(boolOf(AND_EXPR, upper_args)); }
+            else { upper_or_arms.push(upper_args[0]); }
+        }
+        if (not need_next_lower_arm and not need_next_upper_arm) { break; }
+        current_or_arm = current_or_arm + 1;
+    }
+    if (lower_or_arms.length() > 0) {
+        if (lower_or_arms.length() > 1) { result.push(boolOf(OR_EXPR, lower_or_arms)); }
+        else { result.push(lower_or_arms[0]); }
+    }
+    if (upper_or_arms.length() > 0) {
+        if (upper_or_arms.length() > 1) { result.push(boolOf(OR_EXPR, upper_or_arms)); }
+        else { result.push(upper_or_arms[0]); }
+    }
+    if (result.length() == 0) {
+        if (for_default) { return get_range_nulltest(key); }
+        let t = makeBoolConst(true, false);
+        let tn: Node = t;
+        return [Some(tn)];
+    }
+    return result;
+}
+
+# ---------------------------------------------------------------- ancestors and the partition qual
+
+## The attribute names of a relation by attnum (dropped columns: "").
+safe func attNamesOf(cache: SysCache, relid: int): list[string] {
+    var out: list[string] = [];
+    match SearchSysCache1(cache, RELOID, CatDatum.Int(relid)) {
+        Some(t) => {
+            let natts = t.getInt(Anum_pg_class_relnatts);
+            for (var i = 1; i <= natts; i = i + 1) {
+                match SearchSysCache2(cache, ATTNUM, CatDatum.Int(relid), CatDatum.Int(i)) {
+                    Some(a) => {
+                        if (a.getBool(Anum_pg_attribute_attisdropped)) { out.push(""); }
+                        else { out.push(a.getText(Anum_pg_attribute_attname)); }
+                    }
+                    None => { out.push(""); }
+                }
+            }
+        }
+        None => {}
+    }
+    return out;
+}
+
+## build_attrmap_by_name(to = child, from = parent): for each parent attnum the child's (0: none).
+pub safe func partitionAttrMap(cache: SysCache, parentRelid: int, childRelid: int): list[int] {
+    let pn = attNamesOf(cache, parentRelid);
+    let cn = attNamesOf(cache, childRelid);
+    var map: list[int] = [];
+    for (name in pn) {
+        var found = 0;
+        if (name != "") {
+            for (var j = 0; j < cn.length(); j = j + 1) { if (cn[j] == name) { found = j + 1; } }
+        }
+        map.push(found);
+    }
+    return map;
+}
+
+## Whether an attribute map is the identity of a relation with `n` columns.
+pub func attrMapIsIdentity(map: list[int], n: int): bool {
+    if (map.length() != n) { return false; }
+    for (var i = 0; i < map.length(); i = i + 1) { if (map[i] != i + 1) { return false; } }
+    return true;
+}
+
+class VarnoAttnoRemap : TreeWalker {
+    pub var varno: int;
+    pub var map: list[int];
+
+    pub func constructor(varno: int, map: list[int]) {
+        super();
+        self.varno = varno;
+        self.map = map;
+    }
+
+    override pub modifier func visit(n: Node?): bool {
+        if (n == None) { return false; }
+        let node: Node = n!;
+        if (node.tag == T_Var) {
+            let v: Var = node as Var;
+            if (v.varno == self.varno and v.varlevelsup == 0 and v.varattno > 0 and v.varattno <= self.map.length()) {
+                let old = v.varattno;
+                var vv = v;
+                safe {
+                    vv.varattno = self.map[old - 1];
+                    if (vv.varattnosyn == old) { vv.varattnosyn = vv.varattno; }
+                }
+            }
+            return false;
+        }
+        var me = self;
+        safe { return expression_tree_walker(n, edits: me); }
+    }
+}
+
+## map_partition_varattnos(expr, fromrel_varno, to = child, from = parent): a copy with the parent's
+## attnums of `varno` replaced by the child's.
+pub safe func map_partition_varattnos(cache: SysCache, exprs: list[Node?], varno: int, childRelid: int,
+        parentRelid: int): list[Node?] {
+    let map = partitionAttrMap(cache, parentRelid, childRelid);
+    var out: list[Node?] = [];
+    let identity = attrMapIsIdentity(map, attNamesOf(cache, childRelid).length());
+    for (e in exprs) {
+        let c = copyObject(e);
+        if (not identity) {
+            var w = VarnoAttnoRemap(varno, map);
+            w.visit(c);
+        }
+        out.push(c);
+    }
+    return out;
+}
+
+## generate_partition_qual (RelationGetPartitionQual): the implicit-AND partition constraint of partition
+## `relid`, its ancestors' included, over its own attribute numbers (varno 1). Empty when it is not a
+## partition.
+pub safe func RelationGetPartitionQual(cache: SysCache, relid: int): list[Node?] {
+    if (not relIsPartition(cache, relid)) { return []; }
+    let parent = get_partition_parent(cache, relid);
+    if (parent == 0) { return []; }
+    let key = RelationGetPartitionKey(cache, parent);
+    let spec = partitionBoundOf(cache, relid);
+    var result = get_qual_from_partbound(cache, parent, key, spec);
+    let parentQual = RelationGetPartitionQual(cache, parent);
+    var all: list[Node?] = [];
+    for (q in parentQual) { all.push(q); }
+    for (q in result) { all.push(q); }
+    if (all.length() == 0) { return all; }
+    return map_partition_varattnos(cache, all, 1, relid, parent);
+}
