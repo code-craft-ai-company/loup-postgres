@@ -75,4 +75,27 @@ order with pruning, ONLY on a partitioned table is a dummy rel).
 
 ## Verification
 
-(see the final report; logs under `$LOUP_PG_SCRATCH/wave12-partitioning/logs/`)
+Scratch is `$LOUP_PG_SCRATCH/wave12-partitioning/`. Native build3 (commit cdbb4b7's source) is
+`postgres-build3`.
+- `loup check`: rc 0 (logs/check5.log). error_locations --check, import_cycles and dupfuncs show nothing new.
+- Unit suite (`JOBS=2 tools/test.sh`, logs/unit-all.log): 185 passed. Timeouts were rerun with
+  `--timeout 900` (logs/unit-rerun.log) and the rest in logs/unit-rerun2.log.
+- Wire corpora on build3 (wire-build3/summary.txt): partitioning.cases is identical to the reference
+  (286 cases). Every other corpus is identical except indexes' known pg_class_oid_index line, the same as main.
+- pg_regress, one test at a time (regress_each.sh). Main's binary is in regress-main/ and build3 in
+  regress-final/; the numbers are diff lines:
+
+  | test | main | wave 12d |
+  |---|---|---|
+  | create_table | 1130 | 238 |
+  | alter_table | 2491 | 1931 |
+  | insert | 1559 | 473 |
+  | update | 1171 | 794 |
+  | partition_prune | 6367 | 2763 |
+  | partition_join | 6593 | 4804 |
+  | partition_aggregate | 1758 | 1304 |
+  | partition_info | 378 | 34 |
+  | indexing | 2594 | 864 |
+  | inherit | 2580 | 1818 |
+  | foreign_key | 3021 | 2370 |
+  | hash_part | 166 | 0 |
