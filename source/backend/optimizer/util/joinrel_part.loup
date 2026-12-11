@@ -1,0 +1,431 @@
+@mode(host.dual)
+
+# The partitioning of join relations, for partitionwise join: a join of two relations partitioned the same way
+# and joined on their partition keys is partitioned too (its child joins join matching partitions).
+# Upstream: src/backend/optimizer/util/relnode.c (build_joinrel_partition_info, have_partkey_equi_join,
+# match_expr_to_partition_keys, set_joinrel_partition_key_exprs, build_child_join_rel,
+# build_child_join_reltarget), src/backend/optimizer/util/appendinfo.c (find_appinfos_by_relids,
+# adjust_appendrel_attrs and adjust_child_relids with several AppendRelInfos) and
+# src/backend/optimizer/path/equivclass.c (add_child_join_rel_equivalences).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, QualCost);
+from backend.nodes.list import (listCells, makeList);
+from backend.nodes.bitmapset import (bms_is_member, bms_next_member, bms_copy, bms_num_members, bms_make_singleton);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.nodeFuncs import (exprType, exprCollation);
+from backend.nodes.generated.nodetags import (T_RelabelType, T_OpExpr);
+from backend.nodes.generated.primnodes import (RelabelType, OpExpr, CoalesceExpr);
+from backend.nodes.generated.pathnodes import (RelOptInfo, PathTarget, RestrictInfo, SpecialJoinInfo, AppendRelInfo,
+    EquivalenceClass, EquivalenceMember);
+from backend.nodes.generated.node_enums import (RELOPT_OTHER_JOINREL, RELOPT_JOINREL, RTE_JOIN, JOIN_INNER, JOIN_SEMI,
+    JOIN_ANTI, JOIN_LEFT, JOIN_FULL);
+from backend.optimizer.util.optnodes import (nodeList, planError, bms_union, bms_is_subset, bms_overlap);
+from backend.optimizer.util.plancore import (PRoot, create_empty_pathtarget, PGS_CONSIDER_PARTITIONWISE);
+from backend.optimizer.util.appendinfo import (adjust_appendrel_attrs, adjust_child_relids);
+from backend.optimizer.util.restrictinfo import (RINFO_IS_PUSHED_DOWN);
+from backend.optimizer.util.lsys import (op_strict, op_in_opfamily, get_mergejoin_opfamilies);
+from backend.optimizer.util.partinfo import (PartitionScheme, relPartScheme, relPartExprs, relNullablePartExprs,
+    partSchemesEqual);
+from backend.optimizer.prep.reduce_oj import (remove_nulling_relids);
+from backend.optimizer.path.costjoin import (IS_OUTER_JOIN, set_joinrel_size_estimates);
+from backend.optimizer.path.equivclass import (asEC, asEM, add_child_eq_member, get_eclass_indexes_for_relids,
+    exprs_known_equal);
+from backend.optimizer.path.pathkeys import (has_useful_pathkeys);
+from backend.utils.cache.lsyscache import (get_opfamily_member);
+
+const HTEqualStrategyNumber: int = 1;
+
+## find_appinfos_by_relids(root, relids, &nappinfos).
+pub safe func find_appinfos_by_relids(root: PRoot, relids: Bitmapset?): list[AppendRelInfo] {
+    var out: list[AppendRelInfo] = [];
+    var i = bms_next_member(relids, -1);
+    while (i >= 0) {
+        if (i < root.appinfos.length()) {
+            match (root.appinfos[i]) {
+                Some(a) => { out.push(a); }
+                None => { }
+            }
+        }
+        i = bms_next_member(relids, i);
+    }
+    return out;
+}
+
+## adjust_appendrel_attrs(root, node, nappinfos, appinfos): each AppendRelInfo translates its parent's
+## references (they concern distinct parents).
+pub safe func adjust_appendrel_attrs_n(root: PRoot, node: Node?, appinfos: list[AppendRelInfo]): Node? {
+    var n = node;
+    for (a in appinfos) { n = adjust_appendrel_attrs(root, n, a); }
+    return n;
+}
+
+## adjust_child_relids(relids, nappinfos, appinfos).
+pub func adjust_child_relids_n(relids: Bitmapset?, appinfos: list[AppendRelInfo]): Bitmapset? {
+    var r = relids;
+    for (a in appinfos) { r = adjust_child_relids(r, a); }
+    return r;
+}
+
+func partListOf(n: Node?): list[Node?] {
+    match (n) {
+        Some(x) => {
+            let l: NodeList = x as NodeList;
+            return listCells(Some(l));
+        }
+        None => {
+            let none: list[Node?] = [];
+            return none;
+        }
+    }
+}
+
+func partNodeOfList(l: list[Node?]): Node? {
+    match (makeList(l)) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+## build_joinrel_partition_info(root, joinrel, outer_rel, inner_rel, sjinfo, restrictlist).
+pub safe func build_joinrel_partition_info(root: PRoot, joinrel: RelOptInfo, outer_rel: RelOptInfo,
+        inner_rel: RelOptInfo, sjinfo: SpecialJoinInfo, restrictlist: list[RestrictInfo]): void {
+    if ((joinrel.pgs_mask & PGS_CONSIDER_PARTITIONWISE) == 0) { return; }
+    let os = relPartScheme(outer_rel);
+    let ischeme = relPartScheme(inner_rel);
+    if (os == None or ischeme == None or not outer_rel.consider_partitionwise_join or
+            not inner_rel.consider_partitionwise_join) {
+        return;
+    }
+    let oss: PartitionScheme = os!;
+    let iss: PartitionScheme = ischeme!;
+    if (not partSchemesEqual(oss, iss)) { return; }
+    if (not have_partkey_equi_join(root, joinrel, outer_rel, inner_rel, oss, sjinfo.jointype, restrictlist)) {
+        return;
+    }
+    var j = joinrel;
+    j.part_scheme = outer_rel.part_scheme;
+    set_joinrel_partition_key_exprs(joinrel, outer_rel, inner_rel, oss.partnatts, sjinfo.jointype);
+    j.consider_partitionwise_join = true;
+}
+
+## have_partkey_equi_join(root, joinrel, rel1, rel2, jointype, restrictlist).
+safe func have_partkey_equi_join(root: PRoot, joinrel: RelOptInfo, rel1: RelOptInfo, rel2: RelOptInfo,
+        part_scheme: PartitionScheme, jointype: int, restrictlist: list[RestrictInfo]): bool {
+    let cache = root.env.cache;
+    let natts = part_scheme.partnatts;
+    var pk_known_equal: list[bool] = [];
+    for (var k = 0; k < natts; k = k + 1) { pk_known_equal.push(false); }
+    var num_equal_pks = 0;
+    for (rinfo in restrictlist) {
+        if (IS_OUTER_JOIN(jointype) and RINFO_IS_PUSHED_DOWN(rinfo, joinrel.relids)) { continue; }
+        if (not rinfo.can_join) { continue; }
+        if (rinfo.mergeopfamilies == None and rinfo.hashjoinoperator == 0) { continue; }
+        let cn: Node = rinfo.clause!;
+        if (cn.tag != T_OpExpr) { continue; }
+        let opexpr: OpExpr = cn as OpExpr;
+        let args = listCells(opexpr.args);
+        var expr1: Node? = None;
+        var expr2: Node? = None;
+        if (bms_is_subset(rinfo.left_relids, rel1.relids) and bms_is_subset(rinfo.right_relids, rel2.relids)) {
+            expr1 = args[0];
+            expr2 = args[1];
+        } else if (bms_is_subset(rinfo.left_relids, rel2.relids) and
+                bms_is_subset(rinfo.right_relids, rel1.relids)) {
+            expr1 = args[1];
+            expr2 = args[0];
+        } else {
+            continue;
+        }
+        let strict_op = op_strict(cache, opexpr.opno);
+        if (strict_op) {
+            if (bms_overlap(rel1.relids, root.outer_join_rels)) {
+                expr1 = remove_nulling_relids(expr1, root.outer_join_rels, None);
+            }
+            if (bms_overlap(rel2.relids, root.outer_join_rels)) {
+                expr2 = remove_nulling_relids(expr2, root.outer_join_rels, None);
+            }
+        }
+        let ipk1 = match_expr_to_partition_keys(expr1, rel1, natts, strict_op);
+        if (ipk1 < 0) { continue; }
+        let ipk2 = match_expr_to_partition_keys(expr2, rel2, natts, strict_op);
+        if (ipk2 < 0) { continue; }
+        if (ipk1 != ipk2) { continue; }
+        if (pk_known_equal[ipk1]) { continue; }
+        if (part_scheme.partcollation[ipk1] != opexpr.inputcollid) { return false; }
+        if (part_scheme.isHash()) {
+            if (rinfo.hashjoinoperator == 0 or
+                    not op_in_opfamily(cache, rinfo.hashjoinoperator, part_scheme.partopfamily[ipk1])) {
+                continue;
+            }
+        } else {
+            var found = false;
+            for (f in listInts0(rinfo.mergeopfamilies)) { if (f == part_scheme.partopfamily[ipk1]) { found = true; } }
+            if (not found) { continue; }
+        }
+        pk_known_equal[ipk1] = true;
+        num_equal_pks = num_equal_pks + 1;
+        if (num_equal_pks == natts) { return true; }
+    }
+    # the keys equal through equivalence classes
+    for (var ipk = 0; ipk < natts; ipk = ipk + 1) {
+        if (pk_known_equal[ipk]) { continue; }
+        var btree_opfamily = part_scheme.partopfamily[ipk];
+        if (part_scheme.isHash()) {
+            let eq_op = get_opfamily_member(cache, part_scheme.partopfamily[ipk], part_scheme.partopcintype[ipk],
+                part_scheme.partopcintype[ipk], HTEqualStrategyNumber);
+            if (eq_op == 0) { break; }
+            let eq_opfamilies = get_mergejoin_opfamilies(cache, eq_op);
+            if (eq_opfamilies.length() == 0) { break; }
+            btree_opfamily = eq_opfamilies[0];
+        }
+        let partcoll1 = part_scheme.partcollation[ipk];
+        for (e1 in relPartExprs(rel1, ipk)) {
+            let exprcoll1 = exprCollation(e1);
+            for (e2 in relPartExprs(rel2, ipk)) {
+                if (exprs_known_equal(root, e1, e2, btree_opfamily)) {
+                    if (partcoll1 == exprcoll1) {
+                        pk_known_equal[ipk] = true;
+                        break;
+                    }
+                }
+            }
+            if (pk_known_equal[ipk]) { break; }
+        }
+        if (pk_known_equal[ipk]) {
+            num_equal_pks = num_equal_pks + 1;
+            if (num_equal_pks == natts) { return true; }
+        } else {
+            break;
+        }
+    }
+    return false;
+}
+
+func listInts0(l: NodeList?): list[int] {
+    match (l) {
+        Some(x) => { return x.ints; }
+        None => {
+            let none: list[int] = [];
+            return none;
+        }
+    }
+}
+
+## match_expr_to_partition_keys(expr, rel, strict_op).
+func match_expr_to_partition_keys(expr0: Node?, rel: RelOptInfo, natts: int, strict_op: bool): int {
+    var expr = expr0;
+    while (expr != None and expr!.tag == T_RelabelType) {
+        let r: RelabelType = expr! as RelabelType;
+        expr = r.arg;
+    }
+    for (var cnt = 0; cnt < natts; cnt = cnt + 1) {
+        for (e in relPartExprs(rel, cnt)) { if (equal(e, expr)) { return cnt; } }
+        if (not strict_op) { continue; }
+        for (e in relNullablePartExprs(rel, cnt)) { if (equal(e, expr)) { return cnt; } }
+    }
+    return -1;
+}
+
+## set_joinrel_partition_key_exprs(joinrel, outer_rel, inner_rel, jointype).
+safe func set_joinrel_partition_key_exprs(joinrel: RelOptInfo, outer_rel: RelOptInfo, inner_rel: RelOptInfo,
+        partnatts: int, jointype: int): void {
+    var partexprs: list[Node?] = [];
+    var nullable: list[Node?] = [];
+    for (var cnt = 0; cnt < partnatts; cnt = cnt + 1) {
+        let oe = relPartExprs(outer_rel, cnt);
+        let one = relNullablePartExprs(outer_rel, cnt);
+        let ie = relPartExprs(inner_rel, cnt);
+        let ine = relNullablePartExprs(inner_rel, cnt);
+        var pe: list[Node?] = [];
+        var ne: list[Node?] = [];
+        if (jointype == JOIN_INNER) {
+            for (x in oe) { pe.push(x); }
+            for (x in ie) { pe.push(x); }
+            for (x in one) { ne.push(x); }
+            for (x in ine) { ne.push(x); }
+        } else if (jointype == JOIN_SEMI or jointype == JOIN_ANTI) {
+            for (x in oe) { pe.push(x); }
+            for (x in one) { ne.push(x); }
+        } else if (jointype == JOIN_LEFT) {
+            for (x in oe) { pe.push(x); }
+            for (x in ie) { ne.push(x); }
+            for (x in one) { ne.push(x); }
+            for (x in ine) { ne.push(x); }
+        } else if (jointype == JOIN_FULL) {
+            for (x in oe) { ne.push(x); }
+            for (x in ie) { ne.push(x); }
+            for (x in one) { ne.push(x); }
+            for (x in ine) { ne.push(x); }
+            var ls: list[Node?] = [];
+            for (x in oe) { ls.push(x); }
+            for (x in one) { ls.push(x); }
+            var rs: list[Node?] = [];
+            for (x in ie) { rs.push(x); }
+            for (x in ine) { rs.push(x); }
+            for (larg in ls) {
+                for (rarg in rs) {
+                    var c = CoalesceExpr();
+                    c.coalescetype = exprType(larg);
+                    c.coalescecollid = exprCollation(larg);
+                    let two: list[Node?] = [larg, rarg];
+                    c.args = makeList(two);
+                    c.location = -1;
+                    let cn: Node = c;
+                    ne.push(Some(cn));
+                }
+            }
+        } else {
+            throw planError("unrecognized join type: " + jointype.to_string(), "relnode.c", 2716,
+                "set_joinrel_partition_key_exprs");
+        }
+        partexprs.push(partNodeOfList(pe));
+        nullable.push(partNodeOfList(ne));
+    }
+    var j = joinrel;
+    j.partexprs = Some(partexprs);
+    j.nullable_partexprs = Some(nullable);
+}
+
+## build_child_join_rel(root, outer_rel, inner_rel, parent_joinrel, restrictlist, sjinfo, nappinfos, appinfos).
+pub safe func build_child_join_rel(root: PRoot, outer_rel: RelOptInfo, inner_rel: RelOptInfo,
+        parent_joinrel: RelOptInfo, restrictlist: list[RestrictInfo], sjinfo: SpecialJoinInfo,
+        appinfos: list[AppendRelInfo]): RelOptInfo {
+    var r = root;
+    var joinrel = RelOptInfo();
+    joinrel.reloptkind = RELOPT_OTHER_JOINREL;
+    joinrel.relids = adjust_child_relids_n(parent_joinrel.relids, appinfos);
+    joinrel.rows = 0.0;
+    joinrel.consider_startup = r.tuple_fraction > 0.0;
+    joinrel.consider_param_startup = false;
+    joinrel.consider_parallel = false;
+    joinrel.pgs_mask = r.g.default_pgs_mask;
+    joinrel.reltarget = Some(create_empty_pathtarget());
+    joinrel.relid = 0;
+    joinrel.rtekind = RTE_JOIN;
+    joinrel.min_attr = 0;
+    joinrel.max_attr = 0;
+    joinrel.rel_parallel_workers = -1;
+    joinrel.baserestrictcost = QualCost(startup = 0.0, per_tuple = 0.0);
+    joinrel.baserestrict_min_security = 4294967295;
+    let pjn: Node = parent_joinrel;
+    joinrel.parent = Some(pjn);
+    match (parent_joinrel.top_parent) {
+        Some(tp) => { joinrel.top_parent = Some(tp); }
+        None => { joinrel.top_parent = Some(pjn); }
+    }
+    let tpr: RelOptInfo = joinrel.top_parent! as RelOptInfo;
+    joinrel.top_parent_relids = tpr.relids;
+    joinrel.nparts = -1;
+    # build_child_join_reltarget
+    let ptgt: PathTarget = parent_joinrel.reltarget! as PathTarget;
+    var ctgt: PathTarget = joinrel.reltarget! as PathTarget;
+    let pexprs = partNodeOfList(listCells(ptgt.exprs));
+    let cexprs = adjust_appendrel_attrs_n(root, pexprs, appinfos);
+    ctgt.exprs = listOfNode(cexprs);
+    ctgt.cost = QualCost(startup = ptgt.cost.startup, per_tuple = ptgt.cost.per_tuple);
+    ctgt.width = ptgt.width;
+    let pji = partNodeOfList(listCells(parent_joinrel.joininfo));
+    joinrel.joininfo = listOfNode(adjust_appendrel_attrs_n(root, pji, appinfos));
+    joinrel.direct_lateral_relids = bms_copy(parent_joinrel.direct_lateral_relids);
+    joinrel.lateral_relids = bms_copy(parent_joinrel.lateral_relids);
+    joinrel.has_eclass_joins = parent_joinrel.has_eclass_joins;
+    joinrel.consider_parallel = parent_joinrel.consider_parallel;
+    set_joinrel_size_estimates(root, joinrel, outer_rel, inner_rel, sjinfo, restrictlist);
+    build_joinrel_partition_info(root, joinrel, outer_rel, inner_rel, sjinfo, restrictlist);
+    # add_join_rel
+    var jl = r.joinRels;
+    jl.push(joinrel);
+    r.joinRels = jl;
+    if (joinrel.has_eclass_joins or has_useful_pathkeys(root, parent_joinrel)) {
+        add_child_join_rel_equivalences(root, appinfos, parent_joinrel, joinrel);
+    }
+    return joinrel;
+}
+
+func listOfNode(n: Node?): NodeList? {
+    match (n) {
+        Some(x) => {
+            let l: NodeList = x as NodeList;
+            return Some(l);
+        }
+        None => { return None; }
+    }
+}
+
+## adjust_appendrel_attrs_multilevel(root, node, childrel, parentrel) for a child join: the AppendRelInfos of
+## each level from the top parent's relids down to `child_relids`.
+safe func adjust_appendrel_attrs_multilevel_join(root: PRoot, node: Node?, child_relids: Bitmapset?,
+        top_relids: Bitmapset?): Node? {
+    # the levels: the AppendRelInfos of child_relids' members, then of their parents, up to the top
+    var levels: list[list[AppendRelInfo]] = [];
+    var cur = child_relids;
+    var guard = 0;
+    while (not bms_is_subset(cur, top_relids) and guard < 100) {
+        let ais = find_appinfos_by_relids(root, cur);
+        var lvl: list[AppendRelInfo] = [];
+        var next: Bitmapset? = None;
+        var m = bms_next_member(cur, -1);
+        while (m >= 0) {
+            var mapped = false;
+            for (a in ais) {
+                if (a.child_relid == m and not bms_is_member(m, top_relids)) {
+                    lvl.push(a);
+                    next = bms_union(next, singletonRelids(a.parent_relid));
+                    mapped = true;
+                }
+            }
+            if (not mapped) { next = bms_union(next, singletonRelids(m)); }
+            m = bms_next_member(cur, m);
+        }
+        levels.push(lvl);
+        cur = next;
+        guard = guard + 1;
+    }
+    var n = node;
+    var k = levels.length() - 1;
+    while (k >= 0) {
+        n = adjust_appendrel_attrs_n(root, n, levels[k]);
+        k = k - 1;
+    }
+    return n;
+}
+
+func singletonRelids(x: int): Bitmapset? {
+    let b: Bitmapset = bms_make_singleton(x);
+    return Some(b);
+}
+
+## add_child_join_rel_equivalences(root, nappinfos, appinfos, parent_joinrel, child_joinrel).
+safe func add_child_join_rel_equivalences(root: PRoot, appinfos: list[AppendRelInfo], parent_joinrel: RelOptInfo,
+        child_joinrel: RelOptInfo): void {
+    let top_parent_relids = child_joinrel.top_parent_relids;
+    let child_relids = child_joinrel.relids;
+    let matching_ecs = get_eclass_indexes_for_relids(root, top_parent_relids);
+    let eqs = listCells(root.eq_classes);
+    var i = bms_next_member(matching_ecs, -1);
+    while (i >= 0) {
+        let cur_ec = asEC(eqs[i]);
+        if (not cur_ec.ec_has_volatile) {
+            for (e in listCells(cur_ec.ec_members)) {
+                let cur_em = asEM(e);
+                if (cur_em.em_is_const) { continue; }
+                if (bms_num_members(cur_em.em_relids) < 2) { continue; }
+                if (bms_is_subset(cur_em.em_relids, top_parent_relids)) {
+                    var child_expr: Node? = None;
+                    if (parent_joinrel.reloptkind == RELOPT_JOINREL) {
+                        child_expr = adjust_appendrel_attrs_n(root, cur_em.em_expr, appinfos);
+                    } else {
+                        child_expr = adjust_appendrel_attrs_multilevel_join(root, cur_em.em_expr, child_relids,
+                            top_parent_relids);
+                    }
+                    add_child_eq_member(root, cur_ec, -1, child_expr, bms_copy(child_relids), cur_em.em_jdomain,
+                        cur_em, cur_em.em_datatype, bms_next_member(child_joinrel.relids, -1));
+                }
+            }
+        }
+        i = bms_next_member(matching_ecs, i);
+    }
+}

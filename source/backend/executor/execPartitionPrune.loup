@@ -1,0 +1,348 @@
+@mode(host.dual)
+
+# Run-time partition pruning in the executor: the PartitionPruneState of an Append / MergeAppend made from the
+# plan's PartitionPruneInfo, initial pruning (with the values of external Params and stable functions, before
+# the subplans are initialized) and exec pruning (with the values of the node's PARAM_EXEC Params, again on
+# each rescan that changes them).
+# Upstream: src/backend/executor/execPartition.c (ExecInitPartitionExecPruning, CreatePartitionPruneState,
+# InitPartitionPruneContext, InitExecPartitionPruneContexts, ExecFindMatchingSubPlans,
+# find_matching_subplans_recurse) and src/backend/partitioning/partprune.c (partkey_datum_from_expr). Upstream
+# prunes initially once per query in InitPlan (ExecDoInitialPruning); here each node does it in its
+# ExecInit function, with the same result.
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, listInts, list_nth);
+from backend.nodes.bitmapset import (bms_add_member, bms_add_members, bms_is_member, bms_members, bms_num_members);
+from backend.nodes.nodeFuncs import (fix_opfuncids);
+from backend.nodes.generated.nodetags import (T_Const);
+from backend.nodes.generated.primnodes import (Const);
+from backend.nodes.generated.parsenodes import (RangeTblEntry);
+from backend.nodes.generated.plannodes import (PlannedStmt, PartitionPruneInfo, PartitionedRelPruneInfo);
+from backend.executor.execnodes import (EState, ExprState, ExprContext, PlanState);
+from backend.executor.execExpr import (ExecInitExpr, ExprBuildContext);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.partcache import (PartitionKey, RelationGetPartitionKey);
+from backend.partitioning.partbounds import (PartitionDesc, RelationGetPartitionDesc);
+from backend.partitioning.partprune import (PruneStep, pruneStepsFromNodes, exec_matching_partitions);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.optimizer.util.datumimage import (constDatum);
+from backend.utils.fmgr.datum import (Datum);
+
+## PartitionedRelPruningData: one partitioned table of a partitioning hierarchy.
+class PartRelPruneData {
+    pub var key: PartitionKey;
+    pub var pdesc: PartitionDesc;
+    pub var nparts: int = 0;
+    pub var subplan_map: list[int] = [];
+    pub var subpart_map: list[int] = [];
+    pub var leafpart_rti_map: list[int] = [];
+    pub var present_parts: list[bool] = [];
+    pub var initialSteps: list[PruneStep] = [];
+    pub var execSteps: list[PruneStep] = [];
+    ## The ExprStates of the steps' non-Const expressions, in step and expression order.
+    pub var initialExprs: list[ExprState] = [];
+    pub var execExprs: list[ExprState] = [];
+
+    pub func constructor(key: PartitionKey, pdesc: PartitionDesc) {
+        self.key = key;
+        self.pdesc = pdesc;
+    }
+}
+
+## PartitionPruneState.
+pub class PartitionPruneState {
+    ## partprunedata: per partitioning hierarchy, its partitioned tables (the first one its root).
+    pub var hierarchies: list[list[PartRelPruneData]] = [];
+    pub var other_subplans: Bitmapset? = None;
+    pub var do_initial_prune: bool = false;
+    pub var do_exec_prune: bool = false;
+    pub var execparamids: Bitmapset? = None;
+    pub var econtext: ExprContext;
+    pub var env: PlannerEnv;
+    pub var cache: SysCache;
+
+    pub func constructor(estate: EState) {
+        self.econtext = ExprContext(estate);
+        self.cache = estate.es_catalog;
+        self.env = PlannerEnv(estate.es_catalog);
+    }
+}
+
+## The ExprStates of the non-Const expressions of `steps`.
+safe func pruneInitExprs(estate: EState, parent: PlanState?, steps: list[PruneStep]): list[ExprState] {
+    var out: list[ExprState] = [];
+    for (st in steps) {
+        if (st.isCombine) { continue; }
+        for (e in st.exprs) {
+            let en: Node = e!;
+            if (en.tag == T_Const) { continue; }
+            fix_opfuncids(e);
+            var bc = ExprBuildContext(estate, false);
+            bc.parent = parent;
+            let es = ExecInitExpr(e, bc);
+            out.push(es);
+        }
+    }
+    return out;
+}
+
+## partkey_datum_from_expr for every expression of `steps`: their values into the steps (PruneStep.vals).
+safe func pruneEvalSteps(ps: PartitionPruneState, steps: list[PruneStep], exprs: list[ExprState]): void {
+    var xi = 0;
+    for (st0 in steps) {
+        var st = st0;
+        if (st.isCombine) { continue; }
+        var vals: list[Datum] = [];
+        var nulls: list[bool] = [];
+        for (e in st.exprs) {
+            let en: Node = e!;
+            if (en.tag == T_Const) {
+                let k: Const = en as Const;
+                if (k.constisnull) {
+                    vals.push(Datum.Word(0));
+                    nulls.push(true);
+                } else {
+                    vals.push(constDatum(ps.cache, k));
+                    nulls.push(false);
+                }
+            } else {
+                var es = exprs[xi];
+                xi = xi + 1;
+                var ec = ps.econtext;
+                let w = ExecEvalExpr(edits: es, edits: ec);
+                if (es.regnull[0]) {
+                    vals.push(Datum.Word(0));
+                    nulls.push(true);
+                } else if (es.resultByRef) {
+                    vals.push(es.regref[0]);
+                    nulls.push(false);
+                } else {
+                    vals.push(Datum.Word(w));
+                    nulls.push(false);
+                }
+            }
+        }
+        st.vals = vals;
+        st.valNulls = nulls;
+        st.hasVals = true;
+    }
+}
+
+## CreatePartitionPruneState(estate, pruneinfo): `generic` for EXPLAIN (GENERIC_PLAN), which prunes nothing;
+## without `initExec` the exec pruning steps are not made ready to run.
+pub safe func CreatePartitionPruneState(estate: EState, parent: PlanState?, pruneinfo: PartitionPruneInfo,
+        generic: bool, initExec: bool): PartitionPruneState {
+    var ps = PartitionPruneState(estate);
+    let cache = estate.es_catalog;
+    ps.other_subplans = pruneinfo.other_subplans;
+    for (hc in listCells(pruneinfo.prune_infos)) {
+        let hn: Node = hc!;
+        let hl: NodeList = hn as NodeList;
+        var prunedata: list[PartRelPruneData] = [];
+        for (pc in listCells(Some(hl))) {
+            let pn: Node = pc!;
+            let pinfo: PartitionedRelPruneInfo = pn as PartitionedRelPruneInfo;
+            let rte: RangeTblEntry = list_nth(estate.es_range_table, pinfo.rtindex - 1)! as RangeTblEntry;
+            let key = RelationGetPartitionKey(cache, rte.relid);
+            let pdesc = RelationGetPartitionDesc(cache, rte.relid, key, true);
+            var pp = PartRelPruneData(key, pdesc);
+            pp.nparts = pdesc.nparts;
+            var relid_map: list[int] = [];
+            match (pinfo.relid_map) {
+                Some(m) => { relid_map = m; }
+                None => { }
+            }
+            var psubplan: list[int] = [];
+            match (pinfo.subplan_map) {
+                Some(m) => { psubplan = m; }
+                None => { }
+            }
+            var psubpart: list[int] = [];
+            match (pinfo.subpart_map) {
+                Some(m) => { psubpart = m; }
+                None => { }
+            }
+            var pleaf: list[int] = [];
+            match (pinfo.leafpart_rti_map) {
+                Some(m) => { pleaf = m; }
+                None => { }
+            }
+            var same = pdesc.nparts == pinfo.nparts;
+            if (same) {
+                for (var i = 0; i < pdesc.nparts; i = i + 1) { if (pdesc.oids[i] != relid_map[i]) { same = false; } }
+            }
+            if (same) {
+                pp.subplan_map = psubplan;
+                pp.subpart_map = psubpart;
+                pp.leafpart_rti_map = pleaf;
+            } else {
+                # partitions were attached or detached since planning: match them up by OID
+                var sm: list[int] = [];
+                var spm: list[int] = [];
+                var lm: list[int] = [];
+                var pd_idx = 0;
+                for (var pp_idx = 0; pp_idx < pdesc.nparts; pp_idx = pp_idx + 1) {
+                    while (pd_idx < pinfo.nparts and relid_map[pd_idx] == 0) { pd_idx = pd_idx + 1; }
+                    var found = -1;
+                    for (var k = pd_idx; k < pinfo.nparts and found < 0; k = k + 1) {
+                        if (relid_map[k] == pdesc.oids[pp_idx]) { found = k; }
+                    }
+                    if (found >= 0) {
+                        sm.push(psubplan[found]);
+                        spm.push(psubpart[found]);
+                        lm.push(pleaf[found]);
+                        pd_idx = found + 1;
+                    } else {
+                        sm.push(-1);
+                        spm.push(-1);
+                        lm.push(0);
+                    }
+                }
+                pp.subplan_map = sm;
+                pp.subpart_map = spm;
+                pp.leafpart_rti_map = lm;
+            }
+            var present: list[bool] = [];
+            for (var i = 0; i < pp.nparts; i = i + 1) { present.push(false); }
+            for (m in bms_members(pinfo.present_parts)) { if (m < pp.nparts) { present[m] = true; } }
+            pp.present_parts = present;
+            let natts = key.partnatts;
+            if (pinfo.initial_pruning_steps != None and not generic) {
+                pp.initialSteps = pruneStepsFromNodes(pinfo.initial_pruning_steps, natts);
+                pp.initialExprs = pruneInitExprs(estate, None, pp.initialSteps);
+                ps.do_initial_prune = true;
+            }
+            if (pinfo.exec_pruning_steps != None and not generic) {
+                pp.execSteps = pruneStepsFromNodes(pinfo.exec_pruning_steps, natts);
+                if (initExec) { pp.execExprs = pruneInitExprs(estate, parent, pp.execSteps); }
+                ps.do_exec_prune = true;
+            }
+            ps.execparamids = bms_add_members(ps.execparamids, pinfo.execparamids);
+            prunedata.push(pp);
+        }
+        ps.hierarchies.push(prunedata);
+    }
+    return ps;
+}
+
+## ExecFindMatchingSubPlans(prunestate, initial_prune): the indexes of the subplans that may match.
+pub safe func ExecFindMatchingSubPlans(ps: PartitionPruneState, initial_prune: bool): Bitmapset? {
+    var result: Bitmapset? = None;
+    for (prunedata in ps.hierarchies) {
+        result = find_matching_subplans_recurse(ps, prunedata, 0, initial_prune, result);
+    }
+    return bms_add_members(result, ps.other_subplans);
+}
+
+safe func find_matching_subplans_recurse(ps: PartitionPruneState, prunedata: list[PartRelPruneData], idx: int,
+        initial_prune: bool, valid: Bitmapset?): Bitmapset? {
+    let pp = prunedata[idx];
+    var result = valid;
+    var partset: list[int] = [];
+    if (initial_prune and pp.initialSteps.length() > 0) {
+        pruneEvalSteps(ps, pp.initialSteps, pp.initialExprs);
+        partset = exec_matching_partitions(ps.env, pp.key, pp.pdesc, pp.initialSteps);
+    } else if (not initial_prune and pp.execSteps.length() > 0) {
+        pruneEvalSteps(ps, pp.execSteps, pp.execExprs);
+        partset = exec_matching_partitions(ps.env, pp.key, pp.pdesc, pp.execSteps);
+    } else {
+        for (var i = 0; i < pp.present_parts.length(); i = i + 1) { if (pp.present_parts[i]) { partset.push(i); } }
+    }
+    for (i in partset) {
+        if (i >= pp.subplan_map.length()) { continue; }
+        if (pp.subplan_map[i] >= 0) {
+            result = Some(bms_add_member(result, pp.subplan_map[i]));
+        } else if (pp.subpart_map[i] >= 0) {
+            result = find_matching_subplans_recurse(ps, prunedata, pp.subpart_map[i], initial_prune, result);
+        }
+    }
+    return result;
+}
+
+## InitExecPartitionPruneContexts(prunestate, parent_plan, initially_valid_subplans, n_total_subplans): the
+## subplan indexes renumbered for the subplans initial pruning kept.
+pub safe func InitExecPartitionPruneContexts(ps: PartitionPruneState, initially_valid: Bitmapset?,
+        n_total_subplans: int): void {
+    if (bms_num_members(initially_valid) >= n_total_subplans) { return; }
+    var new_idx: list[int] = [];
+    for (var i = 0; i < n_total_subplans; i = i + 1) { new_idx.push(0); }
+    var newidx = 1;
+    for (i in bms_members(initially_valid)) {
+        new_idx[i] = newidx;
+        newidx = newidx + 1;
+    }
+    for (prunedata in ps.hierarchies) {
+        for (var j = prunedata.length() - 1; j >= 0; j = j - 1) {
+            var pp = prunedata[j];
+            var present: list[bool] = [];
+            var sm: list[int] = [];
+            for (var k = 0; k < pp.nparts; k = k + 1) {
+                let oldidx = pp.subplan_map[k];
+                var isPresent = false;
+                if (oldidx >= 0) {
+                    sm.push(new_idx[oldidx] - 1);
+                    if (new_idx[oldidx] > 0) { isPresent = true; }
+                } else {
+                    sm.push(oldidx);
+                    let subidx = pp.subpart_map[k];
+                    if (subidx >= 0) {
+                        let sub = prunedata[subidx];
+                        for (b in sub.present_parts) { if (b) { isPresent = true; } }
+                    }
+                }
+                present.push(isPresent);
+            }
+            pp.subplan_map = sm;
+            pp.present_parts = present;
+        }
+    }
+    var other: Bitmapset? = None;
+    for (i in bms_members(ps.other_subplans)) { other = Some(bms_add_member(other, new_idx[i] - 1)); }
+    var pst = ps;
+    pst.other_subplans = other;
+}
+
+## ExecInitPartitionExecPruning(planstate, n_total_subplans, part_prune_index, relids, &initially_valid_subplans):
+## the prune state of an Append / MergeAppend and the subplans to initialize (InitialPruneResult).
+pub class InitialPruneResult {
+    pub var state: PartitionPruneState;
+    pub var validsubplans: list[int] = [];
+
+    pub func constructor(state: PartitionPruneState) { self.state = state; }
+}
+
+pub safe func ExecInitPartitionExecPruning(parent: PlanState, estate: EState, n_total_subplans: int,
+        part_prune_index: int, generic: bool): InitialPruneResult {
+    let stmt: PlannedStmt = estate.es_plannedstmt! as PlannedStmt;
+    let pin: PartitionPruneInfo = list_nth(stmt.partPruneInfos, part_prune_index)! as PartitionPruneInfo;
+    let pps: PlanState? = Some(parent);
+    let ps = CreatePartitionPruneState(estate, pps, pin, generic, true);
+    var res = InitialPruneResult(ps);
+    var valid: Bitmapset? = None;
+    if (ps.do_initial_prune) {
+        valid = ExecFindMatchingSubPlans(ps, true);
+    } else {
+        for (var i = 0; i < n_total_subplans; i = i + 1) { valid = Some(bms_add_member(valid, i)); }
+    }
+    if (ps.do_exec_prune) { InitExecPartitionPruneContexts(ps, valid, n_total_subplans); }
+    res.validsubplans = bms_members(valid);
+    return res;
+}
+
+## For EXPLAIN without ANALYZE (which upstream runs through ExecutorStart): per PartitionPruneInfo of the
+## statement, the subplans initial pruning keeps; None where nothing is pruned initially.
+pub safe func ExplainInitialPruning(estate: EState, stmt: PlannedStmt, generic: bool): list[Bitmapset?] {
+    var out: list[Bitmapset?] = [];
+    for (c in listCells(stmt.partPruneInfos)) {
+        let pin: PartitionPruneInfo = c! as PartitionPruneInfo;
+        let none: PlanState? = None;
+        let ps = CreatePartitionPruneState(estate, none, pin, generic, false);
+        if (ps.do_initial_prune) {
+            out.push(ExecFindMatchingSubPlans(ps, true));
+        } else {
+            out.push(None);
+        }
+    }
+    return out;
+}
