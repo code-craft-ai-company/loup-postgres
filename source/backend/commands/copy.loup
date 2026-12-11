@@ -33,12 +33,20 @@ from backend.executor.execnodes import (EState, TupleDesc, TupleTableSlot, ExprS
     slot_getallattrs);
 from backend.executor.execExpr import (ExecInitExpr, ExprBuildContext);
 from backend.executor.execExprInterp import (ExecEvalExpr);
-from backend.executor.nodeModifyTable import (ExecInsertRow, ExecConstraints, ExecInitCheckConstraints);
+from backend.executor.nodeModifyTable import (ExecInsertRow, ExecConstraints, ExecInitCheckConstraints,
+    PartitionRouter, ExecPartitionCheck, RootRowView);
+from backend.executor.execPartition import (PartitionCheckState, ExecInitPartitionCheck, convertRow,
+    rowConversionMap);
+from backend.catalog.pg_inherits import (find_all_inheritors);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relispartition);
+from backend.utils.cache.lsyscache import (get_rel_relkind);
 from backend.executor.execIndexing import (ExecOpenIndices, ExecInsertIndexTuples);
 from backend.commands.trigger_exec import (ResultRelTriggers, relationTriggers, AfterTriggerBeginQuery,
     AfterTriggerEndQuery);
 from backend.commands.trigger_types import (TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT);
 from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.syscache import (SysCache);
 from backend.utils.time.snapmgr import (GetActiveSnapshot);
 from backend.utils.fmgr.datum import (Datum, noRef);
 from backend.utils.fmgr.fmgr import (fmgr_info, getTypeInputInfo);
@@ -141,11 +149,13 @@ pub class CopyTarget {
     pub let desc: TupleDesc;
     ## The copied columns, by 0-based attribute index, in COPY order.
     pub let cols: list[int];
+    pub let cache: SysCache;
 
-    pub func constructor(rel: Relation, desc: TupleDesc, cols: list[int]) {
+    pub func constructor(rel: Relation, desc: TupleDesc, cols: list[int], cache: SysCache) {
         self.rel = rel;
         self.desc = desc;
         self.cols = cols;
+        self.cache = cache;
     }
 }
 
@@ -175,7 +185,7 @@ pub safe func BeginCopy(env: ParseEnv, stmt: CopyStmt): CopyTarget {
         throw notSupported("COPY of a system catalog");
     }
     let rel = RelationIdGetRelation(env.cache, relid);
-    if (rel.relkind != "r") {
+    if (rel.relkind != "r" and rel.relkind != "p") {
         if (rel.relkind == "v") {
             if (stmt.is_from) {
                 throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_WRONG_OBJECT_TYPE,
@@ -216,7 +226,7 @@ pub safe func BeginCopy(env: ParseEnv, stmt: CopyStmt): CopyTarget {
             cols.push(found);
         }
     }
-    return CopyTarget(rel, desc, cols);
+    return CopyTarget(rel, desc, cols, env.cache);
 }
 
 ## A COPY FROM STDIN waiting for the client's data.
@@ -293,6 +303,51 @@ pub func copyResponse(kind: string, ncols: int): bytes {
     return m.finish();
 }
 
+## CopyRelationTo: the rows of `rel` (the COPY's table, or one of its partitions) as CopyData messages, in the
+## layout of the COPY's table.
+safe func copyRelationTo(t: CopyTarget, o: CopyOptions, sink: MessageSink, rel: Relation, delim: int): int {
+    var out = OutputFuncs(t.desc);
+    let rdesc = heapTupleDesc(rel);
+    var scan = HeapScan(rel, GetActiveSnapshot());
+    var slot = TupleTableSlot(rdesc);
+    slot.setDeformer(scan.deformer);
+    let converted = rel.relid != t.rel.relid;
+    var map: list[int] = [];
+    if (converted) { map = rowConversionMap(t.cache, rel.relid, t.rel.relid); }
+    var rootSlot = TupleTableSlot(t.desc);
+    var n = 0;
+    while (scan.next(edits: slot)) {
+        slot_getallattrs(edits: slot);
+        var row = slot;
+        if (converted) {
+            let r = convertRow(map, slot.values, slot.refs, slot.isnull);
+            rootSlot.clear();
+            for (var i = 0; i < t.desc.natts; i = i + 1) {
+                rootSlot.values[i] = r.values[i];
+                rootSlot.refs[i] = r.refs[i];
+                rootSlot.isnull[i] = r.nulls[i];
+            }
+            rootSlot.storeVirtual();
+            row = rootSlot;
+        }
+        var line = "";
+        var first = true;
+        for (c in t.cols) {
+            if (not first) { line = line + o.delim; }
+            first = false;
+            if (row.isnull[c]) {
+                line = line + o.nullPrint;
+            } else {
+                line = line + escapeText(out.output(c, edits: row), delim);
+            }
+        }
+        sink(copyData(line + "\n"));
+        n = n + 1;
+    }
+    scan.end();
+    return n;
+}
+
 ## DoCopyTo to the client: CopyOutResponse, a CopyData per row, CopyDone. Returns the number of rows.
 pub safe func CopyToClient(t: CopyTarget, o: CopyOptions, sink: MessageSink): int {
     sink(copyResponse("H", t.cols.length()));
@@ -307,28 +362,21 @@ pub safe func CopyToClient(t: CopyTarget, o: CopyOptions, sink: MessageSink): in
         }
         sink(copyData(h + "\n"));
     }
-    var out = OutputFuncs(t.desc);
-    var scan = HeapScan(t.rel, GetActiveSnapshot());
-    var slot = TupleTableSlot(t.desc);
-    slot.setDeformer(scan.deformer);
     var n = 0;
-    while (scan.next(edits: slot)) {
-        slot_getallattrs(edits: slot);
-        var line = "";
-        var first = true;
-        for (c in t.cols) {
-            if (not first) { line = line + o.delim; }
-            first = false;
-            if (slot.isnull[c]) {
-                line = line + o.nullPrint;
-            } else {
-                line = line + escapeText(out.output(c, edits: slot), delim);
-            }
+    if (t.rel.relkind == "p") {
+        # BeginCopyTo / CopyRelationTo: each partition holding data, in find_all_inheritors order, its rows in
+        # the root's layout
+        let cache = t.cache;
+        for (child in find_all_inheritors(cache, t.rel.relid)) {
+            let rk = get_rel_relkind(cache, child);
+            if (rk == "p") { continue; }
+            let crel = RelationIdGetRelation(cache, child);
+            n = n + copyRelationTo(t, o, sink, crel, delim);
         }
-        sink(copyData(line + "\n"));
-        n = n + 1;
+    } else {
+        let rel = t.rel;
+        n = copyRelationTo(t, o, sink, rel, delim);
     }
-    scan.end();
     let done = OutMsg("c");
     sink(done.finish());
     return n;
@@ -541,7 +589,16 @@ pub safe func CopyFromLines(env: ParseEnv, t: CopyTarget, o: CopyOptions, lines:
         trigLevel = AfterTriggerBeginQuery();
         trigs.ExecBSTriggers(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT);
     }
-    let multi = not volatileDefexprs and not indexTargets.any() and not hasTriggers;
+    # a partitioned table routes each row to its leaf partition (row at a time); a partition copied into
+    # directly checks its partition constraint
+    let routed = rel.relkind == "p";
+    var router: Option[PartitionRouter] = None;
+    if (routed) { router = Some(PartitionRouter(cache, estate, rel, cid)); }
+    let isPartition = classTuple(cache, rel.relid).getBool(Anum_pg_class_relispartition);
+    var partCheck = PartitionCheckState(estate, t.desc);
+    if (isPartition and not routed) { partCheck = ExecInitPartitionCheck(cache, rel.relid, t.desc, estate); }
+    let plainView = RootRowView(t.desc);
+    let multi = not volatileDefexprs and not indexTargets.any() and not hasTriggers and not routed;
     # the CopyMultiInsertBuffer: MAX_BUFFERED_TUPLES 1000, MAX_BUFFERED_BYTES 65535 (input line bytes)
     let miBistate = BulkInsertState();
     var buffered: list[HeapTuple] = [];
@@ -619,8 +676,15 @@ pub safe func CopyFromLines(env: ParseEnv, t: CopyTarget, o: CopyOptions, lines:
             }
         }
         try {
-            if (multi) {
+            if (routed) {
+                let rt0: PartitionRouter = router!;
+                var rt = rt0;
+                if (not rt.execInsertRouted(values, refs, nulls)) { n = n - 1; }
+            } else if (multi) {
                 ExecConstraints(cache, rel, t.desc, values, refs, nulls, edits: checks);
+                if (isPartition) {
+                    ExecPartitionCheck(cache, rel, t.desc, values, refs, nulls, edits: partCheck, plainView);
+                }
                 let tup = heap_form_tuple(rel.desc, values, refs, nulls);
                 buffered.push(tup);
                 bufferedBytes = bufferedBytes + line.byteLength();
@@ -628,6 +692,10 @@ pub safe func CopyFromLines(env: ParseEnv, t: CopyTarget, o: CopyOptions, lines:
                 var skip = false;
                 if (hasTriggers) { skip = not trigs.ExecBRInsertTriggers(edits: values, edits: refs, edits: nulls); }
                 if (not skip) {
+                    if (isPartition) {
+                        ExecConstraints(cache, rel, t.desc, values, refs, nulls, edits: checks);
+                        ExecPartitionCheck(cache, rel, t.desc, values, refs, nulls, edits: partCheck, plainView);
+                    }
                     let tup = ExecInsertRow(cache, rel, t.desc, values, refs, nulls, cid, bistate, edits: checks);
                     if (indexTargets.any()) {
                         ExecInsertIndexTuples(cache, indexTargets, values, refs, nulls, tup.blk * 65536 + tup.posid,

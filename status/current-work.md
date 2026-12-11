@@ -3,8 +3,16 @@
 ## HANDOFF (2026-12-11, lead)
 - main a3faffd = waves 12a-12f + 13a, all verified (integration 4b8d66e: check, build, unit 230/230, 27/27 wire corpora
   identical to the reference; 13a on 613ed02). Public remote: origin = github.com/code-craft-ai-company/loup-postgres
-  (pushed up to efb1bb6; use GITHUB_TOKEN="" for gh/git push). Running: 13b DDL gaps (558xx), 13c partition DML
-  (559xx), 13d error-path memory runaway + subselect timeout (557xx). Integration and merged agent worktrees removed.
+  (pushed ec15ba5 2026-12-11 with the user's OK; ask before each push; use GITHUB_TOKEN="" for gh/git push).
+  Running: 13b DDL gaps (558xx), 13d error-path memory runaway + subselect timeout (557xx). Integration and merged
+  agent worktrees removed.
+- 2026-12-11: wave 13c MERGED (c319220; tree identical to the agent-verified 67a3879, native build6 of 6491d94 +
+  status-only commits): partitioned/inherited UPDATE/DELETE + row movement, ON CONFLICT (no speculative insertion:
+  dirty-snapshot arbiter check), COPY FROM routing, cloned row triggers and FKs. unit 231/231 (43 via --timeout 2400),
+  27/27 wire identical. Regress diff lines: update 628->316, insert_conflict 1100->473, foreign_key 2241->857, inherit
+  1772->769, triggers 1562->1185, partition_join 4804->4167, partition_prune 2708->2212. Open (status/wave13c-notes.md):
+  run-time pruning (part_scheme never set), partitionwise join/aggregate, MERGE, COPY (query) TO, speculative
+  insertion. New Loup ask: native-force-unwrap-of-non-optional.md (`!` on a non-optional crashes the native compiler).
 
 - RAM UPGRADED (2026-12-09): 60 GB visible (`free -g`), 3 GB swap; CPU i5-6500T, 4 cores, the new limit. User
   decisions: at most TWO native builds at a time (tools/bin/loup: slots native-build.lock + native-build-2.lock),
