@@ -1,9 +1,34 @@
 # Wave 13b: DDL gaps (notes, 2026-12-11)
 
-Branch `worktree-agent-a36b9eaf07256d3b8` (on top of `lead-integrate-12de` 74a6f55). Scratch:
-`$LOUP_PG_SCRATCH/wave13-ddl/`: `regress-before/` (the lead's verify-4b8d66e binary), `regress-after/` (this
-branch's final binary), `wire-after/` (every wire corpus), `check.log`, `unit-ddl.log`, `unit-all.log`,
-`build2.log`.
+Branch `worktree-agent-a36b9eaf07256d3b8`, main (a3faffd) merged in. Scratch `$LOUP_PG_SCRATCH/wave13-ddl/`:
+`regress-before/` (the lead's 4b8d66e binary), `regress-after/` (`postgres-b4`, this branch after the merge of
+main), `wire-after/` (every wire corpus), `check.log`, `unit-all.log` + `unit-rerun.log`, `build4.log`.
+
+## Regress (diff lines, tests/harness/regress_each.sh; "after" includes main's wave 13a)
+
+| test | before | after |
+|---|---|---|
+| create_table | 232 | 198 |
+| create_table_like | 860 | 380 |
+| domain | 2325 | 488 |
+| create_cast | 110 | 110 |
+| create_view | 146 | 138 |
+| matview | 768 | 768 |
+| select_into | 55 | 55 |
+| create_am | 490 | 490 |
+| opr_sanity | 2458 | 49 |
+| misc_sanity | 118 | 118 |
+| plpgsql | 410 | 293 |
+| triggers | 1562 | 1513 |
+| indexing | 862 | 316 |
+| alter_table | 1768 | 1143 |
+| comments | 0 | 0 |
+
+What the remaining diffs of these tests are, where they touch this wave: create_cast stops at CREATE TYPE with a
+base type definition (input/output functions); create_table at SQL-function inlining in partition key expressions;
+domain at composite domains (record_in, "unrecognized node type: 0" for arrays of composite domains),
+pg_basetype, pg_type_is_visible, ALTER TYPE ... ALTER ATTRIBUTE TYPE and information_schema; matview and
+create_am are untouched (no CREATE MATERIALIZED VIEW, no CREATE ACCESS METHOD for tables).
 
 ## What is on the branch
 
