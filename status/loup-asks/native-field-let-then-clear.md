@@ -1,5 +1,10 @@
 # Native: an Option field bound to a `let`, then set to None, is freed under the `let` (not reduced yet)
 
+**Explained (wave 13a, 2026-12-11):** plan_params is declared in the generated PlannerInfo and was read through a
+PRoot (its subclass). Natively, a `let` of a reference field that the variable's type inherits takes no
+reference at all; see native-release-recursion-param-nestloop.md for the one-file repro. That is why this small
+program, whose Root declares plan_params itself, does not reproduce it.
+
 Loup Lite 1.36.0 (also built with 1.36.1), `loup build --runtime libos`. `loup run` is correct.
 
 In the planner's make_subplan (source/backend/optimizer/plan/subselect.loup), upstream's

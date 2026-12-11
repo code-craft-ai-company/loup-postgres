@@ -72,6 +72,10 @@ The server runs for a long time, and these patterns make native code grow on eve
   an outer `var`, stored in a field): there `let r = f(); let x: T = r! as T;` frees it while still in use
   (crashed the server, status/loup-asks/native-bound-cast-of-call-result-freed.md). Keep `let x: T = f()! as T;`
   for those: the leak is the lesser evil.
+- Natively, `let x = o.f;` takes NO reference when `o`'s type INHERITS `f` from a base class (a pure borrow):
+  if `f` is overwritten while `x` lives, `x` is freed under you (planner `curOuterRels`, wave 13a;
+  status/loup-asks/native-release-recursion-param-nestloop.md). Copy it (`bms_copy(o.f)`) or read through a variable
+  typed as the declaring class before overwriting the field.
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
