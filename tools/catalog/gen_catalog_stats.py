@@ -307,6 +307,9 @@ def compare(ref_port, port, db):
             kind, op, coll, nums, _et, text = f[6 + 6 * k:12 + 6 * k]
             vals += [kind, op, coll, nums, text]
         want_att[key] = '\t'.join(vals)
+    superuser = psql(port, db, 'select rolname from pg_authid where oid = 10')[0]
+    for k in want_att:
+        want_att[k] = want_att[k].replace(SUPERUSER, superuser)
     got_rel = {}
     for line in psql(port, db, LOUP_REL_SQL):
         got_rel[line.split('\t')[0]] = line
