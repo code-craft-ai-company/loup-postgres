@@ -215,7 +215,7 @@ def esc(s):
     return s.replace('\\', '\\\\').replace('\t', '\\t').replace('\n', '\\n')
 
 
-def reference_rows(port):
+def reference_rows(port, reg_as_oids=True):
     subprocess.run([os.path.join(bindir(), 'psql'), '-X', '-h', '127.0.0.1', '-p', str(port), '-d', 'template1',
                     '-U', SUPERUSER, '-q', '-c', 'checkpoint'], check=True)
     rels = []
@@ -240,7 +240,7 @@ def reference_rows(port):
         for k in range(5):
             kind, op, coll, nums, elemtype, sendhex, text = f[6 + 7 * k:13 + 7 * k]
             text = bytes.fromhex(text).decode('utf-8')
-            if sendhex:
+            if sendhex and reg_as_oids:
                 _et, elems = parse_array_send(sendhex)
                 text = '{' + ','.join('NULL' if e is None else str(struct.unpack('>I', e)[0])
                                       for e in elems) + '}'
@@ -293,7 +293,8 @@ def emit(rels, atts):
 def compare(ref_port, port, db):
     """Diff a Loup server's catalog pg_class figures and pg_statistic rows against the reference's."""
     with RefCluster(ref_port):
-        rels, atts = reference_rows(ref_port)
+        # reg* values as the reference prints them, as the Loup server is read (text)
+        rels, atts = reference_rows(ref_port, reg_as_oids=False)
     want_rel = {}
     for r in rels:
         f = r.split('\t')
