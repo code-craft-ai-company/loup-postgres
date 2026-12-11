@@ -56,8 +56,10 @@ Privileges:
 - `loup check` of the whole project: no errors (check3.log); the files changed after it each checked alone.
 - Unit tests: tests/unit/commands/roles_test.lpscr and tests/unit/catalog/privileges_test.lpscr pass (expected
   values taken from the reference cluster). Full suite (unit-full2.log): 190 passed, fmgr_test's implemented
-  count updated (19 new built-ins), 34 timeouts under the machine's load, rerun with `--timeout 600`
-  (unit-rerun1.log).
+  count updated (23 new built-ins), 34 timeouts under the machine's load: rerun with `--timeout 600`
+  (unit-rerun1.log: 14 passed, 21 timeouts), then those 21 with `--timeout 1500` (unit-rerun2.log: 21
+  passed). No unit test fails; fmgr_test, roles_test and privileges_test pass with the final code
+  (unit-priv2.log).
 - Native build (build7.log, binary copied to postgres-b7) and every wire corpus through
   tests/harness/diff_psql.sh (wire-b7/, wire-b7.summary): 24 of 25 identical, roles.cases and privileges.cases
   included; indexes.cases differs only in the known pg_class_oid_index relpages line (as on main).
