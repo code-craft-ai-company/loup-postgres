@@ -76,6 +76,10 @@ The server runs for a long time, and these patterns make native code grow on eve
   if `f` is overwritten while `x` lives, `x` is freed under you (planner `curOuterRels`, wave 13a;
   status/loup-asks/native-release-recursion-param-nestloop.md). Copy it (`bms_copy(o.f)`) or read through a variable
   typed as the declaring class before overwriting the field.
+- Never pass a list field of a local straight to a call that may raise (`check(item.nspace)` where `item`
+  holds a call's result): on the raise edge the local is freed before the field's count is dropped, which writes to
+  freed memory (loup#2648; corrupted the heap after "table name specified more than once", wave 13d;
+  status/loup-asks/native-raise-edge-lent-field-freed.md). Write `let ns = item.nspace; check(ns)`.
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
