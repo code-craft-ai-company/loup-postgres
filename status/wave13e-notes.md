@@ -29,7 +29,23 @@ Written:
   aggregation (Partial / Finalize Aggregate), which the executor does not have yet: such queries keep the
   non-partitionwise plan.
 - Ordered partition scans: build_partition_pathkeys and the Append (not MergeAppend) of partitions in bound
-  order in generate_orderedappend_paths, get_singleton_append_subpath.
+  order in generate_orderedappend_paths, get_singleton_append_subpath; cost_append's sorted branch.
+- Child relations in the join planner: unique-ified child rels (create_unique_paths from the top parent's
+  unique rel), Memoize over a child outer rel (hash keys from the top parent), nested loops whose inner path
+  enforces join clauses (parameterization tests on top-parent relids, paramTestRelids in joinparam.loup),
+  curOuterRels with the top parent in create_nestloop_plan.
+- The optnodes mutators (and nodeFuncs.flatCopy) make IndexClause nodes, which makeNodeOfTag does not: before,
+  translating an IndexPath's indexclauses force-unwrapped None ("panic: reached an `unreachable`
+  expression", the server died) on every partitionwise nested loop over an inner index scan.
+
+Native bug found (status/loup-asks/native-var-from-param-reassigned-some.md): `var a = param; ... a =
+Some(relabel_of(param))` made the RelabelType its own argument, so every partition with a varchar key
+(relabeled to text in its constraint) crashed the server on INSERT or pg_get_partition_constraintdef
+(stack overflow). This predates the wave (main has it too) but partition_prune reaches it now that varchar
+opclasses resolve. Fixed in partbounds.loup (partKeyOperand); a scan for `var x = <optional param>; ... x = Some(` finds 11 other functions
+(finalize_plan, pull_up_subqueries_recurse, bms_add_range, evalNode, ExplainPreScanNode, transformTargetEntry,
+transformAssignmentIndirection, concatList, extractRemainingColumns, addTargetToSortList,
+addTargetToGroupList), not changed: the corruption needs the new value to hold the parameter's object.
 
 New modules: partinfo.loup, joinrel_part.loup, pathnode_reparam.loup (optimizer/util), allpaths_append.loup
 (optimizer/path: add_paths_to_append_rel and its helpers moved out of allpaths.loup to break the import
@@ -39,13 +55,34 @@ Shared planner files touched (kept minimal): relnode.loup (build_simple_rel call
 set_relation_partition_info), joinpath.loup (child joins: PATH_PARAM_BY_PARENT, top-parent relids in
 try_nestloop_path and add_paths_to_joinrel), createplan.loup (prune info; the nestloop reparameterization),
 plancore.loup (PlannerHooks.appendRelPaths, used by grouping.loup, which cannot import allpaths_append),
-planner.loup, setrefs.loup, explain.loup, grouping.loup, allpaths.loup.
+planner.loup, setrefs.loup, explain.loup, grouping.loup, allpaths.loup; later costsize.loup (cost_append
+sorted branch), joinparam.loup (paramTestRelids), memoize.loup (one line: the top parent's relids for a child
+outer rel), uniquepaths.loup (child rels), optnodes.loup / nodeFuncs.loup (IndexClause in the mutators).
 
 ## Measurements
 
-See the report table (regress_each before = main 5b7bfdd build, after = this branch).
+regress_each diff lines (before = main 5b7bfdd build, after = this branch's final build; $W/regress-before,
+$W/regress-final):
+
+| test | before | after |
+|---|---|---|
+| partition_prune | 2212 | 770 |
+| partition_join | 4167 | 918 |
+| partition_aggregate | 1202 | 812 |
+| partition_info | 34 | 34 |
+| inherit | 769 | 603 |
+| join | 6168 (timeout) | timeout; output identical to before's over the part both reached |
+
+All wire corpora identical (diff_psql, each corpus with a fresh reference cluster: sharing one reference
+cluster across corpora changes the physical order of catalog rows, and partitioning's `ORDER BY 1::text, 2`
+trigger listings then differ on ties).
 
 ## Left
 
-- Partial partitionwise aggregation (needs AGGSPLIT_INITIAL_SERIAL / FINAL_DESERIAL in nodeAgg).
+- Partial partitionwise aggregation (needs AGGSPLIT_INITIAL_SERIAL / FINAL_DESERIAL in nodeAgg): most of
+  partition_aggregate's remaining diff (Partial / Finalize Aggregate, Group under Merge Append).
+- Whole-row references to inheritance children (ConvertRowtypeExpr in adjust_appendrel_attrs and setrefs):
+  partition_join and partition_aggregate queries that use `t1` as a row.
+- FULL JOIN clauses against constant equivalence classes (reconsider_full_join_clause, equivclass.loup; join
+  planner, left to 13d's area), TABLESAMPLE, eager aggregation, parallel scans.
 - Hash partition bound merging (upstream does not merge hash bounds either: only equal ones join).
