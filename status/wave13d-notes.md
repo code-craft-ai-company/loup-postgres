@@ -53,13 +53,19 @@ execHashKeys gained get_compatible_hash_operators).
 
 - `loup check`: exit 0 ($S/check-a.log).
 - Unit: tests/unit/tcop/error_sequence_test.lpscr and hashed_subplan_test.lpscr pass interpreted (expected rows of
-  the latter taken from the 19.0 reference). Full suite: $S/unit-1.log (+ $S/unit-1-rerun.log).
+  the latter taken from the 19.0 reference). Full suite (JOBS=2, $S/unit-1.log): 188 passed, 1 failed, 43
+  timeout of 232. The 43 time-outs all pass with `--timeout 2400` ($S/unit-1-rerun.log). The failure,
+  exec_expr_test's test_exists_any, ran a hashed SubPlan over an empty catalog: the hash operators now come from
+  pg_amop / pg_amproc, as upstream's do, so that test now uses the bootstrap catalog (e3277d3); 22 ok
+  ($S/ut-expr.log).
 - Crash variants ($S/variants-all.txt, 39 sequences): all 39 survive (13a's binary: every comma-FROM conflict
   followed by a statement killed the server). xx4.sql: completes, peak 1136 MB.
 - Wire corpora: all 27 identical to the reference ($S/diff-1/), incl. the new syntax-errors block (the error
   sequence in one session) and the planner block (hashed SubPlans: NULLs, two columns, int4 vs int8, NOT IN,
   EXPLAIN VERBOSE shows `(hashed SubPlan any_1)`).
-- tools/leakcheck.sh: $S/leakcheck.log.
+- tools/leakcheck.sh ($S/leakcheck.log): parse ok (4 KB); backend 26.9 MB/pass, numeric 83.6 MB, datetime 41.1 MB,
+  float 109 KB: the same as 13a's (the known Result/Datum payload failures).
+- Trial merge with main c319220 (wave 13c): clean (`git merge-tree`); no planner files changed here.
 
 regress_each (16G cap, 900 s), "diff lines / peak MB / seconds":
 
