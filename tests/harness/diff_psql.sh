@@ -11,10 +11,16 @@ cases="${1:?case file}"
 R=third_party/pg-ref/bin
 work="${DIFF_PSQL_WORK:-$LOUP_PG_SCRATCH/diff_psql}"; mkdir -p "$work"
 data="$work/ref-data"; refport="${DIFF_PSQL_REFPORT:-55091}"; loupport="${DIFF_PSQL_LOUPPORT:-54337}"
-if [ ! -f "$data/PG_VERSION" ]; then
-    "$R/initdb" -D "$data" --no-locale -E UTF8 -A trust >/dev/null
-    printf "listen_addresses='127.0.0.1'\nport=%s\nunix_socket_directories=''\n" "$refport" >> "$data/postgresql.conf"
+# The Loup server starts empty every run, so the reference must too: initdb a template once and start each run
+# on a fresh copy of it (a kept cluster carried one corpus's tables into the next, wave 13b).
+template="$work/ref-template"
+if [ ! -f "$template/PG_VERSION" ]; then
+    rm -rf "$template"
+    "$R/initdb" -D "$template" --no-locale -E UTF8 -A trust >/dev/null
+    printf "listen_addresses='127.0.0.1'\nport=%s\nunix_socket_directories=''\n" "$refport" >> "$template/postgresql.conf"
 fi
+"$R/pg_ctl" -D "$data" -w stop >/dev/null 2>&1 || true
+rm -rf "$data"; cp -a "$template" "$data"
 # the trap first: a Loup server that fails to start must not leave the reference cluster running
 trap 'tests/harness/loup_server.sh stop "$loupport" >/dev/null 2>&1; "$R/pg_ctl" -D "$data" -w stop >/dev/null 2>&1 || true' EXIT
 "$R/pg_ctl" -D "$data" -o "-p $refport" -l "$work/ref.log" -w start >/dev/null
