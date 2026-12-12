@@ -1,10 +1,11 @@
 # Wave 13b: DDL gaps (notes, 2026-12-11)
 
-Branch `worktree-agent-a36b9eaf07256d3b8`, main (a3faffd) merged in. Scratch `$LOUP_PG_SCRATCH/wave13-ddl/`:
-`regress-before/` (the lead's 4b8d66e binary), `regress-after/` (`postgres-b4`, this branch after the merge of
-main), `wire-after/` (every wire corpus), `check.log`, `unit-all.log` + `unit-rerun.log`, `build4.log`.
+Branch `worktree-agent-a36b9eaf07256d3b8`, main merged in (a3faffd, then 5b7bfdd with wave 13c). Scratch
+`$LOUP_PG_SCRATCH/wave13-ddl/`: `regress-before/` (the lead's 4b8d66e binary), `regress-after/` (`postgres-b5`,
+this branch after the merge of 13c), `wire-after/` (every wire corpus), `check-summary.txt`, `unit-all.log`
+(+ `unit-rerun.log` for timeouts), `build5.log`.
 
-## Regress (diff lines, tests/harness/regress_each.sh; "after" includes main's wave 13a)
+## Regress (diff lines, tests/harness/regress_each.sh; "after" includes main's waves 13a and 13c)
 
 | test | before | after |
 |---|---|---|
@@ -19,8 +20,8 @@ main), `wire-after/` (every wire corpus), `check.log`, `unit-all.log` + `unit-re
 | opr_sanity | 2458 | 49 |
 | misc_sanity | 118 | 118 |
 | plpgsql | 410 | 293 |
-| triggers | 1562 | 1513 |
-| indexing | 862 | 316 |
+| triggers | 1562 | 1060 |
+| indexing | 862 | 311 |
 | alter_table | 1768 | 1143 |
 | comments | 0 | 0 |
 
@@ -29,6 +30,14 @@ base type definition (input/output functions); create_table at SQL-function inli
 domain at composite domains (record_in, "unrecognized node type: 0" for arrays of composite domains),
 pg_basetype, pg_type_is_visible, ALTER TYPE ... ALTER ATTRIBUTE TYPE and information_schema; matview and
 create_am are untouched (no CREATE MATERIALIZED VIEW, no CREATE ACCESS METHOD for tables).
+
+Wire: run one by one, every corpus is identical on `postgres-b5`. A run of all of them in one diff_psql work
+dir (`wire-after/`) differs in partitioning and views: the reference cluster's data dir is kept between corpora
+(the Loup server starts fresh), partitioning.cases (13c) leaves its wpd/wpu/... tables behind, so views' `\dt`
+lists them on the reference only, and pg_trigger rows come back in another heap order. 13c's own binary
+(`wave13-partition-dml/postgres-build6`) gives the same two diffs in the same run (`wire-13c-all/`); alone each
+is identical (`wire-b5p/`, `wire-b5v/`). Not this wave's: either the corpus drops what it creates or
+diff_psql.sh starts each corpus on a fresh reference cluster.
 
 ## What is on the branch
 
