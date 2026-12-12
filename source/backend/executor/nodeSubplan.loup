@@ -4,20 +4,28 @@
 # PARAM_EXEC parameters (ExecSetParamPlan, run when a parameter is first read).
 # Upstream: src/backend/executor/nodeSubplan.c (ExecInitSubPlan, ExecSubPlan, ExecScanSubPlan,
 # ExecSetParamPlan) and the SubPlan case of execExpr.c (ExecInitSubPlanExpr: the correlation arguments are
-# evaluated into their parameters before the subplan runs). EXISTS, EXPR, ROWCOMPARE, ANY and ALL sublinks;
-# hashed subplans are evaluated by scanning (same results); ARRAY and MULTIEXPR sublinks are not supported.
+# evaluated into their parameters before the subplan runs). EXISTS, EXPR, ROWCOMPARE, ANY, ALL and ARRAY
+# sublinks; MULTIEXPR sublinks are not supported. A hashed ANY subplan (useHashTable) loads the subquery's rows
+# into a tuple hash table once and probes it (ExecHashSubPlan, buildSubPlanHash, findPartialMatch).
 
 from backend.utils.error.elog import (PgError, makeError);
 from backend.utils.errcodes import (ERRCODE_CARDINALITY_VIOLATION);
 from backend.utils.fmgr.datum import (Datum, noRef);
 from backend.nodes.nodes import (Node, NodeList, listLength);
 from backend.nodes.list import (listCells, listInts);
-from backend.nodes.generated.primnodes import (SubPlan);
+from backend.nodes.generated.primnodes import (SubPlan, OpExpr, BoolExpr);
+from backend.nodes.generated.plannodes import (Plan);
+from backend.nodes.generated.nodetags import (T_OpExpr, T_BoolExpr);
 from backend.nodes.generated.node_enums import (EXISTS_SUBLINK, ALL_SUBLINK, ANY_SUBLINK, ROWCOMPARE_SUBLINK,
-    EXPR_SUBLINK, MULTIEXPR_SUBLINK, ARRAY_SUBLINK, CTE_SUBLINK);
-from backend.executor.execnodes import (PlanState, EState, ExprState, ExprContext, TupleTableSlot, SubPlanExec,
-    slot_getsomeattrs, execError, execNotSupported, ExecProcNode, ExecReScan);
-from backend.executor.execTypes import (nodeOf);
+    EXPR_SUBLINK, MULTIEXPR_SUBLINK, ARRAY_SUBLINK, CTE_SUBLINK, AND_EXPR);
+from backend.executor.execnodes import (PlanState, EState, ExprState, ExprContext, TupleTableSlot, TupleDesc,
+    SubPlanExec, slot_getsomeattrs, execError, execNotSupported, ExecProcNode, ExecReScan, get_hash_memory_limit);
+from backend.executor.execTypes import (nodeOf, exprType, exprTypmod);
+from backend.executor.execGrouping import (TupleHashTable, TupleMatcher, KeyHasher, murmurhash32, tupleHashBuckets);
+from backend.executor.execHashKeys import (get_op_hash_functions, get_compatible_hash_operators);
+from backend.utils.cache.lsyscache import (get_opcode);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
+from backend.utils.fmgr.fmgr import (fmgr_info);
 from backend.executor.execExpr import (ExprBuildContext, ExecInitExpr);
 from backend.executor.execExprInterp import (ExecEvalExpr);
 from backend.utils.adt.arrayfuncs import (construct_md_array, construct_empty_array);
@@ -35,6 +43,31 @@ pub class SubPlanState : SubPlanExec {
     let firstByRef: bool;
     ## The type of the subplan's first column (an ARRAY sublink's element type).
     let firstColType: int;
+    ## A hashed subplan (useHashTable): the lefthand and righthand expressions of its combining operators
+    ## (projLeft / projRight), their row types, the table's equality and hash functions (the righthand type's),
+    ## the lefthand hash functions and the cross-type equality functions (cur_eq_funcs), the collations.
+    let useHashTable: bool;
+    let unknownEqFalse: bool;
+    var lhsExprs: list[ExprState] = [];
+    var rhsExprs: list[ExprState] = [];
+    var descRight: TupleDesc;
+    var keyCols: list[int] = [];
+    var tabEqFuncs: list[int] = [];
+    var tabHashFuncs: list[int] = [];
+    var tabCollations: list[int] = [];
+    var curEqFc: list[FunctionCallInfo] = [];
+    var curEqByref: list[bool] = [];
+    var lhsHasher: KeyHasher;
+    var curEqComp: TupleMatcher;
+    var hashtable: TupleHashTable;
+    var hashnulls: TupleHashTable;
+    var haveHashtable: bool = false;
+    var useHashnulls: bool = false;
+    var havehashrows: bool = false;
+    var havenullrows: bool = false;
+    var leftSlot: TupleTableSlot;
+    var rightSlot: TupleTableSlot;
+    var isnewBuf: list[bool] = [false];
 
     pub func constructor(planstate: PlanState, sp: SubPlan, firstByRef: bool) {
         super();
@@ -47,6 +80,88 @@ pub class SubPlanState : SubPlanExec {
         self.testexpr = ExprState();
         self.firstByRef = firstByRef;
         self.firstColType = sp.firstColType;
+        self.useHashTable = sp.useHashTable;
+        self.unknownEqFalse = sp.unknownEqFalse;
+        self.descRight = TupleDesc();
+        var noCols: list[int] = [];
+        var noRefs: list[bool] = [];
+        self.lhsHasher = KeyHasher(noCols, noCols, noCols, noRefs, 0);
+        let noDesc = TupleDesc();
+        self.curEqComp = TupleMatcher(noCols, noCols, noCols, noDesc);
+        self.hashtable = TupleHashTable(noDesc, noCols, noCols, noCols, noCols, 1);
+        self.hashnulls = TupleHashTable(noDesc, noCols, noCols, noCols, noCols, 1);
+        self.leftSlot = TupleTableSlot(noDesc);
+        self.rightSlot = TupleTableSlot(noDesc);
+    }
+
+    ## ExecInitSubPlan's hashing setup: per combining operator (the testexpr, or each argument of its AND),
+    ## the lefthand and righthand expressions, the equality functions and the hash functions.
+    pub safe modifier func initHash(estate: EState, testexpr: Node?): void {
+        let cache = estate.es_catalog;
+        var oplist: list[Node?] = [];
+        let te = nodeOf(testexpr);
+        let tag = te.tag;
+        if (tag == T_OpExpr) {
+            oplist.push(testexpr);
+        } else if (tag == T_BoolExpr) {
+            let be = te as BoolExpr;
+            if (be.boolop != AND_EXPR) {
+                throw execError("unrecognized testexpr type: " + tag.to_string(), "nodeSubplan.c", 970,
+                    "ExecInitSubPlan");
+            }
+            oplist = listCells(be.args);
+        } else {
+            throw execError("unrecognized testexpr type: " + tag.to_string(), "nodeSubplan.c", 970,
+                "ExecInitSubPlan");
+        }
+        let ctx = ExprBuildContext(estate, false);
+        var lhsHashFuncs: list[int] = [];
+        var lhsByref: list[bool] = [];
+        var crossEqFuncs: list[int] = [];
+        var dl = TupleDesc();
+        var dr = TupleDesc();
+        var i = 0;
+        for (o in oplist) {
+            let opexpr = nodeOf(o) as OpExpr;
+            let args = listCells(opexpr.args);
+            let lexpr = args[0];
+            let rexpr = args[1];
+            self.lhsExprs.push(ExecInitExpr(lexpr, ctx));
+            self.rhsExprs.push(ExecInitExpr(rexpr, ctx));
+            dl.addAttr("", exprType(lexpr), exprTypmod(lexpr), 0);
+            dr.addAttr("", exprType(rexpr), exprTypmod(rexpr), 0);
+            crossEqFuncs.push(opexpr.opfuncid);
+            let compat = get_compatible_hash_operators(cache, opexpr.opno);
+            if (compat.length() == 0) {
+                throw execError("could not find compatible hash operator for operator " + opexpr.opno.to_string(),
+                    "nodeSubplan.c", 1023, "ExecInitSubPlan");
+            }
+            self.tabEqFuncs.push(get_opcode(cache, compat[1]));
+            let hashfns = get_op_hash_functions(cache, opexpr.opno);
+            if (hashfns.length() == 0) {
+                throw execError("could not find hash function for hash operator " + opexpr.opno.to_string(),
+                    "nodeSubplan.c", 1030, "ExecInitSubPlan");
+            }
+            lhsHashFuncs.push(hashfns[0]);
+            self.tabHashFuncs.push(hashfns[1]);
+            self.tabCollations.push(opexpr.inputcollid);
+            self.keyCols.push(i);
+            i = i + 1;
+        }
+        for (var k = 0; k < i; k = k + 1) {
+            lhsByref.push(not dl.attbyval[k]);
+            self.curEqByref.push(not dl.attbyval[k]);
+            self.curEqFc.push(FunctionCallInfo(fmgr_info(crossEqFuncs[k]), 2, self.tabCollations[k], None, None));
+        }
+        self.descRight = dr;
+        self.leftSlot = TupleTableSlot(dl);
+        self.rightSlot = TupleTableSlot(dr);
+        let kc = self.keyCols;
+        let colls = self.tabCollations;
+        self.lhsHasher = KeyHasher(kc, lhsHashFuncs, colls, lhsByref, 0);
+        var m = TupleMatcher(kc, crossEqFuncs, colls, dr);
+        m.setProbeFirst();
+        self.curEqComp = m;
     }
 
     pub modifier func setArgs(a: list[ExprState]): void { self.args = a; }
@@ -79,9 +194,186 @@ pub class SubPlanState : SubPlanExec {
     override pub safe modifier func run(estate: EState, edits econtext: ExprContext): void {
         if (self.isInitPlan) {
             self.setParamPlan(estate, edits: econtext);
+        } else if (self.useHashTable) {
+            self.hashSubPlan(estate, edits: econtext);
         } else {
             self.scanSubPlan(estate, edits: econtext);
         }
+    }
+
+    ## Evaluate `exprs` into the columns of `slot` (ExecProject of projLeft / projRight).
+    safe func projectInto(exprs: list[ExprState], edits econtext: ExprContext, edits slot: TupleTableSlot): void {
+        for (var i = 0; i < exprs.length(); i = i + 1) {
+            var es = exprs[i];
+            let w = ExecEvalExpr(edits: es, edits: econtext);
+            slot.values[i] = w;
+            slot.isnull[i] = es.regnull[0];
+            slot.refs[i] = es.regref[0];
+        }
+        slot.empty = false;
+        slot.nvalid = slot.natts;
+    }
+
+    ## ExecHashSubPlan.
+    safe modifier func hashSubPlan(estate: EState, edits econtext: ExprContext): void {
+        if (self.parParam.length() > 0 or self.args.length() > 0) {
+            throw execError("hashed subplan with direct correlation not supported", "nodeSubplan.c", 108,
+                "ExecHashSubPlan");
+        }
+        if (not self.haveHashtable or self.hashtablestale) { self.buildSubPlanHash(estate, edits: econtext); }
+        var e = estate;
+        if (not self.havehashrows and not self.havenullrows) {
+            e.setSubPlanResult(0, noRef(), false);
+            return;
+        }
+        var slot = self.leftSlot;
+        let lhs = self.lhsExprs;
+        self.projectInto(lhs, edits: econtext, edits: slot);
+        var result = false;
+        var isNull = false;
+        if (slotNoNulls(slot)) {
+            var found = false;
+            if (self.havehashrows) {
+                var h = self.lhsHasher;
+                let hash = murmurhash32(h.hash(edits: slot));
+                var ht = self.hashtable;
+                var m = self.curEqComp;
+                let kc = self.keyCols;
+                found = ht.lookupWith(edits: slot, hash, edits: m, kc) >= 0;
+            }
+            if (found) {
+                result = true;
+            } else if (self.havenullrows) {
+                let hn = self.hashnulls;
+                if (self.findPartialMatch(hn, edits: slot)) { isNull = true; }
+            }
+        } else if (not self.useHashnulls) {
+            # the result is FALSE
+            isNull = false;
+        } else if (slotAllNulls(slot)) {
+            isNull = true;
+        } else {
+            let hn = self.hashnulls;
+            let ht = self.hashtable;
+            if (self.havenullrows and self.findPartialMatch(hn, edits: slot)) {
+                isNull = true;
+            } else if (self.havehashrows and self.findPartialMatch(ht, edits: slot)) {
+                isNull = true;
+            }
+        }
+        var r = 0;
+        if (result) { r = 1; }
+        e.setSubPlanResult(r, noRef(), isNull);
+    }
+
+    ## buildSubPlanHash: run the subplan and load its rows (projected by the righthand expressions) into the
+    ## hash table; rows with a NULL go into the second table when FALSE and UNKNOWN must be told apart.
+    safe modifier func buildSubPlanHash(estate: EState, edits econtext: ExprContext): void {
+        self.havehashrows = false;
+        self.havenullrows = false;
+        self.hashtablestale = false;
+        let ps = self.planstate;
+        var nentries = 0.0;
+        match ps.plan {
+            Some(pn) => {
+                let pl = pn as Plan;
+                nentries = pl.plan_rows;
+            }
+            None => {}
+        }
+        let memLimit = get_hash_memory_limit(estate);
+        let dr = self.descRight;
+        let kc = self.keyCols;
+        let ef = self.tabEqFuncs;
+        let hf = self.tabHashFuncs;
+        let co = self.tabCollations;
+        if (self.haveHashtable) {
+            var t = self.hashtable;
+            t.reset();
+        } else {
+            self.hashtable = TupleHashTable(dr, kc, ef, hf, co, tupleHashBuckets(nentries, 0, memLimit));
+        }
+        if (not self.unknownEqFalse) {
+            var nnull = 1.0;
+            if (kc.length() > 1) {
+                nnull = nentries / 16.0;
+                if (nnull < 1.0) { nnull = 1.0; }
+            }
+            if (self.haveHashtable and self.useHashnulls) {
+                var t2 = self.hashnulls;
+                t2.reset();
+            } else {
+                self.hashnulls = TupleHashTable(dr, kc, ef, hf, co, tupleHashBuckets(nnull, 0, memLimit));
+            }
+            self.useHashnulls = true;
+        } else {
+            self.useHashnulls = false;
+        }
+        self.haveHashtable = true;
+        ExecReScan(ps);
+        var rslot = self.rightSlot;
+        let rhs = self.rhsExprs;
+        var ht = self.hashtable;
+        var hn = self.hashnulls;
+        var isnew = self.isnewBuf;
+        while (true) {
+            var slot = ExecProcNode(ps);
+            if (slot.empty) { break; }
+            var col = 1;
+            for (paramid in self.paramIds) {
+                self.setParamFrom(estate, paramid, edits: slot, col);
+                col = col + 1;
+            }
+            self.projectInto(rhs, edits: econtext, edits: rslot);
+            if (slotNoNulls(rslot)) {
+                let hash = ht.hashSlot(edits: rslot);
+                ht.lookupInsert(edits: rslot, hash, edits: isnew);
+                self.havehashrows = true;
+            } else if (self.useHashnulls) {
+                let hash = hn.hashSlot(edits: rslot);
+                hn.lookupInsert(edits: rslot, hash, edits: isnew);
+                self.havenullrows = true;
+            }
+        }
+        rslot.clear();
+    }
+
+    ## findPartialMatch: whether the table holds a row not provably unequal to `slot` (execTuplesUnequal with
+    ## the cross-type equality functions, the lefthand value first; NULLs prove nothing).
+    safe modifier func findPartialMatch(table: TupleHashTable, edits slot: TupleTableSlot): bool {
+        var t = table;
+        let rows = t.rows;
+        let ncols = self.keyCols.length();
+        t.startIterate();
+        while (true) {
+            let e = t.iterate();
+            if (e < 0) { break; }
+            let base = e * rows.ncols;
+            var unequal = false;
+            var i = ncols - 1;
+            while (i >= 0) {
+                if (slot.isnull[i] or rows.isnull[base + i]) {
+                    i = i - 1;
+                    continue;
+                }
+                var fc = self.curEqFc[i];
+                if (self.curEqByref[i]) {
+                    setArgRef(edits: fc, 0, slot.refs[i]);
+                    setArgRef(edits: fc, 1, rows.refs[base + i]);
+                } else {
+                    setArg(edits: fc, 0, slot.values[i]);
+                    setArg(edits: fc, 1, rows.values[base + i]);
+                }
+                let eq = FunctionCallInvoke(edits: fc);
+                if (fc.isnull or eq == 0) {
+                    unequal = true;
+                    break;
+                }
+                i = i - 1;
+            }
+            if (not unequal) { return true; }
+        }
+        return false;
     }
 
     ## Store column `col` (1-based) of `slot` into PARAM_EXEC `paramid`.
@@ -262,6 +554,18 @@ pub class SubPlanState : SubPlanExec {
     }
 }
 
+## slotNoNulls.
+func slotNoNulls(slot: TupleTableSlot): bool {
+    for (n in slot.isnull) { if (n) { return false; } }
+    return true;
+}
+
+## slotAllNulls.
+func slotAllNulls(slot: TupleTableSlot): bool {
+    for (n in slot.isnull) { if (not n) { return false; } }
+    return true;
+}
+
 ## ExecInitSubPlan (with ExecInitSubPlanExpr's arguments): returns the state's index in the EState.
 pub safe func ExecInitSubPlan(node: Node, estate: EState): int {
     let sp = node as SubPlan;
@@ -276,6 +580,10 @@ pub safe func ExecInitSubPlan(node: Node, estate: EState): int {
     match sp.testexpr {
         Some(t) => { st.setTestexpr(ExecInitExpr(Some(t), ctx)); }
         None => {}
+    }
+    if (sp.useHashTable) {
+        let te = sp.testexpr;
+        st.initHash(estate, te);
     }
     var e = estate;
     let idx = e.addSubPlanExec(st);
