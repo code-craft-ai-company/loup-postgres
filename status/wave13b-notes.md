@@ -3,7 +3,13 @@
 Branch `worktree-agent-a36b9eaf07256d3b8`, main merged in (a3faffd, then 5b7bfdd with wave 13c). Scratch
 `$LOUP_PG_SCRATCH/wave13-ddl/`: `regress-before/` (the lead's 4b8d66e binary), `regress-after/` (`postgres-b5`,
 this branch after the merge of 13c), `wire-after/` (every wire corpus), `check-summary.txt`, `unit-all.log`
-(+ `unit-rerun.log` for timeouts), `build5.log`.
+(+ `unit-rerun.log`, `unit-rerun2.log` for timeouts), `build5.log`.
+
+Merge-ready checks on the tree with 13c merged: `loup check` rc 0; error_locations, import_cycles and dupfuncs
+show nothing new; native build5 built; unit suite (`JOBS=2 tools/test.sh`) 174 passed, 0 failed, 58 timeouts
+under load (load average ~20), the 58 rerun with `--timeout 2400` 56 pass, the last 2 (initdb, system_views) pass
+alone with `--timeout 3600`: 232/232. No new code of this wave passes a list field of an owned local to a call
+that may raise (loup#2648; `scan2648.py` in scratch).
 
 ## Regress (diff lines, tests/harness/regress_each.sh; "after" includes main's waves 13a and 13c)
 
