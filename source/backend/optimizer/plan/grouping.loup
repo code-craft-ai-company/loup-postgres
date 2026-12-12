@@ -28,7 +28,7 @@ from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, SortGroupC
 from backend.nodes.generated.nodetags import (T_SetOperationStmt);
 from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget, AggPath, GroupPath, AggInfo, UniquePath);
 from backend.nodes.generated.node_enums import (RTE_GROUP, RTE_RELATION, AGG_PLAIN, AGG_SORTED, AGG_HASHED,
-    AGGSPLIT_SIMPLE, UPPERREL_GROUP_AGG, UPPERREL_DISTINCT, LIMIT_OPTION_COUNT);
+    AGGSPLIT_SIMPLE, UPPERREL_GROUP_AGG, RELOPT_OTHER_UPPER_REL, UPPERREL_DISTINCT, LIMIT_OPTION_COUNT);
 from backend.nodes.generated.nodetags import (T_Agg, T_Group, T_Unique);
 from backend.catalog.catstore import (Datum);
 from backend.catalog.generated.pg_type_d import (INT8OID);
@@ -66,7 +66,13 @@ from backend.optimizer.plan.groupingsets import (GroupingSetsData, grouping_sets
     consider_groupingsets_paths);
 from backend.optimizer.util.pathnode_append import (create_append_path, AppendPathInput);
 from backend.optimizer.prep.reduce_oj import (remove_nulling_relids);
-from backend.nodes.bitmapset import (bms_make_singleton);
+from backend.nodes.bitmapset import (bms_make_singleton, bms_members);
+from backend.optimizer.util.partinfo import (PartitionScheme, IS_PARTITIONED_REL, relPartRel, relPartScheme,
+    relPartExprs);
+from backend.optimizer.util.joinrel_part import (find_appinfos_by_relids, adjust_appendrel_attrs_n);
+from backend.optimizer.util.pathnode import (is_dummy_rel);
+from backend.optimizer.util.plancore import (copy_pathtarget);
+from backend.nodes.nodeFuncs import (exprCollation);
 
 const BTREE_AM_OID: int = 403;
 const HASH_AM_OID: int = 405;
@@ -625,27 +631,151 @@ pub safe func create_grouping_paths(root: PRoot, input_rel: RelOptInfo, target: 
                 None => { can_hash = grouping_is_hashable(root.processed_groupClause); }
             }
         }
-        # create_partial_grouping_paths returns NULL without partial input paths or an eagerly grouped rel (and
-        # can_partial_agg is false with grouping sets)
-        if (input_rel.partial_pathlist != None and parse.groupingSets == None) { throw notYet("partial aggregation"); }
-        add_paths_to_grouping_rel(root, input_rel, grouped_rel, agg_costs, can_sort, can_hash, havingQual, gd);
-        if (grouped_rel.pathlist == None) {
-            throw planReport("0A000", "could not implement GROUP BY",
-                "Some of the datatypes only support hashing, while others only support sorting.", "planner.c", 4443,
-                "create_ordinary_grouping_paths");
+        var patype = PARTITIONWISE_AGGREGATE_NONE;
+        if (root.env.settings.enable_partitionwise_aggregate and parse.groupingSets == None) {
+            patype = PARTITIONWISE_AGGREGATE_FULL;
         }
+        var g = GroupingExtra(agg_costs, can_sort, can_hash, target_parallel_safe);
+        g.havingQual = havingQual;
+        g.targetList = parse.targetList;
+        g.patype = patype;
+        create_ordinary_grouping_paths(root, input_rel, grouped_rel, gd, g);
     }
     set_cheapest(grouped_rel);
     return grouped_rel;
 }
 
+const PARTITIONWISE_AGGREGATE_NONE: int = 0;
+const PARTITIONWISE_AGGREGATE_FULL: int = 1;
+
+## GroupPathExtraData (with the grouping flags as booleans).
+class GroupingExtra {
+    pub var agg_costs: AggClauseCosts;
+    pub var can_sort: bool = false;
+    pub var can_hash: bool = false;
+    pub var target_parallel_safe: bool = false;
+    pub var havingQual: NodeList? = None;
+    pub var targetList: NodeList? = None;
+    pub var patype: int = 0;
+
+    pub func constructor(agg_costs: AggClauseCosts, can_sort: bool, can_hash: bool, target_parallel_safe: bool) {
+        self.agg_costs = agg_costs;
+        self.can_sort = can_sort;
+        self.can_hash = can_hash;
+        self.target_parallel_safe = target_parallel_safe;
+    }
+}
+
+## create_ordinary_grouping_paths(root, input_rel, grouped_rel, agg_costs, gd, extra, &partially_grouped_rel).
+## Partitionwise aggregation is done in full only: partial aggregation is not supported yet.
+safe func create_ordinary_grouping_paths(root: PRoot, input_rel: RelOptInfo, grouped_rel: RelOptInfo,
+        gd: GroupingSetsData?, extra: GroupingExtra): void {
+    let parse = root.q;
+    var patype = PARTITIONWISE_AGGREGATE_NONE;
+    if (extra.patype != PARTITIONWISE_AGGREGATE_NONE and IS_PARTITIONED_REL(input_rel)) {
+        if (extra.patype == PARTITIONWISE_AGGREGATE_FULL and
+                group_by_has_partkey(input_rel, extra.targetList, parse.groupClause)) {
+            patype = PARTITIONWISE_AGGREGATE_FULL;
+        }
+    }
+    # create_partial_grouping_paths returns NULL without partial input paths or an eagerly grouped rel (and
+    # can_partial_agg is false with grouping sets)
+    if (input_rel.partial_pathlist != None and parse.groupingSets == None) { throw notYet("partial aggregation"); }
+    if (patype != PARTITIONWISE_AGGREGATE_NONE) {
+        create_partitionwise_grouping_paths(root, input_rel, grouped_rel, gd, patype, extra);
+    }
+    add_paths_to_grouping_rel(root, input_rel, grouped_rel, extra.agg_costs, extra.can_sort, extra.can_hash,
+        extra.havingQual, gd, extra.targetList);
+    if (grouped_rel.pathlist == None) {
+        throw planReport("0A000", "could not implement GROUP BY",
+            "Some of the datatypes only support hashing, while others only support sorting.", "planner.c", 4443,
+            "create_ordinary_grouping_paths");
+    }
+}
+
+## create_partitionwise_grouping_paths(root, input_rel, grouped_rel, partially_grouped_rel, agg_costs, gd, patype,
+## extra).
+safe func create_partitionwise_grouping_paths(root: PRoot, input_rel: RelOptInfo, grouped_rel: RelOptInfo,
+        gd: GroupingSetsData?, patype: int, extra: GroupingExtra): void {
+    let target = asTarget(grouped_rel.reltarget);
+    var grouped_live_children: list[RelOptInfo] = [];
+    for (i in bms_members(input_rel.live_parts)) {
+        let child_input_rel: RelOptInfo = relPartRel(input_rel, i)!;
+        if (is_dummy_rel(child_input_rel)) { continue; }
+        var child_target = copy_pathtarget(target);
+        let appinfos = find_appinfos_by_relids(root, child_input_rel.relids);
+        let texprs = target.exprs;
+        let cexprs = adjust_appendrel_attrs_n(root, texprs, appinfos);
+        child_target.exprs = asList(cexprs);
+        var child_extra = GroupingExtra(extra.agg_costs, extra.can_sort, extra.can_hash, extra.target_parallel_safe);
+        let hq = extra.havingQual;
+        child_extra.havingQual = asList(adjust_appendrel_attrs_n(root, hq, appinfos));
+        let tl = extra.targetList;
+        child_extra.targetList = asList(adjust_appendrel_attrs_n(root, tl, appinfos));
+        child_extra.patype = patype;
+        # make_grouping_rel
+        var child_grouped_rel = fetch_upper_rel(root, UPPERREL_GROUP_AGG, child_input_rel.relids);
+        child_grouped_rel.reloptkind = RELOPT_OTHER_UPPER_REL;
+        child_grouped_rel.reltarget = Some(child_target);
+        let chq = child_extra.havingQual;
+        if (child_input_rel.consider_parallel and extra.target_parallel_safe and
+                is_parallel_safe(root.env, root, chq)) {
+            child_grouped_rel.consider_parallel = true;
+        }
+        child_grouped_rel.pgs_mask = child_input_rel.pgs_mask;
+        child_grouped_rel.serverid = child_input_rel.serverid;
+        child_grouped_rel.userid = child_input_rel.userid;
+        child_grouped_rel.useridiscurrent = child_input_rel.useridiscurrent;
+        create_ordinary_grouping_paths(root, child_input_rel, child_grouped_rel, gd, child_extra);
+        set_cheapest(child_grouped_rel);
+        grouped_live_children.push(child_grouped_rel);
+    }
+    let hooks = root.plannerShared.hooks;
+    hooks.appendRelPaths(root, grouped_rel, grouped_live_children);
+}
+
+## group_by_has_partkey(input_rel, targetList, groupClause).
+func group_by_has_partkey(input_rel: RelOptInfo, targetList: NodeList?, groupClause: NodeList?): bool {
+    let groupexprs = get_sortgrouplist_exprs(groupClause, targetList);
+    if (input_rel.partexprs == None) { return false; }
+    let ps: PartitionScheme = relPartScheme(input_rel)!;
+    for (var cnt = 0; cnt < ps.partnatts; cnt = cnt + 1) {
+        let partcoll = ps.partcollation[cnt];
+        var found = false;
+        for (partexpr in relPartExprs(input_rel, cnt)) {
+            for (ge in groupexprs) {
+                let groupcoll = exprCollation(ge);
+                var groupexpr = ge;
+                match (ge) {
+                    Some(g) => {
+                        if (g.tag == T_RelabelType) {
+                            let rt: RelabelType = g as RelabelType;
+                            groupexpr = rt.arg;
+                        }
+                    }
+                    None => { }
+                }
+                if (equal(groupexpr, partexpr)) {
+                    if (partcoll != 0 and groupcoll != 0 and partcoll != groupcoll) { return false; }
+                    found = true;
+                    break;
+                }
+            }
+            if (found) { break; }
+        }
+        if (not found) { return false; }
+    }
+    return true;
+}
+
 ## add_paths_to_grouping_rel(root, input_rel, grouped_rel, NULL, agg_costs, NULL, extra).
 safe func add_paths_to_grouping_rel(root: PRoot, input_rel: RelOptInfo, grouped_rel: RelOptInfo,
-    agg_costs: AggClauseCosts, can_sort: bool, can_hash: bool, havingQual: NodeList?, gd: GroupingSetsData?): void {
+    agg_costs: AggClauseCosts, can_sort: bool, can_hash: bool, havingQual: NodeList?, gd: GroupingSetsData?,
+    targetList: NodeList?): void {
     let parse = root.q;
     let cheapest_path = asPath(input_rel.cheapest_total_path);
     let target = asTarget(grouped_rel.reltarget);
-    let dNumGroups = get_number_of_groups(root, cheapest_path.rows, gd, parse.targetList);
+    let dNumGroups = get_number_of_groups(root, cheapest_path.rows, gd, targetList);
     if (can_sort) {
         for (path0 in pathCells(input_rel.pathlist)) {
             check_group_keys_reordering(root, path0);
