@@ -60,7 +60,7 @@ FAMILIES = [
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
-    ("reg", ["regproc", "partitionfuncs", "enum_funcs", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
+    ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication",
              "backend.catalog.objectaddress"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
@@ -661,6 +661,8 @@ def emit_fmgrtypes(types):
     w("    pub let typstorage: string = \"p\";")
     w("    pub let typreceive: int = 0;")
     w("    pub let typsend: int = 0;")
+    w("    ## typbasetype: a domain's base type (0 for every bootstrap type: none is a domain)")
+    w("    pub let typbasetype: int = 0;")
     w("}")
     w("")
     w("pub func fmgrTypeRows(): list[FmgrTypeRow] {")
