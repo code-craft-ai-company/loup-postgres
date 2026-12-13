@@ -1,11 +1,14 @@
 # Current work — 2026-12-08
 
-## HANDOFF (2026-12-11, lead)
-- main a3faffd = waves 12a-12f + 13a, all verified (integration 4b8d66e: check, build, unit 230/230, 27/27 wire corpora
-  identical to the reference; 13a on 613ed02). Public remote: origin = github.com/code-craft-ai-company/loup-postgres
-  (pushed ec15ba5 2026-12-11 with the user's OK; ask before each push; use GITHUB_TOKEN="" for gh/git push).
-  Running: 13b DDL gaps (558xx), 13d error-path memory runaway + subselect timeout (557xx). Integration and merged
-  agent worktrees removed.
+## HANDOFF (2026-12-13, lead)
+- main aa8c0db = wave 13 complete (13a-13f), all verified (integration 540da3c: check, build, unit 235/235, 30/30 wire
+  identical; regress join 3455/26 s, subselect 1377, with 455, partition_prune 774, partition_join 918). No agents
+  running; all worktrees removed. origin = github.com/code-craft-ai-company/loup-postgres, pushed up to ec15ba5
+  (ask the user before each push; GITHUB_TOKEN="" for gh/git push). Next: full regress_each scoreboard (243 tests,
+  per-test 16 G cap; join needs --setup create_index) to pick wave 14. Candidates: Memoize cache, matview/CTAS/SELECT
+  INTO, CREATE TYPE base types, MERGE, anonymous record types at run time, partial partitionwise aggregate,
+  parallel plans.
+
 - 2026-12-12: wave 13f MERGED (478724e; tree identical to the agent-verified e7ad8b4 = main 655d75a + 13f): WITH
   RECURSIVE SEARCH/CYCLE (rewriteSearchCycle port), record compare/hash, row comparisons, random(), data-modifying
   WITH runs to completion, Materialize keeps param_info (lateral VALUES 865 s -> 2.2 s), btree = ANY descends per
