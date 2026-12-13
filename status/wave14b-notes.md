@@ -54,8 +54,34 @@ Branch `worktree-agent-a4bbdec4a26896b5c`. Scratch: `$LOUP_PG_SCRATCH/wave14-gen
   function-scan row marks (wholeRowVar of the function's rowtype).
 - Fixed on the way: ALTER ... SET EXPRESSION pass ran ATPostAlterTypeCleanup twice ("cache lookup failed for
   constraint" in inherit).
-- Not yet: updatable views as MERGE targets (14c), transition tables, row marks on inheritance trees,
-  PlaceHolderVar in RETURNING, EXPLAIN via plpgsql EXECUTE, whole-row join Vars with nullingrels.
+- Row marks on inheritance trees (inherit.c: each child of a marked UPDATE/DELETE/MERGE source gets a
+  PlanRowMark, tableoid<N> junk column); PlaceHolderVars of the subplan in RETURNING / MERGE actions (setrefs).
+- Not yet (left in the regress diffs): updatable views and RLS as MERGE targets (14c), transition tables
+  (triggers), whole-row join Vars with nullingrels ("no relation entry for relid 4", needs the PHV path of
+  flatten_join_alias_vars), FULL JOIN against constant ECs, MULTIEXPR sub-selects, COPY (query) TO, COPY
+  json, typed tables, CREATE STATISTICS, information_schema, record_in / cstring_out, pg_relation_filenode,
+  function EXECUTE privileges (gf1), materialized views, DECLARE CURSOR, ALTER ... SET EXPRESSION re-checking
+  a whole-row CHECK constraint.
+
+## Measurements (regress_each; before = main at the start of the wave, after = 83bad6a-equivalent b7/b8)
+
+Diff lines / peak MB / seconds (seconds under heavy machine load: 3 agents' builds and tests).
+
+| test | before | after (b8 = 83bad6a) |
+|---|---|---|
+| generated_stored | 2426 / 1441 / 7 | 85 / 2003 / 46 |
+| generated_virtual | 2524 / 1441 / 7 | 137 / 1899 / 43 |
+| merge | 2456 / 1314 / 6 | 309 / 1450 / 20 |
+| with | 455 / 1460 / 7 | 221 / 1478 / 23 |
+| insert | 194 / 1633 / 13 | 162 / 1647 / 46 |
+| update | 316 / 1409 / 8 | 303 / 1421 / 28 |
+| triggers | 1048 / 1520 / 21 | 1050 / 1537 / 69 (MERGE now runs into missing transition tables) |
+| partition_prune | 774 / 1496 / 17 | 650 / 1524 / 56 |
+| inherit | 556 / 2438 / 35 | 516 / 2454 / 99 |
+| copy2 | 979 / 1324 / 6 | 928 / 1335 / 13 |
+
+Logs: $LOUP_PG_SCRATCH/wave14-generated-merge/regress-before, regress-b8 (summary.txt each). Wire corpus
+tests/compat/wire/generated-merge.cases (111 cases) is identical to the 19.0 reference.
 
 ## Shared files touched (minimal)
 
@@ -65,4 +91,5 @@ modifytable.loup, copy.loup, trigger_exec.loup (WHEN expansion), tablecmds*.loup
 (attgenerated in the descriptors); later: trigger_exec.loup (statement-trigger bitmask), execExpr/execExprInterp
 (RETURNING OLD/NEW, ConvertRowtypeExpr, row NullTest), execnodes (TupleDesc.attstored, ExprContext old/new),
 subselect/paramassign (outer MERGE/RETURNING params), appendinfo, ruleutils, tablecmds_alter, pl_exec_stmts,
-utility.loup (BeginCopy gets the source text).
+utility.loup (BeginCopy gets the source text), optimizer/util/inherit.loup (row marks), rewriteGenerated
+(whole-row expansion).
