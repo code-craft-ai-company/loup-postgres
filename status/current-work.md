@@ -15,6 +15,14 @@
   Biggest: stats_ext 5911, geometry 5135, rowsecurity 5062, join 4492 (no create_index setup), tsearch 4122,
   collate.icu.utf8 3032, stats_import 2530, generated_virtual 2524, merge 2456, generated_stored 2426, tstypes 2340,
   foreign_data 2335, publication 2308, jsonb 2210, without_overlaps 2173, updatable_views 2101, privileges 2077.
+- 2026-12-13: wave 14a MERGED (b12c7f7): DROP over view dependency cycles, stack depth limit (asm rsp probe;
+  limit = max_stack_depth x 4 capped at 7 MB because native frames are ~128 kB per SQL-function level: runaway
+  recursion stops after ~55-60 levels vs upstream's 4215; specs A12), LOCK TABLE + pg_locks (no waiting: a conflict
+  with another session is refused), version() = "PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by Loup Lite
+  1.36.1, 64-bit", Memoize cache (LRU, EXPLAIN ANALYZE line), EXPLAIN inside PL/pgSQL. lock and infinite_recurse 0
+  diff lines (were DEAD), memoize 422 -> 172. CLAUDE.md var-from-param rule narrowed. Lead verify on main 93997e3
+  (full unit suite + full scoreboard with 14a's final binary): $LOUP_PG_SCRATCH/lead/verify-14a/ — watch for tests
+  that recursed deeper than ~55 levels before (would now hit 54001).
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
