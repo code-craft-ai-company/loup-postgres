@@ -54,7 +54,7 @@ FMGR = os.path.join(UTILS, "fmgr")
 # family -> the ADT modules whose functions its adapter module wraps (first module wins on a duplicate name)
 FAMILIES = [
     ("int", ["bool", "int", "int8", "oid", "xid"]),
-    ("float", ["float"]),
+    ("float", ["float", "pseudorandomfuncs"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting"]),
@@ -307,7 +307,9 @@ def type_cache(procs, types):
         return 0
 
     for t in types:
-        if t.typtype == "p":
+        # pseudo-types have no opclasses, but for record (record_ops) and record[] (array_ops), which
+        # lookup_type_cache finds as for any other type (SEARCH / CYCLE columns, UNION of records)
+        if t.typtype == "p" and t.name not in ("record", "_record"):
             continue
         bt = default_opclass("btree", t)
         if bt is not None:
