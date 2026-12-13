@@ -14,6 +14,13 @@
   cache, anonymous record types at run time, MERGE, temp schema pg_temp_<pid> vs backend slot number.
   lead-integrate-13d now = main (13b, 13f) + 13d; unit on main+13b+13d was 0 failed (177 + 57 timeouts, rerun not run).
   Plan: merge 13e's branch into it when 13e reports, then verify once and merge to main.
+- 2026-12-12: wave 13e DONE (5f6eaeb, includes main 655d75a): partition schemes, run-time pruning (Subplans
+  Removed / never executed), partitionwise join (equal + merged bounds) and full partitionwise aggregate, ordered
+  Appends. partition_prune 2212->770, partition_join 4167->918, partition_aggregate 1202->812, inherit 769->556.
+  New Loup ask native-var-from-param-reassigned-some.md (+ CLAUDE.md rule; 11 unchanged sites listed in
+  wave13e-notes.md). lead-integrate-13d 540da3c = main 3277849 (13b,13c,13f) + 13d + 13e + 2 CLAUDE.md rules,
+  verifying in $LOUP_PG_SCRATCH/lead/verify-int13de/. When green: merge into main, remove the 13d/13e worktrees,
+  then a full regress_each scoreboard (243 tests) to pick wave 14.
 - 2026-12-12: wave 13b MERGED (7da0281; tree identical to the agent-verified 0d8c4af): COMMENT ON + initdb
   descriptions, CREATE TABLE LIKE, domains (NOT NULL/CHECK in the executor), CREATE/DROP CAST. Regress: domain
   2325->488, create_table_like 860->380, opr_sanity 2458->49, alter_table 1768->1143, indexing 862->311. Open
