@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
-# Run pg_regress tests one at a time, each as test_setup + <test> against a fresh Loup server, under a memory cap.
+# Run pg_regress tests one at a time, each as test_setup [+ setup tests] + <test> against a fresh Loup server,
+# under a memory cap.
 # Prints "<test> <diff lines|NA> <peak RSS MB> <seconds> <ok|OOM|DEAD|TIMEOUT>" per test and appends it to
 # <outdir>/summary.txt. Does not touch tests/compat/ (the scoreboard JSON is run_regress.py's job).
-#   tests/harness/regress_each.sh [--port P] [--mem-max 16G] [--timeout 900] [--out DIR] test...
+#   tests/harness/regress_each.sh [--port P] [--mem-max 16G] [--timeout 900] [--out DIR] [--setup "t1 t2"] test...
+# --setup runs more tests after test_setup, before each test: the earlier schedule groups whose objects the test
+# expects (join and others need create_index's tenk1 / onek indexes and create_misc's tables).
 # LOUP_POSTGRES_BIN overrides the binary (default build/postgres; copy it first if a build may replace it).
 # The cap is a systemd user scope (MemoryMax, no swap): a runaway server is killed alone instead of the
 # kernel's global OOM killer picking among builds and agents.
 set -u
 cd "$(dirname "$0")/../.."
 . tools/env.sh
-port=54392; mem=16G; tmo=900; out="$LOUP_PG_SCRATCH/regress-each"
+port=54392; mem=16G; tmo=900; out="$LOUP_PG_SCRATCH/regress-each"; setup=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --port) port="$2"; shift 2 ;;
         --mem-max) mem="$2"; shift 2 ;;
         --timeout) tmo="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
+        --setup) setup="$2"; shift 2 ;;
         *) break ;;
     esac
 done
-[ $# -gt 0 ] || { echo "usage: $0 [--port P] [--mem-max 16G] [--timeout S] [--out DIR] test..." >&2; exit 2; }
+[ $# -gt 0 ] || { echo "usage: $0 [--port P] [--mem-max 16G] [--timeout S] [--out DIR] [--setup \"t1 t2\"] test..." >&2; exit 2; }
 R="$PWD/third_party/pg-ref"
 IN="$PWD/tests/upstream/src/test/regress"
 pidfile="tests/harness/tmp_check/loup-$port.pid"
@@ -32,7 +36,7 @@ for t in "$@"; do
     start=$(date +%s)
     ( cd "$o" && PGTZ=America/Los_Angeles PGDATESTYLE="Postgres, MDY" timeout "$tmo" "$R/bin/pg_regress" \
         --host 127.0.0.1 --port "$port" --bindir "$R/bin" --dlpath "$R/lib" --inputdir "$IN" --outputdir "$o" \
-        --expecteddir "$IN" --max-connections 20 test_setup "$t" > "$o/pg_regress.stdout" 2>&1 )
+        --expecteddir "$IN" --max-connections 20 test_setup $setup "$t" > "$o/pg_regress.stdout" 2>&1 )
     rc=$?
     secs=$(( $(date +%s) - start ))
     if kill -0 "$pid" 2>/dev/null; then

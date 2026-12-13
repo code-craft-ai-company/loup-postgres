@@ -1,0 +1,443 @@
+@mode(host.dual)
+
+# Rewriting the SEARCH and CYCLE clauses of a recursive CTE into plain SQL constructs (extra columns computed in
+# both arms of the UNION). Upstream: src/backend/rewrite/rewriteSearchCycle.c (rewriteSearchAndCycle), called from
+# fireRIRrules for every CTE that has one of the clauses.
+#
+# The upstream comment has the shapes; briefly, for SEARCH BREADTH FIRST BY c1, c2 SET sqc:
+#     SELECT cols, ROW(0, c1, c2) FROM (query1) "*TLOCRN*"(cols)
+#   UNION [ALL]
+#     SELECT cols, ROW(sqc.depth + 1, c1, c2) FROM (SELECT trosl, ctename.sqc FROM ctename) "*TROCRN*"(cols, sqc)
+# DEPTH FIRST uses ARRAY[ROW(c1, c2)] and sqc || ARRAY[ROW(c1, c2)]; CYCLE c1, c2 SET cmc TO v DEFAULT d USING cpa
+# adds cmc (d, then CASE WHEN ROW(c1, c2) = ANY (cpa) THEN v ELSE d END) and cpa (the path array), and the
+# condition cmc <> v on the recursive arm.
+#
+# Upstream shares some subtrees between the two arms (the RowExpr of the path columns, the mark value and
+# default); here each use is a copy, so no later in-place change of one arm can reach the other.
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (lappend, lappend_int, lappend_oid, listCells, listInts, makeList);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.value import (makeString);
+from backend.nodes.generated.value import (StringValue);
+from backend.nodes.generated.node_enums import (CMD_SELECT, RTE_SUBQUERY, RTE_CTE, COERCE_IMPLICIT_CAST,
+    COERCE_EXPLICIT_CALL);
+from backend.nodes.generated.primnodes import (Var, TargetEntry, RowExpr, ArrayExpr, FieldSelect, CaseExpr, CaseWhen,
+    ScalarArrayOpExpr, RangeTblRef, Alias);
+from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, CommonTableExpr, CTESearchClause,
+    CTECycleClause, SetOperationStmt);
+from backend.nodes.makefuncs import (makeVar, makeTargetEntry, makeFromExpr, makeConst, makeFuncExpr, make_opclause,
+    makeAlias);
+from backend.catalog.generated.pg_type_d import (RECORDOID, RECORDARRAYOID, INT8OID, BOOLOID);
+from backend.catalog.generated.pg_operator_d import (RECORD_EQ_OP);
+from backend.utils.fmgroids import (F_ARRAY_CAT, F_INT8INC);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED);
+from backend.parser.parse_node import (ParseState, plainError);
+from backend.parser.parse_relation import (rt_fetch);
+from backend.parser.analyze import (makeSortGroupClauseForSetOp);
+from backend.rewrite.rewriteManip import (IncrementVarSublevelsUp);
+
+func scNameOf(n: Node?): string {
+    let s: StringValue = n! as StringValue;
+    return s.sval!;
+}
+
+## A new List of String nodes with the same names.
+func scCopyNames(l: NodeList?): NodeList? {
+    var out: list[Node?] = [];
+    for (n in listCells(l)) { out.push(Some(makeString(scNameOf(n)))); }
+    return makeList(out);
+}
+
+## make_path_rowexpr: a RowExpr of the named columns of the CTE (Vars of range table entry 1).
+func make_path_rowexpr(cte: CommonTableExpr, col_list: NodeList?): RowExpr {
+    let names = listCells(cte.ctecolnames);
+    let types = listInts(cte.ctecoltypes);
+    let typmods = listInts(cte.ctecoltypmods);
+    let colls = listInts(cte.ctecolcollations);
+    var args: list[Node?] = [];
+    var colnames: list[Node?] = [];
+    for (c in listCells(col_list)) {
+        let colname = scNameOf(c);
+        for (var i = 0; i < names.length(); i = i + 1) {
+            if (scNameOf(names[i]) == colname) {
+                var v: Var? = None;
+                safe { v = Some(makeVar(1, i + 1, types[i], typmods[i], colls[i], 0)); }
+                let vn: Node = v!;
+                args.push(Some(vn));
+                colnames.push(Some(makeString(colname)));
+                break;
+            }
+        }
+    }
+    let rowexpr = RowExpr();
+    safe {
+        rowexpr.row_typeid = RECORDOID;
+        rowexpr.row_format = COERCE_IMPLICIT_CAST;
+        rowexpr.location = -1;
+        rowexpr.args = makeList(args);
+        rowexpr.colnames = makeList(colnames);
+    }
+    return rowexpr;
+}
+
+## make_path_initial_array: ARRAY[rowexpr] (record[]).
+func make_path_initial_array(rowexpr: RowExpr): Node {
+    let arr = ArrayExpr();
+    let rn: Node = rowexpr;
+    safe {
+        arr.array_typeid = RECORDARRAYOID;
+        arr.element_typeid = RECORDOID;
+        arr.location = -1;
+        arr.elements = makeList([Some(rn)]);
+    }
+    return arr;
+}
+
+## make_path_cat_expr: array_cat(<column path_varattno of entry 1>, ARRAY[rowexpr]).
+safe func make_path_cat_expr(rowexpr: RowExpr, path_varattno: int): Node {
+    let arr = make_path_initial_array(rowexpr);
+    let pathVar: Node = makeVar(1, path_varattno, RECORDARRAYOID, -1, 0, 0);
+    let f: Node = makeFuncExpr(F_ARRAY_CAT, RECORDARRAYOID, makeList([Some(pathVar), Some(arr)]), 0, 0,
+        COERCE_EXPLICIT_CALL);
+    return f;
+}
+
+## A target entry of a new arm: column i + 1 of entry 1, with the resorigtbl / resorigcol of the old arm's.
+safe func scColumnTle(cte: CommonTableExpr, i: int, oldTlist: NodeList?): TargetEntry {
+    let v: Node = makeVar(1, i + 1, listInts(cte.ctecoltypes)[i], listInts(cte.ctecoltypmods)[i],
+        listInts(cte.ctecolcollations)[i], 0);
+    var tle = makeTargetEntry(Some(v), i + 1, Some(scNameOf(listCells(cte.ctecolnames)[i])), false);
+    let old: TargetEntry = listCells(oldTlist)[i]! as TargetEntry;
+    tle.resorigtbl = old.resorigtbl;
+    tle.resorigcol = old.resorigcol;
+    return tle;
+}
+
+## A subquery range table entry over `subquery`, named `aliasname` with `colnames`.
+safe func scSubqueryRte(aliasname: string, colnames: NodeList?, subquery: Query): RangeTblEntry {
+    var rte = RangeTblEntry();
+    rte.rtekind = RTE_SUBQUERY;
+    rte.alias = None;
+    let a: Node = makeAlias(Some(aliasname), colnames);
+    rte.eref = Some(a);
+    let sq: Node = subquery;
+    rte.subquery = Some(sq);
+    rte.inFromCl = true;
+    return rte;
+}
+
+func appendColname(rte: RangeTblEntry, name: string): void {
+    let e: Alias = rte.eref! as Alias;
+    safe { e.colnames = Some(lappend(e.colnames, Some(makeString(name)))); }
+}
+
+## rewriteSearchAndCycle(cte): a copy of the CTE with its SEARCH / CYCLE clauses expanded.
+pub safe func rewriteSearchAndCycle(pstate: ParseState, cte0: CommonTableExpr): CommonTableExpr {
+    let cte: CommonTableExpr = copyObject(Some(cte0))! as CommonTableExpr;
+    let ctequery: Query = cte.ctequery! as Query;
+    let sos: SetOperationStmt = ctequery.setOperations! as SetOperationStmt;
+    let lref: RangeTblRef = sos.larg! as RangeTblRef;
+    let rref: RangeTblRef = sos.rarg! as RangeTblRef;
+    var rte1 = rt_fetch(lref.rtindex, ctequery.rtable);
+    var rte2 = rt_fetch(rref.rtindex, ctequery.rtable);
+    let sub1: Query = rte1.subquery! as Query;
+    let sub2: Query = rte2.subquery! as Query;
+
+    var hasSearch = false;
+    var breadthFirst = false;
+    var seqColumn = "";
+    var searchCols: NodeList? = None;
+    match (cte.search_clause) {
+        Some(sn) => {
+            let sc: CTESearchClause = sn as CTESearchClause;
+            hasSearch = true;
+            breadthFirst = sc.search_breadth_first;
+            seqColumn = sc.search_seq_column!;
+            searchCols = sc.search_col_list;
+        }
+        None => {}
+    }
+    var hasCycle = false;
+    var cc = CTECycleClause();
+    match (cte.cycle_clause) {
+        Some(cn) => {
+            let c: CTECycleClause = cn as CTECycleClause;
+            cc = c;
+            hasCycle = true;
+        }
+        None => {}
+    }
+
+    var search_seq_type = 0;
+    if (hasSearch) {
+        if (breadthFirst) { search_seq_type = RECORDOID; } else { search_seq_type = RECORDARRAYOID; }
+    }
+    let ncols = listLength(cte.ctecolnames);
+    var sqc_attno = 0;
+    var cmc_attno = 0;
+    var cpa_attno = 0;
+    if (hasSearch) { sqc_attno = ncols + 1; }
+    if (hasCycle) {
+        cmc_attno = ncols + 1;
+        cpa_attno = ncols + 2;
+        if (hasSearch) {
+            cmc_attno = cmc_attno + 1;
+            cpa_attno = cpa_attno + 1;
+        }
+    }
+
+    # the new left arm
+    var newq1 = Query();
+    newq1.commandType = CMD_SELECT;
+    newq1.canSetTag = true;
+    let newsub1: Query = copyObject(Some(sub1))! as Query;
+    let ns1: Node = newsub1;
+    IncrementVarSublevelsUp(Some(ns1), 1, 1);
+    let lrte = scSubqueryRte("*TLOCRN*", scCopyNames(cte.ctecolnames), newsub1);
+    let lrten: Node = lrte;
+    newq1.rtable = makeList([Some(lrten)]);
+    var rtr1 = RangeTblRef();
+    rtr1.rtindex = 1;
+    let rtr1n: Node = rtr1;
+    let fe1: Node = makeFromExpr(makeList([Some(rtr1n)]), None);
+    newq1.jointree = Some(fe1);
+    var tl1: list[Node?] = [];
+    for (var i = 0; i < ncols; i = i + 1) {
+        let tle: Node = scColumnTle(cte, i, sub1.targetList);
+        tl1.push(Some(tle));
+    }
+    if (hasSearch) {
+        var texpr: Node? = None;
+        if (breadthFirst) {
+            var row = make_path_rowexpr(cte, searchCols);
+            let zero: Node = makeConst(INT8OID, -1, 0, 8, [0, 0, 0, 0, 0, 0, 0, 0], false, true);
+            var args: list[Node?] = [Some(zero)];
+            for (a in listCells(row.args)) { args.push(a); }
+            var names: list[Node?] = [Some(makeString("*DEPTH*"))];
+            for (a in listCells(row.colnames)) { names.push(a); }
+            row.args = makeList(args);
+            row.colnames = makeList(names);
+            let rn: Node = row;
+            texpr = Some(rn);
+        } else {
+            texpr = Some(make_path_initial_array(make_path_rowexpr(cte, searchCols)));
+        }
+        let tle: Node = makeTargetEntry(texpr, tl1.length() + 1, Some(seqColumn), false);
+        tl1.push(Some(tle));
+    }
+    if (hasCycle) {
+        let markTle: Node = makeTargetEntry(copyObject(cc.cycle_mark_default), tl1.length() + 1,
+            cc.cycle_mark_column, false);
+        tl1.push(Some(markTle));
+        let pathTle: Node = makeTargetEntry(Some(make_path_initial_array(make_path_rowexpr(cte, cc.cycle_col_list))),
+            tl1.length() + 1, cc.cycle_path_column, false);
+        tl1.push(Some(pathTle));
+    }
+    newq1.targetList = makeList(tl1);
+    let nq1: Node = newq1;
+    rte1.subquery = Some(nq1);
+    if (hasSearch) { appendColname(rte1, seqColumn); }
+    if (hasCycle) {
+        appendColname(rte1, cc.cycle_mark_column!);
+        appendColname(rte1, cc.cycle_path_column!);
+    }
+
+    # the new right arm
+    var newq2 = Query();
+    newq2.commandType = CMD_SELECT;
+    newq2.canSetTag = true;
+    var ewclItems: list[Node?] = [];
+    for (n in listCells(cte.ctecolnames)) { ewclItems.push(Some(makeString(scNameOf(n)))); }
+    if (hasSearch) { ewclItems.push(Some(makeString(seqColumn))); }
+    if (hasCycle) {
+        ewclItems.push(Some(makeString(cc.cycle_mark_column!)));
+        ewclItems.push(Some(makeString(cc.cycle_path_column!)));
+    }
+
+    # the recursive reference, two levels up from the right arm's subquery, in its top range table
+    var cte_rtindex = -1;
+    let rt2 = listCells(sub2.rtable);
+    for (var rti = 1; rti <= rt2.length(); rti = rti + 1) {
+        let e: RangeTblEntry = rt2[rti - 1]! as RangeTblEntry;
+        if (e.rtekind == RTE_CTE and e.ctename != None and e.ctename! == cte.ctename! and e.ctelevelsup == 2) {
+            cte_rtindex = rti;
+            break;
+        }
+    }
+    if (cte_rtindex <= 0) {
+        throw plainError(ERRCODE_FEATURE_NOT_SUPPORTED, "with a SEARCH or CYCLE clause, the recursive reference to " +
+            "WITH query \"" + cte.ctename! + "\" must be at the top level of its right-hand SELECT",
+            "rewriteSearchCycle.c", 408, "rewriteSearchAndCycle");
+    }
+
+    var newsub2: Query = copyObject(Some(sub2))! as Query;
+    let ns2: Node = newsub2;
+    IncrementVarSublevelsUp(Some(ns2), 1, 1);
+    var tl2sub: list[Node?] = listCells(newsub2.targetList);
+    if (hasSearch) {
+        let v: Node = makeVar(cte_rtindex, sqc_attno, search_seq_type, -1, 0, 0);
+        let tle: Node = makeTargetEntry(Some(v), tl2sub.length() + 1, Some(seqColumn), false);
+        tl2sub.push(Some(tle));
+    }
+    if (hasCycle) {
+        let mv: Node = makeVar(cte_rtindex, cmc_attno, cc.cycle_mark_type, cc.cycle_mark_typmod,
+            cc.cycle_mark_collation, 0);
+        let mtle: Node = makeTargetEntry(Some(mv), tl2sub.length() + 1, cc.cycle_mark_column, false);
+        tl2sub.push(Some(mtle));
+        let pv: Node = makeVar(cte_rtindex, cpa_attno, RECORDARRAYOID, -1, 0, 0);
+        let ptle: Node = makeTargetEntry(Some(pv), tl2sub.length() + 1, cc.cycle_path_column, false);
+        tl2sub.push(Some(ptle));
+    }
+    newsub2.targetList = makeList(tl2sub);
+    let rrte = scSubqueryRte("*TROCRN*", makeList(ewclItems), newsub2);
+    let rrten: Node = rrte;
+    newq2.rtable = makeList([Some(rrten)]);
+    var rtr2 = RangeTblRef();
+    rtr2.rtindex = 1;
+    let rtr2n: Node = rtr2;
+    if (hasCycle) {
+        # cmc <> cmv
+        let cmcVar: Node = makeVar(1, cmc_attno, cc.cycle_mark_type, cc.cycle_mark_typmod, cc.cycle_mark_collation,
+            0);
+        let ne: Node = make_opclause(cc.cycle_mark_neop, BOOLOID, false, Some(cmcVar), copyObject(cc.cycle_mark_value),
+            0, cc.cycle_mark_collation);
+        let fe2: Node = makeFromExpr(makeList([Some(rtr2n)]), Some(ne));
+        newq2.jointree = Some(fe2);
+    } else {
+        let fe2: Node = makeFromExpr(makeList([Some(rtr2n)]), None);
+        newq2.jointree = Some(fe2);
+    }
+    var tl2: list[Node?] = [];
+    for (var i = 0; i < ncols; i = i + 1) {
+        let tle: Node = scColumnTle(cte, i, sub2.targetList);
+        tl2.push(Some(tle));
+    }
+    if (hasSearch) {
+        var texpr: Node? = None;
+        if (breadthFirst) {
+            # ROW(sqc.depth + 1, cols)
+            var row = make_path_rowexpr(cte, searchCols);
+            var fs = FieldSelect();
+            let sqcVar: Node = makeVar(1, sqc_attno, RECORDOID, -1, 0, 0);
+            fs.arg = Some(sqcVar);
+            fs.fieldnum = 1;
+            fs.resulttype = INT8OID;
+            fs.resulttypmod = -1;
+            let fsn: Node = fs;
+            let inc: Node = makeFuncExpr(F_INT8INC, INT8OID, makeList([Some(fsn)]), 0, 0, COERCE_EXPLICIT_CALL);
+            var args: list[Node?] = [Some(inc)];
+            for (a in listCells(row.args)) { args.push(a); }
+            var names: list[Node?] = [Some(makeString("*DEPTH*"))];
+            for (a in listCells(row.colnames)) { names.push(a); }
+            row.args = makeList(args);
+            row.colnames = makeList(names);
+            let rn: Node = row;
+            texpr = Some(rn);
+        } else {
+            # sqc || ARRAY[ROW(cols)]
+            texpr = Some(make_path_cat_expr(make_path_rowexpr(cte, searchCols), sqc_attno));
+        }
+        let tle: Node = makeTargetEntry(texpr, tl2.length() + 1, Some(seqColumn), false);
+        tl2.push(Some(tle));
+    }
+    if (hasCycle) {
+        # CASE WHEN ROW(cols) = ANY (ARRAY[cpa]) THEN cmv ELSE cmd END
+        var saoe = ScalarArrayOpExpr();
+        saoe.location = -1;
+        saoe.opno = RECORD_EQ_OP;
+        saoe.useOr = true;
+        let rowN: Node = make_path_rowexpr(cte, cc.cycle_col_list);
+        let cpaVar: Node = makeVar(1, cpa_attno, RECORDARRAYOID, -1, 0, 0);
+        saoe.args = makeList([Some(rowN), Some(cpaVar)]);
+        var casewhen = CaseWhen();
+        casewhen.location = -1;
+        let saoeN: Node = saoe;
+        casewhen.expr = Some(saoeN);
+        casewhen.result = copyObject(cc.cycle_mark_value);
+        var caseexpr = CaseExpr();
+        caseexpr.location = -1;
+        caseexpr.casetype = cc.cycle_mark_type;
+        caseexpr.casecollid = cc.cycle_mark_collation;
+        let cwN: Node = casewhen;
+        caseexpr.args = makeList([Some(cwN)]);
+        caseexpr.defresult = copyObject(cc.cycle_mark_default);
+        let ceN: Node = caseexpr;
+        let mtle: Node = makeTargetEntry(Some(ceN), tl2.length() + 1, cc.cycle_mark_column, false);
+        tl2.push(Some(mtle));
+        # cpa || ARRAY[ROW(cols)]
+        let ptle: Node = makeTargetEntry(Some(make_path_cat_expr(make_path_rowexpr(cte, cc.cycle_col_list), cpa_attno)),
+            tl2.length() + 1, cc.cycle_path_column, false);
+        tl2.push(Some(ptle));
+    }
+    newq2.targetList = makeList(tl2);
+    let nq2: Node = newq2;
+    rte2.subquery = Some(nq2);
+    if (hasSearch) { appendColname(rte2, seqColumn); }
+    if (hasCycle) {
+        appendColname(rte2, cc.cycle_mark_column!);
+        appendColname(rte2, cc.cycle_path_column!);
+    }
+
+    # the added columns of the SetOperationStmt
+    var s = sos;
+    if (hasSearch) {
+        s.colTypes = Some(lappend_oid(s.colTypes, search_seq_type));
+        s.colTypmods = Some(lappend_int(s.colTypmods, -1));
+        s.colCollations = Some(lappend_oid(s.colCollations, 0));
+        if (not s.all) {
+            let g: Node = makeSortGroupClauseForSetOp(pstate, search_seq_type, true);
+            s.groupClauses = Some(lappend(s.groupClauses, Some(g)));
+        }
+    }
+    if (hasCycle) {
+        s.colTypes = Some(lappend_oid(s.colTypes, cc.cycle_mark_type));
+        s.colTypmods = Some(lappend_int(s.colTypmods, cc.cycle_mark_typmod));
+        s.colCollations = Some(lappend_oid(s.colCollations, cc.cycle_mark_collation));
+        if (not s.all) {
+            let g: Node = makeSortGroupClauseForSetOp(pstate, cc.cycle_mark_type, true);
+            s.groupClauses = Some(lappend(s.groupClauses, Some(g)));
+        }
+        s.colTypes = Some(lappend_oid(s.colTypes, RECORDARRAYOID));
+        s.colTypmods = Some(lappend_int(s.colTypmods, -1));
+        s.colCollations = Some(lappend_oid(s.colCollations, 0));
+        if (not s.all) {
+            let g: Node = makeSortGroupClauseForSetOp(pstate, RECORDARRAYOID, true);
+            s.groupClauses = Some(lappend(s.groupClauses, Some(g)));
+        }
+    }
+
+    # the added columns of the CTE query's target list
+    var q = ctequery;
+    if (hasSearch) {
+        let v: Node = makeVar(1, sqc_attno, search_seq_type, -1, 0, 0);
+        let tle: Node = makeTargetEntry(Some(v), listLength(q.targetList) + 1, Some(seqColumn), false);
+        q.targetList = Some(lappend(q.targetList, Some(tle)));
+    }
+    if (hasCycle) {
+        let mv: Node = makeVar(1, cmc_attno, cc.cycle_mark_type, cc.cycle_mark_typmod, cc.cycle_mark_collation, 0);
+        let mtle: Node = makeTargetEntry(Some(mv), listLength(q.targetList) + 1, cc.cycle_mark_column, false);
+        q.targetList = Some(lappend(q.targetList, Some(mtle)));
+        let pv: Node = makeVar(1, cpa_attno, RECORDARRAYOID, -1, 0, 0);
+        let ptle: Node = makeTargetEntry(Some(pv), listLength(q.targetList) + 1, cc.cycle_path_column, false);
+        q.targetList = Some(lappend(q.targetList, Some(ptle)));
+    }
+
+    # the added output columns of the CTE
+    var out = cte;
+    out.ctecolnames = makeList(ewclItems);
+    if (hasSearch) {
+        out.ctecoltypes = Some(lappend_oid(out.ctecoltypes, search_seq_type));
+        out.ctecoltypmods = Some(lappend_int(out.ctecoltypmods, -1));
+        out.ctecolcollations = Some(lappend_oid(out.ctecolcollations, 0));
+    }
+    if (hasCycle) {
+        out.ctecoltypes = Some(lappend_oid(out.ctecoltypes, cc.cycle_mark_type));
+        out.ctecoltypmods = Some(lappend_int(out.ctecoltypmods, cc.cycle_mark_typmod));
+        out.ctecolcollations = Some(lappend_oid(out.ctecolcollations, cc.cycle_mark_collation));
+        out.ctecoltypes = Some(lappend_oid(out.ctecoltypes, RECORDARRAYOID));
+        out.ctecoltypmods = Some(lappend_int(out.ctecoltypmods, -1));
+        out.ctecolcollations = Some(lappend_oid(out.ctecolcollations, 0));
+    }
+    return out;
+}

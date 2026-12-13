@@ -6,6 +6,20 @@
   (pushed ec15ba5 2026-12-11 with the user's OK; ask before each push; use GITHUB_TOKEN="" for gh/git push).
   Running: 13b DDL gaps (558xx), 13d error-path memory runaway + subselect timeout (557xx). Integration and merged
   agent worktrees removed.
+- 2026-12-12: wave 13b MERGED (7da0281; tree identical to the agent-verified 0d8c4af): COMMENT ON + initdb
+  descriptions, CREATE TABLE LIKE, domains (NOT NULL/CHECK in the executor), CREATE/DROP CAST. Regress: domain
+  2325->488, create_table_like 860->380, opr_sanity 2458->49, alter_table 1768->1143, indexing 862->311. Open
+  (status/wave13b-notes.md): matview/CTAS/SELECT INTO, CREATE TYPE base types (create_cast), composite domains.
+  diff_psql.sh now starts every run on a fresh copy of the reference template (a kept cluster leaked partitioning's
+  tables into views in an all-corpora run).
+- 2026-12-12: wave 13d DONE (merge-ready 3656184): the "join at 16 GB" was native heap corruption after "table name
+  specified more than once" (loup#2648, raise edge frees a lent list field; new CLAUDE.md rule), fixed in
+  parse_clause/analyze; hashed SubPlans ported (subselect 900 s timeout -> 21 s, 2764 -> 1476). Integration branch
+  lead-integrate-13d ($LOUP_PG_SCRATCH/lead/integrate-13d, main + 13d + rule) verifying in
+  $LOUP_PG_SCRATCH/lead/verify-int13d/ (a first verify-ee05eff was void: worktree lacked third_party links; an
+  integration worktree needs `ln -s` of buildtools downloads pg-ref pg-ref-build postgresql-19.0). When green: merge it
+  into main. Running: 13e partition planner (559xx), 13f join plans + SEARCH/CYCLE (557xx). All three agents were
+  stopped once by an API login timeout and resumed.
 - 2026-12-11: wave 13c MERGED (c319220; tree identical to the agent-verified 67a3879, native build6 of 6491d94 +
   status-only commits): partitioned/inherited UPDATE/DELETE + row movement, ON CONFLICT (no speculative insertion:
   dirty-snapshot arbiter check), COPY FROM routing, cloned row triggers and FKs. unit 231/231 (43 via --timeout 2400),
