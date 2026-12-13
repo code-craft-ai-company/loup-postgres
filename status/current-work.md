@@ -6,6 +6,14 @@
   (pushed ec15ba5 2026-12-11 with the user's OK; ask before each push; use GITHUB_TOKEN="" for gh/git push).
   Running: 13b DDL gaps (558xx), 13d error-path memory runaway + subselect timeout (557xx). Integration and merged
   agent worktrees removed.
+- 2026-12-12: wave 13f MERGED (478724e; tree identical to the agent-verified e7ad8b4 = main 655d75a + 13f): WITH
+  RECURSIVE SEARCH/CYCLE (rewriteSearchCycle port), record compare/hash, row comparisons, random(), data-modifying
+  WITH runs to completion, Materialize keeps param_info (lateral VALUES 865 s -> 2.2 s), btree = ANY descends per
+  element (28.6 s -> 0.6 s). with 2975/16G OOM -> 455/19 s. regress_each.sh --setup "t1 t2" runs schedule
+  prerequisites (join needs --setup create_index, else tenk1 has no indexes). Open (status/wave13f-notes.md): Memoize
+  cache, anonymous record types at run time, MERGE, temp schema pg_temp_<pid> vs backend slot number.
+  lead-integrate-13d now = main (13b, 13f) + 13d; unit on main+13b+13d was 0 failed (177 + 57 timeouts, rerun not run).
+  Plan: merge 13e's branch into it when 13e reports, then verify once and merge to main.
 - 2026-12-12: wave 13b MERGED (7da0281; tree identical to the agent-verified 0d8c4af): COMMENT ON + initdb
   descriptions, CREATE TABLE LIKE, domains (NOT NULL/CHECK in the executor), CREATE/DROP CAST. Regress: domain
   2325->488, create_table_like 860->380, opr_sanity 2458->49, alter_table 1768->1143, indexing 862->311. Open
