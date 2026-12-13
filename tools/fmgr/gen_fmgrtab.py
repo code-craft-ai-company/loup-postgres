@@ -55,7 +55,7 @@ FMGR = os.path.join(UTILS, "fmgr")
 FAMILIES = [
     ("int", ["bool", "int", "int8", "oid", "xid"]),
     ("float", ["float", "pseudorandomfuncs"]),
-    ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs"]),
+    ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version"]),
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
@@ -79,7 +79,7 @@ FAMILIES = [
     # network types (E09.13)
     ("network", ["network", "mac", "mac8"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
-    ("record", ["rowtypes", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr"]),
+    ("record", ["rowtypes", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "lockfuncs"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
