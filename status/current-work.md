@@ -15,6 +15,10 @@
   Biggest: stats_ext 5911, geometry 5135, rowsecurity 5062, join 4492 (no create_index setup), tsearch 4122,
   collate.icu.utf8 3032, stats_import 2530, generated_virtual 2524, merge 2456, generated_stored 2426, tstypes 2340,
   foreign_data 2335, publication 2308, jsonb 2210, without_overlaps 2173, updatable_views 2101, privileges 2077.
+- Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
+  max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
+  generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
+  (559xx, wave14-rls-views).
 
 - 2026-12-12: wave 13f MERGED (478724e; tree identical to the agent-verified e7ad8b4 = main 655d75a + 13f): WITH
   RECURSIVE SEARCH/CYCLE (rewriteSearchCycle port), record compare/hash, row comparisons, random(), data-modifying
