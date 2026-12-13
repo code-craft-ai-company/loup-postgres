@@ -1,56 +1,414 @@
 @mode(host.dual)
 
-# The Memoize node: the rows of its input for the current values of the cache key parameters. Upstream caches
-# them per key (a hash table with an LRU list, bounded by work_mem) so a repeated key does not run the input
-# again; here every lookup is a miss: the input runs for each key, which gives the same rows in the same order
-# (a cached entry replays the rows the input returned for that key, and a singlerow entry is complete after the
-# one row a unique input can return).
-# Upstream: src/backend/executor/nodeMemoize.c (ExecInitMemoize, ExecMemoize, ExecReScanMemoize, ExecEndMemoize).
-# Not here: the cache itself, and so EXPLAIN ANALYZE's Hits / Misses / Evictions / Overflows / Memory Usage line.
+# The Memoize node: caches the rows of its input per value of the cache key parameters, so a repeated key
+# replays the rows instead of running the input again. As upstream: a hash lookup on the key values (logical
+# mode: the keys' equality operators; binary mode: datum images), an LRU order, a memory budget of
+# get_hash_memory_limit() with eviction of the least recently used entries, bypass mode when a single key's
+# rows do not fit (an overflow), a purge of the whole cache when a parameter that is not a key changes, and the
+# hits / misses / evictions / overflows / peak memory that EXPLAIN ANALYZE shows.
+# Upstream: src/backend/executor/nodeMemoize.c (ExecInitMemoize, ExecMemoize, cache_lookup, cache_store_tuple,
+# cache_reduce_memory, cache_purge_all, ExecReScanMemoize, ExecEndMemoize).
+# Differences inside: the entries are a list searched by hash (upstream's simplehash), the LRU list is a use
+# counter per entry, and the memory accounted for an entry is upstream's formula (sizeof(MemoizeEntry) +
+# sizeof(MemoizeKey) + the key's MinimalTuple length, plus sizeof(MemoizeTuple) + the MinimalTuple length per
+# row) with tuple lengths estimated from the values (memoizeTupleBytes), so "Memory Usage" is close to, not
+# exactly, upstream's figure.
 
 from backend.nodes.nodes import (Node);
+from backend.nodes.list import (listCells);
+from backend.nodes.bitmapset import (bms_members);
 from backend.nodes.generated.plannodes import (Memoize);
-from backend.executor.execnodes import (PlanState, EState, TupleTableSlot, ExecCopySlot, ExecProcNode, ExecReScan,
+from backend.utils.fmgr.datum import (Datum, noRef, datumIsEqual);
+from backend.executor.execnodes import (PlanState, EState, ExprState, TupleTableSlot, TupleDesc, StoredTuple,
+    ExecCopySlot, ExecCopySlotStored, ExecStoreStored, ExecProcNode, ExecReScan, get_hash_memory_limit,
     EXEC_FLAG_REWIND, EXEC_FLAG_BACKWARD, EXEC_FLAG_MARK);
-from backend.executor.execScan import (ExecInitResultTupleSlotTL, childOf);
+from backend.executor.execScan import (ExecInitResultTupleSlotTL, ExecTypeFromExprList, childOf, buildContext);
+from backend.executor.execExpr import (ExecInitExpr);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.executor.execGrouping import (TupleMatcher, KeyHasher, eqFunctions, hashFunctions, intsOr);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+
+# mstatus (MEMO_*)
+const MEMO_CACHE_LOOKUP: int = 1;
+const MEMO_CACHE_FETCH_NEXT_TUPLE: int = 2;
+const MEMO_FILLING_CACHE: int = 3;
+const MEMO_CACHE_BYPASS_MODE: int = 4;
+const MEMO_END_OF_SCAN: int = 5;
+
+# sizeof(MemoizeEntry), sizeof(MemoizeKey), sizeof(MemoizeTuple) on a 64-bit build
+const MEMOIZE_ENTRY_BYTES: int = 24;
+const MEMOIZE_KEY_BYTES: int = 24;
+const MEMOIZE_TUPLE_BYTES: int = 16;
+
+## A cache entry (MemoizeEntry with its MemoizeKey): the key values, their hash, the rows cached for them and
+## whether the rows are all of them.
+class MemoizeEntry {
+    pub let key: StoredTuple;
+    pub let hash: int;
+    ## EMPTY_ENTRY_MEMORY_BYTES
+    pub let entryBytes: int;
+    pub var tuples: list[StoredTuple] = [];
+    ## the CACHE_TUPLE_BYTES of the rows
+    pub var tupleBytes: int = 0;
+    pub var complete: bool = false;
+    ## position in the LRU list: the higher, the more recently used
+    pub var lastUse: int = 0;
+
+    pub func constructor(key: StoredTuple, hash: int, entryBytes: int) {
+        self.key = key;
+        self.hash = hash;
+        self.entryBytes = entryBytes;
+    }
+}
+
+## MinimalTuple t_len of a row of `desc` (header with the null bitmap, MAXALIGNed, then the values: a by-value
+## column its length aligned to it, a string-shaped varlena its bytes with a 1-byte header when short and a
+## 4-byte one otherwise; other by-reference values are counted as 16 bytes).
+func memoizeTupleBytes(desc: TupleDesc, t: StoredTuple): int {
+    var hasnull = false;
+    for (n in t.isnull) { if (n) { hasnull = true; } }
+    var hoff = 15;
+    if (hasnull) { hoff = hoff + (desc.natts + 7) / 8; }
+    hoff = (hoff + 7) / 8 * 8;
+    var data = 0;
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        if (t.isnull[i]) { continue; }
+        if (desc.attbyval[i]) {
+            var len = desc.attlen[i];
+            if (len <= 0) { len = 8; }
+            data = (data + len - 1) / len * len + len;
+            continue;
+        }
+        match t.refs[i] {
+            Datum.Text(s) => {
+                let n = s.length();
+                if (n < 127) { data = data + n + 1; } else { data = (data + 3) / 4 * 4 + n + 4; }
+            }
+            _ => { data = (data + 7) / 8 * 8 + 16; }
+        }
+    }
+    return hoff + data;
+}
 
 pub class MemoizeState : PlanState {
-    ## singlerow: the input returns at most one row per key, so the lookup ends after the first
+    ## singlerow: the input returns at most one row per key, so an entry is complete after its first row
     pub var singlerow: bool = false;
-    var done: bool = false;
+    pub var binary_mode: bool = false;
+    var mstatus: int = MEMO_CACHE_LOOKUP;
+    var nkeys: int = 0;
+    var paramExprs: list[ExprState] = [];
+    var keyDesc: TupleDesc = TupleDesc();
+    var probeslot: TupleTableSlot;
+    var tableslot: TupleTableSlot;
+    var matcher: TupleMatcher;
+    var hasher: KeyHasher;
+    var keyparamids: list[int] = [];
+    ## the cache: the entries and their hashes, in parallel
+    var entries: list[MemoizeEntry] = [];
+    var hashes: list[int] = [];
+    ## the current scan's entry (an index into entries; -1: none) and the next cached row to return
+    var cur: int = -1;
+    var nextTuple: int = 0;
+    var useClock: int = 0;
+    pub var mem_used: int = 0;
+    pub var mem_limit: int = 0;
+    ## MemoizeInstrumentation
+    pub var cache_hits: int = 0;
+    pub var cache_misses: int = 0;
+    pub var cache_evictions: int = 0;
+    pub var cache_overflows: int = 0;
+    pub var mem_peak: int = 0;
 
     pub func constructor(plan: Node?, estate: EState) {
         super(plan, estate);
+        let d = TupleDesc();
+        self.probeslot = TupleTableSlot(d);
+        self.tableslot = TupleTableSlot(d);
+        let none: list[int] = [];
+        let noRefs: list[bool] = [];
+        self.matcher = TupleMatcher(none, none, none, d);
+        self.hasher = KeyHasher(none, none, none, noRefs, 0);
     }
 
-    ## ExecMemoize (MEMO_CACHE_LOOKUP that misses, then MEMO_FILLING_CACHE).
-    override pub safe modifier func exec(): TupleTableSlot {
-        if (self.done) {
-            self.ps_ResultTupleSlot.clear();
-            return self.ps_ResultTupleSlot;
+    ## ExecInitMemoize's key machinery: the key expressions, their row type, hashing and equality.
+    pub safe modifier func setupKeys(m: Memoize): void {
+        let estate = self.state;
+        let desc = ExecTypeFromExprList(m.param_exprs);
+        self.keyDesc = desc;
+        self.nkeys = m.numKeys;
+        self.probeslot = TupleTableSlot(desc);
+        self.tableslot = TupleTableSlot(desc);
+        let ops = intsOr(m.hashOperators);
+        let colls = intsOr(m.collations);
+        var cols: list[int] = [];
+        var byref: list[bool] = [];
+        for (var i = 0; i < desc.natts; i = i + 1) {
+            cols.push(i);
+            byref.push(not desc.attbyval[i]);
         }
-        let outer = childOf(self, true);
-        let outerslot = ExecProcNode(outer);
-        if (outerslot.empty) {
-            self.done = true;
-            self.ps_ResultTupleSlot.clear();
-            return self.ps_ResultTupleSlot;
+        let cache = estate.es_catalog;
+        self.matcher = TupleMatcher(cols, eqFunctions(cache, ops), colls, desc);
+        self.hasher = KeyHasher(cols, hashFunctions(cache, ops), colls, byref, 0);
+        var exprs: list[ExprState] = [];
+        for (e in listCells(m.param_exprs)) {
+            let st = ExecInitExpr(e, buildContext(self));
+            exprs.push(st);
         }
-        if (self.singlerow) { self.done = true; }
-        var os = outerslot;
-        ExecCopySlot(edits: self.ps_ResultTupleSlot, edits: os);
+        self.paramExprs = exprs;
+        let kp = bms_members(m.keyparamids);
+        self.keyparamids = kp;
+        self.mem_limit = get_hash_memory_limit(estate);
+    }
+
+    ## prepare_probe_slot(mstate, NULL): the current parameters' key values.
+    safe modifier func prepareProbe(): void {
+        var ps = self.probeslot;
+        ps.clear();
+        for (var i = 0; i < self.nkeys; i = i + 1) {
+            let w = ExecEvalExpr(edits: self.paramExprs[i], edits: self.ps_ExprContext);
+            let st = self.paramExprs[i];
+            var ref = noRef();
+            if (not self.keyDesc.attbyval[i]) { ref = st.regref[0]; }
+            ps.setValue(i, w, ref, st.regnull[0]);
+        }
+        ps.storeVirtual();
+    }
+
+    ## MemoizeHash_equal: entry e's key against the probe slot.
+    safe modifier func keyMatches(e: MemoizeEntry): bool {
+        let k = e.key;
+        if (self.binary_mode) {
+            let ps = self.probeslot;
+            for (var i = 0; i < self.nkeys; i = i + 1) {
+                if (k.isnull[i] != ps.isnull[i]) { return false; }
+                if (k.isnull[i]) { continue; }
+                if (k.values[i] != ps.values[i]) { return false; }
+                if (not self.keyDesc.attbyval[i] and not datumIsEqual(k.refs[i], ps.refs[i])) { return false; }
+            }
+            return true;
+        }
+        ExecStoreStored(edits: self.tableslot, k);
+        return self.matcher.matchSlots(edits: self.tableslot, edits: self.probeslot, self.nkeys);
+    }
+
+    ## cache_lookup: the entry of the current parameters (found: whether it was there); a new one is made
+    ## (and memory freed if over budget) when not. Returns -1 when the new entry could not be kept.
+    safe modifier func cacheLookup(edits found: list[bool]): int {
+        self.prepareProbe();
+        let h = self.hasher.hash(edits: self.probeslot);
+        self.useClock = self.useClock + 1;
+        for (var i = 0; i < self.hashes.length(); i = i + 1) {
+            if (self.hashes[i] != h) { continue; }
+            let e = self.entries[i];
+            if (self.keyMatches(e)) {
+                var me = e;
+                me.lastUse = self.useClock;
+                found[0] = true;
+                return i;
+            }
+        }
+        found[0] = false;
+        let key = ExecCopySlotStored(edits: self.probeslot);
+        let bytes = MEMOIZE_ENTRY_BYTES + MEMOIZE_KEY_BYTES + memoizeTupleBytes(self.keyDesc, key);
+        let ne = MemoizeEntry(key, h, bytes);
+        var nm = ne;
+        nm.lastUse = self.useClock;
+        self.entries.push(ne);
+        self.hashes.push(h);
+        self.mem_used = self.mem_used + bytes;
+        let idx = self.entries.length() - 1;
+        if (self.mem_used > self.mem_limit) { return self.reduceMemory(idx); }
+        return idx;
+    }
+
+    ## cache_reduce_memory: evict least recently used entries until the cache fits its budget. Returns the
+    ## new index of entry `special` (-1 when it was evicted too).
+    safe modifier func reduceMemory(special: int): int {
+        if (self.mem_used > self.mem_peak) { self.mem_peak = self.mem_used; }
+        var dead: list[bool] = [];
+        for (h in self.hashes) { dead.push(false); }
+        var evictions = 0;
+        while (true) {
+            var best = -1;
+            var bestUse = 0;
+            for (var i = 0; i < self.entries.length(); i = i + 1) {
+                if (dead[i]) { continue; }
+                let u = self.entries[i].lastUse;
+                if (best < 0 or u < bestUse) {
+                    best = i;
+                    bestUse = u;
+                }
+            }
+            if (best < 0) { break; }
+            dead[best] = true;
+            let e = self.entries[best];
+            self.mem_used = self.mem_used - e.entryBytes - e.tupleBytes;
+            evictions = evictions + 1;
+            if (self.mem_used <= self.mem_limit) { break; }
+        }
+        self.cache_evictions = self.cache_evictions + evictions;
+        var keptEntries: list[MemoizeEntry] = [];
+        var keptHashes: list[int] = [];
+        var newSpecial = -1;
+        for (var i = 0; i < self.entries.length(); i = i + 1) {
+            if (dead[i]) { continue; }
+            if (i == special) { newSpecial = keptEntries.length(); }
+            keptEntries.push(self.entries[i]);
+            keptHashes.push(self.hashes[i]);
+        }
+        self.entries = keptEntries;
+        self.hashes = keptHashes;
+        return newSpecial;
+    }
+
+    ## cache_store_tuple: add the outer row to the current entry; false when the cache could not keep it.
+    safe modifier func storeTuple(edits slot: TupleTableSlot): bool {
+        let t = ExecCopySlotStored(edits: slot);
+        let bytes = MEMOIZE_TUPLE_BYTES + memoizeTupleBytes(slot.tts_tupleDescriptor, t);
+        var e = self.entries[self.cur];
+        e.tuples.push(t);
+        e.tupleBytes = e.tupleBytes + bytes;
+        self.mem_used = self.mem_used + bytes;
+        if (self.mem_used > self.mem_limit) {
+            self.cur = self.reduceMemory(self.cur);
+            if (self.cur < 0) { return false; }
+        }
+        return true;
+    }
+
+    ## entry_purge_tuples
+    safe modifier func purgeTuples(i: int): void {
+        var e = self.entries[i];
+        self.mem_used = self.mem_used - e.tupleBytes;
+        let none: list[StoredTuple] = [];
+        e.tuples = none;
+        e.tupleBytes = 0;
+        e.complete = false;
+    }
+
+    ## cache_purge_all
+    safe modifier func purgeAll(): void {
+        self.cache_evictions = self.cache_evictions + self.entries.length();
+        let noEntries: list[MemoizeEntry] = [];
+        let noHashes: list[int] = [];
+        self.entries = noEntries;
+        self.hashes = noHashes;
+        self.cur = -1;
+        self.mem_used = 0;
+    }
+
+    safe modifier func endOfScan(): TupleTableSlot {
+        self.mstatus = MEMO_END_OF_SCAN;
+        self.ps_ResultTupleSlot.clear();
         return self.ps_ResultTupleSlot;
     }
 
-    ## ExecReScanMemoize: the next key's lookup.
+    ## ExecMemoize.
+    override pub safe modifier func exec(): TupleTableSlot {
+        if (self.mstatus == MEMO_CACHE_LOOKUP) {
+            var found: list[bool] = [false];
+            let idx = self.cacheLookup(edits: found);
+            if (found[0] and self.entries[idx].complete) {
+                self.cache_hits = self.cache_hits + 1;
+                self.cur = idx;
+                let e = self.entries[idx];
+                if (e.tuples.length() > 0) {
+                    self.mstatus = MEMO_CACHE_FETCH_NEXT_TUPLE;
+                    self.nextTuple = 1;
+                    let t = e.tuples[0];
+                    ExecStoreStored(edits: self.ps_ResultTupleSlot, t);
+                    return self.ps_ResultTupleSlot;
+                }
+                return self.endOfScan();
+            }
+            self.cache_misses = self.cache_misses + 1;
+            if (found[0]) { self.purgeTuples(idx); }
+            self.cur = idx;
+            let outer = childOf(self, true);
+            let outerslot = ExecProcNode(outer);
+            if (outerslot.empty) {
+                if (self.cur >= 0) {
+                    var ce = self.entries[self.cur];
+                    ce.complete = true;
+                }
+                return self.endOfScan();
+            }
+            var os = outerslot;
+            if (self.cur < 0 or not self.storeTuple(edits: os)) {
+                self.cache_overflows = self.cache_overflows + 1;
+                self.mstatus = MEMO_CACHE_BYPASS_MODE;
+            } else {
+                var ce = self.entries[self.cur];
+                ce.complete = self.singlerow;
+                self.mstatus = MEMO_FILLING_CACHE;
+            }
+            ExecCopySlot(edits: self.ps_ResultTupleSlot, edits: os);
+            return self.ps_ResultTupleSlot;
+        }
+        if (self.mstatus == MEMO_CACHE_FETCH_NEXT_TUPLE) {
+            let e = self.entries[self.cur];
+            if (self.nextTuple >= e.tuples.length()) { return self.endOfScan(); }
+            let t = e.tuples[self.nextTuple];
+            self.nextTuple = self.nextTuple + 1;
+            ExecStoreStored(edits: self.ps_ResultTupleSlot, t);
+            return self.ps_ResultTupleSlot;
+        }
+        if (self.mstatus == MEMO_FILLING_CACHE) {
+            let outer = childOf(self, true);
+            let outerslot = ExecProcNode(outer);
+            if (outerslot.empty) {
+                var ce = self.entries[self.cur];
+                ce.complete = true;
+                return self.endOfScan();
+            }
+            if (self.entries[self.cur].complete) {
+                throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "cache entry already complete", "nodeMemoize.c",
+                    894, "ExecMemoize"));
+            }
+            var os = outerslot;
+            if (not self.storeTuple(edits: os)) {
+                self.cache_overflows = self.cache_overflows + 1;
+                self.mstatus = MEMO_CACHE_BYPASS_MODE;
+            }
+            ExecCopySlot(edits: self.ps_ResultTupleSlot, edits: os);
+            return self.ps_ResultTupleSlot;
+        }
+        if (self.mstatus == MEMO_CACHE_BYPASS_MODE) {
+            let outer = childOf(self, true);
+            let outerslot = ExecProcNode(outer);
+            if (outerslot.empty) { return self.endOfScan(); }
+            var os = outerslot;
+            ExecCopySlot(edits: self.ps_ResultTupleSlot, edits: os);
+            return self.ps_ResultTupleSlot;
+        }
+        self.ps_ResultTupleSlot.clear();
+        return self.ps_ResultTupleSlot;
+    }
+
+    ## ExecReScanMemoize: the next key's lookup; a changed parameter that is not a key empties the cache.
     override pub safe modifier func rescan(): void {
         let outer = childOf(self, true);
         self.ps_ResultTupleSlot.clear();
-        self.done = false;
+        self.mstatus = MEMO_CACHE_LOOKUP;
+        self.cur = -1;
+        self.nextTuple = 0;
         if (outer.chgParam.length() == 0) { ExecReScan(outer); }
+        var purge = false;
+        for (p in outer.chgParam) {
+            var isKey = false;
+            for (k in self.keyparamids) { if (k == p) { isKey = true; } }
+            if (not isKey) { purge = true; }
+        }
+        if (purge) { self.purgeAll(); }
     }
 
+    ## ExecEndMemoize.
     override pub safe modifier func end(): void {
+        let noEntries: list[MemoizeEntry] = [];
+        let noHashes: list[int] = [];
+        self.entries = noEntries;
+        self.hashes = noHashes;
         let outer = childOf(self, true);
         outer.end();
     }
@@ -61,8 +419,10 @@ pub safe func ExecInitMemoize(node: Node, estate: EState, eflags: int): PlanStat
     let m = node as Memoize;
     var st = MemoizeState(Some(node), estate);
     st.singlerow = m.singlerow;
+    st.binary_mode = m.binary_mode;
     let f = estate.initNode;
     st.setLeft(f(m.lefttree, estate, eflags & (-1 - (EXEC_FLAG_REWIND | EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK))));
     ExecInitResultTupleSlotTL(edits: st);
+    st.setupKeys(m);
     return st;
 }
