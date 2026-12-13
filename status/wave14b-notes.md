@@ -22,9 +22,14 @@ Branch `worktree-agent-a4bbdec4a26896b5c`. Scratch: `$LOUP_PG_SCRATCH/wave14-gen
   expand_generated_columns_in_expr.
 - Planner: `pullup.loup` expand_virtual_generated_columns inside preprocess_relation_rtes (planner.loup now
   calls preprocess_relation_rtes_for_pullup): pullup_replace_vars machinery, in place
-  (QTW_DONT_COPY_QUERY), exclRelTlist saved/restored, REPLACE_WRAP_ALL under grouping sets. RETURNING OLD/NEW
-  of a virtual column is notYet (the executor has no RETURNING OLD/NEW yet).
-- COPY: generated columns excluded from the default column list; naming one is the upstream error.
+  (QTW_DONT_COPY_QUERY), exclRelTlist saved/restored, REPLACE_WRAP_ALL under grouping sets; RETURNING OLD/NEW
+  of a virtual column (ReturningExpr wrapping, SetVarReturningType).
+- COPY: generated columns excluded from the default column list; naming one is the upstream error. COPY FROM
+  ... WHERE (copy.c transformCopyWhere: system/generated column errors, ExecQual per row).
+- Restrictions: virtual column types checked through composites, ranges, multiranges and arrays
+  (CheckAttributeType's domain/user-type errors); whole-row partition keys refuse generated columns;
+  identity columns on partitions refused (parse_utilcmd.c:846); BEFORE ROW triggers (plpgsql) see NULL in NEW's
+  stored generated columns (pl_exec.c); generation expressions inline SQL functions in the mutability check.
 
 ## MERGE
 
@@ -37,12 +42,27 @@ Branch `worktree-agent-a4bbdec4a26896b5c`. Scratch: `$LOUP_PG_SCRATCH/wave14-gen
 - Executor: `executor/execMerge.loup` (MergeActionState; merge_action() in RETURNING resolved per action kind
   into a text Const, three RETURNING projections) and ModifyTableState.initMerge / execMerge /
   mergeStatementTriggers in nodeModifyTable.loup. "MERGE command cannot affect row a second time".
-- Not yet: MERGE into inheritance trees / partitioned tables (notYet), updatable views as MERGE targets,
-  EXPLAIN ANALYZE's "Tuples:" line.
+- Inheritance/partitioned targets (router for "p", mergeRoot for every root so a pruned root still takes
+  INSERTs and fires its statement triggers), EXPLAIN ANALYZE "Tuples:", pulled-up sources.
+- RETURNING OLD/NEW (EEOP_RETURNING_VAR / EEOP_RETURNINGEXPR, ExprContext old/new tuples); merge_action() and
+  OLD/NEW inside RETURNING sublinks become outer params (paramassign replace_outer_merge_support /
+  replace_outer_returning).
+- Statement triggers: ResultRelTriggers keeps a bitmask of fired event kinds, so MERGE fires each action kind's
+  BEFORE/AFTER STATEMENT triggers (and ON CONFLICT DO UPDATE fires INSERT and UPDATE ones), as upstream.
+- Executor extras needed by the tests: ConvertRowtypeExpr (appendinfo translates a parent whole-row Var of an
+  inheritance child; EEOP_CONVERT_ROWTYPE; ruleutils), row-valued IS [NOT] NULL, whole-row Vars over CTE scans,
+  function-scan row marks (wholeRowVar of the function's rowtype).
+- Fixed on the way: ALTER ... SET EXPRESSION pass ran ATPostAlterTypeCleanup twice ("cache lookup failed for
+  constraint" in inherit).
+- Not yet: updatable views as MERGE targets (14c), transition tables, row marks on inheritance trees,
+  PlaceHolderVar in RETURNING, EXPLAIN via plpgsql EXECUTE, whole-row join Vars with nullingrels.
 
 ## Shared files touched (minimal)
 
 nodeModifyTable.loup (generated hooks, MERGE executor), rewriteHandler.loup (attrDefaultText moved to
 rewriteGenerated.loup; MERGE action rewrite), analyze.loup (MERGE dispatch), planner.loup, pullup.loup,
 modifytable.loup, copy.loup, trigger_exec.loup (WHEN expansion), tablecmds*.loup, relcache/heaptuple/tableam
-(attgenerated in the descriptors).
+(attgenerated in the descriptors); later: trigger_exec.loup (statement-trigger bitmask), execExpr/execExprInterp
+(RETURNING OLD/NEW, ConvertRowtypeExpr, row NullTest), execnodes (TupleDesc.attstored, ExprContext old/new),
+subselect/paramassign (outer MERGE/RETURNING params), appendinfo, ruleutils, tablecmds_alter, pl_exec_stmts,
+utility.loup (BeginCopy gets the source text).
