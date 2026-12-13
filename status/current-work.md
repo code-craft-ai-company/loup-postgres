@@ -8,6 +8,13 @@
   per-test 16 G cap; join needs --setup create_index) to pick wave 14. Candidates: Memoize cache, matview/CTAS/SELECT
   INTO, CREATE TYPE base types, MERGE, anonymous record types at run time, partial partitionwise aggregate,
   parallel plans.
+- 2026-12-13 SCOREBOARD (tests/compat/regress-each-2026-12-13.txt; regress_each over all 242 tests, binary of
+  540da3c = main's code): 32 identical, 240 ok, 2 DEAD, 126,663 diff lines in total (regress_each now counts against
+  the closest expected variant, as pg_regress does). DEAD: lock (DROP VIEW lock_view3 CASCADE on a view dependency
+  cycle runs to 16 G) and infinite_recurse (no stack-depth check; also version()/pgsql_version not implemented).
+  Biggest: stats_ext 5911, geometry 5135, rowsecurity 5062, join 4492 (no create_index setup), tsearch 4122,
+  collate.icu.utf8 3032, stats_import 2530, generated_virtual 2524, merge 2456, generated_stored 2426, tstypes 2340,
+  foreign_data 2335, publication 2308, jsonb 2210, without_overlaps 2173, updatable_views 2101, privileges 2077.
 
 - 2026-12-12: wave 13f MERGED (478724e; tree identical to the agent-verified e7ad8b4 = main 655d75a + 13f): WITH
   RECURSIVE SEARCH/CYCLE (rewriteSearchCycle port), record compare/hash, row comparisons, random(), data-modifying

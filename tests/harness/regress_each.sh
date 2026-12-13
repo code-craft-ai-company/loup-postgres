@@ -49,6 +49,13 @@ for t in "$@"; do
     fi
     tests/harness/loup_server.sh stop "$port" > /dev/null
     n=NA
-    [ -f "$o/results/$t.out" ] && n=$(diff "$IN/expected/$t.out" "$o/results/$t.out" | wc -l)
+    # pg_regress accepts the closest of <t>.out, <t>_1.out, ... (platform variants): count against the best one
+    if [ -f "$o/results/$t.out" ]; then
+        for e in "$IN/expected/$t.out" "$IN/expected/${t}"_[0-9].out; do
+            [ -f "$e" ] || continue
+            m=$(diff "$e" "$o/results/$t.out" | wc -l)
+            { [ "$n" = NA ] || [ "$m" -lt "$n" ]; } && n=$m
+        done
+    fi
     echo "$t $n $hwm $secs $verdict" | tee -a "$out/summary.txt"
 done
