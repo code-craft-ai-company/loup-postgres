@@ -80,10 +80,12 @@ The server runs for a long time, and these patterns make native code grow on eve
   holds a call's result): on the raise edge the local is freed before the field's count is dropped, which writes to
   freed memory (loup#2648; corrupted the heap after "table name specified more than once", wave 13d;
   status/loup-asks/native-raise-edge-lent-field-freed.md). Write `let ns = item.nspace; check(ns)`.
-- Never reassign a `var` copied from a parameter to a value built from that parameter (`var a = arg; ...
-  a = Some(wrap(arg));`): natively the new node becomes its own argument, a cycle that overflows the stack in
-  any walker (varchar partition keys, wave 13e; status/loup-asks/native-var-from-param-reassigned-some.md). Return
-  the choice from a helper instead (partbounds `partKeyOperand`).
+- Never reassign a `var` copied from an OPTIONAL parameter, inside an inner block, to `Some(x)` where `x` is a
+  `let` of that block holding the only reference to a new object (`var a = arg; if (..) { let r = wrap(arg);
+  a = Some(r); }`): natively `a` does not retain `x`, which is freed at the block's end and its memory reused (a
+  node that became its own argument: varchar partition keys, wave 13e; refined in 14a;
+  status/loup-asks/native-var-from-param-reassigned-some.md). Return the choice from a helper instead (partbounds
+  `partKeyOperand`).
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
