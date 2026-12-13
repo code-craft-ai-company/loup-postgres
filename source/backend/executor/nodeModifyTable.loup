@@ -55,6 +55,10 @@ from backend.utils.fmgr.datum import (Datum, noRef);
 from backend.utils.error.elog import (ErrorData, PgError, makeError);
 from backend.access.common.heaptuple import (htXmin);
 from backend.commands.trigger_exec import (ResultRelTriggers, relationTriggers);
+from backend.executor.execMerge import (MergeActionState, mergeKindIndex, mergeReturningFor);
+from backend.nodes.generated.primnodes import (MergeAction);
+from backend.nodes.generated.node_enums import (CMD_MERGE, CMD_NOTHING, MERGE_WHEN_MATCHED,
+    MERGE_WHEN_NOT_MATCHED_BY_SOURCE, MERGE_WHEN_NOT_MATCHED_BY_TARGET);
 from backend.executor.execGenerated import (GeneratedState, ExecInitGenerated, ExecComputeStoredGenerated,
     VirtualNotNullState, ExecInitVirtualNotNull, ExecRelGenVirtualNotNull);
 from backend.rewrite.rewriteGenerated import (expand_generated_columns_in_expr);
@@ -742,6 +746,16 @@ pub class ModifyTableState : PlanState {
     var ocExcluded: TupleTableSlot;
     var ocLeafOids: list[int] = [];
     var ocLeafRels: list[ResultRel] = [];
+    ## MERGE: the actions in WHEN order, the join condition telling NOT MATCHED BY SOURCE rows from MATCHED ones
+    ## (ri_MergeJoinCondition), the RETURNING projection per action kind, and the kind of the action that just
+    ## ran (mt_merge_action) with the subcommand kinds present (mt_merge_subcommands, bits 1 / 2 / 4 for INSERT /
+    ## UPDATE / DELETE).
+    var mergeActions: list[MergeActionState] = [];
+    var mergeHasJoinCond: bool = false;
+    var mergeJoinCond: ExprState;
+    var mergeReturning: list[ExprState] = [];
+    var mergeKind: int = 0;
+    var mergeSubcommands: int = 0;
 
     pub modifier func clearCanSetTag(): void { self.canSetTag = false; }
 
@@ -754,6 +768,163 @@ pub class ModifyTableState : PlanState {
         self.ocWhere = ExprState();
         self.ocExisting = TupleTableSlot(self.rootDesc);
         self.ocExcluded = TupleTableSlot(self.rootDesc);
+        self.mergeJoinCond = ExprState();
+    }
+
+    ## ExecInitMerge.
+    pub safe modifier func initMerge(mt: ModifyTable): void {
+        let ctx = buildContext(self);
+        let rr = self.resultRels[0];
+        let rdesc = rr.desc;
+        let mal = list_nth(mt.mergeActionLists, 0) as NodeList?;
+        for (an in listCells(mal)) {
+            let a: MergeAction = an! as MergeAction;
+            var st = MergeActionState(a.commandType, a.matchKind);
+            match (a.qual) {
+                Some(q) => {
+                    var ql: NodeList? = None;
+                    if (q.tag == T_List) {
+                        let l: NodeList = q as NodeList;
+                        ql = Some(l);
+                    } else {
+                        let one: list[Node?] = [Some(q)];
+                        ql = makeList(one);
+                    }
+                    st.qual = ExecInitQual(ql, ctx);
+                    st.hasQual = true;
+                }
+                None => {}
+            }
+            if (a.commandType == CMD_INSERT) {
+                self.mergeSubcommands = self.mergeSubcommands | 1;
+                let slot = TupleTableSlot(rdesc);
+                st.proj = ExecBuildProjectionInfo(a.targetList, slot, ctx, Some(rdesc), None, None);
+            } else if (a.commandType == CMD_UPDATE) {
+                self.mergeSubcommands = self.mergeSubcommands | 2;
+                var tl: list[Node?] = [];
+                var k = 1;
+                for (n in listCells(a.targetList)) {
+                    let tle: TargetEntry = n! as TargetEntry;
+                    tl.push(Some(makeTargetEntry(tle.expr, k, None, false)));
+                    k = k + 1;
+                }
+                let setList = makeList(tl);
+                let setSlot = TupleTableSlot(ExecTypeFromTL(setList));
+                st.proj = ExecBuildProjectionInfo(setList, setSlot, ctx, Some(rdesc), None, None);
+                st.updateColnos = listInts(a.updateColnos);
+            } else if (a.commandType == CMD_DELETE) {
+                self.mergeSubcommands = self.mergeSubcommands | 4;
+            }
+            self.mergeActions.push(st);
+        }
+        let cond = list_nth(mt.mergeJoinConditions, 0);
+        match (cond) {
+            Some(c) => {
+                var ql: NodeList? = None;
+                if (c.tag == T_List) {
+                    let l: NodeList = c as NodeList;
+                    ql = Some(l);
+                } else {
+                    let one: list[Node?] = [Some(c)];
+                    ql = makeList(one);
+                }
+                self.mergeJoinCond = ExecInitQual(ql, ctx);
+                self.mergeHasJoinCond = true;
+            }
+            None => {}
+        }
+    }
+
+    ## ExecMerge: the action of the first WHEN clause whose kind and condition fit the subplan's row; whether a
+    ## row was inserted, updated or deleted.
+    safe modifier func execMerge(rr: ResultRel, planSlot: TupleTableSlot): bool {
+        var econtext = self.ps_ExprContext;
+        econtext.ecxt_outertuple = planSlot;
+        let matched = not planSlot.isnull[self.ctidCol];
+        var tid: list[int] = [-1, 0];
+        var wantKind = MERGE_WHEN_NOT_MATCHED_BY_TARGET;
+        if (matched) {
+            tid = self.fetchOld(rr, planSlot);
+            # a target row gone since the scan (a concurrent delete) has nothing to act on
+            if (tid[0] < 0) { return false; }
+            econtext.ecxt_scantuple = rr.oldSlot;
+            wantKind = MERGE_WHEN_MATCHED;
+            if (self.mergeHasJoinCond) {
+                var jc = self.mergeJoinCond;
+                if (not ExecQual(edits: jc, edits: econtext)) { wantKind = MERGE_WHEN_NOT_MATCHED_BY_SOURCE; }
+            }
+        } else {
+            var os = rr.oldSlot;
+            os.clear();
+            econtext.ecxt_scantuple = rr.oldSlot;
+        }
+        for (st0 in self.mergeActions) {
+            if (st0.matchKind != wantKind) { continue; }
+            var st = st0;
+            econtext.ecxt_outertuple = planSlot;
+            econtext.ecxt_scantuple = rr.oldSlot;
+            if (st.hasQual) {
+                if (not ExecQual(edits: st.qual, edits: econtext)) { continue; }
+            }
+            self.mergeKind = mergeKindIndex(st.commandType);
+            if (st.commandType == CMD_NOTHING) { return false; }
+            if (st.commandType == CMD_INSERT) {
+                let newSlot = ExecProject(edits: st.proj, edits: econtext);
+                slot_getallattrs(edits: newSlot);
+                return self.execInsert(rr, newSlot);
+            }
+            if (st.commandType == CMD_DELETE) {
+                if (not self.deleteRow(rr, tid)) { return false; }
+                if (rr.hasReturning) { econtext.ecxt_scantuple = rr.oldSlot; }
+                return true;
+            }
+            # UPDATE: the old row with the assigned columns
+            let setSlot = ExecProject(edits: st.proj, edits: econtext);
+            slot_getallattrs(edits: setSlot);
+            let n = rr.desc.natts;
+            var values: list[int] = [];
+            var refs: list[Datum] = [];
+            var nulls: list[bool] = [];
+            let old = rr.oldSlot;
+            for (var i = 0; i < n; i = i + 1) {
+                values.push(old.values[i]);
+                refs.push(old.refs[i]);
+                nulls.push(old.isnull[i]);
+            }
+            var k = 0;
+            for (attno in st.updateColnos) {
+                values[attno - 1] = setSlot.values[k];
+                refs[attno - 1] = setSlot.refs[k];
+                nulls[attno - 1] = setSlot.isnull[k];
+                k = k + 1;
+            }
+            let ucols = st.updateColnos;
+            let res = self.updateRow(rr, tid, edits: values, edits: refs, edits: nulls, ucols, false);
+            if (res == 0) { return false; }
+            if (res == 2) { return true; }
+            self.execWithCheckOptions(rr, values, refs, nulls);
+            if (rr.hasReturning) {
+                var r = rr;
+                r.storeRow(values, refs, nulls, rr.relid);
+                self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    ## fireBSTriggers / fireASTriggers of a MERGE: the statement triggers of each subcommand kind present.
+    safe modifier func mergeStatementTriggers(tt0: ResultRelTriggers, before: bool): void {
+        var tt = tt0;
+        if (before) {
+            if ((self.mergeSubcommands & 1) != 0) { tt.ExecBSTriggers(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT); }
+            if ((self.mergeSubcommands & 2) != 0) { tt.ExecBSTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE); }
+            if ((self.mergeSubcommands & 4) != 0) { tt.ExecBSTriggers(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE); }
+        } else {
+            if ((self.mergeSubcommands & 4) != 0) { tt.ExecASTriggers(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE); }
+            if ((self.mergeSubcommands & 2) != 0) { tt.ExecASTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE); }
+            if ((self.mergeSubcommands & 1) != 0) { tt.ExecASTriggers(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT); }
+        }
     }
 
     ## ExecInitModifyTable's ON CONFLICT part.
@@ -982,6 +1153,13 @@ pub class ModifyTableState : PlanState {
             let rdesc = r.desc;
             let slot = self.ps_ResultTupleSlot;
             r.setReturning(ExecBuildProjectionInfo(rl, slot, ctx, Some(rdesc), None, None));
+            if (self.operation == CMD_MERGE and i == 0) {
+                let kinds: list[int] = [CMD_INSERT, CMD_UPDATE, CMD_DELETE];
+                for (kind in kinds) {
+                    let krl = mergeReturningFor(rl, kind);
+                    self.mergeReturning.push(ExecBuildProjectionInfo(krl, slot, ctx, Some(rdesc), None, None));
+                }
+            }
         }
     }
 
@@ -1058,7 +1236,11 @@ pub class ModifyTableState : PlanState {
             match (self.rootTriggers) {
                 Some(t) => {
                     var tt = t;
-                    tt.ExecBSTriggers(ev[0], ev[1]);
+                    if (self.operation == CMD_MERGE) {
+                        self.mergeStatementTriggers(t, true);
+                    } else {
+                        tt.ExecBSTriggers(ev[0], ev[1]);
+                    }
                     if (self.ocAction == ONCONFLICT_UPDATE) { tt.ExecBSTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE); }
                 }
                 None => {}
@@ -1077,7 +1259,11 @@ pub class ModifyTableState : PlanState {
                             if (self.ocAction == ONCONFLICT_UPDATE) {
                                 tt.ExecASTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE);
                             }
-                            tt.ExecASTriggers(ev[0], ev[1]);
+                            if (self.operation == CMD_MERGE) {
+                                self.mergeStatementTriggers(t, false);
+                            } else {
+                                tt.ExecASTriggers(ev[0], ev[1]);
+                            }
                         }
                         None => {}
                     }
@@ -1091,6 +1277,8 @@ pub class ModifyTableState : PlanState {
                 changed = self.execInsert(rr, planSlot);
             } else if (self.operation == CMD_UPDATE) {
                 changed = self.execUpdate(rr, planSlot);
+            } else if (self.operation == CMD_MERGE) {
+                changed = self.execMerge(rr, planSlot);
             } else {
                 changed = self.execDelete(rr, planSlot, true);
             }
@@ -1098,6 +1286,10 @@ pub class ModifyTableState : PlanState {
                 if (self.canSetTag) { self.state.es_processed = self.state.es_processed + 1; }
                 if (rr.hasReturning) {
                     self.ps_ExprContext.ecxt_outertuple = planSlot;
+                    if (self.operation == CMD_MERGE) {
+                        var mret = self.mergeReturning[self.mergeKind];
+                        return ExecProject(edits: mret, edits: self.ps_ExprContext);
+                    }
                     var ret = rr.returning;
                     return ExecProject(edits: ret, edits: self.ps_ExprContext);
                 }
@@ -1226,6 +1418,18 @@ pub class ModifyTableState : PlanState {
     ## The outcome of heap_update / heap_delete: whether the row was changed.
     func checkResult(r: int, fd: TM_FailureData, what: string): bool {
         if (r == TM_Ok) { return true; }
+        if (r == TM_SelfModified and self.operation == CMD_MERGE) {
+            if (fd.cmax != self.cid) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
+                    message = "tuple to be updated or deleted was already modified by an operation triggered by the current command",
+                    hint = "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
+                    file = "nodeModifyTable.c", line = 3574, routine = "ExecMergeMatched"));
+            }
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CARDINALITY_VIOLATION,
+                message = "MERGE command cannot affect row a second time",
+                hint = "Ensure that not more than one source row matches any one target row.",
+                file = "nodeModifyTable.c", line = 3580, routine = "ExecMergeMatched"));
+        }
         if (r == TM_SelfModified) {
             if (fd.cmax != self.cid and what == "deleted") {
                 throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
@@ -1294,7 +1498,7 @@ pub class ModifyTableState : PlanState {
         var allColnos = colnos;
         let hasGenerated = rr.rel.desc.hasGeneratedStored or rr.rel.desc.hasGeneratedVirtual;
         if (hasGenerated) {
-            let g0 = r.generated(self.state, true, not onConflict);
+            let g0 = r.generated(self.state, true, not onConflict and self.operation != CMD_MERGE);
             if (g0.extraUpdated.length() > 0) {
                 var ac: list[int] = [];
                 for (c in colnos) { ac.push(c); }
@@ -1314,7 +1518,7 @@ pub class ModifyTableState : PlanState {
             }
         }
         if (rr.rel.desc.hasGeneratedStored) {
-            var gs = r.generated(self.state, true, not onConflict);
+            var gs = r.generated(self.state, true, not onConflict and self.operation != CMD_MERGE);
             ExecComputeStoredGenerated(edits: gs, rr.relid, edits: values, edits: refs, edits: nulls);
         }
         let rel = rr.rel;
@@ -1551,6 +1755,7 @@ pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): Plan
         }
     }
     mts.setup(mt.operation, GetCurrentCommandId(true), ctidCol, tableoidCol);
+    if (mt.operation == CMD_MERGE) { mts.initMerge(mt); }
     let first = mts.firstRel();
     if (mt.rootRelation > 0) {
         mts.setRootIsResult(false);
