@@ -71,7 +71,13 @@ $W/regress-final):
 | partition_aggregate | 1202 | 812 |
 | partition_info | 34 | 34 |
 | inherit | 769 | 603 |
-| join | 6168 (timeout) | timeout; output identical to before's over the part both reached |
+| join | 6168 (timeout at 900 s) | 7431 (timeout at 900 s, under heavier load); output identical to before's over the part both reached |
+
+join with a 2700 s timeout ($W/regress-final-join): 5281 diff lines, then the server dies (16 GB) on
+`delete from xx1 using (select * from int4_tbl where f1 = x1) ss;`, the error-path memory runaway 13d is on.
+
+After merging main 655d75a (13b; unit suite 182 + 50 rerun passed, 0 failed), $W/regress-merged: partition_prune 770, partition_join 918,
+partition_aggregate 812, partition_info 34, inherit 556; all 28 wire corpora identical ($W/wire_merged.log).
 
 All wire corpora identical (diff_psql, each corpus with a fresh reference cluster: sharing one reference
 cluster across corpora changes the physical order of catalog rows, and partitioning's `ORDER BY 1::text, 2`
