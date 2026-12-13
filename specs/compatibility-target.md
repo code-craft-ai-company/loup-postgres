@@ -55,3 +55,13 @@ errors, catalogs, GUCs and the wire protocol. Persistence (file and WAL bytes) i
 describes the smgr seam where it plugs in. Logical replication and pg_dump/pg_restore stay compatible (they
 speak SQL and the protocol). Internal storage fixes in `specs/postgresql-improvements.md` (e.g. 64-bit
 transaction IDs internally) are allowed when no client-visible behaviour changes.
+
+## Decided: version() (wave 14a, 2026-12-13)
+
+`version()` (pgsql_version) returns `PG_VERSION_STR` from `source/common/pg_version.loup`:
+"PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by Loup Lite 1.36.1, 64-bit". Upstream builds the string
+from configure's host triple and `CC --version`; here the host triple is the one platform the native build
+targets and the "compiler" is the Loup toolchain that built the server (update it with the toolchain). The
+upstream suites only match it against patterns (`-linux[-,]` in collate.linux.utf8, `p(ower)?pc64[^,]*-linux`
+in infinite_recurse); the postmaster's
+"starting PostgreSQL ..." LOG line uses the same string, as upstream.
