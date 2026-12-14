@@ -23,6 +23,14 @@
   diff lines (were DEAD), memoize 422 -> 172. CLAUDE.md var-from-param rule narrowed. Lead verify on main 93997e3
   (full unit suite + full scoreboard with 14a's final binary): $LOUP_PG_SCRATCH/lead/verify-14a/ — watch for tests
   that recursed deeper than ~55 levels before (would now hit 54001).
+- 2026-12-13: wave 14b MERGED (3b30254, tree = agent HEAD 42cbdd6): generated columns STORED/VIRTUAL (catalog, DDL,
+  computation, virtual expansion, inheritance/partitioning) and MERGE (parse/plan/execute, all WHEN clauses,
+  RETURNING merge_action()/OLD/NEW, EXPLAIN [ANALYZE], inherited/partitioned targets and sources, per-action
+  triggers); RETURNING OLD/NEW in the executor. New wire corpus generated-merge.cases (111 cases). Agent-verified:
+  check 0, native build of 83bad6a, 32/32 wire identical, units 234 + 2 rerun OK. Regress: generated_stored 2426 -> 85,
+  generated_virtual 2524 -> 137, merge 2456 -> 309, with 455 -> 221, partition_prune 774 -> 650, triggers +2 (MERGE now
+  reaches transition tables, not implemented). Left: transition tables, updatable views/RLS (14c), see
+  status/wave14b-notes.md.
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
