@@ -38,36 +38,38 @@ Branch `worktree-agent-a16aa7b9437279e5f`. Scratch: `$LOUP_PG_SCRATCH/wave14-jso
 
 ## Measurements
 
-regress_each, diff lines / peak MB / seconds. Before: main f3995ae's binary; after: this branch's final source
-(794af75), native. Logs: `$LOUP_PG_SCRATCH/wave14-json/regress-before`, `regress-final`, `sample-before`,
-`sample-after`.
+regress_each, diff lines / peak MB / seconds. Before: main f3995ae's binary; after: this branch merged with
+main 6070d48 (14b, 14c), bbd2409, native. Logs: `$LOUP_PG_SCRATCH/wave14-json/regress-before`,
+`sample-before`, `regress-final4` (both sets, after). The ~60 MB higher peak after is main's (it is there before
+the merge too: 794af75 measured json 1378, plpgsql 1528).
 
 | test | before | after |
 |---|---|---|
-| json | 1545 / 1367 / 9 | 336 / 1378 / 11 |
-| jsonb | 2210 / 1791 / 16 | 441 / 1819 / 26 |
-| json_encoding | 12 / 1294 / 7 | 0 / 1299 / 9 |
-| jsonpath | 0 / 1304 / 6 | 0 / 1308 / 10 |
-| jsonb_jsonpath | 16 / 1380 / 9 | 0 / 1385 / 13 |
-| sqljson | 672 / 1357 / 9 | 44 / 1362 / 12 |
-| sqljson_queryfuncs | 563 / 1345 / 8 | 53 / 1363 / 13 |
-| sqljson_jsontable | 455 / 1353 / 8 | 16 / 1358 / 13 |
-| strings | 154 / 1377 / 20 | 154 / 1382 / 13 |
-| text | 76 / 1298 / 14 | 76 / 1303 / 8 |
-| arrays | 486 / 1371 / 23 | 454 / 1377 / 16 |
-| rowtypes | 906 / 1392 / 21 | 696 / 1398 / 14 |
-| select_into | 49 / 1300 / 15 | 49 / 1305 / 11 |
-| opr_sanity | 49 / 1770 / 38 | 42 / 1779 / 26 |
-| type_sanity | 32 / 1389 / 19 | 32 / 1395 / 14 |
-| misc_functions | 840 / 1320 / 13 | 840 / 1325 / 11 |
-| plpgsql | 293 / 1522 / 52 | 293 / 1528 / 41 |
+| json | 1545 / 1367 / 9 | 336 / 1470 / 13 |
+| jsonb | 2210 / 1791 / 16 | 441 / 1877 / 27 |
+| json_encoding | 12 / 1294 / 7 | 0 / 1356 / 10 |
+| jsonpath | 0 / 1304 / 6 | 0 / 1365 / 9 |
+| jsonb_jsonpath | 16 / 1380 / 9 | 0 / 1442 / 13 |
+| sqljson | 672 / 1357 / 9 | 44 / 1420 / 14 |
+| sqljson_queryfuncs | 563 / 1345 / 8 | 39 / 1443 / 15 |
+| sqljson_jsontable | 455 / 1353 / 8 | 16 / 1416 / 13 |
+| strings | 154 / 1377 / 20 | 154 / 1440 / 12 |
+| text | 76 / 1298 / 14 | 76 / 1361 / 10 |
+| arrays | 486 / 1371 / 23 | 454 / 1434 / 16 |
+| rowtypes | 906 / 1392 / 21 | 680 / 1456 / 15 |
+| select_into | 49 / 1300 / 15 | 49 / 1363 / 10 |
+| opr_sanity | 49 / 1770 / 38 | 37 / 1838 / 24 |
+| type_sanity | 32 / 1389 / 19 | 20 / 1453 / 12 |
+| misc_functions | 840 / 1320 / 13 | 826 / 1384 / 11 |
+| plpgsql | 293 / 1522 / 52 | 293 / 1585 / 46 |
 
-(Seconds depend on the machine's load: other agents' builds and tests ran throughout.)
+(Seconds depend on the machine's load: other agents' builds and tests ran throughout. Part of the
+opr_sanity / type_sanity / misc_functions / queryfuncs gains after the merge are 14b/14c's.)
 
-Verification of the final source (794af75 + the corpus edit): `loup check` rc 0; native build
-(`wave14-json/build3.log`); all 33 wire corpora identical (`wave14-json/wire-bin3/summary.txt`; json-records
-now 78 cases); `tools/test.sh` 180 passed, 0 failed, 59 timeouts (`wave14-json/unit2.log`), the timeouts rerun
-with `loup test --strict --jobs 2 --timeout 2400` (`wave14-json/unit2-rerun.log`); dupfuncs 194, as main.
+Verification of the final source (bbd2409): `loup check` rc 0 (`wave14-json/check6.log`); native build
+(`wave14-json/build4.log`); all 35 wire corpora identical (`wave14-json/wire-bin4/summary.txt`; json-records
+78 cases); `tools/test.sh` 178 passed, 0 failed, 63 timeouts (`wave14-json/unit3.log`), the timeouts rerun
+with `loup test --strict --jobs 2 --timeout 2400` (`wave14-json/unit3-rerun.log`: 63 passed, 0 failed); dupfuncs 194, no new ones.
 
 ## What is left
 
