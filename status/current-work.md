@@ -39,6 +39,15 @@
   adds known setup tests itself (deps_of: geometry, horology, create_index, amutils, join, alter_table, brin*,
   create_am, select_parallel, with, select_views). Wave 14d text search (tstypes/tsearch/tsdicts; 560xx,
   wave14-textsearch) and 14e JSON/SQL-JSON (json, jsonb, sqljson*; 561xx, wave14-json) started from main f3995ae.
+- 2026-12-14: wave 14c MERGED (6070d48, source = agent HEAD 9ac484d): row-level security (policies, pg_policy/
+  pg_policies, row_security, BYPASSRLS, rewriter policies for SELECT/INSERT/UPDATE/DELETE/ON CONFLICT/MERGE with
+  security-barrier order), auto-updatable views + WITH CHECK OPTION, INSTEAD OF triggers, ON CONFLICT through views,
+  SELECT FOR UPDATE/SHARE plans (nodeLockRows; no tuple locks taken yet), information_schema created at initdb (its
+  initdb-written tables are empty). Agent-verified on the merge with 14b: check 0, build 6, 34/34 wire identical,
+  units 186 + 52 timeouts all passing on rerun. Regress: rowsecurity 5062 -> 670, updatable_views 2101 -> 373,
+  privileges 2077 -> 1896, triggers 1048 -> 679, generated_stored 62, generated_virtual 114, merge 279. Left: MERGE
+  on views (~300 of updatable_views' lines), tuple locks/EPQ/NOWAIT/SKIP LOCKED, transition tables, information_schema
+  rows; status/wave14c-notes.md. updatable_views peaks ~650 MB higher: not leak-checked yet.
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
