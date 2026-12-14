@@ -55,7 +55,8 @@ from backend.catalog.pg_inherits import (get_partition_ancestors);
 from backend.utils.fmgr.datum import (Datum, noRef, datumComposite, compositeRefs);
 from backend.utils.error.elog import (ErrorData, PgError, makeError);
 from backend.access.common.heaptuple import (htXmin);
-from backend.commands.trigger_exec import (ResultRelTriggers, relationTriggers);
+from backend.commands.trigger_exec import (ResultRelTriggers, relationTriggers, TransitionCaptureState,
+    MakeTransitionCaptureState);
 from backend.executor.execMerge import (MergeActionState, mergeKindIndex, mergeReturningFor);
 from backend.nodes.generated.primnodes import (MergeAction);
 from backend.nodes.generated.node_enums import (CMD_MERGE, CMD_NOTHING, MERGE_WHEN_MATCHED,
@@ -409,6 +410,10 @@ pub class ResultRel {
     pub var relid: int;
     pub var rel: Relation;
     pub var desc: TupleDesc;
+    ## An inheritance child's rows in its parent's layout (the transition tables' tuple conversion; a
+    ## partition's go through `view`).
+    pub var inhConvert: bool = false;
+    pub var inhToParent: list[int] = [];
     pub var deformer: HeapSlotDeformer;
     pub var oldSlot: TupleTableSlot;
     ## The changed row, the scan tuple of RETURNING.
@@ -563,6 +568,13 @@ pub class ResultRel {
     pub modifier func setOldXmin(x: int): void { self.oldXmin = x; }
 
     ## The rows of this child of the inherited target `rootRelid` are described in the root's layout.
+    pub safe modifier func setInheritanceParent(cache: SysCache, parentRelid: int, parentNatts: int): void {
+        let m = rowConversionMap(cache, self.relid, parentRelid);
+        if (conversionIsIdentity(m, parentNatts) and self.desc.natts == parentNatts) { return; }
+        self.inhToParent = m;
+        self.inhConvert = true;
+    }
+
     pub safe modifier func setRoot(cache: SysCache, rootRelid: int, rootDesc: TupleDesc): void {
         var v = RootRowView(rootDesc);
         v.routed = true;
@@ -826,6 +838,11 @@ pub class ModifyTableState : PlanState {
     ## a partitioned target's root (ExecInitMerge's rootRelInfo) for NOT MATCHED INSERTs, which are routed
     var mergeRoot: Option[ResultRel] = None;
     var mergeSubcommands: int = 0;
+    ## Transition tables (mt_transition_capture, and mt_oc_transition_capture for ON CONFLICT DO UPDATE's
+    ## updates), set up when the statement starts (ExecSetupTransitionCaptureState).
+    var tcsBuilt: bool = false;
+    var tcs: Option[TransitionCaptureState] = None;
+    var ocTcs: Option[TransitionCaptureState] = None;
     ## EXPLAIN ANALYZE's MERGE "Tuples:" counts (mt_merge_inserted / updated / deleted)
     pub var mergeInserted: float = 0.0;
     pub var mergeUpdated: float = 0.0;
@@ -976,6 +993,7 @@ pub class ModifyTableState : PlanState {
     ## ExecMerge: the action of the first WHEN clause whose kind and condition fit the subplan's row; whether a
     ## row was inserted, updated or deleted.
     safe modifier func execMerge(rr: ResultRel, planSlot: TupleTableSlot): bool {
+        if (rr.isView) { return self.execMergeView(rr, planSlot); }
         let ri = self.lastRel;
         self.mergeRetBase = ri * 3;
         var econtext = self.ps_ExprContext;
@@ -1079,9 +1097,16 @@ pub class ModifyTableState : PlanState {
             if ((self.mergeSubcommands & 2) != 0) { tt.ExecBSTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE); }
             if ((self.mergeSubcommands & 4) != 0) { tt.ExecBSTriggers(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE); }
         } else {
-            if ((self.mergeSubcommands & 4) != 0) { tt.ExecASTriggers(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE); }
-            if ((self.mergeSubcommands & 2) != 0) { tt.ExecASTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE); }
-            if ((self.mergeSubcommands & 1) != 0) { tt.ExecASTriggers(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT); }
+            let stc = self.tcs;
+            if ((self.mergeSubcommands & 4) != 0) {
+                tt.ExecASTriggers(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE, stc);
+            }
+            if ((self.mergeSubcommands & 2) != 0) {
+                tt.ExecASTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE, stc);
+            }
+            if ((self.mergeSubcommands & 1) != 0) {
+                tt.ExecASTriggers(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT, stc);
+            }
         }
     }
 
@@ -1356,6 +1381,83 @@ pub class ModifyTableState : PlanState {
         self.rootHasTriggers = true;
     }
 
+    ## ExecSetupTransitionCaptureState: the transition tables the root's triggers take (at the statement's
+    ## query level, so done when it starts running).
+    safe modifier func setupTransitionCapture(): void {
+        self.tcsBuilt = true;
+        match (self.rootTriggers) {
+            Some(t) => {
+                let td = t.trigdesc;
+                let relid = self.rootRel.relid;
+                let desc = self.rootDesc;
+                self.tcs = MakeTransitionCaptureState(td, relid, self.operation, desc);
+                if (self.operation == CMD_INSERT and self.ocAction == ONCONFLICT_UPDATE) {
+                    self.ocTcs = MakeTransitionCaptureState(td, relid, CMD_UPDATE, desc);
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## The transition capture of ON CONFLICT DO UPDATE's updates (`onConflict`) or of the statement.
+    func captureFor(onConflict: bool): Option[TransitionCaptureState] {
+        if (onConflict) { return self.ocTcs; }
+        return self.tcs;
+    }
+
+    ## TransitionTableAddTuple: an old (`isOld`) or new row of trigger event `event`, in `rr`'s layout (converted
+    ## to the root's when `rr` is a partition or inheritance child; `inRootLayout`: already the root's).
+    safe func captureTransition(tc: Option[TransitionCaptureState], event: int, isOld: bool, rr: ResultRel,
+            values: list[int], refs: list[Datum], nulls: list[bool], inRootLayout: bool): void {
+        match (tc) {
+            Some(c) => {
+                if (isOld and not c.capturesOld(event)) { return; }
+                if (not isOld and not c.capturesNew(event)) { return; }
+                var v = values;
+                var r = refs;
+                var n = nulls;
+                if (not inRootLayout and rr.view.routed) {
+                    let toRoot = rr.view.toRoot;
+                    let conv = convertRow(toRoot, values, refs, nulls);
+                    v = conv.values;
+                    r = conv.refs;
+                    n = conv.nulls;
+                } else if (not inRootLayout and rr.inhConvert) {
+                    let toParent = rr.inhToParent;
+                    let conv = convertRow(toParent, values, refs, nulls);
+                    v = conv.values;
+                    r = conv.refs;
+                    n = conv.nulls;
+                }
+                if (isOld) {
+                    c.captureOld(event, v, r, n);
+                } else {
+                    c.captureNew(event, v, r, n);
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## captureTransition of `rr`'s old row (its oldSlot).
+    safe func captureOldRow(tc: Option[TransitionCaptureState], event: int, rr: ResultRel): void {
+        if (tc == None) { return; }
+        let os = rr.oldSlot;
+        let ov = os.values;
+        let orefs = os.refs;
+        let onulls = os.isnull;
+        let n = rr.desc.natts;
+        var v: list[int] = [];
+        var r: list[Datum] = [];
+        var nn: list[bool] = [];
+        for (var i = 0; i < n; i = i + 1) {
+            v.push(ov[i]);
+            r.push(orefs[i]);
+            nn.push(onulls[i]);
+        }
+        self.captureTransition(tc, event, true, rr, v, r, nn, false);
+    }
+
     ## ExecWithCheckOptions(kind): the row must satisfy every WITH CHECK OPTION of that kind.
     safe modifier func execWithCheckOptions(kind: int, rr: ResultRel, values: list[int], refs: list[Datum],
             nulls: list[bool]): void {
@@ -1424,6 +1526,7 @@ pub class ModifyTableState : PlanState {
 
     ## ExecModifyTable: process subplan rows until one produces a RETURNING row (or all are done).
     override pub safe modifier func exec(): TupleTableSlot {
+        if (not self.tcsBuilt and not self.done) { self.setupTransitionCapture(); }
         if (self.rootHasTriggers and not self.done) {
             # fireBSTriggers
             let ev = self.triggerEvent();
@@ -1451,12 +1554,14 @@ pub class ModifyTableState : PlanState {
                         Some(t) => {
                             var tt = t;
                             if (self.ocAction == ONCONFLICT_UPDATE) {
-                                tt.ExecASTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE);
+                                let otc = self.ocTcs;
+                                tt.ExecASTriggers(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE, otc);
                             }
                             if (self.operation == CMD_MERGE) {
                                 self.mergeStatementTriggers(t, false);
                             } else {
-                                tt.ExecASTriggers(ev[0], ev[1]);
+                                let stc = self.tcs;
+                                tt.ExecASTriggers(ev[0], ev[1], stc);
                             }
                         }
                         None => {}
@@ -1468,7 +1573,7 @@ pub class ModifyTableState : PlanState {
             self.ocReturningOld = false;
             let rr = self.resultRelFor(planSlot);
             var changed = false;
-            if (rr.isView) {
+            if (rr.isView and self.operation != CMD_MERGE) {
                 changed = self.execViewRow(rr, planSlot);
             } else if (self.operation == CMD_INSERT) {
                 changed = self.execInsert(rr, planSlot);
@@ -1535,6 +1640,8 @@ pub class ModifyTableState : PlanState {
                 let rv = rt.routedValues;
                 let rref = rt.routedRefs;
                 let rn = rt.routedNulls;
+                let itc = self.tcs;
+                self.captureTransition(itc, TRIGGER_EVENT_INSERT, false, rr, rv, rref, rn, true);
                 self.execWithCheckOptions(WCO_VIEW_CHECK, rr, rv, rref, rn);
                 if (rr.hasReturning) {
                     r.storeRow(rv, rref, rn, rt.routedLeaf);
@@ -1589,12 +1696,15 @@ pub class ModifyTableState : PlanState {
                 Some(t) => {
                     var tt = t;
                     let none: list[int] = [];
+                    let itc = self.tcs;
                     tt.AfterTriggerSaveEvent(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT, tt.emptySlot(), -1, 0, 0,
-                        tt.newRowSlot(values, refs, nulls), tup.blk, tup.posid, none);
+                        tt.newRowSlot(values, refs, nulls), tup.blk, tup.posid, none, itc);
                 }
                 None => {}
             }
         }
+        let ctc = self.tcs;
+        self.captureTransition(ctc, TRIGGER_EVENT_INSERT, false, rr, values, refs, nulls, false);
         self.execWithCheckOptions(WCO_VIEW_CHECK, rr, values, refs, nulls);
         if (rr.hasReturning) {
             r.storeRow(values, refs, nulls, rr.relid);
@@ -1772,11 +1882,17 @@ pub class ModifyTableState : PlanState {
             match (rr.triggers) {
                 Some(t) => {
                     var tt = t;
+                    let utc = self.captureFor(onConflict);
                     tt.AfterTriggerSaveEvent(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE, old, tid[0], tid[1],
-                        rr.oldXmin, tt.newRowSlot(values, refs, nulls), newtup.blk, newtup.posid, allColnos);
+                        rr.oldXmin, tt.newRowSlot(values, refs, nulls), newtup.blk, newtup.posid, allColnos, utc);
                 }
                 None => {}
             }
+        }
+        let ctc = self.captureFor(onConflict);
+        if (ctc != None) {
+            self.captureOldRow(ctc, TRIGGER_EVENT_UPDATE, rr);
+            self.captureTransition(ctc, TRIGGER_EVENT_UPDATE, false, rr, values, refs, nulls, false);
         }
         return 1;
     }
@@ -1786,6 +1902,10 @@ pub class ModifyTableState : PlanState {
     safe modifier func crossPartitionUpdate(rr: ResultRel, tid: list[int], values: list[int], refs: list[Datum],
             nulls: list[bool]): bool {
         if (not self.deleteRow(rr, tid)) { return false; }
+        # ExecDeleteEpilogue: an UPDATE statement's moved row goes into the UPDATE's old table (a MERGE's into the
+        # DELETE's, by deleteRow)
+        let mtc = self.tcs;
+        if (self.operation == CMD_UPDATE) { self.captureOldRow(mtc, TRIGGER_EVENT_UPDATE, rr); }
         let cache = self.state.es_catalog;
         let toRoot = rr.view.toRoot;
         let conv = convertRow(toRoot, values, refs, nulls);
@@ -1802,6 +1922,12 @@ pub class ModifyTableState : PlanState {
         let rv = rt.routedValues;
         let rref = rt.routedRefs;
         let rn = rt.routedNulls;
+        # ExecInsert: and its new row into the UPDATE's new table (a MERGE's into the INSERT's)
+        if (self.operation == CMD_UPDATE) {
+            self.captureTransition(mtc, TRIGGER_EVENT_UPDATE, false, rr, rv, rref, rn, true);
+        } else {
+            self.captureTransition(mtc, TRIGGER_EVENT_INSERT, false, rr, rv, rref, rn, true);
+        }
         let mine = convertRow(back, rv, rref, rn);
         self.execWithCheckOptions(WCO_VIEW_CHECK, rr, mine.values, mine.refs, mine.nulls);
         if (rr.hasReturning) {
@@ -1833,12 +1959,15 @@ pub class ModifyTableState : PlanState {
                 Some(t) => {
                     var tt = t;
                     let none: list[int] = [];
+                    let dtc = self.tcs;
                     tt.AfterTriggerSaveEvent(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE, old, tid[0], tid[1],
-                        rr.oldXmin, tt.emptySlot(), -1, 0, none);
+                        rr.oldXmin, tt.emptySlot(), -1, 0, none, dtc);
                 }
                 None => {}
             }
         }
+        let ctc = self.tcs;
+        self.captureOldRow(ctc, TRIGGER_EVENT_DELETE, rr);
         return true;
     }
 
@@ -1846,6 +1975,117 @@ pub class ModifyTableState : PlanState {
     ## old view row is the junk whole-row value of the subplan's row (ctidCol), the new one the subplan's row
     ## (INSERT) or the old row with the updated columns replaced; RETURNING sees the row the trigger returned (the
     ## old row for DELETE).
+    ## The view row of the junk "wholerow" column (the OLD row of a view changed through INSTEAD OF triggers).
+    safe func viewOldRow(rr: ResultRel, planSlot: TupleTableSlot): RowImage {
+        let n = rr.desc.natts;
+        var out = RowImage();
+        let c = datumComposite(planSlot.refs[self.ctidCol]);
+        let crefs = compositeRefs(c);
+        let cwords = c.words;
+        let cnulls = c.nulls;
+        for (var i = 0; i < n; i = i + 1) {
+            if (i < cwords.length() and not cnulls[i]) {
+                out.values.push(cwords[i]);
+                out.refs.push(crefs[i]);
+                out.nulls.push(false);
+            } else {
+                out.values.push(0);
+                out.refs.push(noRef());
+                out.nulls.push(true);
+            }
+        }
+        return out;
+    }
+
+    ## ExecMerge of a view with INSTEAD OF triggers for its actions (ExecMergeMatched / ExecMergeNotMatched
+    ## reaching ExecIR*Triggers): the junk wholerow is the matched view row.
+    safe modifier func execMergeView(rr: ResultRel, planSlot: TupleTableSlot): bool {
+        let ri = self.lastRel;
+        self.mergeRetBase = ri * 3;
+        var econtext = self.ps_ExprContext;
+        econtext.ecxt_outertuple = planSlot;
+        let matched = not planSlot.isnull[self.ctidCol];
+        var wantKind = MERGE_WHEN_NOT_MATCHED_BY_TARGET;
+        var os = rr.oldSlot;
+        os.clear();
+        var oldv: list[int] = [];
+        var oldr: list[Datum] = [];
+        var oldn: list[bool] = [];
+        if (matched) {
+            let old = self.viewOldRow(rr, planSlot);
+            oldv = old.values;
+            oldr = old.refs;
+            oldn = old.nulls;
+            for (var i = 0; i < rr.desc.natts; i = i + 1) {
+                os.values[i] = oldv[i];
+                os.refs[i] = oldr[i];
+                os.isnull[i] = oldn[i];
+            }
+            os.storeVirtual();
+            wantKind = MERGE_WHEN_MATCHED;
+            if (self.mergeHasJoinCond[ri]) {
+                var jc = self.mergeJoinCond[ri];
+                econtext.ecxt_scantuple = rr.oldSlot;
+                if (not ExecQual(edits: jc, edits: econtext)) { wantKind = MERGE_WHEN_NOT_MATCHED_BY_SOURCE; }
+            }
+        }
+        econtext.ecxt_scantuple = rr.oldSlot;
+        var tt: ResultRelTriggers = rr.triggers!;
+        for (st0 in self.mergeActions) {
+            if (st0.rel != ri or st0.matchKind != wantKind) { continue; }
+            var st = st0;
+            econtext.ecxt_outertuple = planSlot;
+            econtext.ecxt_scantuple = rr.oldSlot;
+            if (st.hasQual) {
+                if (not ExecQual(edits: st.qual, edits: econtext)) { continue; }
+            }
+            self.mergeKind = mergeKindIndex(st.commandType);
+            if (st.commandType == CMD_NOTHING) { return false; }
+            var values: list[int] = [];
+            var refs: list[Datum] = [];
+            var nulls: list[bool] = [];
+            if (st.commandType == CMD_INSERT) {
+                let newSlot = ExecProject(edits: st.proj, edits: econtext);
+                slot_getallattrs(edits: newSlot);
+                for (var i = 0; i < rr.desc.natts; i = i + 1) {
+                    values.push(newSlot.values[i]);
+                    refs.push(newSlot.refs[i]);
+                    nulls.push(newSlot.isnull[i]);
+                }
+                if (not tt.ExecIRInsertTriggers(edits: values, edits: refs, edits: nulls)) { return false; }
+            } else if (st.commandType == CMD_DELETE) {
+                let oldslot = tt.newRowSlot(oldv, oldr, oldn);
+                if (not tt.ExecIRDeleteTriggers(oldslot)) { return false; }
+                if (rr.hasReturning) { econtext.ecxt_scantuple = rr.oldSlot; }
+                return true;
+            } else {
+                let setSlot = ExecProject(edits: st.proj, edits: econtext);
+                slot_getallattrs(edits: setSlot);
+                for (var i = 0; i < rr.desc.natts; i = i + 1) {
+                    values.push(oldv[i]);
+                    refs.push(oldr[i]);
+                    nulls.push(oldn[i]);
+                }
+                var k = 0;
+                for (attno in st.updateColnos) {
+                    values[attno - 1] = setSlot.values[k];
+                    refs[attno - 1] = setSlot.refs[k];
+                    nulls[attno - 1] = setSlot.isnull[k];
+                    k = k + 1;
+                }
+                let oldslot = tt.newRowSlot(oldv, oldr, oldn);
+                if (not tt.ExecIRUpdateTriggers(oldslot, edits: values, edits: refs, edits: nulls)) { return false; }
+            }
+            if (rr.hasReturning) {
+                var r = rr;
+                r.storeRow(values, refs, nulls, rr.relid);
+                self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+            }
+            return true;
+        }
+        return false;
+    }
+
     safe modifier func execViewRow(rr: ResultRel, planSlot: TupleTableSlot): bool {
         let n = rr.desc.natts;
         var tt: ResultRelTriggers = rr.triggers!;
@@ -1902,7 +2142,12 @@ pub class ModifyTableState : PlanState {
     ## ExecDelete.
     safe modifier func execDelete(rr: ResultRel, planSlot: TupleTableSlot, processReturning: bool): bool {
         var tid: list[int] = [];
-        if (rr.hasReturning or rr.hasTriggers) {
+        var captured = false;
+        match (self.tcs) {
+            Some(c) => { captured = c.deleteOld; }
+            None => {}
+        }
+        if (rr.hasReturning or rr.hasTriggers or captured) {
             tid = self.fetchOld(rr, planSlot);
             if (tid[0] < 0) { return false; }
         } else {
@@ -1963,6 +2208,15 @@ safe func initWithCheckOptions(rr: ResultRel, wl: NodeList?, estate: EState): vo
 ## operation (the rewriter made sure of it).
 safe func checkResultRelKind(cache: SysCache, rel: Relation, operation: int): void {
     if (rel.relkind == "v") {
+        # MERGE: the rewriter made sure each action has its INSTEAD OF trigger
+        if (operation == CMD_MERGE) {
+            let vt = relationTriggers(cache, rel.relid);
+            if (vt.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT) or
+                vt.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_UPDATE) or
+                vt.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_DELETE)) {
+                return;
+            }
+        }
         var ev = TRIGGER_TYPE_INSERT;
         if (operation == CMD_UPDATE) { ev = TRIGGER_TYPE_UPDATE; }
         if (operation == CMD_DELETE) { ev = TRIGGER_TYPE_DELETE; }
@@ -1998,6 +2252,7 @@ pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): Plan
         checkResultRelKind(cache, rel, mt.operation);
         var rr = ResultRel(cache, rel, estate);
         if (mt.rootRelation > 0) { rr.setRoot(cache, rootRel.relid, rootDesc); }
+        if (mt.rootRelation == 0 and k > 0) { rr.setInheritanceParent(cache, rootRel.relid, rootDesc.natts); }
         if (mt.operation == CMD_UPDATE) {
             let ucl = list_nth(mt.updateColnosLists, k) as NodeList?;
             rr.setUpdateColnos(listInts(ucl));
@@ -2039,10 +2294,29 @@ pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): Plan
     if (mt.rootRelation > 0) {
         mts.setRootIsResult(false);
         let rootTrig = relationTriggers(cache, rootRel.relid);
-        if (rootTrig.any()) { mts.setRootTriggers(ResultRelTriggers(cache, rootRel, rootDesc, rootTrig, estate)); }
+        if (rootTrig.any()) {
+            var rt = ResultRelTriggers(cache, rootRel, rootDesc, rootTrig, estate);
+            if (mt.operation == CMD_UPDATE) {
+                # ExecGetAllUpdatedCols of the root: the first result relation's columns, in the root's numbering
+                let toRoot = first.view.toRoot;
+                var cols: list[int] = [];
+                for (c in first.updateColnos) {
+                    for (var j = 0; j < toRoot.length(); j = j + 1) { if (toRoot[j] == c) { cols.push(j + 1); } }
+                }
+                rt.setStatementUpdatedCols(cols);
+            }
+            mts.setRootTriggers(rt);
+        }
     } else {
         match (first.triggers) {
-            Some(t) => { mts.setRootTriggers(t); }
+            Some(t) => {
+                if (mt.operation == CMD_UPDATE) {
+                    var rt = t;
+                    let cols = first.updateColnos;
+                    rt.setStatementUpdatedCols(cols);
+                }
+                mts.setRootTriggers(t);
+            }
             None => {}
         }
     }
