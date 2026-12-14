@@ -21,8 +21,11 @@
   with another session is refused), version() = "PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by Loup Lite
   1.36.1, 64-bit", Memoize cache (LRU, EXPLAIN ANALYZE line), EXPLAIN inside PL/pgSQL. lock and infinite_recurse 0
   diff lines (were DEAD), memoize 422 -> 172. CLAUDE.md var-from-param rule narrowed. Lead verify on main 93997e3
-  (full unit suite + full scoreboard with 14a's final binary): $LOUP_PG_SCRATCH/lead/verify-14a/ — watch for tests
-  that recursed deeper than ~55 levels before (would now hit 54001).
+  (full unit suite + full scoreboard with 14a's final binary, $LOUP_PG_SCRATCH/lead/verify-14a/): units 236/236
+  (52 load timeouts all pass on rerun); scoreboard 241 ok + memoize TIMEOUT (it needs create_index: 172 lines/86 s
+  with it, now in regress_each deps_of), 35 identical, 125,494 diff lines; no test newly hits 54001 (json/jsonb's
+  4 "stack depth limit exceeded" are in upstream's expected output too); worse by >20 only brin_bloom/brin_multi
+  (they now get create_index's tenk1_unique1 and run further).
 - 2026-12-13: wave 14b MERGED (3b30254, tree = agent HEAD 42cbdd6): generated columns STORED/VIRTUAL (catalog, DDL,
   computation, virtual expansion, inheritance/partitioning) and MERGE (parse/plan/execute, all WHEN clauses,
   RETURNING merge_action()/OLD/NEW, EXPLAIN [ANALYZE], inherited/partitioned targets and sources, per-action
