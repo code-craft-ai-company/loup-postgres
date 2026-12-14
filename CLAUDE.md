@@ -27,7 +27,10 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   (upstream's argv[0] progname is not available). `func`, `borrow` and `from` are keywords (not usable as names). On the libOS lane `bytesFromInts(self.field)`
   aliases the field's list (use-after-free when the object dies): copy into a fresh local list first. Natively, passing a
   struct that holds a list, or indexing a string parameter with `byteAt`, costs O(size) per call (status/loup-asks/native-struct-arg-copies-list.md):
-  hoist `let b = v.buf` out of per-element loops.
+  hoist `let b = v.buf` out of per-element loops. Natively a local assigned only inside an `if` whose guard is an
+  `and` (`if (res and (a or b)) { res = f(); }`, `if (x == 0 and y != 0) { x = f(); }`) can come out wrong when the
+  guard is false (two cases: garbage operator OIDs, wrong `IS JSON` answers; status/loup-asks/native-and-guard-*.md).
+  If a value is right under `loup test` but wrong natively, suspect this first; return the decision from a helper.
   `int` arithmetic is checked (overflow throws): decide SQL overflow first (`source/common/int.loup`). `bnot INT64_MIN`
   throws under `loup run` (write `-1 - x`); calling a fn-typed struct field on a value bound from `opt!` does not lower
   natively (read the field into a local first). Natively a downcast whose object you keep must initialise a `let`/`var`

@@ -55,7 +55,8 @@ FMGR = os.path.join(UTILS, "fmgr")
 FAMILIES = [
     ("int", ["bool", "int", "int8", "oid", "xid"]),
     ("float", ["float", "pseudorandomfuncs"]),
-    ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version"]),
+    ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
+              "backend.utils.mb.mbutils_sql"]),
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
@@ -69,7 +70,7 @@ FAMILIES = [
     # aggregate support functions (transition, final, inverse, combine)
     ("agg", ["float_agg", "numeric_agg", "aggstate"]),
     # json and jsonb (E09.15)
-    ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs"]),
+    ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs", "jsonfuncs_populate"]),
     # jsonpath (E09.16)
     ("jsonpath", ["jsonpath", "jsonpath_exec"]),
     # range and multirange types
