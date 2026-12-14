@@ -81,7 +81,8 @@ FAMILIES = [
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
     ("record", ["rowtypes", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "lockfuncs"]),
     # full text search (tsvector.c, tsquery*.c, tsvector_op.c, tsrank.c, src/backend/tsearch)
-    ("tsearch", ["tsvector", "tsquery", "tsvector_op", "tsquery_op", "tsrank"]),
+    ("tsearch", ["tsvector", "tsquery", "tsvector_op", "tsquery_op", "tsrank", "tsquery_rewrite",
+        "backend.tsearch.to_tsany", "backend.tsearch.wparser", "backend.tsearch.ts_stat"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
@@ -96,6 +97,7 @@ FAMILY_FMGRAPI_EXTRA = {
     "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
     "json": ["fcMaxStackDepth", "fmgrInternalError"],
     "jsonpath": ["fmgrInternalError"],
+    "tsearch": ["fcSession", "fcMaxStackDepth"],
 }
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
