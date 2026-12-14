@@ -58,6 +58,8 @@
   sqljson_queryfuncs 563 -> 39, sqljson_jsontable 455 -> 16, json_encoding/jsonb_jsonpath -> 0, rowtypes 906 -> 680.
   Left: composite constants ('(1,x)'::t), a lateral join-order planner difference, GIN, TOAST; wave14e-notes.md.
   New Loup repro native-and-guard-clobbers-bool.md (2nd case of the and-guard miscompile; CLAUDE.md rule added).
+  Wave 14g started from 10cd098: foreign-data + publication/subscription DDL (foreign_data, publication,
+  subscription; 563xx, wave14-fdw-pub). 14d must merge main (conflicts with 14e in execTypes, fmgr_test).
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
