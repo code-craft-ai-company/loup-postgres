@@ -47,7 +47,8 @@
   units 186 + 52 timeouts all passing on rerun. Regress: rowsecurity 5062 -> 670, updatable_views 2101 -> 373,
   privileges 2077 -> 1896, triggers 1048 -> 679, generated_stored 62, generated_virtual 114, merge 279. Left: MERGE
   on views (~300 of updatable_views' lines), tuple locks/EPQ/NOWAIT/SKIP LOCKED, transition tables, information_schema
-  rows; status/wave14c-notes.md. updatable_views peaks ~650 MB higher: not leak-checked yet.
+  rows; status/wave14c-notes.md. updatable_views peaks ~650 MB higher: not leak-checked yet. Wave 14f started from
+  9b45163: transition tables + MERGE on views (+ that leak check); 562xx, wave14-transition-merge-views.
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
