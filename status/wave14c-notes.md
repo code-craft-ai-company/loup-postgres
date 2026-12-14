@@ -42,9 +42,11 @@ Written:
 - information_schema at initdb (setup_schema after setup_privileges' SQL, main.lphc), with the DBMS VERSION
   update and the sql_features COPY; for it CREATE FUNCTION ... SUPPORT (interpret_func_support),
   current_database(), current_user(), session_user(), has_any_column_privilege (6 forms),
-  has_column_privilege(..., int2, ...) (6 forms), pg_is_other_temp_schema. One information_schema.sql batch
-  (lines 1738-1743, sql_implementation_info rows 10003..17) fails at initdb until version() exists (wave 14a):
-  "internal function pgsql_version is not implemented yet" in the server log.
+  has_column_privilege(..., int2, ...) (6 forms), pg_is_other_temp_schema. With 14a's version() all 265 initdb
+  commands succeed. Gap: the rows initdb puts in information_schema's four tables (sql_features,
+  sql_implementation_info, sql_parts, sql_sizing) do not survive initdb (the tables are empty in every
+  database): heap rows of ordinary tables written during initdb are neither frozen (initdb's VACUUM FREEZE)
+  nor copied into template0 / postgres nor kept in the initdb cache. No regress test reads them.
 
 Shared files touched (kept small): rewriteHandler.loup (fireRIRrules RLS loop, ApplyRetrieveRule,
 view_has_instead_trigger, rewriteTargetView ON CONFLICT, rewriteValuesRTE, relation_is_updatable),
@@ -60,21 +62,28 @@ functioncmds.loup, trigger_exec.loup, acl_funcs.loup, regproc.loup, main.lphc.
 
 regress_each (diff lines / peak MB / seconds, all verdicts ok). Before: main at adc93ce ($S/regress-before*).
 After build 1 (commit 6dae768): $S/regress-after*. Final (build 2, commit 43af496; 938eb30 only adds the
-initdb RESET search_path): $S/regress-final*. Seconds and peak MB are noisy: other agents' builds and tests
-shared the 4 cores and the RAM throughout.
+initdb RESET search_path): $S/regress-final*. Merged with main 6d38f50 (wave 14a; build 4, commit 44ff90e):
+$S/regress-b4*. Seconds and peak MB are noisy: other agents' builds and tests shared the 4 cores and the RAM
+throughout.
 
-| test | before | after build 1 | final |
-|---|---|---|---|
-| rowsecurity | 5062 / 1506 / 11 | 1255 / 705 / 28 | 1045 / 1655 / 37 |
-| updatable_views | 2101 / 1479 / 16 | 1573 / 1117 / 47 | 1006 / 2074 / 61 |
-| select_views (setup create_misc create_view) | 903 / 1615 / 15 | 903 / 764 / 31 | 903 / 1677 / 42 |
-| select_views (no setup) | 1257 / 1308 / 5 | 1257 / 454 / 9 | 1257 / 1367 / 11 |
-| privileges | 2077 / 1434 / 15 | 2073 / 599 / 31 | 1988 / 1511 / 40 |
-| create_view | 138 / 1570 / 12 | 138 / 718 / 26 | 138 / 1631 / 35 |
-| triggers | 1048 / 1520 / 20 | 713 / 704 / 50 | 677 / 1619 / 61 |
-| insert_conflict | 467 / 1340 / 8 | 456 / 487 / 17 | 456 / 1400 / 24 |
-| update | 316 / 1409 / 8 | 304 / 557 / 18 | 304 / 1470 / 24 |
-| plpgsql | 293 / 1511 / 20 | 293 / 656 / 38 | 293 / 1570 / 50 |
+| test | before | after build 1 | 14c final | merged with 14a |
+|---|---|---|---|---|
+| rowsecurity | 5062 / 1506 / 11 | 1255 / 705 / 28 | 1045 / 1655 / 37 | 1045 / 1621 / 51 |
+| updatable_views | 2101 / 1479 / 16 | 1573 / 1117 / 47 | 1006 / 2074 / 61 | 1006 / 2076 / 98 |
+| select_views (setup create_misc create_view) | 903 / 1615 / 15 | 903 / 764 / 31 | 903 / 1677 / 42 | 903 / 1679 / 63 |
+| select_views (no setup) | 1257 / 1308 / 5 | 1257 / 454 / 9 | 1257 / 1367 / 11 | 1257 / 1369 / 17 |
+| privileges | 2077 / 1434 / 15 | 2073 / 599 / 31 | 1988 / 1511 / 40 | 1932 / 1515 / 73 |
+| create_view | 138 / 1570 / 12 | 138 / 718 / 26 | 138 / 1631 / 35 | 138 / 1633 / 57 |
+| triggers | 1048 / 1520 / 20 | 713 / 704 / 50 | 677 / 1619 / 61 | 677 / 1621 / 112 |
+| insert_conflict | 467 / 1340 / 8 | 456 / 487 / 17 | 456 / 1400 / 24 | 456 / 1402 / 41 |
+| update | 316 / 1409 / 8 | 304 / 557 / 18 | 304 / 1470 / 24 | 304 / 1472 / 41 |
+| plpgsql | 293 / 1511 / 20 | 293 / 656 / 38 | 293 / 1570 / 50 | 293 / 1571 / 76 |
+
+Peak MB: build 1's column is low across the board (not investigated; same harness). Against "before", tests
+whose features did not change grow by about 60 MB (create_view 1570 -> 1633, plpgsql 1511 -> 1571): the
+information_schema catalog. updatable_views grows by about 600 MB (1479 -> 2076) while running many more
+statements to completion (INSTEAD OF triggers, ON CONFLICT through views, FOR UPDATE): not yet checked with
+tools/leakcheck.sh, which is the next thing to do on that path.
 
 ## What is left
 
@@ -86,7 +95,7 @@ shared the 4 cores and the RAM throughout.
 - updatable_views: MERGE (106, wave 14b), RETURNING OLD / NEW (not implemented anywhere: `old` reads the new
   row; through views the rewriter's ReturningExpr reaches the planner as "unrecognized node type: 61"),
   row marks on inheritance trees, GROUP BY key removal (remove_useless_groupby_columns) in view plans.
-- privileges: LOCK TABLE (no lock manager), large objects, REFRESH MATERIALIZED VIEW, REINDEX, CREATE AGGREGATE,
+- privileges: large objects, REFRESH MATERIALIZED VIEW, REINDEX, CREATE AGGREGATE,
   record_in, pg_get_acl, makeaclitem.
 - select_views: with its setup (create_misc create_view), its own part differs only in the 896-row iexit query,
   which needs regress.so's interpt_pp; the security_barrier / leakproof part already matches. The rest of the
