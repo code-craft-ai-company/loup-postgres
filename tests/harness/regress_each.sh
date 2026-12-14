@@ -36,6 +36,7 @@ deps_of() {
         geometry) echo "$geo" ;;
         horology) echo "date time timetz timestamp timestamptz interval" ;;
         create_index) echo "point" ;;
+        memoize) echo "point create_index" ;;
         amutils) echo "$geo geometry create_misc create_index" ;;
         join|alter_table|brin|brin_bloom|brin_multi|create_am) echo "point create_misc create_index" ;;
         select_parallel|with) echo "create_misc" ;;
