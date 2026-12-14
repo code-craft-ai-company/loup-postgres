@@ -49,6 +49,17 @@
   on views (~300 of updatable_views' lines), tuple locks/EPQ/NOWAIT/SKIP LOCKED, transition tables, information_schema
   rows; status/wave14c-notes.md. updatable_views peaks ~650 MB higher: not leak-checked yet. Wave 14f started from
   9b45163: transition tables + MERGE on views (+ that leak check); 562xx, wave14-transition-merge-views.
+- 2026-12-14: wave 14e MERGED (c6230ee, source = agent HEAD d3a899c, includes 14b+14c): record types for anonymous
+  rows, composites in json(b), json(b)_populate_record(set)/to_record(set)/each(_text), jsonb subscripting, encoding
+  functions (convert*, getdatabaseencoding, pg_client_encoding), record_in, SQL/JSON soft errors in ON ERROR/ON
+  EMPTY (new opcode EEOP_JUMP_IF_SOFT_ERROR = 74), DISTINCT over several aggregate args, correlated ARRAY(SELECT)
+  type. New wire corpus json-records (78 cases). Agent-verified: check 0, build 4, 35/35 wire identical, units 178 +
+  63 timeouts all passing on rerun. Regress: json 1545 -> 336, jsonb 2210 -> 441, sqljson 672 -> 44,
+  sqljson_queryfuncs 563 -> 39, sqljson_jsontable 455 -> 16, json_encoding/jsonb_jsonpath -> 0, rowtypes 906 -> 680.
+  Left: composite constants ('(1,x)'::t), a lateral join-order planner difference, GIN, TOAST; wave14e-notes.md.
+  New Loup repro native-and-guard-clobbers-bool.md (2nd case of the and-guard miscompile; CLAUDE.md rule added).
+  Wave 14g started from 10cd098: foreign-data + publication/subscription DDL (foreign_data, publication,
+  subscription; 563xx, wave14-fdw-pub). 14d must merge main (conflicts with 14e in execTypes, fmgr_test).
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
