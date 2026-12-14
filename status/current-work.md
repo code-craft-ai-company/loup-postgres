@@ -31,6 +31,11 @@
   generated_virtual 2524 -> 137, merge 2456 -> 309, with 455 -> 221, partition_prune 774 -> 650, triggers +2 (MERGE now
   reaches transition tables, not implemented). Left: transition tables, updatable views/RLS (14c), see
   status/wave14b-notes.md.
+- 2026-12-13: scoreboard correction: regress_each ran each test after test_setup only, so tests that read objects of an
+  earlier schedule group were overstated (geometry 5135 -> 4 with point..circle, horology 1940 -> 0, join 4492 -> 3434, select_views 1257 -> 903). regress_each now
+  adds known setup tests itself (deps_of: geometry, horology, create_index, amutils, join, alter_table, brin*,
+  create_am, select_parallel, with, select_views). Wave 14d text search (tstypes/tsearch/tsdicts; 560xx,
+  wave14-textsearch) and 14e JSON/SQL-JSON (json, jsonb, sqljson*; 561xx, wave14-json) started from main f3995ae.
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
