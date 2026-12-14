@@ -1,0 +1,481 @@
+@mode(host.dual)
+
+# Row-level security policies: CREATE POLICY (CreatePolicy), ALTER POLICY (AlterPolicy), ALTER POLICY ... RENAME
+# (rename_policy), DROP POLICY (RemoveObjects' OBJECT_POLICY), and the relcache's row security descriptor
+# (RelationBuildRowSecurity: the relation's policies, as the rewriter reads them).
+# Upstream: src/backend/commands/policy.c, src/backend/commands/dropcmds.c (OBJECT_POLICY of RemoveObjects and
+# does_not_exist_skipping), src/backend/catalog/objectaddress.c (check_object_ownership for a policy).
+#
+# RemovePolicyById is dependency_delete's doDeletion of a pg_policy row. No pg_shdepend rows are written:
+# catalog/pg_shdepend.loup derives the policy targets of a role from pg_policy.polroles.
+# Not yet: CheckUsageOnTypesInExpr (USAGE on the types of the expressions), RemoveRoleFromObjectPolicy (DROP
+# OWNED).
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (listCells);
+from backend.nodes.outfuncs import (nodeToString);
+from backend.nodes.readfuncs import (stringToNode);
+from backend.nodes.generated.primnodes import (RangeVar);
+from backend.nodes.generated.parsenodes import (CreatePolicyStmt, AlterPolicyStmt, DropStmt, RenameStmt, RoleSpec);
+from backend.nodes.generated.value import (StringValue);
+from backend.nodes.generated.node_enums import (DROP_CASCADE, ROLESPEC_PUBLIC, OBJECT_POLICY);
+from backend.parser.parse_node import (ParseEnv, make_parsestate, free_parsestate, plainError, EXPR_KIND_POLICY);
+from backend.parser.parse_relation import (openRelation, addRangeTableEntryForRelation, addNSItemToQuery);
+from backend.parser.parse_clause import (transformWhereClause);
+from backend.parser.parse_collate import (assign_expr_collations);
+from backend.catalog.catstore import (Datum, CatTuple, ACL_ID_PUBLIC);
+from backend.catalog.catxact import (CatalogTupleInsert, CatalogTupleUpdate);
+from backend.catalog.heap import (recordDependencyOn, classTuple, catalogTuples, DEPENDENCY_NORMAL, DEPENDENCY_AUTO,
+    RelationRelationId, DependRelationId);
+from backend.catalog.dependency import (recordDependencyOnExpr);
+from backend.catalog.dependency_delete import (ObjectAddr, performMultipleDeletions);
+from backend.catalog.namespaces import (LookupNamespaceNoError);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relkind,
+    Anum_pg_class_relnamespace);
+from backend.catalog.generated.pg_depend_d import (Anum_pg_depend_classid, Anum_pg_depend_objid,
+    Anum_pg_depend_deptype);
+from backend.catalog.generated.pg_policy_d import (PolicyRelationId, Anum_pg_policy_oid, Anum_pg_policy_polname,
+    Anum_pg_policy_polrelid, Anum_pg_policy_polcmd, Anum_pg_policy_polpermissive, Anum_pg_policy_polroles,
+    Anum_pg_policy_polqual, Anum_pg_policy_polwithcheck);
+from backend.catalog.aclchk_check import (pg_class_ownercheck, aclcheck_error, get_relkind_objtype,
+    ACLCHECK_NOT_OWNER);
+from backend.catalog.catxact import (CatalogTupleDelete);
+from backend.commands.schemacmds import (get_rolespec_oid);
+from backend.commands.trigger import (trigOpenRv);
+from backend.access.transam.transam import (GetNewObjectId, IsInitdbBackend);
+from backend.access.transam.xact import (CommandCounterIncrement);
+from backend.rewrite.rewriteManip import (checkExprHasSubLink);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.time.snapmgr import (MyProc);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.catalog.relnames import (RangeVarGetRelid);
+from backend.utils.errcodes import (ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_DUPLICATE_OBJECT, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_SUCCESSFUL_COMPLETION, ERRCODE_INTERNAL_ERROR);
+
+const POL_ACCESS_SHARE_LOCK: int = 1;
+const POL_PG_CATALOG_NAMESPACE: int = 11;
+const POL_PG_TOAST_NAMESPACE: int = 99;
+const POL_FIRST_NORMAL_OID: int = 16384;
+
+func polStr(s: string?): string {
+    match (s) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+
+func polError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return plainError(sqlstate, message, "policy.c", line, routine);
+}
+
+# ---------------------------------------------------------------- the relcache's row security descriptor
+
+## RowSecurityPolicy (rowsecurity.h): one policy as the rewriter applies it.
+pub class RowSecurityPolicy {
+    pub var policy_name: string = "";
+    ## '*' (ALL), 'r' (SELECT), 'a' (INSERT), 'w' (UPDATE), 'd' (DELETE).
+    pub var polcmd: string = "*";
+    ## The roles it applies to (0: PUBLIC).
+    pub var roles: list[int] = [];
+    pub var permissive: bool = true;
+    pub var qual: Node? = None;
+    pub var with_check_qual: Node? = None;
+    pub var hassublinks: bool = false;
+    pub func constructor() { }
+}
+
+## RelationBuildRowSecurity: the policies of relation `relid`, read from pg_policy in (polrelid, polname)
+## index order and, as upstream builds the list with lcons, returned in reverse name order.
+pub safe func RelationGetRowSecurityPolicies(cache: SysCache, relid: int): list[RowSecurityPolicy] {
+    var rows: list[CatTuple] = [];
+    for (t in catalogTuples(cache, PolicyRelationId)) {
+        if (t.getOid(Anum_pg_policy_polrelid) == relid) { rows.push(t); }
+    }
+    # insertion sort by name (byte order, as the name index compares), descending
+    var sorted: list[CatTuple] = [];
+    for (t in rows) {
+        let nm = t.getText(Anum_pg_policy_polname);
+        var out: list[CatTuple] = [];
+        var placed = false;
+        for (u in sorted) {
+            if (not placed and polNameLess(u.getText(Anum_pg_policy_polname), nm)) {
+                out.push(t);
+                placed = true;
+            }
+            out.push(u);
+        }
+        if (not placed) { out.push(t); }
+        sorted = out;
+    }
+    var policies: list[RowSecurityPolicy] = [];
+    for (t in sorted) {
+        var p = RowSecurityPolicy();
+        p.policy_name = t.getText(Anum_pg_policy_polname);
+        p.polcmd = t.getText(Anum_pg_policy_polcmd);
+        p.permissive = t.getBool(Anum_pg_policy_polpermissive);
+        p.roles = t.getIntArray(Anum_pg_policy_polroles);
+        if (not t.isNull(Anum_pg_policy_polqual)) {
+            p.qual = stringToNode(t.getText(Anum_pg_policy_polqual));
+        }
+        if (not t.isNull(Anum_pg_policy_polwithcheck)) {
+            p.with_check_qual = stringToNode(t.getText(Anum_pg_policy_polwithcheck));
+        }
+        p.hassublinks = checkExprHasSubLink(p.qual) or checkExprHasSubLink(p.with_check_qual);
+        policies.push(p);
+    }
+    return policies;
+}
+
+## strcmp(a, b) < 0.
+pub func polNameLess(a: string, b: string): bool {
+    let n = a.byteLength();
+    let m = b.byteLength();
+    var i = 0;
+    while (i < n and i < m) {
+        let x = a.byteAt(i);
+        let y = b.byteAt(i);
+        if (x != y) { return x < y; }
+        i = i + 1;
+    }
+    return n < m;
+}
+
+## relation_has_policies.
+pub safe func relation_has_policies(cache: SysCache, relid: int): bool {
+    for (t in catalogTuples(cache, PolicyRelationId)) {
+        if (t.getOid(Anum_pg_policy_polrelid) == relid) { return true; }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- DDL
+
+## RangeVarCallbackForPolicy: the table must exist (RangeVarGetRelidExtended's error otherwise), be owned by the
+## current user, not be a system catalog, and be a table.
+safe func policyTable(env: ParseEnv, rv: RangeVar): int {
+    let relid = trigOpenRv(env, rv);
+    let ct = classTuple(env.cache, relid);
+    let relkind = ct.getText(Anum_pg_class_relkind);
+    let rvname = polStr(rv.relname);
+    if (not pg_class_ownercheck(env.cache, relid, GetUserId())) {
+        aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(relkind), rvname);
+    }
+    let nsp = ct.getOid(Anum_pg_class_relnamespace);
+    if (not IsInitdbBackend() and relid < POL_FIRST_NORMAL_OID and
+        (nsp == POL_PG_CATALOG_NAMESPACE or nsp == POL_PG_TOAST_NAMESPACE)) {
+        throw polError(ERRCODE_INSUFFICIENT_PRIVILEGE, "permission denied: \"" + rvname + "\" is a system catalog",
+            84, "RangeVarCallbackForPolicy");
+    }
+    if (relkind != "r" and relkind != "p") {
+        throw polError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + rvname + "\" is not a table", 91,
+            "RangeVarCallbackForPolicy");
+    }
+    return relid;
+}
+
+## parse_policy_command.
+func parse_policy_command(cmd: string): string {
+    if (cmd == "all") { return "*"; }
+    if (cmd == "select") { return "r"; }
+    if (cmd == "insert") { return "a"; }
+    if (cmd == "update") { return "w"; }
+    if (cmd == "delete") { return "d"; }
+    throw polError(ERRCODE_INTERNAL_ERROR, "unrecognized policy command", 126, "parse_policy_command");
+}
+
+## policy_role_list_to_array: the role OIDs of a TO list (PUBLIC alone when it names PUBLIC).
+safe func policy_role_list_to_array(env: ParseEnv, roles: NodeList?, notices: NoticeSink): list[int] {
+    let n = listLength(roles);
+    if (n == 0) { return [ACL_ID_PUBLIC]; }
+    var out: list[int] = [];
+    for (c in listCells(roles)) {
+        let spec: RoleSpec = c! as RoleSpec;
+        if (spec.roletype == ROLESPEC_PUBLIC) {
+            if (n != 1) {
+                var ns = notices;
+                ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_INVALID_PARAMETER_VALUE,
+                    message = "ignoring specified roles other than PUBLIC",
+                    hint = "All roles are members of the PUBLIC role.", file = "policy.c", line = 167,
+                    routine = "policy_role_list_to_array"));
+            }
+            return [ACL_ID_PUBLIC];
+        }
+        out.push(get_rolespec_oid(env, spec));
+    }
+    return out;
+}
+
+## The pg_policy row of policy `name` on relation `relid`, if any.
+pub safe func policyTupleByName(cache: SysCache, relid: int, name: string): Option[CatTuple] {
+    for (t in catalogTuples(cache, PolicyRelationId)) {
+        if (t.getOid(Anum_pg_policy_polrelid) == relid and t.getText(Anum_pg_policy_polname) == name) {
+            return Some(t);
+        }
+    }
+    return None;
+}
+
+## A policy expression analyzed against the table (as the only range table entry): [expression, rtable].
+class PolicyExpr {
+    pub var expr: Node? = None;
+    pub var rtable: NodeList? = None;
+    pub func constructor() { }
+}
+
+safe func transformPolicyExpr(env: ParseEnv, relid: int, raw: Node?, queryString: string): PolicyExpr {
+    var r = PolicyExpr();
+    let pstate = make_parsestate(None, env);
+    let ri = openRelation(env.cache, relid);
+    let nsitem = addRangeTableEntryForRelation(pstate, ri, POL_ACCESS_SHARE_LOCK, None, false, false);
+    addNSItemToQuery(pstate, nsitem, false, true, true);
+    match (raw) {
+        Some(w) => {
+            let e = transformWhereClause(pstate, Some(w), EXPR_KIND_POLICY, "POLICY");
+            assign_expr_collations(pstate, e);
+            r.expr = e;
+        }
+        None => {}
+    }
+    r.rtable = pstate.p_rtable;
+    free_parsestate(pstate);
+    return r;
+}
+
+## A stored policy expression (pg_node_tree text) with the range table it was analyzed with.
+safe func storedPolicyExpr(env: ParseEnv, relid: int, text: string): PolicyExpr {
+    var r = PolicyExpr();
+    let pstate = make_parsestate(None, env);
+    let ri = openRelation(env.cache, relid);
+    addRangeTableEntryForRelation(pstate, ri, POL_ACCESS_SHARE_LOCK, None, false, false);
+    r.expr = stringToNode(text);
+    r.rtable = pstate.p_rtable;
+    free_parsestate(pstate);
+    return r;
+}
+
+## deleteDependencyRecordsFor(PolicyRelationId, policy_id, false).
+safe func deletePolicyDependencies(cache: SysCache, poloid: int): void {
+    let pid = MyProc().pid;
+    for (d in catalogTuples(cache, DependRelationId)) {
+        if (d.getOid(Anum_pg_depend_classid) == PolicyRelationId and d.getOid(Anum_pg_depend_objid) == poloid) {
+            CatalogTupleDelete(cache, pid, d);
+        }
+    }
+}
+
+## The policy's dependencies: AUTO on its table, NORMAL on what its expressions reference.
+safe func recordPolicyDependencies(cache: SysCache, poloid: int, relid: int, qual: PolicyExpr,
+        withCheck: PolicyExpr): void {
+    recordDependencyOn(cache, PolicyRelationId, poloid, 0, RelationRelationId, relid, 0, DEPENDENCY_AUTO);
+    if (qual.expr != None) {
+        recordDependencyOnExpr(cache, PolicyRelationId, poloid, qual.expr, qual.rtable, DEPENDENCY_NORMAL);
+    }
+    if (withCheck.expr != None) {
+        recordDependencyOnExpr(cache, PolicyRelationId, poloid, withCheck.expr, withCheck.rtable, DEPENDENCY_NORMAL);
+    }
+}
+
+func exprDatum(e: Node?): Datum {
+    if (e == None) { return Datum.Null; }
+    return Datum.Text(nodeToString(e));
+}
+
+## CreatePolicy.
+pub safe func CreatePolicy(env: ParseEnv, stmt: CreatePolicyStmt, queryString: string, notices: NoticeSink): int {
+    let cache = env.cache;
+    let polcmd = parse_policy_command(polStr(stmt.cmd_name));
+    if ((polcmd == "r" or polcmd == "d") and stmt.with_check != None) {
+        throw polError(ERRCODE_SYNTAX_ERROR, "WITH CHECK cannot be applied to SELECT or DELETE", 622, "CreatePolicy");
+    }
+    if (polcmd == "a" and stmt.qual != None) {
+        throw polError(ERRCODE_SYNTAX_ERROR, "only WITH CHECK expression allowed for INSERT", 631, "CreatePolicy");
+    }
+    let roles = policy_role_list_to_array(env, stmt.roles, notices);
+    let rv: RangeVar = stmt.table! as RangeVar;
+    let relid = policyTable(env, rv);
+    let qual = transformPolicyExpr(env, relid, stmt.qual, queryString);
+    let withCheck = transformPolicyExpr(env, relid, stmt.with_check, queryString);
+    let name = polStr(stmt.policy_name);
+    match (policyTupleByName(cache, relid, name)) {
+        Some(t) => {
+            let ct = classTuple(cache, relid);
+            throw polError(ERRCODE_DUPLICATE_OBJECT, "policy \"" + name + "\" for table \"" +
+                ct.getText(Anum_pg_class_relname) + "\" already exists", 705, "CreatePolicy");
+        }
+        None => {}
+    }
+    let poloid = GetNewObjectId();
+    let values: list[Datum] = [Datum.Int(poloid), Datum.Text(name), Datum.Int(relid), Datum.Text(polcmd),
+        Datum.Bool(stmt.permissive), Datum.IntArray(roles), exprDatum(qual.expr), exprDatum(withCheck.expr)];
+    CatalogTupleInsert(cache, MyProc().pid, PolicyRelationId, values);
+    recordPolicyDependencies(cache, poloid, relid, qual, withCheck);
+    return poloid;
+}
+
+## AlterPolicy.
+pub safe func AlterPolicy(env: ParseEnv, stmt: AlterPolicyStmt, queryString: string, notices: NoticeSink): int {
+    let cache = env.cache;
+    var roles: list[int] = [];
+    let hasRoles = stmt.roles != None;
+    if (hasRoles) { roles = policy_role_list_to_array(env, stmt.roles, notices); }
+    let rv: RangeVar = stmt.table! as RangeVar;
+    let relid = policyTable(env, rv);
+    var qual = PolicyExpr();
+    if (stmt.qual != None) { qual = transformPolicyExpr(env, relid, stmt.qual, queryString); }
+    var withCheck = PolicyExpr();
+    if (stmt.with_check != None) { withCheck = transformPolicyExpr(env, relid, stmt.with_check, queryString); }
+    let name = polStr(stmt.policy_name);
+    var old: Option[CatTuple] = policyTupleByName(cache, relid, name);
+    if (old == None) {
+        let ct = classTuple(cache, relid);
+        throw polError(ERRCODE_UNDEFINED_OBJECT, "policy \"" + name + "\" for table \"" +
+            ct.getText(Anum_pg_class_relname) + "\" does not exist", 909, "AlterPolicy");
+    }
+    let t: CatTuple = old!;
+    let polcmd = t.getText(Anum_pg_policy_polcmd);
+    if ((polcmd == "r" or polcmd == "d") and stmt.with_check != None) {
+        throw polError(ERRCODE_SYNTAX_ERROR, "only USING expression allowed for SELECT, DELETE", 927, "AlterPolicy");
+    }
+    if (polcmd == "a" and stmt.qual != None) {
+        throw polError(ERRCODE_SYNTAX_ERROR, "only WITH CHECK expression allowed for INSERT", 937, "AlterPolicy");
+    }
+    let poloid = t.getOid(Anum_pg_policy_oid);
+    if (not hasRoles) { roles = t.getIntArray(Anum_pg_policy_polroles); }
+    if (stmt.qual == None and not t.isNull(Anum_pg_policy_polqual)) {
+        qual = storedPolicyExpr(env, relid, t.getText(Anum_pg_policy_polqual));
+    }
+    if (stmt.with_check == None and not t.isNull(Anum_pg_policy_polwithcheck)) {
+        withCheck = storedPolicyExpr(env, relid, t.getText(Anum_pg_policy_polwithcheck));
+    }
+    var vals: list[Datum] = [];
+    for (x in t.values) { vals.push(x); }
+    vals[Anum_pg_policy_polroles - 1] = Datum.IntArray(roles);
+    vals[Anum_pg_policy_polqual - 1] = exprDatum(qual.expr);
+    vals[Anum_pg_policy_polwithcheck - 1] = exprDatum(withCheck.expr);
+    CatalogTupleUpdate(cache, MyProc().pid, t, vals);
+    deletePolicyDependencies(cache, poloid);
+    recordPolicyDependencies(cache, poloid, relid, qual, withCheck);
+    return poloid;
+}
+
+## rename_policy: ALTER POLICY name ON table RENAME TO newname.
+pub safe func rename_policy(env: ParseEnv, stmt: RenameStmt): int {
+    let cache = env.cache;
+    let rv: RangeVar = stmt.relation! as RangeVar;
+    let relid = policyTable(env, rv);
+    let relname = classTuple(cache, relid).getText(Anum_pg_class_relname);
+    let newname = polStr(stmt.newname);
+    let subname = polStr(stmt.subname);
+    if (policyTupleByName(cache, relid, newname) != None) {
+        throw polError(ERRCODE_DUPLICATE_OBJECT, "policy \"" + newname + "\" for table \"" + relname +
+            "\" already exists", 1165, "rename_policy");
+    }
+    match (policyTupleByName(cache, relid, subname)) {
+        Some(t) => {
+            var vals: list[Datum] = [];
+            for (x in t.values) { vals.push(x); }
+            vals[Anum_pg_policy_polname - 1] = Datum.Text(newname);
+            CatalogTupleUpdate(cache, MyProc().pid, t, vals);
+            return t.getOid(Anum_pg_policy_oid);
+        }
+        None => {}
+    }
+    throw polError(ERRCODE_UNDEFINED_OBJECT, "policy \"" + subname + "\" for table \"" + relname +
+        "\" does not exist", 1193, "rename_policy");
+}
+
+## does_not_exist_skipping's notice.
+safe func polSkip(notices: NoticeSink, message: string, line: int): void {
+    var ns = notices;
+    ns.emit(ErrorData(severity = "NOTICE", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION, message = message,
+        file = "dropcmds.c", line = line, routine = "does_not_exist_skipping"));
+}
+
+## The OID of the relation a dotted name list names; 0 when it is missing and `missingOk`.
+safe func polRelationOfNames(env: ParseEnv, names: list[string], missingOk: bool): int {
+    var catalog: string? = None;
+    var schema: string? = None;
+    var relname = "";
+    if (names.length() == 1) {
+        relname = names[0];
+    } else if (names.length() == 2) {
+        schema = Some(names[0]);
+        relname = names[1];
+    } else if (names.length() == 3) {
+        catalog = Some(names[0]);
+        schema = Some(names[1]);
+        relname = names[2];
+    } else {
+        throw plainError(ERRCODE_SYNTAX_ERROR, "improper relation name (too many dotted names): " +
+            names.join("."), "namespace.c", 3645, "makeRangeVarFromNameList");
+    }
+    let relid = RangeVarGetRelid(env.cache, env.searchPath, env.dbname, catalog, schema, relname, true);
+    if (relid == 0 and not missingOk) {
+        RangeVarGetRelid(env.cache, env.searchPath, env.dbname, catalog, schema, relname, false);
+        match (schema) {
+            Some(s) => {
+                throw plainError(ERRCODE_UNDEFINED_TABLE, "relation \"" + s + "." + relname + "\" does not exist",
+                    "namespace.c", 632, "RangeVarGetRelidExtended");
+            }
+            None => {}
+        }
+        throw plainError(ERRCODE_UNDEFINED_TABLE, "relation \"" + relname + "\" does not exist", "namespace.c", 637,
+            "RangeVarGetRelidExtended");
+    }
+    return relid;
+}
+
+## RemoveObjects for DROP POLICY: each policy (named after its table) must exist unless IF EXISTS, and the
+## current user must own its table (check_object_ownership: "must be owner of relation").
+pub safe func RemovePolicies(env: ParseEnv, stmt: DropStmt, notices: NoticeSink): void {
+    let cache = env.cache;
+    var objs: list[ObjectAddr] = [];
+    for (o in listCells(stmt.objects)) {
+        let nl: NodeList = o! as NodeList;
+        var names: list[string] = [];
+        for (n in listCells(Some(nl))) {
+            let s: StringValue = n! as StringValue;
+            names.push(polStr(s.sval));
+        }
+        if (names.length() < 2) {
+            throw plainError(ERRCODE_SYNTAX_ERROR, "must specify relation and object name", "objectaddress.c",
+                1445, "get_object_address_relobject");
+        }
+        let polname = names[names.length() - 1];
+        var relnames: list[string] = [];
+        for (var i = 0; i < names.length() - 1; i = i + 1) { relnames.push(names[i]); }
+        let relid = polRelationOfNames(env, relnames, stmt.missing_ok);
+        var poloid = 0;
+        if (relid != 0) {
+            match (policyTupleByName(cache, relid, polname)) {
+                Some(t) => { poloid = t.getOid(Anum_pg_policy_oid); }
+                None => {
+                    if (not stmt.missing_ok) {
+                        throw polError(ERRCODE_UNDEFINED_OBJECT, "policy \"" + polname + "\" for table \"" +
+                            classTuple(cache, relid).getText(Anum_pg_class_relname) + "\" does not exist", 1264,
+                            "get_relation_policy_oid");
+                    }
+                }
+            }
+        }
+        if (poloid == 0) {
+            if (relnames.length() >= 2 and LookupNamespaceNoError(cache, relnames[relnames.length() - 2]) == 0) {
+                polSkip(notices, "schema \"" + relnames[relnames.length() - 2] + "\" does not exist, skipping", 522);
+            } else if (relid == 0) {
+                polSkip(notices, "relation \"" + relnames.join(".") + "\" does not exist, skipping", 522);
+            } else {
+                polSkip(notices, "policy \"" + polname + "\" for relation \"" + relnames.join(".") +
+                    "\" does not exist, skipping", 524);
+            }
+            continue;
+        }
+        if (not pg_class_ownercheck(cache, relid, GetUserId())) {
+            aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_POLICY, classTuple(cache, relid).getText(Anum_pg_class_relname));
+        }
+        objs.push(ObjectAddr(PolicyRelationId, poloid, 0));
+    }
+    performMultipleDeletions(cache, objs, stmt.behavior == DROP_CASCADE, notices);
+}
