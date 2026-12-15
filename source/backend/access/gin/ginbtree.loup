@@ -1,0 +1,528 @@
+@mode(host.dual)
+
+# The entry tree of a GIN index and its posting chains: finding an entry, inserting TIDs for a key, reading an
+# entry's TIDs, and the walks of the leaf level the scans and VACUUM make.
+# Upstream: src/backend/access/gin/ginbtree.c (ginFindLeafPage, ginInsertValue, ginPlaceToPage, ginSplitPage),
+# ginentrypage.c (entryLocateEntry, entryLocateLeafEntry, entrySplitPage, ginEntryFillRoot), gininsert.c
+# (addItemPointersToLeafTuple, buildFreshLeafTuple, ginEntryInsert) and gindatapage.c (createPostingTree,
+# ginInsertItemPointers, the leaf pages' TID lists).
+#
+# The entry tree is a B+-tree whose root stays in block 1 (a root split moves its tuples into two new pages);
+# an internal tuple holds the key of its child's first tuple, the first internal tuple of a page standing for
+# minus infinity. Leaf pages are linked by rightlink. A posting list that does not fit in its entry tuple
+# becomes a posting chain (our stand-in for a posting tree): data pages in TID order, linked by rightlink, each
+# with a varbyte-coded run of TIDs after a small header (TID count, highest TID, byte count).
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdGetOffset, ItemIdGetLength,
+    PageAddItemExtended, PageIndexTupleDelete, PageGetFreeSpace, getU8, getU16, getU32, setU8, setU16, setU32,
+    getI64, setI64, MAXALIGN, FirstOffsetNumber, InvalidOffsetNumber);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty);
+from backend.access.nbtree.nbtpage import (CopyIndexTuple, itSize);
+from backend.access.gin.gin_private import (GinState, GinKey, GinTuple, GinEncoded, GinFormTuple, GinInitPage,
+    GinNewBuffer, GinPageGetRightlink, GinPageSetRightlink, GinPageIsLeaf, GinPageGetFlags, gintuple_get_key,
+    ginReadTuple, ginIsPostingTree, ginTupleBlock, ginSetTupleBlock, ginCompressPostingList, ginMergeTids,
+    ginTidToU64, ginU64ToTid, ginError, makeGinKey, GIN_ROOT_BLKNO, GIN_LEAF, GIN_DATA, GIN_COMPRESSED,
+    GIN_TREE_POSTING, GIN_CAT_NORM_KEY, GinMaxItemSize, InvalidBlockNumber);
+from backend.utils.fmgr.datum import (Datum, noRef);
+
+# ---------------------------------------------------------------- search keys
+
+## A key to look for: (attnum, category, key), or with `attMin` the position before every entry of the column.
+pub class GinSearchKey {
+    pub var key: GinKey;
+    pub var attMin: bool = false;
+
+    pub func constructor(key: GinKey) { self.key = key; }
+}
+
+## The search key against the entry tuple at offset `off` of `p` (<0: the search key sorts first).
+safe func compareWithTuple(st: GinState, sk: GinSearchKey, p: PageData, off: int, edits scratch: GinKey): int {
+    gintuple_get_key(st, p, ItemIdGetOffset(p, off), edits: scratch);
+    let k = sk.key;
+    if (k.attnum != scratch.attnum) {
+        if (k.attnum < scratch.attnum) { return -1; }
+        return 1;
+    }
+    if (sk.attMin) { return -1; }
+    return st.compareEntries(k.attnum, k.category, k.word, k.ref, scratch.category, scratch.word, scratch.ref);
+}
+
+## The path from the root to the leaf where `sk` belongs (ginFindLeafPage): the blocks, root first.
+pub safe func ginFindLeafPath(st: GinState, sk: GinSearchKey): list[int] {
+    var path: list[int] = [];
+    var blkno = GIN_ROOT_BLKNO;
+    var scratch = GinKey();
+    while (true) {
+        path.push(blkno);
+        let buf = ReadBuffer(st.index.br, blkno);
+        let p = BufferGetPage(buf);
+        if (GinPageIsLeaf(p)) {
+            ReleaseBuffer(buf);
+            return path;
+        }
+        # entryLocateEntry: the last downlink whose key is <= the search key (the first one is minus infinity)
+        let maxoff = PageGetMaxOffsetNumber(p);
+        var lo = FirstOffsetNumber + 1;
+        var hi = maxoff + 1;
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2;
+            if (compareWithTuple(st, sk, p, mid, edits: scratch) >= 0) { lo = mid + 1; } else { hi = mid; }
+        }
+        let child = ginTupleBlock(p, ItemIdGetOffset(p, lo - 1));
+        ReleaseBuffer(buf);
+        blkno = child;
+    }
+    return path;
+}
+
+## entryLocateLeafEntry: the first offset of leaf page `p` whose key is >= the search key (maxoff + 1 when none
+## is), and whether it is equal.
+pub class LeafPos {
+    pub var off: int = 0;
+    pub var found: bool = false;
+
+    pub func constructor() { }
+}
+
+pub safe func ginLocateLeafEntry(st: GinState, sk: GinSearchKey, p: PageData): LeafPos {
+    var scratch = GinKey();
+    let maxoff = PageGetMaxOffsetNumber(p);
+    var lo = FirstOffsetNumber;
+    var hi = maxoff + 1;
+    var pos = LeafPos();
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        let c = compareWithTuple(st, sk, p, mid, edits: scratch);
+        if (c == 0) {
+            pos.off = mid;
+            pos.found = true;
+            return pos;
+        }
+        if (c > 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    pos.off = lo;
+    return pos;
+}
+
+# ---------------------------------------------------------------- posting chains
+
+const DATA_COUNT: int = 24;
+const DATA_MAXTID: int = 32;
+const DATA_NBYTES: int = 40;
+const DATA_BYTES: int = 42;
+## The room for the coded TIDs of a data page (up to the special space).
+const DATA_CAP: int = 8142;
+
+func varbyteLen(v0: int): int {
+    var v = v0;
+    var n = 1;
+    while (v > 127) {
+        v = v >> 7;
+        n = n + 1;
+    }
+    return n;
+}
+
+## The TIDs of data page `p`.
+pub safe func ginDataPageTids(p: PageData): list[int] {
+    var out: list[int] = [];
+    let n = getU32(p, DATA_COUNT);
+    var pos = DATA_BYTES;
+    var prev = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var v = 0;
+        var shift = 0;
+        while (true) {
+            let c = getU8(p, pos);
+            pos = pos + 1;
+            v = v | ((c & 127) << shift);
+            shift = shift + 7;
+            if (c < 128) { break; }
+        }
+        prev = prev + v;
+        out.push(ginU64ToTid(prev));
+    }
+    return out;
+}
+
+## Write tids[from..to) as the content of data page `p`.
+safe func writeDataPage(edits p: PageData, tids: list[int], start: int, to: int): void {
+    var pos = DATA_BYTES;
+    var prev = 0;
+    for (var i = start; i < to; i = i + 1) {
+        let v = ginTidToU64(tids[i]);
+        var d = v - prev;
+        while (d > 127) {
+            setU8(edits: p, pos, (d & 127) | 128);
+            pos = pos + 1;
+            d = d >> 7;
+        }
+        setU8(edits: p, pos, d);
+        pos = pos + 1;
+        prev = v;
+    }
+    setU32(edits: p, DATA_COUNT, to - start);
+    var maxTid = 0;
+    if (to > start) { maxTid = tids[to - 1]; }
+    setI64(edits: p, DATA_MAXTID, maxTid);
+    setU16(edits: p, DATA_NBYTES, pos - DATA_BYTES);
+    # pd_lower past the data, so that the page's free space reads as upstream's would
+    setU16(edits: p, 12, pos);
+}
+
+## How many of tids[from..] fit in `cap` coded bytes.
+func countFitting(tids: list[int], start: int, cap: int): int {
+    var used = 0;
+    var prev = 0;
+    var i = start;
+    while (i < tids.length()) {
+        let v = ginTidToU64(tids[i]);
+        let len = varbyteLen(v - prev);
+        if (used + len > cap) { break; }
+        used = used + len;
+        prev = v;
+        i = i + 1;
+    }
+    return i - start;
+}
+
+## Put tids[from..] on data page `buf` and as many new pages after it as they need (each filled to `cap`);
+## the last page links to `rightlink`. Returns how many pages were added.
+safe func fillDataPages(st: GinState, buf: int, tids: list[int], from0: int, cap: int, rightlink: int): int {
+    var start = from0;
+    var cur = buf;
+    var added = 0;
+    while (true) {
+        var n = countFitting(tids, start, cap);
+        if (n == 0) { n = 1; }
+        var p = BufferGetPage(cur);
+        let flags = GIN_DATA | GIN_LEAF | GIN_COMPRESSED;
+        GinInitPage(edits: p, flags);
+        writeDataPage(edits: p, tids, start, start + n);
+        start = start + n;
+        if (start >= tids.length()) {
+            GinPageSetRightlink(edits: p, rightlink);
+            MarkBufferDirty(cur);
+            ReleaseBuffer(cur);
+            return added;
+        }
+        let nb = GinNewBuffer(st.index);
+        GinPageSetRightlink(edits: p, BufferGetBlockNumber(nb));
+        MarkBufferDirty(cur);
+        ReleaseBuffer(cur);
+        cur = nb;
+        added = added + 1;
+    }
+    return added;
+}
+
+## createPostingTree: a posting chain of `tids` (ascending); its first block.
+pub safe func ginCreatePostingChain(st: GinState, tids: list[int]): int {
+    let buf = GinNewBuffer(st.index);
+    let blkno = BufferGetBlockNumber(buf);
+    # a fresh chain is filled up, as upstream's posting tree build fills its leaves
+    fillDataPages(st, buf, tids, 0, DATA_CAP, InvalidBlockNumber);
+    return blkno;
+}
+
+## ginInsertItemPointers: add `tids` (ascending) to the chain starting at `root`.
+pub safe func ginInsertIntoChain(st: GinState, root: int, tids: list[int]): void {
+    var blkno = root;
+    var i = 0;
+    let n = tids.length();
+    while (i < n and blkno != InvalidBlockNumber) {
+        let buf = ReadBuffer(st.index.br, blkno);
+        let p = BufferGetPage(buf);
+        let next = GinPageGetRightlink(p);
+        let maxTid = getI64(p, DATA_MAXTID);
+        # the TIDs up to this page's highest one, all of them on the last page
+        var j = i;
+        if (next == InvalidBlockNumber) {
+            j = n;
+        } else {
+            while (j < n and tids[j] <= maxTid) { j = j + 1; }
+        }
+        if (j == i) {
+            ReleaseBuffer(buf);
+            blkno = next;
+            continue;
+        }
+        var add: list[int] = [];
+        for (var k = i; k < j; k = k + 1) { add.push(tids[k]); }
+        let old = ginDataPageTids(p);
+        let appending = next == InvalidBlockNumber and (old.length() == 0 or add[0] > old[old.length() - 1]);
+        let merged = ginMergeTids(old, add);
+        if (countFitting(merged, 0, DATA_CAP) >= merged.length()) {
+            var wp = BufferGetPage(buf);
+            writeDataPage(edits: wp, merged, 0, merged.length());
+            MarkBufferDirty(buf);
+            ReleaseBuffer(buf);
+        } else if (appending) {
+            # the old page is filled up and the rest goes to new pages (an append to the end of the chain)
+            fillDataPages(st, buf, merged, 0, DATA_CAP, next);
+        } else {
+            # a split in the middle: the pages are filled half
+            fillDataPages(st, buf, merged, 0, DATA_CAP / 2, next);
+        }
+        i = j;
+        blkno = next;
+    }
+}
+
+## The TIDs of the posting chain starting at `root`.
+pub safe func ginReadPostingChain(st: GinState, root: int): list[int] {
+    var out: list[int] = [];
+    var blkno = root;
+    while (blkno != InvalidBlockNumber) {
+        let buf = ReadBuffer(st.index.br, blkno);
+        let p = BufferGetPage(buf);
+        let t = ginDataPageTids(p);
+        for (x in t) { out.push(x); }
+        blkno = GinPageGetRightlink(p);
+        ReleaseBuffer(buf);
+    }
+    return out;
+}
+
+## The number of pages of the posting chain starting at `root`.
+pub safe func ginPostingChainPages(st: GinState, root: int): int {
+    var n = 0;
+    var blkno = root;
+    while (blkno != InvalidBlockNumber) {
+        let buf = ReadBuffer(st.index.br, blkno);
+        blkno = GinPageGetRightlink(BufferGetPage(buf));
+        ReleaseBuffer(buf);
+        n = n + 1;
+    }
+    return n;
+}
+
+## ginVacuumPostingTree: drop the TIDs `dead` (ascending) holds from the chain at `root`; how many were removed.
+pub safe func ginVacuumPostingChain(st: GinState, root: int, dead: list[int]): int {
+    var removed = 0;
+    var blkno = root;
+    while (blkno != InvalidBlockNumber) {
+        let buf = ReadBuffer(st.index.br, blkno);
+        var p = BufferGetPage(buf);
+        let old = ginDataPageTids(p);
+        let kept = ginTidsMinus(old, dead);
+        if (kept.length() != old.length()) {
+            removed = removed + old.length() - kept.length();
+            writeDataPage(edits: p, kept, 0, kept.length());
+            MarkBufferDirty(buf);
+        }
+        blkno = GinPageGetRightlink(p);
+        ReleaseBuffer(buf);
+    }
+    return removed;
+}
+
+## The TIDs of `a` not in `dead` (both ascending).
+pub func ginTidsMinus(a: list[int], dead: list[int]): list[int] {
+    var out: list[int] = [];
+    var j = 0;
+    let nd = dead.length();
+    for (t in a) {
+        while (j < nd and dead[j] < t) { j = j + 1; }
+        if (j < nd and dead[j] == t) { continue; }
+        out.push(t);
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------- entry tuples with posting data
+
+## buildFreshLeafTuple: the leaf tuple of a key with TIDs `tids` (ascending): the TIDs inline when they fit,
+## otherwise in a new posting chain.
+pub safe func ginBuildLeafTuple(st: GinState, k: GinKey, tids: list[int]): PageData {
+    let enc = ginCompressPostingList(tids, 0, GinMaxItemSize);
+    if (enc.nwritten == tids.length()) {
+        let t = GinFormTuple(st, k.attnum, k.category, k.word, k.ref, enc.bytes, tids.length(), false);
+        if (t.size > 0) { return t.buf; }
+    }
+    # the key alone must fit (errorTooBig); its posting list goes to a chain
+    let none: list[int] = [];
+    let t = GinFormTuple(st, k.attnum, k.category, k.word, k.ref, none, 0, true);
+    let root = ginCreatePostingChain(st, tids);
+    var buf = t.buf;
+    ginSetTupleBlock(edits: buf, 0, root, GIN_TREE_POSTING);
+    return buf;
+}
+
+## The TIDs of the leaf entry tuple at `o` of `p` (inline or in its chain).
+pub safe func ginEntryTids(st: GinState, p: PageData, o: int): list[int] {
+    if (ginIsPostingTree(p, o)) { return ginReadPostingChain(st, ginTupleBlock(p, o)); }
+    return ginReadTuple(p, o);
+}
+
+## A downlink tuple: the key of the tuple at `o` of `p`, pointing at `child`.
+safe func downlinkTuple(st: GinState, p: PageData, o: int, child: int): PageData {
+    var k = GinKey();
+    gintuple_get_key(st, p, o, edits: k);
+    let none: list[int] = [];
+    let t = GinFormTuple(st, k.attnum, k.category, k.word, k.ref, none, 0, true);
+    var buf = t.buf;
+    ginSetTupleBlock(edits: buf, 0, child, 0);
+    return buf;
+}
+
+# ---------------------------------------------------------------- inserting
+
+## ginEntryInsert: add TIDs `tids` (ascending, distinct) under key `k`.
+pub safe func ginEntryInsert(st: GinState, k: GinKey, tids: list[int]): void {
+    let sk = GinSearchKey(k);
+    let path = ginFindLeafPath(st, sk);
+    let leaf = path[path.length() - 1];
+    let buf = ReadBuffer(st.index.br, leaf);
+    let p = BufferGetPage(buf);
+    let pos = ginLocateLeafEntry(st, sk, p);
+    if (pos.found) {
+        let o = ItemIdGetOffset(p, pos.off);
+        if (ginIsPostingTree(p, o)) {
+            # addItemPointersToLeafTuple: into the existing chain; the entry tuple stays
+            let root = ginTupleBlock(p, o);
+            ReleaseBuffer(buf);
+            ginInsertIntoChain(st, root, tids);
+            return;
+        }
+        let old = ginReadTuple(p, o);
+        let merged = ginMergeTids(old, tids);
+        ReleaseBuffer(buf);
+        let nt = ginBuildLeafTuple(st, k, merged);
+        ginPlaceTuple(st, path, path.length() - 1, pos.off, nt, true);
+        return;
+    }
+    ReleaseBuffer(buf);
+    let nt = ginBuildLeafTuple(st, k, tids);
+    ginPlaceTuple(st, path, path.length() - 1, pos.off, nt, false);
+}
+
+## ginPlaceToPage / ginInsertValue: put `tup` at offset `off` of the page path[level] (replacing the tuple there
+## when `replace`), splitting the page when it does not fit and inserting the new page's downlink one level up.
+safe func ginPlaceTuple(st: GinState, path: list[int], level: int, off: int, tup: PageData, replace: bool): void {
+    let blkno = path[level];
+    let buf = ReadBuffer(st.index.br, blkno);
+    var p = BufferGetPage(buf);
+    let size = itSize(tup, 0);
+    var oldSize = 0;
+    if (replace) { oldSize = MAXALIGN(ItemIdGetLength(p, off)) + 4; }
+    if (PageGetFreeSpace(p) + oldSize >= MAXALIGN(size)) {
+        if (replace) { PageIndexTupleDelete(edits: p, off); }
+        if (PageAddItemExtended(edits: p, tup, 0, size, off, 0) == InvalidOffsetNumber) {
+            throw ginError("failed to add item to index page in \"" + st.index.relname + "\"", "ginentrypage.c", 551,
+                "entryExecPlaceToPage");
+        }
+        MarkBufferDirty(buf);
+        ReleaseBuffer(buf);
+        return;
+    }
+    # the page's tuples with the new one, in order
+    var tups: list[PageData] = [];
+    let maxoff = PageGetMaxOffsetNumber(p);
+    for (var i = FirstOffsetNumber; i <= maxoff; i = i + 1) {
+        if (i == off) {
+            tups.push(tup);
+            if (replace) { continue; }
+        }
+        tups.push(CopyIndexTuple(p, ItemIdGetOffset(p, i)));
+    }
+    if (off > maxoff) { tups.push(tup); }
+    # entrySplitPage: the left page takes tuples up to half of the total size
+    var total = 0;
+    for (t in tups) { total = total + ((itSize(t, 0) + 7) & (0 - 8)) + 4; }
+    var nleft = 0;
+    var lsize = 0;
+    while (nleft < tups.length() - 1) {
+        let s = ((itSize(tups[nleft], 0) + 7) & (0 - 8)) + 4;
+        if (nleft > 0 and lsize + s > total / 2) { break; }
+        lsize = lsize + s;
+        nleft = nleft + 1;
+    }
+    let flags = GinPageGetFlags(p);
+    let oldRight = GinPageGetRightlink(p);
+    if (blkno == GIN_ROOT_BLKNO) {
+        # ginEntryFillRoot: the tuples move to two new pages, the root points at them
+        let lbuf = GinNewBuffer(st.index);
+        let rbuf = GinNewBuffer(st.index);
+        let lblk = BufferGetBlockNumber(lbuf);
+        let rblk = BufferGetBlockNumber(rbuf);
+        var lp = BufferGetPage(lbuf);
+        var rp = BufferGetPage(rbuf);
+        GinInitPage(edits: lp, flags);
+        GinInitPage(edits: rp, flags);
+        fillEntryPage(st, edits: lp, tups, 0, nleft);
+        fillEntryPage(st, edits: rp, tups, nleft, tups.length());
+        GinPageSetRightlink(edits: lp, rblk);
+        GinPageSetRightlink(edits: rp, InvalidBlockNumber);
+        let dl = downlinkTuple(st, lp, ItemIdGetOffset(lp, FirstOffsetNumber), lblk);
+        let dr = downlinkTuple(st, rp, ItemIdGetOffset(rp, FirstOffsetNumber), rblk);
+        GinInitPage(edits: p, 0);
+        PageAddItemExtended(edits: p, dl, 0, itSize(dl, 0), InvalidOffsetNumber, 0);
+        PageAddItemExtended(edits: p, dr, 0, itSize(dr, 0), InvalidOffsetNumber, 0);
+        MarkBufferDirty(lbuf);
+        MarkBufferDirty(rbuf);
+        MarkBufferDirty(buf);
+        ReleaseBuffer(lbuf);
+        ReleaseBuffer(rbuf);
+        ReleaseBuffer(buf);
+        return;
+    }
+    let rbuf = GinNewBuffer(st.index);
+    let rblk = BufferGetBlockNumber(rbuf);
+    var rp = BufferGetPage(rbuf);
+    GinInitPage(edits: rp, flags);
+    fillEntryPage(st, edits: rp, tups, nleft, tups.length());
+    GinPageSetRightlink(edits: rp, oldRight);
+    GinInitPage(edits: p, flags);
+    fillEntryPage(st, edits: p, tups, 0, nleft);
+    GinPageSetRightlink(edits: p, rblk);
+    let dr = downlinkTuple(st, rp, ItemIdGetOffset(rp, FirstOffsetNumber), rblk);
+    MarkBufferDirty(rbuf);
+    MarkBufferDirty(buf);
+    ReleaseBuffer(rbuf);
+    ReleaseBuffer(buf);
+    # the parent gets the downlink after the one to this page
+    let parent = path[level - 1];
+    let pbuf = ReadBuffer(st.index.br, parent);
+    let pp = BufferGetPage(pbuf);
+    let pmax = PageGetMaxOffsetNumber(pp);
+    var poff = pmax + 1;
+    for (var i = FirstOffsetNumber; i <= pmax; i = i + 1) {
+        if (ginTupleBlock(pp, ItemIdGetOffset(pp, i)) == blkno) {
+            poff = i + 1;
+            break;
+        }
+    }
+    ReleaseBuffer(pbuf);
+    ginPlaceTuple(st, path, level - 1, poff, dr, false);
+}
+
+safe func fillEntryPage(st: GinState, edits p: PageData, tups: list[PageData], start: int, to: int): void {
+    for (var i = start; i < to; i = i + 1) {
+        let t = tups[i];
+        if (PageAddItemExtended(edits: p, t, 0, itSize(t, 0), InvalidOffsetNumber, 0) == InvalidOffsetNumber) {
+            throw ginError("failed to add item to index page in \"" + st.index.relname + "\"", "ginentrypage.c", 674,
+                "entrySplitPage");
+        }
+    }
+}
+
+# ---------------------------------------------------------------- walking the leaf level
+
+## The leftmost leaf page of the entry tree.
+pub safe func ginLeftmostLeaf(st: GinState): int {
+    var blkno = GIN_ROOT_BLKNO;
+    while (true) {
+        let buf = ReadBuffer(st.index.br, blkno);
+        let p = BufferGetPage(buf);
+        if (GinPageIsLeaf(p)) {
+            ReleaseBuffer(buf);
+            return blkno;
+        }
+        let child = ginTupleBlock(p, ItemIdGetOffset(p, FirstOffsetNumber));
+        ReleaseBuffer(buf);
+        blkno = child;
+    }
+    return blkno;
+}
