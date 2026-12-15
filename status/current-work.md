@@ -72,6 +72,20 @@
   CheckTableNotInUse, ALTER FUNCTION, CREATE TABLE AS/matviews; status/wave14f-notes.md.
   Wave 14h started from 7975dcd: that SQL-function leak first, then CTAS/SELECT INTO/matviews (564xx,
   wave14-sqlfunc-matview). 14d and 14g told to merge main (conflicts in trigger_exec / tablecmds_alter).
+- 2026-12-15: wave 14d MERGED (a2363fa, source = agent HEAD 3720a9a, includes 14c/14e/14f): full-text search
+  (tsvector/tsquery stored as binary datums, default parser, pg_ts_* catalogs + text search DDL, snowball english,
+  simple/ispell/synonym/thesaurus dictionaries, ranking, headline, tsquerysel, json(b) text-search functions,
+  pg_ts_*_is_visible for \dF*). Agent-verified on the merge with 14f: check 0, build 7, 38/38 wire identical (new
+  textsearch.cases), units 180 + 68 timeouts all passing on rerun. Regress: tstypes 2340 -> 0, tsdicts 1039 -> 0,
+  tsearch 4122 -> 168 (all GIN/GiST). Left: GIN/GiST, ts_typanalyze, other snowball languages; wave14d-notes.md.
+  Agents shared this session's scratchpad (/tmp/claude-1000/...): 14f rewrote a wrapper there that 14d also used, so
+  one 14d unit run ran 14f's tree; 14d's final results came from its own scripts. Briefs now say: scripts only in
+  the agent's own $LOUP_PG_SCRATCH dir.
+- 2026-12-15: wave 14g finished (agent HEAD f52f3d8): foreign_data 2304 -> 25, publication 2229 -> 59, subscription
+  795 -> 48 (no walreceiver: commands that must reach a publisher fail after upstream's checks; logical replication
+  is a compatibility goal per specs, so this is a gap). Conflicts with 14d in 6 files (object-type lists, fmgr tables)
+  resolved by the lead in lead-integrate-14g 9d4f1a4 (fmgr regenerated: 2083 implemented); lead verify running in
+  $LOUP_PG_SCRATCH/lead/verify-int14g/.
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
