@@ -1,6 +1,7 @@
 # Wave 14f: trigger transition tables, MERGE into views
 
-Branch `worktree-agent-ac30373446f87d85a`, from main c5d9d86 (main did not move during the wave). Scratch:
+Branch `worktree-agent-ac30373446f87d85a`, from main c5d9d86; main merged at 10cd098 (wave 14e) and e5e1138.
+Scratch:
 `$LOUP_PG_SCRATCH/wave14-transition-merge-views/` ($S below).
 
 ## State
@@ -47,14 +48,37 @@ Written:
   - SQL function plan cache (`source/backend/tcop/sqlfunc_session.loup`): a body of one SELECT is planned once
     per function, pg_proc row, result / argument types, user, search path and catalog generation, instead of on
     every call. information_schema's per-row SQL functions grew the native server by about 130 KB a call.
+  - COPY's error context for a unique violation: upstream buffers the rows (CIM_MULTI) unless the table has a
+    BEFORE / INSTEAD OF ROW INSERT trigger, is partitioned, or has a volatile default or WHERE, and their index
+    entries go in at the flush, where the context is "COPY t, line N" without the line's text. We insert a table
+    with indexes row by row; its index errors now take that context (copy.loup copyUpstreamMulti).
 
 ## Measurements
 
 regress_each (diff lines / peak MB / seconds, all ok unless said). Before: main c5d9d86 ($S/regress-before*).
-After: build 2 (commit 1d13e86, $S/regress-after*); updatable_views from build 3 (commit 77db737). Seconds are
-noisy (two other agents' builds and tests shared the 4 cores).
+Build 1 (6098e63, $S/regress-b1*). Build 2 (1d13e86, $S/regress-after*). Final: build 5 (b7cb520, merged with
+main 10cd098 / e5e1138; $S/regress-b5*). Seconds are noisy (other agents' builds and tests shared the 4 cores).
 
-FILL_TABLE
+| test | before | build 1 | build 2 | final (build 5) |
+|---|---|---|---|---|
+| triggers | 679 / 1634 / 26 | 183 / 1652 / 46 | 71 / 1711 / 76 | 71 / 1716 / 60 |
+| updatable_views | 373 / 2133 / 27 | 175 / 2144 / 45 | DEAD 16G (MERGE DO NOTHING crash) | 126 / 2149 / 59 |
+| merge | 279 / 1511 / 11 | 279 / 1512 / 17 | 279 / 1534 / 27 | 279 / 1538 / 21 |
+| plpgsql | 293 / 1581 / 21 | 165 / 1587 / 35 | 155 / 1597 / 49 | 155 / 1602 / 44 |
+| rowsecurity | 670 / 1669 / 18 | | 670 / 1668 / 38 | 670 / 1672 / 33 |
+| insert | 162 / 1706 / 18 | | 162 / 1700 / 38 | 162 / 1704 / 37 |
+| update | 287 / 1481 / 11 | | 203 / 1485 / 23 | 203 / 1490 / 30 |
+| delete | 7 / 1354 / 5 | | 7 / 1355 / 12 | 7 / 1360 / 13 |
+| insert_conflict | 456 / 1409 / 10 | 448 / 1410 / 16 | 136 / 1411 / 21 | 136 / 1416 / 29 |
+| create_view | 138 / 1641 / 17 | | 138 / 1615 / 33 | 138 / 1620 / 42 |
+| inherit | 516 / 2518 / 42 | | 516 / 2496 / 101 | 504 / 2500 / 103 |
+| partition_prune | 650 / 1583 / 25 | | 650 / 1576 / 54 | 650 / 1580 / 57 |
+| foreign_key | 638 / 2262 / 59 | | 638 / 2263 / 126 | 587 / 2281 / 118 |
+| generated_stored | 62 / 2330 / 29 | | 62 / 2334 / 65 | 53 / 2338 / 56 |
+| generated_virtual | 114 / 2230 / 26 | | 114 / 2234 / 56 | 114 / 2238 / 58 |
+| privileges | 1896 / 1525 / 22 | | 1896 / 1527 / 41 | 1896 / 1534 / 41 |
+
+(inherit, foreign_key and generated_stored also moved with main's wave 14e.)
 
 Leak (scope 3), measured on the native server with rssq.py (KB the server grows per run of the query, 3 runs over
 one connection; 14c binary vs build 1, which has the SQL function plan cache):
@@ -85,9 +109,17 @@ So what is left of the updatable_views growth is the per-call cost of running a 
 inlined (information_schema's `_pg_char_max_length`, `_pg_truetypid` with a row argument, ...): ExecutorStart /
 ExecutorRun / ExecutorEnd per call in runSqlPlans. Not fixed in this wave.
 
-## Verification (final source, commit FILL_HEAD)
+## Verification (final source, commit b7cb520; this notes commit changes nothing else)
 
-FILL_VERIFY
+- `loup check` rc 0 ($S/check10.log).
+- Native build 5 rc 0, 129 min ($S/build5.log; binary copied to $S/postgres-b5).
+- tools/test.sh on the merged source (e1d80f1): 173 passed, 0 failed, 69 timeouts ($S/test2.log, beside the
+  native build); the 69 rerun with `loup test --strict --jobs 2 --timeout 2400`: 69 passed ($S/test2-rerun.log).
+  After the COPY change only copy.loup and tables_test changed: tables_test 8 ok ($S/tables-test.log).
+- Wire corpora on build 5: all 37 identical ($S/wire-b5.log), the new transition-tables and merge-views among them.
+- regress_each on build 5: the table above ($S/regress-b5.log), every test ok.
+- dupfuncs: no new duplicate ($S/dup-final.txt against $S/dup-before.txt; copyUpstreamMulti / copyRowContext
+  are unique).
 
 ## What is left
 
@@ -113,7 +145,7 @@ allpaths.loup, costsize.loup, pathnode.loup, createplan.loup, setrefs.loup, subs
 rewriteHandler.loup, rewriteManip_rules.loup, tablecmds_alter.loup, vacuum_relstats.loup, nbtinsert.loup,
 sqlfunc_session.loup, pl_handler.loup, pl_exec.loup, pl_compile.loup. New: queryenvironment.loup,
 nodeNamedtuplestorescan.loup, tests/compat/wire/transition-tables.cases, tests/compat/wire/merge-views.cases,
-tests/unit/pl/transition_tables_test.lpscr.
+tests/unit/pl/transition_tables_test.lpscr; tests/unit/tcop/tables_test.lpscr (one COPY case).
 
 No new Loup repro (status/loup-asks/): the native crash found (MERGE DO NOTHING on a view) was our unwrap of an
 absent trigger descriptor.
