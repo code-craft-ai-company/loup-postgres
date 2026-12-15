@@ -70,6 +70,8 @@
   456 -> 136, update 287 -> 203. Left: non-inlined SQL functions leak 12-20 KB per call (160 KB multi-statement;
   updatable_views grows ~0.9 GB per run): needs one executor state per call site; session_replication_role,
   CheckTableNotInUse, ALTER FUNCTION, CREATE TABLE AS/matviews; status/wave14f-notes.md.
+  Wave 14h started from 7975dcd: that SQL-function leak first, then CTAS/SELECT INTO/matviews (564xx,
+  wave14-sqlfunc-matview). 14d and 14g told to merge main (conflicts in trigger_exec / tablecmds_alter).
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
