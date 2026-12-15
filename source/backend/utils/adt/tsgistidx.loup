@@ -1,0 +1,472 @@
+@mode(host.dual)
+
+# The GiST operator class over tsvector (tsvector_ops): a leaf key is the sorted CRC-32 values of the lexemes, or a
+# signature of siglen bytes when that array is too long; an inner key is the signature (or "all true bits").
+# Upstream: src/backend/utils/adt/tsgistidx.c.
+#
+# A key (SignTSVector) is the bytes after the varlena header: the int32 flag, then the int32 array (ARRKEY) or the
+# signature (SIGNKEY, none when ALLISTRUE).
+
+from backend.access.gist.gist_private import (GistOpclass, GistSplitVec);
+from backend.utils.adt.ts_type import (TSQueryData, tsqDecode, legacyCrc32);
+from backend.utils.adt.tsvector import (TSVectorData, tsvDecode);
+from backend.utils.adt.tsvector_op import (TSExecuteCallback, ExecPhraseData, TS_execute, TS_NO, TS_MAYBE,
+    TS_EXEC_PHRASE_NO_POS);
+from backend.utils.fmgr.datum import (Datum, datumBytes);
+from port.qsort import (pg_qsort_perm_by_key);
+
+pub const ARRKEY: int = 1;
+pub const SIGNKEY: int = 2;
+pub const ALLISTRUE: int = 4;
+## SIGLEN_DEFAULT (31 * 4) and SIGLEN_MAX (GISTMaxIndexKeySize).
+pub const GTSVECTOR_SIGLEN_DEFAULT: int = 124;
+pub const GTSVECTOR_SIGLEN_MAX: int = 2024;
+## TOAST_INDEX_TARGET: MaxHeapTupleSize / 16.
+const TOAST_INDEX_TARGET: int = 510;
+## GTHDRSIZE: the varlena header and the flag.
+const GTHDRSIZE: int = 8;
+
+# ---------------------------------------------------------------- keys
+
+## A decoded SignTSVector: its flag and the array (ARRKEY) or the signature bytes.
+class GtsKey {
+    pub var flag: int = 0;
+    pub var arr: list[int] = [];
+    pub var sign: list[int] = [];
+
+    pub func constructor() { }
+
+    pub func isArr(): bool { return (self.flag & ARRKEY) != 0; }
+    pub func isSign(): bool { return (self.flag & SIGNKEY) != 0; }
+    pub func isAllTrue(): bool { return (self.flag & ALLISTRUE) != 0; }
+}
+
+func rd32(b: bytes, off: int): int {
+    let u = (b[off] as int) | ((b[off + 1] as int) << 8) | ((b[off + 2] as int) << 16) | ((b[off + 3] as int) << 24);
+    if (u >= 2147483648) { return u - 4294967296; }
+    return u;
+}
+
+func push32(edits out: list[int], v: int): void {
+    let u = v & 4294967295;
+    out.push(u & 255);
+    out.push((u >> 8) & 255);
+    out.push((u >> 16) & 255);
+    out.push((u >> 24) & 255);
+}
+
+safe func gtsDecode(d: Datum): GtsKey {
+    let b = datumBytes(d);
+    var k = GtsKey();
+    let n = b.length();
+    if (n < 4) { return k; }
+    k.flag = rd32(b, 0);
+    if ((k.flag & ARRKEY) != 0) {
+        var arr: list[int] = [];
+        var off = 4;
+        while (off + 4 <= n) {
+            arr.push(rd32(b, off));
+            off = off + 4;
+        }
+        k.arr = arr;
+    } else {
+        var sign: list[int] = [];
+        for (var i = 4; i < n; i = i + 1) { sign.push(b[i] as int); }
+        k.sign = sign;
+    }
+    return k;
+}
+
+## gtsvector_alloc: the key of `flag` with the array or the signature.
+func gtsArrKey(arr: list[int]): Datum {
+    var out: list[int] = [];
+    push32(edits: out, ARRKEY);
+    for (v in arr) { push32(edits: out, v); }
+    return Datum.Bytes(bytesFromInts(out));
+}
+
+func gtsSignKey(flag: int, sign: list[int]): Datum {
+    var out: list[int] = [];
+    push32(edits: out, flag);
+    if ((flag & ALLISTRUE) == 0) {
+        for (v in sign) { out.push(v); }
+    }
+    return Datum.Bytes(bytesFromInts(out));
+}
+
+## HASHVAL: the signature bit of a CRC value.
+func hashBit(val: int, siglen: int): int { return (val & 4294967295) % (siglen * 8); }
+
+func setBit(edits sign: list[int], bit: int): void {
+    let i = bit / 8;
+    sign[i] = sign[i] | (1 << (bit % 8));
+}
+
+func getBit(sign: list[int], bit: int): bool { return ((sign[bit / 8] >> (bit % 8)) & 1) != 0; }
+
+func zeroSign(siglen: int): list[int] {
+    var s: list[int] = [];
+    for (var i = 0; i < siglen; i = i + 1) { s.push(0); }
+    return s;
+}
+
+## makesign.
+func makesign(arr: list[int], siglen: int): list[int] {
+    var s = zeroSign(siglen);
+    for (v in arr) { setBit(edits: s, hashBit(v, siglen)); }
+    return s;
+}
+
+func popcount8(x: int): int {
+    var n = 0;
+    var v = x & 255;
+    while (v != 0) {
+        n = n + (v & 1);
+        v = v >> 1;
+    }
+    return n;
+}
+
+## sizebitvec.
+func sizebitvec(sign: list[int]): int {
+    var n = 0;
+    for (b in sign) { n = n + popcount8(b); }
+    return n;
+}
+
+## hemdistsign.
+func hemdistsign(a: list[int], b: list[int], siglen: int): int {
+    var dist = 0;
+    for (var i = 0; i < siglen; i = i + 1) { dist = dist + popcount8(a[i] ^ b[i]); }
+    return dist;
+}
+
+## hemdist of two signature keys.
+func hemdist(a: GtsKey, b: GtsKey): int {
+    if (a.isAllTrue()) {
+        if (b.isAllTrue()) { return 0; }
+        return b.sign.length() * 8 - sizebitvec(b.sign);
+    }
+    if (b.isAllTrue()) { return a.sign.length() * 8 - sizebitvec(a.sign); }
+    return hemdistsign(a.sign, b.sign, a.sign.length());
+}
+
+# ---------------------------------------------------------------- consistent
+
+## checkcondition_arr: whether the operand's CRC is in the (sorted) array.
+class GtsArrCheck : TSExecuteCallback {
+    let arr: list[int];
+
+    pub func constructor(arr: list[int]) {
+        super();
+        self.arr = arr;
+    }
+
+    override pub func check(q: TSQueryData, i: int, edits data: ExecPhraseData, wantPos: bool): int {
+        if (q.prefix[i]) { return TS_MAYBE; }
+        let want = q.valcrc[i];
+        var lo = 0;
+        var hi = self.arr.length();
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2;
+            let v = self.arr[mid];
+            if (v == want) { return TS_MAYBE; }
+            if (v < want) { lo = mid + 1; } else { hi = mid; }
+        }
+        return TS_NO;
+    }
+}
+
+## checkcondition_bit: whether the operand's signature bit is set.
+class GtsBitCheck : TSExecuteCallback {
+    let sign: list[int];
+
+    pub func constructor(sign: list[int]) {
+        super();
+        self.sign = sign;
+    }
+
+    override pub func check(q: TSQueryData, i: int, edits data: ExecPhraseData, wantPos: bool): int {
+        if (q.prefix[i]) { return TS_MAYBE; }
+        if (getBit(self.sign, hashBit(q.valcrc[i], self.sign.length()))) { return TS_MAYBE; }
+        return TS_NO;
+    }
+}
+
+# ---------------------------------------------------------------- the operator class
+
+## CACHESIGN.
+class CacheSign {
+    pub var allistrue: bool = false;
+    pub var sign: list[int] = [];
+
+    pub func constructor() { }
+}
+
+## fillcache.
+safe func fillcache(key: GtsKey, siglen: int): CacheSign {
+    var c = CacheSign();
+    if (key.isArr()) {
+        c.sign = makesign(key.arr, siglen);
+    } else if (key.isAllTrue()) {
+        c.allistrue = true;
+        c.sign = zeroSign(siglen);
+    } else {
+        c.sign = key.sign;
+    }
+    return c;
+}
+
+## hemdistcache.
+func hemdistcache(a: CacheSign, b: CacheSign, siglen: int): int {
+    if (a.allistrue) {
+        if (b.allistrue) { return 0; }
+        return siglen * 8 - sizebitvec(b.sign);
+    }
+    if (b.allistrue) { return siglen * 8 - sizebitvec(a.sign); }
+    return hemdistsign(a.sign, b.sign, siglen);
+}
+
+func absInt(x: int): int {
+    if (x < 0) { return -x; }
+    return x;
+}
+
+## tsvector_ops of GiST, with its siglen option.
+pub class TsvectorGistOps : GistOpclass {
+    pub let siglen: int;
+
+    pub func constructor(siglen: int) {
+        super();
+        self.siglen = siglen;
+        self.hasCompress = true;
+    }
+
+    ## gtsvector_compress of a heap value: the sorted distinct CRCs, or their signature when that is too long.
+    override pub safe func compress(word: int, ref: Datum): Datum {
+        let v = tsvDecode(datumBytes(ref));
+        let n = v.size();
+        var crcs: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { crcs.push(legacyCrc32(v.str, v.lexOff[i], v.lexLen[i])); }
+        let perm = pg_qsort_perm_by_key(crcs);
+        var arr: list[int] = [];
+        for (p in perm) {
+            let c = crcs[p];
+            let m = arr.length();
+            if (m == 0 or arr[m - 1] != c) { arr.push(c); }
+        }
+        if (GTHDRSIZE + 4 * arr.length() > TOAST_INDEX_TARGET) {
+            return gtsSignKey(SIGNKEY, makesign(arr, self.siglen));
+        }
+        return gtsArrKey(arr);
+    }
+
+    ## gtsvector_compress of an inner key: a full signature becomes "all true bits".
+    override pub safe func compressNonLeaf(ref: Datum): Datum {
+        let k = gtsDecode(ref);
+        if (not k.isSign() or k.isAllTrue()) { return ref; }
+        for (var i = 0; i < self.siglen; i = i + 1) {
+            if (i >= k.sign.length() or k.sign[i] != 255) { return ref; }
+        }
+        let none: list[int] = [];
+        return gtsSignKey(SIGNKEY | ALLISTRUE, none);
+    }
+
+    ## gtsvector_consistent (always lossy).
+    override pub safe func consistent(key: Datum, leaf: bool, qword: int, qref: Datum, strategy: int,
+            subtype: int): list[bool] {
+        let q = tsqDecode(datumBytes(qref));
+        if (q.size() == 0) { return [false, true]; }
+        let k = gtsDecode(key);
+        if (k.isSign()) {
+            if (k.isAllTrue()) { return [true, true]; }
+            let chk = GtsBitCheck(k.sign);
+            return [TS_execute(q, TS_EXEC_PHRASE_NO_POS, chk), true];
+        }
+        let chk = GtsArrCheck(k.arr);
+        return [TS_execute(q, TS_EXEC_PHRASE_NO_POS, chk), true];
+    }
+
+    ## gtsvector_union.
+    override pub safe func union(keys: list[Datum]): Datum {
+        let siglen = self.siglen;
+        var base = zeroSign(siglen);
+        for (d in keys) {
+            let k = gtsDecode(d);
+            if (k.isSign()) {
+                if (k.isAllTrue()) {
+                    let none: list[int] = [];
+                    return gtsSignKey(SIGNKEY | ALLISTRUE, none);
+                }
+                for (var i = 0; i < siglen; i = i + 1) { base[i] = base[i] | k.sign[i]; }
+            } else {
+                for (v in k.arr) { setBit(edits: base, hashBit(v, siglen)); }
+            }
+        }
+        return gtsSignKey(SIGNKEY, base);
+    }
+
+    ## gtsvector_same.
+    override pub safe func same(a: Datum, b: Datum): bool {
+        let ka = gtsDecode(a);
+        let kb = gtsDecode(b);
+        if (ka.isSign()) {
+            if (ka.isAllTrue() and kb.isAllTrue()) { return true; }
+            if (ka.isAllTrue() or kb.isAllTrue()) { return false; }
+            for (var i = 0; i < self.siglen; i = i + 1) {
+                if (ka.sign[i] != kb.sign[i]) { return false; }
+            }
+            return true;
+        }
+        if (ka.arr.length() != kb.arr.length()) { return false; }
+        for (var i = 0; i < ka.arr.length(); i = i + 1) {
+            if (ka.arr[i] != kb.arr[i]) { return false; }
+        }
+        return true;
+    }
+
+    ## gtsvector_penalty.
+    override pub safe func penalty(orig: Datum, add: Datum): float {
+        let siglen = self.siglen;
+        let o = gtsDecode(orig);
+        let nv = gtsDecode(add);
+        var osign = o.sign;
+        if (o.isArr()) { osign = makesign(o.arr, siglen); }
+        if (nv.isArr()) {
+            let sign = makesign(nv.arr, siglen);
+            if (o.isAllTrue()) {
+                let siglenbit = siglen * 8;
+                let num: float32 = (siglenbit - sizebitvec(sign)) as float as float32;
+                let den: float32 = (siglenbit + 1) as float as float32;
+                let r: float32 = num / den;
+                return r as float;
+            }
+            return hemdistsign(sign, osign, siglen) as float;
+        }
+        if (o.isArr()) {
+            var oc = GtsKey();
+            oc.flag = SIGNKEY;
+            oc.sign = osign;
+            return hemdist(oc, nv) as float;
+        }
+        return hemdist(o, nv) as float;
+    }
+
+    ## gtsvector_picksplit over entries[1 .. n] (entries[0] unused).
+    override pub safe func picksplit(entries: list[Datum], edits v: GistSplitVec): void {
+        let siglen = self.siglen;
+        var maxoff = entries.length() - 2;
+        var cache: list[CacheSign] = [CacheSign()];
+        for (var j = 1; j < entries.length(); j = j + 1) {
+            let k = gtsDecode(entries[j]);
+            cache.push(fillcache(k, siglen));
+        }
+        var waste = -1;
+        var seed1 = 0;
+        var seed2 = 0;
+        for (var k = 1; k < maxoff; k = k + 1) {
+            for (var j = k + 1; j <= maxoff; j = j + 1) {
+                let sw = hemdistcache(cache[j], cache[k], siglen);
+                if (sw > waste) {
+                    waste = sw;
+                    seed1 = k;
+                    seed2 = j;
+                }
+            }
+        }
+        if (seed1 == 0 or seed2 == 0) {
+            seed1 = 1;
+            seed2 = 2;
+        }
+        maxoff = maxoff + 1;
+        let c1 = cache[seed1];
+        let c2 = cache[seed2];
+        var lAllTrue = c1.allistrue;
+        var rAllTrue = c2.allistrue;
+        var unionL: list[int] = c1.sign;
+        var unionR: list[int] = c2.sign;
+        var costs: list[int] = [];
+        for (var j = 1; j <= maxoff; j = j + 1) {
+            let a = hemdistcache(c1, cache[j], siglen);
+            let b = hemdistcache(c2, cache[j], siglen);
+            costs.push(absInt(a - b));
+        }
+        let perm = pg_qsort_perm_by_key(costs);
+        var left: list[int] = [];
+        var right: list[int] = [];
+        for (p in perm) {
+            let j = p + 1;
+            if (j == seed1) {
+                left.push(j);
+                continue;
+            }
+            if (j == seed2) {
+                right.push(j);
+                continue;
+            }
+            let cj = cache[j];
+            var sizeAlpha = 0;
+            if (lAllTrue or cj.allistrue) {
+                if (lAllTrue and cj.allistrue) {
+                    sizeAlpha = 0;
+                } else if (cj.allistrue) {
+                    sizeAlpha = siglen * 8 - sizebitvec(unionL);
+                } else {
+                    sizeAlpha = siglen * 8 - sizebitvec(cj.sign);
+                }
+            } else {
+                sizeAlpha = hemdistsign(cj.sign, unionL, siglen);
+            }
+            var sizeBeta = 0;
+            if (rAllTrue or cj.allistrue) {
+                if (rAllTrue and cj.allistrue) {
+                    sizeBeta = 0;
+                } else if (cj.allistrue) {
+                    sizeBeta = siglen * 8 - sizebitvec(unionR);
+                } else {
+                    sizeBeta = siglen * 8 - sizebitvec(cj.sign);
+                }
+            } else {
+                sizeBeta = hemdistsign(cj.sign, unionR, siglen);
+            }
+            # WISH_F(nleft, nright, 0.1)
+            let d = left.length() - right.length();
+            let wish = -((d * d * d) as float) * 0.1;
+            if ((sizeAlpha as float) < (sizeBeta as float) + wish) {
+                if (lAllTrue or cj.allistrue) {
+                    if (not lAllTrue) {
+                        var full: list[int] = [];
+                        for (var i = 0; i < siglen; i = i + 1) { full.push(255); }
+                        unionL = full;
+                    }
+                } else {
+                    var u: list[int] = [];
+                    for (var i = 0; i < siglen; i = i + 1) { u.push(unionL[i] | cj.sign[i]); }
+                    unionL = u;
+                }
+                left.push(j);
+            } else {
+                if (rAllTrue or cj.allistrue) {
+                    if (not rAllTrue) {
+                        var full: list[int] = [];
+                        for (var i = 0; i < siglen; i = i + 1) { full.push(255); }
+                        unionR = full;
+                    }
+                } else {
+                    var u: list[int] = [];
+                    for (var i = 0; i < siglen; i = i + 1) { u.push(unionR[i] | cj.sign[i]); }
+                    unionR = u;
+                }
+                right.push(j);
+            }
+        }
+        v.spl_left = left;
+        v.spl_right = right;
+        var lflag = SIGNKEY;
+        if (lAllTrue) { lflag = SIGNKEY | ALLISTRUE; }
+        var rflag = SIGNKEY;
+        if (rAllTrue) { rflag = SIGNKEY | ALLISTRUE; }
+        v.spl_ldatum = gtsSignKey(lflag, unionL);
+        v.spl_rdatum = gtsSignKey(rflag, unionR);
+    }
+}
