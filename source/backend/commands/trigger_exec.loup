@@ -11,9 +11,11 @@
 # An event keeps the trigger, the relation and the ctids of its rows; the rows are fetched again when it fires
 # (SnapshotAny), as upstream does. Trigger functions that run here: the referential integrity functions
 # (backend.utils.adt.ri_triggers), suppress_redundant_updates_trigger, and regress.so's trigger_return_old.
-# A trigger whose function cannot run here (no procedural languages yet) fails when it fires. Not yet:
-# transition tables, INSTEAD OF triggers (views are not modified yet), EXPLAIN ANALYZE's
-# trigger times, partitioned tables, the session_replication_role "replica" and "local" roles.
+# A trigger whose function cannot run here fails when it fires. Transition tables (REFERENCING OLD / NEW
+# TABLE) are kept per query level and target relation + operation (AfterTriggersTableData, with the
+# statement-trigger bookkeeping: before_stmt_triggers_fired, cancel_prior_stmt_triggers); ModifyTable captures
+# rows into them through a TransitionCaptureState. Not yet: EXPLAIN ANALYZE's trigger times, the
+# session_replication_role "replica" and "local" roles.
 
 from backend.rewrite.rewriteGenerated import (expand_generated_columns_in_expr);
 from backend.utils.error.elog import (ErrorData, PgError, makeError);
@@ -59,6 +61,8 @@ from backend.utils.fmgroids import (F_SUPPRESS_REDUNDANT_UPDATES_TRIGGER);
 from backend.utils.adt.ri_triggers import (RI_FKey_trigger_type, callRITriggerFunction, isRITriggerFunction,
     RI_FKey_pk_upd_check_required, RI_FKey_fk_upd_check_required);
 from backend.executor.execPartition import (PartitionCheckState, ExecPartitionCheckPasses);
+from backend.executor.execTuplestore import (Tuplestore);
+from backend.nodes.generated.node_enums import (CMD_INSERT, CMD_UPDATE, CMD_DELETE, CMD_MERGE);
 from backend.utils.cache.lsyscache import (get_namespace_name);
 from backend.commands.trigger_types import (Trigger, TriggerDesc, TriggerData, TRIGGER_TYPE_ROW,
     TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT, TRIGGER_TYPE_DELETE, TRIGGER_TYPE_UPDATE, TRIGGER_TYPE_AFTER,
@@ -200,6 +204,16 @@ pub safe func RelationBuildTriggers(cache: SysCache, relid: int): TriggerDesc {
 }
 
 ## The triggers of a relation whose pg_class row says it has some (relhastriggers), else none.
+## FindTriggerIncompatibleWithInheritance: the name of a ROW trigger of `relid` with transition tables, or "".
+pub safe func FindTriggerIncompatibleWithInheritance(cache: SysCache, relid: int): string {
+    let td = relationTriggers(cache, relid);
+    for (t in td.triggers) {
+        if ((t.tgtype & TRIGGER_TYPE_ROW) == 0) { continue; }
+        if (t.tgoldtable != "" or t.tgnewtable != "") { return t.tgname; }
+    }
+    return "";
+}
+
 pub safe func relationTriggers(cache: SysCache, relid: int): TriggerDesc {
     let ct = classTuple(cache, relid);
     if (not ct.getBool(Anum_pg_class_relhastriggers)) { return TriggerDesc(); }
@@ -301,6 +315,10 @@ pub class AfterTriggerEvent {
     pub var off1: int = 0;
     pub var blk2: int = -1;
     pub var off2: int = 0;
+    ## The order events were queued in (cancel_prior_stmt_triggers scans from a saved position).
+    pub var seq: int = 0;
+    ## ats_table: the transition tables of a trigger that names them.
+    pub var table: Option[AfterTriggersTableData] = None;
 
     pub func constructor() { }
 
@@ -331,16 +349,188 @@ pub class AfterTriggerEvent {
         e.off1 = self.off1;
         e.blk2 = self.blk2;
         e.off2 = self.off2;
+        e.seq = self.seq;
+        e.table = self.table;
         return e;
     }
 }
 
-## The events of one query level (AfterTriggersQueryData).
+## The transition tables and statement-trigger state of one target relation and operation in one query level
+## (AfterTriggersTableData): `tgevent` is TRIGGER_TYPE_INSERT, _UPDATE or _DELETE. Once a trigger has been given
+## its tables they are closed: rows of the same kind queued later at that level go into a new set.
+pub class AfterTriggersTableData {
+    pub let relid: int;
+    pub let tgevent: int;
+    pub var closed: bool = false;
+    pub var beforeTrigDone: bool = false;
+    pub var afterTrigDone: bool = false;
+    ## after_trig_events: the sequence number the AFTER STATEMENT events queued last would start at.
+    pub var afterTrigSeq: int = 0;
+    pub var hasOld: bool = false;
+    pub var oldStore: Tuplestore;
+    pub var hasNew: bool = false;
+    pub var newStore: Tuplestore;
+
+    pub func constructor(relid: int, tgevent: int) {
+        self.relid = relid;
+        self.tgevent = tgevent;
+        let none = TupleDesc();
+        self.oldStore = Tuplestore(none);
+        self.newStore = Tuplestore(none);
+    }
+
+    pub modifier func setClosed(): void { self.closed = true; }
+
+    pub modifier func markBeforeDone(): void { self.beforeTrigDone = true; }
+
+    pub modifier func markAfterDone(seq: int): void {
+        self.afterTrigDone = true;
+        self.afterTrigSeq = seq;
+    }
+
+    ## tuplestore_begin_heap of the old / new table, rows in the layout `desc` (once).
+    pub modifier func ensureOld(desc: TupleDesc): void {
+        if (self.hasOld) { return; }
+        self.oldStore = Tuplestore(desc);
+        self.hasOld = true;
+    }
+
+    pub modifier func ensureNew(desc: TupleDesc): void {
+        if (self.hasNew) { return; }
+        self.newStore = Tuplestore(desc);
+        self.hasNew = true;
+    }
+
+    pub safe modifier func addOld(values: list[int], refs: list[Datum], nulls: list[bool]): void {
+        var st = self.oldStore;
+        st.putLanes(values, refs, nulls);
+    }
+
+    pub safe modifier func addNew(values: list[int], refs: list[Datum], nulls: list[bool]): void {
+        var st = self.newStore;
+        st.putLanes(values, refs, nulls);
+    }
+}
+
+## TransitionCaptureState: which transition tables a statement on a target relation fills (from the triggers of
+## the directly named relation) and the AfterTriggersTableData holding them. Rows are captured in the target's
+## layout `desc`: the rows of partitions and inheritance children are converted first.
+pub class TransitionCaptureState {
+    pub var deleteOld: bool = false;
+    pub var updateOld: bool = false;
+    pub var updateNew: bool = false;
+    pub var insertNew: bool = false;
+    pub var insTable: Option[AfterTriggersTableData] = None;
+    pub var updTable: Option[AfterTriggersTableData] = None;
+    pub var delTable: Option[AfterTriggersTableData] = None;
+    pub let desc: TupleDesc;
+
+    pub func constructor(desc: TupleDesc) { self.desc = desc; }
+
+    ## The table set of trigger event `event` (TRIGGER_EVENT_INSERT / _UPDATE / _DELETE), if captured.
+    pub func tableFor(event: int): Option[AfterTriggersTableData] {
+        if (event == TRIGGER_EVENT_INSERT) { return self.insTable; }
+        if (event == TRIGGER_EVENT_UPDATE) { return self.updTable; }
+        if (event == TRIGGER_EVENT_DELETE) { return self.delTable; }
+        return None;
+    }
+
+    ## Whether an old row of `event` is captured (GetAfterTriggersTransitionTable).
+    pub func capturesOld(event: int): bool {
+        if (event == TRIGGER_EVENT_DELETE) { return self.deleteOld; }
+        if (event == TRIGGER_EVENT_UPDATE) { return self.updateOld; }
+        return false;
+    }
+
+    pub func capturesNew(event: int): bool {
+        if (event == TRIGGER_EVENT_INSERT) { return self.insertNew; }
+        if (event == TRIGGER_EVENT_UPDATE) { return self.updateNew; }
+        return false;
+    }
+
+    ## TransitionTableAddTuple of an old row of `event`, already in the target's layout.
+    pub safe func captureOld(event: int, values: list[int], refs: list[Datum], nulls: list[bool]): void {
+        if (not self.capturesOld(event)) { return; }
+        match (self.tableFor(event)) {
+            Some(t0) => {
+                var t = t0;
+                t.addOld(values, refs, nulls);
+            }
+            None => {}
+        }
+    }
+
+    ## TransitionTableAddTuple of a new row of `event`, already in the target's layout.
+    pub safe func captureNew(event: int, values: list[int], refs: list[Datum], nulls: list[bool]): void {
+        if (not self.capturesNew(event)) { return; }
+        match (self.tableFor(event)) {
+            Some(t0) => {
+                var t = t0;
+                t.addNew(values, refs, nulls);
+            }
+            None => {}
+        }
+    }
+}
+
+## MakeTransitionCaptureState: the capture state of a `cmdType` statement (CMD_INSERT / UPDATE / DELETE /
+## MERGE) on relation `relid` with triggers `trigdesc` and row layout `desc`; None when no trigger takes a
+## relevant transition table (or there is no query level).
+pub safe func MakeTransitionCaptureState(trigdesc: TriggerDesc, relid: int, cmdType: int,
+        desc: TupleDesc): Option[TransitionCaptureState] {
+    var needOldUpd = false;
+    var needNewUpd = false;
+    var needOldDel = false;
+    var needNewIns = false;
+    if (cmdType == CMD_INSERT or cmdType == CMD_MERGE) {
+        needNewIns = trigdesc.usesTransitionTable(TRIGGER_TYPE_INSERT, true);
+    }
+    if (cmdType == CMD_UPDATE or cmdType == CMD_MERGE) {
+        needOldUpd = trigdesc.usesTransitionTable(TRIGGER_TYPE_UPDATE, false);
+        needNewUpd = trigdesc.usesTransitionTable(TRIGGER_TYPE_UPDATE, true);
+    }
+    if (cmdType == CMD_DELETE or cmdType == CMD_MERGE) {
+        needOldDel = trigdesc.usesTransitionTable(TRIGGER_TYPE_DELETE, false);
+    }
+    if (not needOldUpd and not needNewUpd and not needOldDel and not needNewIns) { return None; }
+    var at = afterTriggers();
+    if (at.queryDepth < 0) { return None; }
+    var tcs = TransitionCaptureState(desc);
+    tcs.deleteOld = needOldDel;
+    tcs.updateOld = needOldUpd;
+    tcs.updateNew = needNewUpd;
+    tcs.insertNew = needNewIns;
+    if (needNewIns) {
+        var t = at.getTableData(relid, TRIGGER_TYPE_INSERT);
+        t.ensureNew(desc);
+        tcs.insTable = Some(t);
+    }
+    if (needOldUpd or needNewUpd) {
+        var t = at.getTableData(relid, TRIGGER_TYPE_UPDATE);
+        if (needOldUpd) { t.ensureOld(desc); }
+        if (needNewUpd) { t.ensureNew(desc); }
+        tcs.updTable = Some(t);
+    }
+    if (needOldDel) {
+        var t = at.getTableData(relid, TRIGGER_TYPE_DELETE);
+        t.ensureOld(desc);
+        tcs.delTable = Some(t);
+    }
+    return Some(tcs);
+}
+
+## The events of one query level (AfterTriggersQueryData) and its target relations' transition tables.
 class QueryLevel {
     pub var events: list[AfterTriggerEvent] = [];
+    pub var tables: list[AfterTriggersTableData] = [];
     pub func constructor() { }
     pub safe modifier func add(e: AfterTriggerEvent): void { self.events.push(e); }
-    pub safe modifier func reset(): void { self.events = []; }
+    ## AfterTriggerFreeQuery.
+    pub safe modifier func reset(): void {
+        self.events = [];
+        self.tables = [];
+    }
+    pub safe modifier func addTable(t: AfterTriggersTableData): void { self.tables.push(t); }
     ## The events not fired yet (the fired ones are dropped).
     pub safe modifier func dropDone(): void {
         var keep: list[AfterTriggerEvent] = [];
@@ -423,6 +613,8 @@ pub class AfterTriggersData : XactTriggerHooks {
     pub var firingCounter: int = 1;
     pub var state: SetConstraintState;
     var transStack: list[TransLevel] = [];
+    ## The sequence number of the next event queued.
+    var nextSeq: int = 1;
 
     pub func constructor() {
         super();
@@ -450,12 +642,55 @@ pub class AfterTriggersData : XactTriggerHooks {
     }
 
     pub safe modifier func addEvent(e: AfterTriggerEvent): void {
+        var ev = e;
+        ev.seq = self.nextSeq;
+        self.nextSeq = self.nextSeq + 1;
         if (self.queryDepth < 0) {
             self.events.push(e);
             return;
         }
         var q = self.queryStack[self.queryDepth];
         q.add(e);
+    }
+
+    ## GetAfterTriggersTableData: the open table data of relation `relid` and event `tgevent` at the current
+    ## query level (made when there is none; callers check queryDepth >= 0).
+    pub safe modifier func getTableData(relid: int, tgevent: int): AfterTriggersTableData {
+        var q = self.queryStack[self.queryDepth];
+        for (t in q.tables) {
+            if (t.relid == relid and t.tgevent == tgevent and not t.closed) { return t; }
+        }
+        let t = AfterTriggersTableData(relid, tgevent);
+        q.addTable(t);
+        return t;
+    }
+
+    ## before_stmt_triggers_fired: whether the BEFORE STATEMENT triggers of `relid` / `tgevent` already fired in
+    ## this query level (and they count as fired from now on).
+    pub safe modifier func beforeStmtTriggersFired(relid: int, tgevent: int): bool {
+        var t = self.getTableData(relid, tgevent);
+        let r = t.beforeTrigDone;
+        t.markBeforeDone();
+        return r;
+    }
+
+    ## cancel_prior_stmt_triggers: the AFTER STATEMENT events of `relid` / `event` (TRIGGER_EVENT_*) queued
+    ## before at this level and not fired yet are dropped (the caller queues a fresh set after the row events).
+    pub safe modifier func cancelPriorStmtTriggers(relid: int, tgevent: int, event: int): void {
+        var t = self.getTableData(relid, tgevent);
+        if (t.afterTrigDone) {
+            let q = self.queryStack[self.queryDepth];
+            for (e in q.events) {
+                if (e.seq < t.afterTrigSeq) { continue; }
+                if (e.relid != relid or (e.event & TRIGGER_EVENT_OPMASK) != event or
+                    (e.event & TRIGGER_EVENT_ROW) != 0) {
+                    break;
+                }
+                var ev = e;
+                ev.setDone();
+            }
+        }
+        t.markAfterDone(self.nextSeq);
     }
 
     pub safe modifier func addDeferred(e: AfterTriggerEvent): void { self.events.push(e); }
@@ -666,6 +901,23 @@ safe func AfterTriggerExecute(cache: SysCache, e: AfterTriggerEvent, edits descs
         td.newBlk = e.blk2;
         td.newOff = e.off2;
     }
+    # the transition tables; once given to a trigger they are closed (later rows go into a new set)
+    match (e.table) {
+        Some(t0) => {
+            var t = t0;
+            if (trig.tgoldtable != "" and t.hasOld) {
+                let os = t.oldStore;
+                td.oldTable = Some(os);
+                t.setClosed();
+            }
+            if (trig.tgnewtable != "" and t.hasNew) {
+                let ns = t.newStore;
+                td.newTable = Some(ns);
+                t.setClosed();
+            }
+        }
+        None => {}
+    }
     ExecCallTriggerFunc(cache, td, rel);
 }
 
@@ -863,6 +1115,9 @@ pub class ResultRelTriggers {
     ## (a MERGE fires those of each of its actions' kinds).
     var bsFired: int = 0;
     var asQueued: int = 0;
+    ## The columns an UPDATE statement sets (ExecGetAllUpdatedCols), for the UPDATE OF column lists of its
+    ## statement triggers.
+    var stmtUpdatedCols: list[int] = [];
     ## A partition's partition constraint, checked after each cloned BEFORE ROW INSERT trigger changed the row.
     var hasPartCheck: bool = false;
     var partCheck: Option[PartitionCheckState] = None;
@@ -879,6 +1134,15 @@ pub class ResultRelTriggers {
         self.hasAfterRow = trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_AFTER, ev);
         self.hasStatement = trigdesc.has(TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_BEFORE, ev) or
             trigdesc.has(TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_AFTER, ev);
+    }
+
+    pub modifier func setStatementUpdatedCols(cols: list[int]): void { self.stmtUpdatedCols = cols; }
+
+    ## The modified columns statement triggers of `tgtypeEvent` see.
+    func stmtModifiedCols(tgtypeEvent: int): list[int] {
+        if (tgtypeEvent == TRIGGER_TYPE_UPDATE) { return self.stmtUpdatedCols; }
+        let none: list[int] = [];
+        return none;
     }
 
     pub modifier func setPartitionCheck(pc: PartitionCheckState): void {
@@ -936,20 +1200,27 @@ pub class ResultRelTriggers {
             s.isnull[i] = nulls[i];
         }
         s.storeVirtual();
+        # the row is the relation's (a WHEN condition may read its tableoid)
+        s.tableOid = self.rel.relid;
         return s;
     }
 
-    ## ExecBSInsertTriggers / ExecBSUpdateTriggers / ExecBSDeleteTriggers (once per statement).
+    ## ExecBSInsertTriggers / ExecBSUpdateTriggers / ExecBSDeleteTriggers: once per statement, or rather once
+    ## per query level and table data (before_stmt_triggers_fired: the statements foreign key actions run at the
+    ## firing query's level share them).
     pub safe modifier func ExecBSTriggers(event: int, tgtypeEvent: int): void {
         if ((self.bsFired & tgtypeEvent) != 0 or not self.hasStatement) { return; }
         self.bsFired = self.bsFired | tgtypeEvent;
+        if (not self.trigdesc.has(TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_BEFORE, tgtypeEvent)) { return; }
+        var at = afterTriggers();
+        if (at.queryDepth >= 0 and at.beforeStmtTriggersFired(self.rel.relid, tgtypeEvent)) { return; }
         let empty = TupleTableSlot(self.desc);
-        let none: list[int] = [];
+        let mcols = self.stmtModifiedCols(tgtypeEvent);
         for (tg in self.trigdesc.triggers) {
             if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_BEFORE, tgtypeEvent)) {
                 continue;
             }
-            if (not self.triggerEnabled(tg, event, none, empty, empty)) { continue; }
+            if (not self.triggerEnabled(tg, event, mcols, empty, empty)) { continue; }
             var td = TriggerData(tg, self.desc);
             td.event = event | TRIGGER_EVENT_BEFORE;
             td.relid = self.rel.relid;
@@ -957,24 +1228,39 @@ pub class ResultRelTriggers {
         }
     }
 
-    ## ExecASInsertTriggers etc.: the statement's AFTER STATEMENT events (once per statement).
-    pub safe modifier func ExecASTriggers(event: int, tgtypeEvent: int): void {
-        if ((self.asQueued & tgtypeEvent) != 0 or not self.hasStatement) { return; }
-        self.asQueued = self.asQueued | tgtypeEvent;
+    ## ExecASInsertTriggers etc.: the statement's AFTER STATEMENT events (AfterTriggerSaveEvent for a
+    ## statement: the set queued before for this relation and event at this query level is canceled first, so
+    ## they fire once and after the row events). `tcs` gives the triggers that name transition tables theirs.
+    pub safe modifier func ExecASTriggers(event: int, tgtypeEvent: int,
+            tcs: Option[TransitionCaptureState] = None): void {
+        if (not self.hasStatement) { return; }
+        if (not self.trigdesc.has(TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_AFTER, tgtypeEvent)) { return; }
+        var at = afterTriggers();
+        if (at.queryDepth >= 0) {
+            at.cancelPriorStmtTriggers(self.rel.relid, tgtypeEvent, event);
+        } else {
+            if ((self.asQueued & tgtypeEvent) != 0) { return; }
+            self.asQueued = self.asQueued | tgtypeEvent;
+        }
         let empty = TupleTableSlot(self.desc);
-        let none: list[int] = [];
+        let mcols = self.stmtModifiedCols(tgtypeEvent);
         for (tg in self.trigdesc.triggers) {
             if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_AFTER, tgtypeEvent)) {
                 continue;
             }
-            if (not self.triggerEnabled(tg, event, none, empty, empty)) { continue; }
+            if (not self.triggerEnabled(tg, event, mcols, empty, empty)) { continue; }
             var e = AfterTriggerEvent();
             e.tgoid = tg.tgoid;
             e.relid = self.rel.relid;
             e.event = event;
             e.deferrable = tg.tgdeferrable;
             e.initdeferred = tg.tginitdeferred;
-            var at = afterTriggers();
+            if (tg.tgoldtable != "" or tg.tgnewtable != "") {
+                match (tcs) {
+                    Some(c) => { e.table = c.tableFor(event); }
+                    None => {}
+                }
+            }
             at.addEvent(e);
         }
     }
@@ -1222,9 +1508,10 @@ pub class ResultRelTriggers {
     ## AfterTriggerSaveEvent for a row event: the AFTER ROW triggers of `event` that fire for it are queued.
     ## `oldslot` / `newslot` are the rows (an empty slot where the event has none), at (oldBlk, oldOff) and
     ## (newBlk, newOff); `oldXmin` is the inserting transaction of the old row.
+    ## `tcs` gives the triggers that name transition tables theirs (the rows are captured by the caller).
     pub safe modifier func AfterTriggerSaveEvent(event: int, tgtypeEvent: int, oldslot: TupleTableSlot, oldBlk: int,
             oldOff: int, oldXmin: int, newslot: TupleTableSlot, newBlk: int, newOff: int,
-            modifiedCols: list[int]): void {
+            modifiedCols: list[int], tcs: Option[TransitionCaptureState] = None): void {
         if (not self.hasAfterRow) { return; }
         for (tg in self.trigdesc.triggers) {
             if (not TRIGGER_TYPE_MATCHES(tg.tgtype, TRIGGER_TYPE_ROW, TRIGGER_TYPE_AFTER, tgtypeEvent)) { continue; }
@@ -1248,6 +1535,12 @@ pub class ResultRelTriggers {
             e.event = event | TRIGGER_EVENT_ROW;
             e.deferrable = tg.tgdeferrable;
             e.initdeferred = tg.tginitdeferred;
+            if (tg.tgoldtable != "" or tg.tgnewtable != "") {
+                match (tcs) {
+                    Some(c) => { e.table = c.tableFor(event); }
+                    None => {}
+                }
+            }
             if (event == TRIGGER_EVENT_INSERT) {
                 e.blk1 = newBlk;
                 e.off1 = newOff;

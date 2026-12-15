@@ -53,7 +53,10 @@ from backend.nodes.bitmapset import (bms_make_singleton);
 from backend.optimizer.util.plannerenv import (PlannerEnv);
 from backend.optimizer.plan.planner import (standard_planner);
 from backend.executor.execMain import (ExecutorStart, ExecutorRun, ExecutorEnd);
+from backend.nodes.generated.plannodes import (PlannedStmt);
+from backend.catalog.catxact import (catalogGeneration);
 from backend.commands.prepare import (PreparedStatements);
+from backend.utils.misc.queryenvironment import (QueryEnvironment);
 from backend.executor.execnodes import (ParamListInfo, TupleDesc, TupleTableSlot, slot_getsomeattrs);
 from backend.access.common.printtup import (DestReceiver);
 from backend.commands.sequence import (SequenceFmgrSession);
@@ -262,9 +265,12 @@ class SessionPLHost : PLHost {
     }
 
     ## EXPLAIN in PL/pgSQL (ExplainQuery through SPI): one text row per plan line.
-    override pub func runExplain(stmt: Node?, sourceText: string, penv: PlannerEnv, params: ParamListInfo): PLRows {
+    override pub func runExplain(stmt: Node?, sourceText: string, penv: PlannerEnv, params: ParamListInfo,
+            queryEnv: QueryEnvironment? = None): PLRows {
         let estmt: ExplainStmt = stmt! as ExplainStmt;
-        var xc = ExplainContext(self.env, penv, self.ctx.catalog, self.ctx.notices, sourceText);
+        # the function's transition tables (SPI_register_trigger_data) for EXPLAIN ANALYZE's executor
+        let xenv = explainEnvWithQueryEnv(self.env, queryEnv);
+        var xc = ExplainContext(xenv, penv, self.ctx.catalog, self.ctx.notices, sourceText);
         let pl: Option[ParamListInfo] = Some(params);
         safe { xc.params = pl; }
         let r = ExplainQuery(xc, estmt);
@@ -294,6 +300,13 @@ class SessionPLHost : PLHost {
             throw e;
         }
     }
+}
+
+## `env` with the ephemeral named relations `queryEnv` (a copy: the session's environment keeps none).
+safe func explainEnvWithQueryEnv(env: ParseEnv, queryEnv: QueryEnvironment?): ParseEnv {
+    var e = env.withSearchPath(env.searchPath);
+    e.queryEnv = queryEnv;
+    return e;
 }
 
 ## Collects the rows of the function's final statement: the first `ncols` columns of each (every row when
@@ -403,6 +416,75 @@ func sqlExecErrorContext(e: PgError, proname: string, index: int): PgError {
     # a cursor position is into the body: upstream reports it as an internal query position (not done), never
     # against the calling statement
     return PgError(errorDataCopy(d, d.severity, 0, ctx));
+}
+
+## The plans of a SQL function whose body is one SELECT (the plan cache upstream keeps per function and call
+## site, functions.c's CachedPlanSource): parsing, rewriting and planning the body again on every call made each
+## call of a function in a query over many rows (information_schema's _pg_truetypid and friends) cost about
+## 100 KB that the native server never got back. An entry is good while the catalog generation, the pg_proc row,
+## the result and argument types, the user and the search path are the ones it was planned for.
+class SqlFunctionPlan {
+    pub var funcOid: int = 0;
+    pub var key: string = "";
+    pub var generation: int = 0;
+    pub var stmts: list[PlannedStmt] = [];
+    pub var tlistTypes: list[int] = [];
+    pub var info: SqlRetval;
+    pub var rettype: int = 0;
+    pub func constructor(info: SqlRetval) { self.info = info; }
+}
+
+var SQL_FUNCTION_PLANS: list[SqlFunctionPlan] = [];
+const SQL_FUNCTION_PLANS_MAX: int = 256;
+
+func sqlFunctionPlanKey(t: CatTuple, rettype: int, argtypes: list[int], env: ParseEnv, allRows: bool): string {
+    var k = t.tid.to_string() + "/" + rettype.to_string() + "/" + env.userid.to_string() + "/";
+    for (a in argtypes) { k = k + a.to_string() + ","; }
+    k = k + "/";
+    for (n in env.searchPath) { k = k + n.to_string() + ","; }
+    if (allRows) { k = k + "/set"; }
+    return k;
+}
+
+safe func sqlFunctionPlanLookup(funcOid: int, key: string): Option[SqlFunctionPlan] {
+    let catGen = catalogGeneration();
+    for (e in SQL_FUNCTION_PLANS) {
+        if (e.funcOid == funcOid and e.generation == catGen and e.key == key) { return Some(e); }
+    }
+    return None;
+}
+
+## Keeps `e`, dropping an older entry of the same function and key, and the oldest when the cache is full (a new
+## list: no element replaced in place).
+safe func sqlFunctionPlanStore(e: SqlFunctionPlan): void {
+    var kept: list[SqlFunctionPlan] = [];
+    let catGen = catalogGeneration();
+    var n = 0;
+    for (o in SQL_FUNCTION_PLANS) {
+        if (o.generation == catGen and not (o.funcOid == e.funcOid and o.key == e.key)) { n = n + 1; }
+    }
+    var skip = n - (SQL_FUNCTION_PLANS_MAX - 1);
+    for (o in SQL_FUNCTION_PLANS) {
+        if (o.generation != catGen or (o.funcOid == e.funcOid and o.key == e.key)) { continue; }
+        if (skip > 0) {
+            skip = skip - 1;
+            continue;
+        }
+        kept.push(o);
+    }
+    kept.push(e);
+    SQL_FUNCTION_PLANS = kept;
+}
+
+## Runs planned statements of the body; the rows go to `dest`.
+safe func runSqlPlans(env: ParseEnv, stmts: list[PlannedStmt], params: ParamListInfo, edits dest: DestReceiver,
+        count: int): void {
+    for (pstmt in stmts) {
+        let pl: Option[ParamListInfo] = Some(params);
+        var qd = ExecutorStart(pstmt, env.cache, pl);
+        ExecutorRun(edits: qd, edits: dest, count, true);
+        ExecutorEnd(edits: qd, edits: dest);
+    }
 }
 
 ## Runs one statement of the body; the rows of the last one go to `dest`.
@@ -594,6 +676,23 @@ safe func runSqlFunctionBody(env: ParseEnv, penv: PlannerEnv, funcOid: int, args
     for (var i = 0; i < argtypes.length(); i = i + 1) {
         params.add(argtypes[i], args[i], argref[i], argnull[i]);
     }
+    # a body of one SELECT planned before for this function and call (not a RECORD result described by the call)
+    let rettupdesc0: FuncTupleDesc? = callResultDesc(call);
+    let cacheable = rettupdesc0 == None and rettype != VOIDOID;
+    var planKey = "";
+    if (cacheable) {
+        planKey = sqlFunctionPlanKey(t, rettype, argtypes, env, allRows);
+        match (sqlFunctionPlanLookup(funcOid, planKey)) {
+            Some(cp) => {
+                progress.index = 1;
+                let stmts = cp.stmts;
+                let ttypes = cp.tlistTypes;
+                let cinfo = cp.info;
+                return runSqlFunctionResult(env, cinfo, rettype, None, ttypes, stmts, params, allRows, call);
+            }
+            None => {}
+        }
+    }
     let body = sqlFunctionBody(funcOid, t, prosrc);
     let nstmts = body.count();
     if (nstmts == 0) {
@@ -629,11 +728,34 @@ safe func runSqlFunctionBody(env: ParseEnv, penv: PlannerEnv, funcOid: int, args
         let tle: TargetEntry = c! as TargetEntry;
         if (not tle.resjunk) { tlistTypes.push(exprType(tle.expr)); }
     }
+    if (q.commandType == CMD_UTILITY) {
+        throw sqlFunctionNotSupported("a utility statement in a SQL function");
+    }
+    var stmts: list[PlannedStmt] = [];
+    for (rq in QueryRewrite(aenv, q)) { stmts.push(standard_planner(penv, rq, 0)); }
+    if (cacheable and nstmts == 1 and q.commandType == CMD_SELECT) {
+        var cp = SqlFunctionPlan(info);
+        cp.funcOid = funcOid;
+        cp.key = planKey;
+        cp.generation = catalogGeneration();
+        cp.stmts = stmts;
+        cp.tlistTypes = tlistTypes;
+        cp.rettype = rettype;
+        sqlFunctionPlanStore(cp);
+    }
+    return runSqlFunctionResult(env, info, rettype, rettupdesc, tlistTypes, stmts, params, allRows, call);
+}
+
+## The rows of the body's final statement, planned as `stmts`, as the function's result (the rest of
+## runSqlFunctionBody).
+safe func runSqlFunctionResult(env: ParseEnv, info: SqlRetval, rettype: int, rettupdesc: FuncTupleDesc?,
+        tlistTypes: list[int], stmts: list[PlannedStmt], params: ParamListInfo, allRows: bool,
+        call: SqlFunctionCall): SqlFunctionRows {
     var count = 1;
     if (allRows) { count = 0; }
     var recv = RowsReceiver(tlistTypes.length(), allRows);
     var dest: DestReceiver = recv;
-    runSqlStatement(env, penv, aenv, q, params, edits: dest, count);
+    runSqlPlans(env, stmts, params, edits: dest, count);
     if (not info.isTuple) {
         var out = SqlFunctionRows([rettype], false, 0);
         for (var r = 0; r < recv.nrows; r = r + 1) {
