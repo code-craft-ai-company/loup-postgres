@@ -1,0 +1,555 @@
+@mode(host.dual)
+
+# REINDEX: an index, the indexes of a table (and its TOAST table), of the partitions of a partitioned table or
+# index, or of every table of a schema, of the system catalogs or of the database, each rebuilt in new storage.
+# Upstream: src/backend/commands/indexcmds.c (ExecReindex, ReindexIndex, RangeVarCallbackForReindexIndex,
+# ReindexTable, ReindexMultipleTables, ReindexPartitions, ReindexMultipleInternal, ReindexRelationConcurrently),
+# src/backend/catalog/index.c (reindex_index, reindex_relation).
+#
+# REINDEX CONCURRENTLY first creates each index's copy ("<name>_ccnew") and commits it, then builds the copies
+# (a copy whose build fails stays behind, invalid, as upstream leaves it); then each index is rebuilt in new
+# storage and its copy dropped. The index keeps its OID, name and dependencies, which upstream swaps over to
+# the copy, so what clients see is the same. Statements of other sessions do not run while one runs, so there
+# is nothing to wait for between the phases.
+# The system catalogs live in the catalog store (specs/catalog-store.md): REINDEX of a catalog checks and
+# reports as upstream, and leaves the catalog's indexes as they are. Not here: TABLESPACE (only the database's
+# own tablespace), event triggers, progress reporting.
+
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.parsenodes import (ReindexStmt, DefElem);
+from backend.nodes.generated.primnodes import (RangeVar);
+from backend.nodes.generated.node_enums import (REINDEX_OBJECT_INDEX, REINDEX_OBJECT_TABLE, REINDEX_OBJECT_SCHEMA,
+    REINDEX_OBJECT_SYSTEM, REINDEX_OBJECT_DATABASE, OBJECT_INDEX, OBJECT_SCHEMA, OBJECT_DATABASE);
+from backend.parser.parse_node import (ParseEnv, parseError);
+from backend.commands.define import (defGetString, defGetBoolean);
+from backend.commands.tablecmds import (rangeVarGetRelidOrError, myTempNamespace);
+from backend.commands.tablecmds_truncate import (RelationSetNewRelfilenumber);
+from backend.commands.indexcmds import (ChooseRelationName);
+from backend.commands.indexcmds_partition import (pgIndexTuple, indexSpecFromCatalog);
+from backend.catalog.index import (index_build, index_create, index_drop, IndexSpec);
+from backend.catalog.heap import (classTuple, catalogTuples, RelationRelationId, NamespaceRelationId,
+    FirstUnpinnedObjectId, PG_TOAST_NAMESPACE);
+from backend.catalog.catstore import (CatTuple, Datum);
+from backend.catalog.catxact import (CatalogTupleUpdate);
+from backend.catalog.namespaces import (get_namespace_oid);
+from backend.catalog.pg_inherits import (find_all_inheritors);
+from backend.catalog.aclchk import (ACL_MAINTAIN);
+from backend.catalog.aclchk_check import (pg_class_aclcheck, object_ownercheck, aclcheck_error, get_relkind_objtype,
+    ACLCHECK_OK, ACLCHECK_NOT_OWNER);
+from backend.catalog.generated.pg_authid_d import (ROLE_PG_MAINTAIN);
+from backend.catalog.generated.pg_database_d import (DatabaseRelationId);
+from backend.catalog.generated.syscache_ids import (RELOID, INDEXRELID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relkind,
+    Anum_pg_class_relnamespace, Anum_pg_class_relpersistence, Anum_pg_class_reltoastrelid, Anum_pg_class_relisshared,
+    Anum_pg_class_oid);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indrelid, Anum_pg_index_indisvalid,
+    Anum_pg_index_indisready, Anum_pg_index_indislive, Anum_pg_index_indisexclusion);
+from backend.access.transam.xact import (Xact, CommandCounterIncrement, CommitAndRestartTransaction);
+from backend.access.table.tableam import (isCatalogStoreRelation);
+from backend.utils.adt.acl_roles import (has_privs_of_role);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.lsyscache import (get_rel_relkind, get_namespace_name);
+from backend.utils.cache.relcache import (RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (RelationGetIndexList);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.time.snapmgr import (MyProc);
+from backend.utils.error.elog import (ErrorData, PgError, makeError, errorDataCopy);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_SUCCESSFUL_COMPLETION,
+    ERRCODE_UNDEFINED_OBJECT);
+
+## ReindexParams.
+class ReindexParams {
+    pub var verbose: bool = false;
+    pub var concurrently: bool = false;
+    pub var missingOk: bool = false;
+
+    func constructor() { }
+}
+
+func reindexStr(s: string?): string {
+    match s {
+        Some(x) => { return x; }
+        None => { return ""; }
+    }
+}
+
+func reindexError(sqlstate: string, message: string, file: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, file, line, routine));
+}
+
+## An INFO, NOTICE or WARNING report.
+safe func reindexReport(notices: NoticeSink, severity: string, sqlstate: string, message: string, detail: string,
+        hint: string, file: string, line: int, routine: string): void {
+    var ns = notices;
+    ns.emit(ErrorData(severity = severity, sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = file, line = line, routine = routine));
+}
+
+## pg_rusage_show: the resources a REINDEX used (not measured here).
+func reindexRusage(): string { return "CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s"; }
+
+safe func relNameOfOid(cache: SysCache, relid: int): string {
+    return classTuple(cache, relid).getText(Anum_pg_class_relname);
+}
+
+safe func nspNameOfRel(cache: SysCache, relid: int): string {
+    match get_namespace_name(cache, classTuple(cache, relid).getOid(Anum_pg_class_relnamespace)) {
+        Some(n) => { return n; }
+        None => { return ""; }
+    }
+}
+
+## IsCatalogRelationOid.
+func isCatalogRelOid(relid: int): bool { return relid < FirstUnpinnedObjectId; }
+
+## IndexGetRelation: the table of index `indexoid` (0 when it is gone).
+safe func indexHeapOf(cache: SysCache, indexoid: int): int {
+    match SearchSysCache1(cache, INDEXRELID, Datum.Int(indexoid)) {
+        Some(t) => { return t.getOid(Anum_pg_index_indrelid); }
+        None => { return 0; }
+    }
+}
+
+safe func indexIsValid(cache: SysCache, indexoid: int): bool {
+    return pgIndexTuple(cache, indexoid).getBool(Anum_pg_index_indisvalid);
+}
+
+safe func relExists(cache: SysCache, relid: int): bool {
+    match SearchSysCache1(cache, RELOID, Datum.Int(relid)) {
+        Some(t) => { return true; }
+        None => { return false; }
+    }
+}
+
+## Set the pg_index flags indisvalid, indisready and indislive of `indexoid` (index_set_state_flags).
+safe func setIndexFlags(cache: SysCache, indexoid: int, valid: bool, ready: bool): void {
+    let it = pgIndexTuple(cache, indexoid);
+    var vals: list[Datum] = [];
+    var n = 1;
+    for (x in it.values) {
+        var v = x;
+        if (n == Anum_pg_index_indisvalid) { v = Datum.Bool(valid); }
+        if (n == Anum_pg_index_indisready) { v = Datum.Bool(ready); }
+        if (n == Anum_pg_index_indislive) { v = Datum.Bool(true); }
+        vals.push(v);
+        n = n + 1;
+    }
+    CatalogTupleUpdate(cache, MyProc().pid, it, vals);
+    CommandCounterIncrement();
+}
+
+## ExecReindex.
+pub safe func ExecReindex(env: ParseEnv, stmt: ReindexStmt, isTopLevel: bool, xact: Xact,
+        notices: NoticeSink): void {
+    var params = ReindexParams();
+    for (o in listCells(stmt.params)) {
+        let opt: DefElem = o! as DefElem;
+        let name = reindexStr(opt.defname);
+        if (name == "verbose") {
+            params.verbose = defGetBoolean(opt);
+        } else if (name == "concurrently") {
+            params.concurrently = defGetBoolean(opt);
+        } else if (name == "tablespace") {
+            let ts = defGetString(opt);
+            if (ts != "pg_default") {
+                throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "REINDEX ... TABLESPACE is not supported by the Loup PostgreSQL server yet", "indexcmds.c", 0,
+                    "ExecReindex");
+            }
+        } else {
+            throw parseError(None, ERRCODE_SYNTAX_ERROR, "unrecognized REINDEX option \"" + name + "\"",
+                opt.location, "indexcmds.c", 2891, "ExecReindex");
+        }
+    }
+    var x = xact;
+    if (params.concurrently) { x.PreventInTransactionBlock(isTopLevel, "REINDEX CONCURRENTLY"); }
+    if (stmt.kind == REINDEX_OBJECT_INDEX) {
+        ReindexIndexStmt(env, stmt, params, isTopLevel, xact, notices);
+    } else if (stmt.kind == REINDEX_OBJECT_TABLE) {
+        ReindexTableStmt(env, stmt, params, isTopLevel, xact, notices);
+    } else {
+        var what = "REINDEX DATABASE";
+        if (stmt.kind == REINDEX_OBJECT_SCHEMA) { what = "REINDEX SCHEMA"; }
+        if (stmt.kind == REINDEX_OBJECT_SYSTEM) { what = "REINDEX SYSTEM"; }
+        x.PreventInTransactionBlock(isTopLevel, what);
+        ReindexMultipleTables(env, stmt, params, notices);
+    }
+}
+
+## ReindexIndex (with RangeVarCallbackForReindexIndex).
+safe func ReindexIndexStmt(env: ParseEnv, stmt: ReindexStmt, params: ReindexParams, isTopLevel: bool, xact: Xact,
+        notices: NoticeSink): void {
+    let cache = env.cache;
+    let rv: RangeVar = stmt.relation! as RangeVar;
+    let relname = reindexStr(rv.relname);
+    let indOid = rangeVarGetRelidOrError(env, rv);
+    let kind = get_rel_relkind(cache, indOid);
+    if (kind != "i" and kind != "I") {
+        throw reindexError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + relname + "\" is not an index", "indexcmds.c", 3056,
+            "RangeVarCallbackForReindexIndex");
+    }
+    let tableOid = indexHeapOf(cache, indOid);
+    let acl = pg_class_aclcheck(cache, tableOid, GetUserId(), ACL_MAINTAIN);
+    if (acl != ACLCHECK_OK) { aclcheck_error(acl, OBJECT_INDEX, relname); }
+    let persistence = classTuple(cache, indOid).getText(Anum_pg_class_relpersistence);
+    if (kind == "I") {
+        ReindexPartitions(cache, indOid, params, isTopLevel, xact, notices);
+    } else if (params.concurrently and persistence != "t") {
+        ReindexRelationConcurrently(cache, indOid, params, notices);
+    } else {
+        reindexIndexOid(cache, indOid, params, notices);
+    }
+}
+
+## ReindexTable (with RangeVarCallbackMaintainsTable).
+safe func ReindexTableStmt(env: ParseEnv, stmt: ReindexStmt, params: ReindexParams, isTopLevel: bool, xact: Xact,
+        notices: NoticeSink): void {
+    let cache = env.cache;
+    let rv: RangeVar = stmt.relation! as RangeVar;
+    let relname = reindexStr(rv.relname);
+    let heapOid = rangeVarGetRelidOrError(env, rv);
+    let kind = get_rel_relkind(cache, heapOid);
+    if (kind != "r" and kind != "t" and kind != "m" and kind != "p") {
+        throw reindexError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + relname + "\" is not a table or materialized view",
+            "tablecmds.c", 20838, "RangeVarCallbackMaintainsTable");
+    }
+    let acl = pg_class_aclcheck(cache, heapOid, GetUserId(), ACL_MAINTAIN);
+    if (acl != ACLCHECK_OK) { aclcheck_error(acl, get_relkind_objtype(kind), relname); }
+    if (kind == "p") {
+        ReindexPartitions(cache, heapOid, params, isTopLevel, xact, notices);
+    } else if (params.concurrently and classTuple(cache, heapOid).getText(Anum_pg_class_relpersistence) != "t") {
+        if (not ReindexRelationConcurrently(cache, heapOid, params, notices)) {
+            reindexReport(notices, "NOTICE", ERRCODE_SUCCESSFUL_COMPLETION, "table \"" + relname +
+                "\" has no indexes that can be reindexed concurrently", "", "", "indexcmds.c", 3124, "ReindexTable");
+        }
+    } else {
+        if (not reindexRelationIndexes(cache, heapOid, params, notices)) {
+            reindexReport(notices, "NOTICE", ERRCODE_SUCCESSFUL_COMPLETION, "table \"" + relname +
+                "\" has no indexes to reindex", "", "", "indexcmds.c", 3138, "ReindexTable");
+        }
+    }
+}
+
+## ReindexMultipleTables: REINDEX SCHEMA, SYSTEM and DATABASE.
+safe func ReindexMultipleTables(env: ParseEnv, stmt: ReindexStmt, params: ReindexParams, notices: NoticeSink): void {
+    let cache = env.cache;
+    let kind = stmt.kind;
+    if (kind == REINDEX_OBJECT_SYSTEM and params.concurrently) {
+        throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently",
+            "indexcmds.c", 3184, "ReindexMultipleTables");
+    }
+    let userid = GetUserId();
+    var nspOid = 0;
+    if (kind == REINDEX_OBJECT_SCHEMA) {
+        let name = reindexStr(stmt.name);
+        match get_namespace_oid(cache, name, false) {
+            Ok(o) => { nspOid = o; }
+            Err(e) => { throw PgError(e); }
+        }
+        if (not object_ownercheck(cache, NamespaceRelationId, nspOid, userid) and
+                not has_privs_of_role(cache, userid, ROLE_PG_MAINTAIN)) {
+            aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_SCHEMA, name);
+        }
+    } else {
+        let dbOid = MyProc().databaseId;
+        match stmt.name {
+            Some(n) => {
+                if (n != env.dbname) {
+                    throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED, "can only reindex the currently open database",
+                        "indexcmds.c", 3208, "ReindexMultipleTables");
+                }
+            }
+            None => { }
+        }
+        if (not object_ownercheck(cache, DatabaseRelationId, dbOid, userid) and
+                not has_privs_of_role(cache, userid, ROLE_PG_MAINTAIN)) {
+            aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_DATABASE, env.dbname);
+        }
+    }
+    let myTemp = myTempNamespace(cache);
+    var relids: list[int] = [];
+    var concurrentWarning = false;
+    for (t in catalogTuples(cache, RelationRelationId)) {
+        if (kind == REINDEX_OBJECT_SCHEMA and t.getOid(Anum_pg_class_relnamespace) != nspOid) { continue; }
+        let relid = t.getOid(Anum_pg_class_oid);
+        let relkind = t.getText(Anum_pg_class_relkind);
+        if (relkind != "r" and relkind != "m") { continue; }
+        if (t.getText(Anum_pg_class_relpersistence) == "t" and t.getOid(Anum_pg_class_relnamespace) != myTemp) {
+            continue;
+        }
+        if (kind == REINDEX_OBJECT_SYSTEM and not isCatalogRelOid(relid)) { continue; }
+        if (kind == REINDEX_OBJECT_DATABASE and isCatalogRelOid(relid)) { continue; }
+        if (t.getBool(Anum_pg_class_relisshared) and
+                pg_class_aclcheck(cache, relid, userid, ACL_MAINTAIN) != ACLCHECK_OK) {
+            continue;
+        }
+        if (params.concurrently and isCatalogRelOid(relid)) {
+            if (not concurrentWarning) {
+                reindexReport(notices, "WARNING", ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "cannot reindex system catalogs concurrently, skipping all", "", "", "indexcmds.c", 3300,
+                    "ReindexMultipleTables");
+            }
+            concurrentWarning = true;
+            continue;
+        }
+        if (relid == RelationRelationId) {
+            var withFirst: list[int] = [relid];
+            for (r in relids) { withFirst.push(r); }
+            relids = withFirst;
+        } else {
+            relids.push(relid);
+        }
+    }
+    ReindexMultipleInternal(cache, relids, params, notices);
+}
+
+## ReindexPartitions: the partitions (with storage) of a partitioned table or index.
+safe func ReindexPartitions(cache: SysCache, relid: int, params: ReindexParams, isTopLevel: bool, xact: Xact,
+        notices: NoticeSink): void {
+    let kind = get_rel_relkind(cache, relid);
+    var what = "REINDEX INDEX";
+    var label = "partitioned index";
+    if (kind == "p") {
+        what = "REINDEX TABLE";
+        label = "partitioned table";
+    }
+    var x = xact;
+    try {
+        x.PreventInTransactionBlock(isTopLevel, what);
+    } catch (PgError as e) {
+        # reindex_error_callback
+        let ctx = "while reindexing " + label + " \"" + nspNameOfRel(cache, relid) + "." + relNameOfOid(cache, relid) +
+            "\"";
+        var context = ctx;
+        if (e.edata.context != "") { context = e.edata.context + "\n" + ctx; }
+        throw PgError(errorDataCopy(e.edata, e.edata.severity, e.edata.position, context));
+    }
+    var partitions: list[int] = [];
+    for (p in find_all_inheritors(cache, relid)) {
+        let pk = get_rel_relkind(cache, p);
+        if (pk == "r" or pk == "i" or pk == "m" or pk == "t") { partitions.push(p); }
+    }
+    ReindexMultipleInternal(cache, partitions, params, notices);
+}
+
+## ReindexMultipleInternal: each relation (an index, or a table's indexes) in a transaction of its own.
+safe func ReindexMultipleInternal(cache: SysCache, relids: list[int], params: ReindexParams,
+        notices: NoticeSink): void {
+    CommitAndRestartTransaction();
+    for (relid in relids) {
+        if (not relExists(cache, relid)) { continue; }
+        let ct = classTuple(cache, relid);
+        let relkind = ct.getText(Anum_pg_class_relkind);
+        let persistence = ct.getText(Anum_pg_class_relpersistence);
+        var p = ReindexParams();
+        p.verbose = params.verbose;
+        p.concurrently = params.concurrently;
+        p.missingOk = true;
+        if (params.concurrently and persistence != "t") {
+            ReindexRelationConcurrently(cache, relid, p, notices);
+        } else if (relkind == "i") {
+            reindexIndexOid(cache, relid, p, notices);
+        } else {
+            let result = reindexRelationIndexes(cache, relid, p, notices);
+            if (result and params.verbose) {
+                reindexReport(notices, "INFO", ERRCODE_SUCCESSFUL_COMPLETION, "table \"" + nspNameOfRel(cache, relid) +
+                    "." + relNameOfOid(cache, relid) + "\" was reindexed", "", "", "indexcmds.c", 3576,
+                    "ReindexMultipleInternal");
+            }
+        }
+        CommitAndRestartTransaction();
+    }
+}
+
+## reindex_index: rebuild index `indexoid` in new storage; it becomes valid and ready.
+safe func reindexIndexOid(cache: SysCache, indexoid: int, params: ReindexParams, notices: NoticeSink): void {
+    let heapId = indexHeapOf(cache, indexoid);
+    if (heapId == 0) {
+        if (params.missingOk) { return; }
+        throw reindexError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for index " + indexoid.to_string(),
+            "index.c", 3717, "IndexGetRelation");
+    }
+    let ic = classTuple(cache, indexoid);
+    if (ic.getText(Anum_pg_class_relkind) == "I") {
+        throw reindexError(ERRCODE_INTERNAL_ERROR, "cannot reindex partitioned index \"" +
+            nspNameOfRel(cache, indexoid) + "." + ic.getText(Anum_pg_class_relname) + "\"", "index.c", 3841,
+            "reindex_index");
+    }
+    if (ic.getText(Anum_pg_class_relpersistence) == "t" and
+            ic.getOid(Anum_pg_class_relnamespace) != myTempNamespace(cache)) {
+        throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex temporary tables of other sessions",
+            "index.c", 3850, "reindex_index");
+    }
+    if (ic.getOid(Anum_pg_class_relnamespace) == PG_TOAST_NAMESPACE and not indexIsValid(cache, indexoid)) {
+        throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex invalid index on TOAST table", "index.c",
+            3861, "reindex_index");
+    }
+    if (not isCatalogStoreRelation(cache, heapId)) {
+        RelationSetNewRelfilenumber(cache, indexoid);
+        index_build(cache, heapId, indexoid);
+        let it = pgIndexTuple(cache, indexoid);
+        if (not it.getBool(Anum_pg_index_indisvalid) or not it.getBool(Anum_pg_index_indisready) or
+                not it.getBool(Anum_pg_index_indislive)) {
+            setIndexFlags(cache, indexoid, true, true);
+        }
+    }
+    if (params.verbose) {
+        reindexReport(notices, "INFO", ERRCODE_SUCCESSFUL_COMPLETION, "index \"" + ic.getText(Anum_pg_class_relname) +
+            "\" was reindexed", reindexRusage(), "", "index.c", 4015, "reindex_index");
+    }
+}
+
+## reindex_relation(REINDEX_REL_PROCESS_TOAST | REINDEX_REL_CHECK_CONSTRAINTS): the indexes of a table and of
+## its TOAST table. Returns whether there were any.
+safe func reindexRelationIndexes(cache: SysCache, relid: int, params: ReindexParams, notices: NoticeSink): bool {
+    if (not relExists(cache, relid)) { return false; }
+    let ct = classTuple(cache, relid);
+    if (ct.getText(Anum_pg_class_relkind) == "p") {
+        throw reindexError(ERRCODE_INTERNAL_ERROR, "cannot reindex partitioned table \"" + nspNameOfRel(cache, relid) +
+            "." + ct.getText(Anum_pg_class_relname) + "\"", "index.c", 4100, "reindex_relation");
+    }
+    let toastRelid = ct.getOid(Anum_pg_class_reltoastrelid);
+    let indexIds = RelationGetIndexList(cache, relid);
+    var result = false;
+    if (toastRelid != 0) {
+        var tp = ReindexParams();
+        tp.verbose = params.verbose;
+        if (reindexRelationIndexes(cache, toastRelid, tp, notices)) { result = true; }
+    }
+    for (indexoid in indexIds) {
+        let ic = classTuple(cache, indexoid);
+        if (ic.getOid(Anum_pg_class_relnamespace) == PG_TOAST_NAMESPACE and not indexIsValid(cache, indexoid)) {
+            reindexReport(notices, "WARNING", ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex invalid index \"" +
+                nspNameOfRel(cache, indexoid) + "." + ic.getText(Anum_pg_class_relname) +
+                "\" on TOAST table, skipping", "", "", "index.c", 4180, "reindex_relation");
+            continue;
+        }
+        reindexIndexOid(cache, indexoid, params, notices);
+        CommandCounterIncrement();
+    }
+    if (indexIds.length() > 0) { result = true; }
+    return result;
+}
+
+## The indexes of table `heapId` that REINDEX CONCURRENTLY rebuilds (warning about the others).
+safe func concurrentIndexesOf(cache: SysCache, heapId: int, isToast: bool, notices: NoticeSink): list[int] {
+    var out: list[int] = [];
+    for (indexoid in RelationGetIndexList(cache, heapId)) {
+        let it = pgIndexTuple(cache, indexoid);
+        let name = nspNameOfRel(cache, indexoid) + "." + relNameOfOid(cache, indexoid);
+        if (not it.getBool(Anum_pg_index_indisvalid)) {
+            var line = 3768;
+            if (isToast) { line = 3821; }
+            reindexReport(notices, "WARNING", ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "skipping reindex of invalid index \"" +
+                name + "\"", "", "Use DROP INDEX or REINDEX INDEX.", "indexcmds.c", line, "ReindexRelationConcurrently");
+        } else if (not isToast and it.getBool(Anum_pg_index_indisexclusion)) {
+            reindexReport(notices, "WARNING", ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex exclusion constraint index \"" +
+                name + "\" concurrently, skipping", "", "", "indexcmds.c", 3775, "ReindexRelationConcurrently");
+        } else {
+            out.push(indexoid);
+        }
+    }
+    return out;
+}
+
+## ReindexRelationConcurrently: the indexes of a table (and of its TOAST table), or one index. Returns false
+## when there was none to rebuild.
+safe func ReindexRelationConcurrently(cache: SysCache, relid: int, params: ReindexParams, notices: NoticeSink): bool {
+    if (not relExists(cache, relid)) { return false; }
+    let relkind = get_rel_relkind(cache, relid);
+    var indexIds: list[int] = [];
+    if (relkind == "r" or relkind == "m" or relkind == "t") {
+        if (isCatalogRelOid(relid)) {
+            throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently",
+                "indexcmds.c", 3736, "ReindexRelationConcurrently");
+        }
+        for (i in concurrentIndexesOf(cache, relid, false, notices)) { indexIds.push(i); }
+        let toastOid = classTuple(cache, relid).getOid(Anum_pg_class_reltoastrelid);
+        if (toastOid != 0) {
+            for (i in concurrentIndexesOf(cache, toastOid, true, notices)) { indexIds.push(i); }
+        }
+    } else if (relkind == "i") {
+        let heapId = indexHeapOf(cache, relid);
+        if (heapId == 0) { return false; }
+        if (isCatalogRelOid(heapId)) {
+            throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently",
+                "indexcmds.c", 3866, "ReindexRelationConcurrently");
+        }
+        if (classTuple(cache, relid).getOid(Anum_pg_class_relnamespace) == PG_TOAST_NAMESPACE and
+                not indexIsValid(cache, relid)) {
+            throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot reindex invalid index on TOAST table",
+                "indexcmds.c", 3877, "ReindexRelationConcurrently");
+        }
+        indexIds.push(relid);
+    } else {
+        throw reindexError(ERRCODE_WRONG_OBJECT_TYPE, "cannot reindex this type of relation concurrently",
+            "indexcmds.c", 3931, "ReindexRelationConcurrently");
+    }
+    if (indexIds.length() == 0) { return false; }
+    let relationName = relNameOfOid(cache, relid);
+    let relationNamespace = nspNameOfRel(cache, relid);
+    # phase 1: the copies, committed before they are built (index_create_copy)
+    var copies: list[int] = [];
+    for (indexoid in indexIds) {
+        let ic = classTuple(cache, indexoid);
+        if (ic.getText(Anum_pg_class_relpersistence) == "t") {
+            throw reindexError(ERRCODE_INTERNAL_ERROR, "cannot reindex a temporary table concurrently",
+                "indexcmds.c", 4027, "ReindexRelationConcurrently");
+        }
+        let it = pgIndexTuple(cache, indexoid);
+        if (it.getBool(Anum_pg_index_indisexclusion)) {
+            throw reindexError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                "concurrent index creation for exclusion constraints is not supported", "index.c", 1346,
+                "index_create_copy");
+        }
+        let heapId = it.getOid(Anum_pg_index_indrelid);
+        let heap = RelationIdGetRelation(cache, heapId);
+        let name = ChooseRelationName(cache, ic.getText(Anum_pg_class_relname), "", "ccnew", heap.relnamespace,
+            false);
+        var spec = indexSpecFromCatalog(cache, indexoid);
+        spec.primary = false;
+        spec.isvalid = false;
+        spec.isready = false;
+        spec.parentIndex = 0;
+        spec.parentConstraint = 0;
+        let copy = index_create(cache, heap, name, spec, false, true, false, notices);
+        copies.push(copy);
+    }
+    CommitAndRestartTransaction();
+    # phase 2: build the copies (a failed build leaves its copy invalid)
+    for (copy in copies) {
+        index_build(cache, indexHeapOf(cache, copy), copy);
+        setIndexFlags(cache, copy, false, true);
+    }
+    CommitAndRestartTransaction();
+    # phases 3 to 6: the indexes themselves are rebuilt, and the copies go
+    for (var i = 0; i < indexIds.length(); i = i + 1) {
+        let indexoid = indexIds[i];
+        let heapId = indexHeapOf(cache, indexoid);
+        index_drop(cache, copies[i]);
+        CommandCounterIncrement();
+        RelationSetNewRelfilenumber(cache, indexoid);
+        index_build(cache, heapId, indexoid);
+        setIndexFlags(cache, indexoid, true, true);
+    }
+    CommitAndRestartTransaction();
+    if (params.verbose) {
+        if (relkind == "i") {
+            reindexReport(notices, "INFO", ERRCODE_SUCCESSFUL_COMPLETION, "index \"" + relationNamespace + "." +
+                relationName + "\" was reindexed", reindexRusage() + ".", "", "indexcmds.c", 4516,
+                "ReindexRelationConcurrently");
+        } else {
+            for (indexoid in indexIds) {
+                reindexReport(notices, "INFO", ERRCODE_SUCCESSFUL_COMPLETION, "index \"" +
+                    nspNameOfRel(cache, indexoid) + "." + relNameOfOid(cache, indexoid) + "\" was reindexed", "", "",
+                    "indexcmds.c", 4528, "ReindexRelationConcurrently");
+            }
+            reindexReport(notices, "INFO", ERRCODE_SUCCESSFUL_COMPLETION, "table \"" + relationNamespace + "." +
+                relationName + "\" was reindexed", reindexRusage() + ".", "", "indexcmds.c", 4535,
+                "ReindexRelationConcurrently");
+        }
+    }
+    return true;
+}

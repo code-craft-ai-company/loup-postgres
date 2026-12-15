@@ -1,0 +1,277 @@
+@mode(host.dual)
+
+# GiST utilities over the per-index state: building it (initGISTstate, with the operator class of each key
+# column), union keys of tuple vectors, adjusting a downlink for a new tuple, choosing the subtree to insert
+# into, and fetching the indexed values back from a leaf tuple (index-only scans).
+# Upstream: src/backend/access/gist/gist.c (initGISTstate), gistutil.c (gistMakeUnionItVec, gistunion,
+# gistMakeUnionKey, gistgetadjusted, gistchoose, gistFetchTuple).
+
+from backend.utils.adt.rangetypes_gist import (RangeOps);
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdGetOffset, FirstOffsetNumber);
+from backend.access.nbtree.nbtpage import (index_deform_into, itSetOffset, itOffset, itBlock, itSetBlock);
+from backend.access.gist.gist_private import (GistState, GistOpclass, gistError, GIST_CONSISTENT_PROC,
+    GIST_COMPRESS_PROC, GIST_FETCH_PROC, GIST_DISTANCE_PROC, GIST_SORTSUPPORT_PROC, TUPLE_IS_VALID);
+from backend.access.gist.gistproc import (BoxOps, PointOps, PolyOps, CircleOps);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.syscache_ids import (PROCOID);
+from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_prosrc);
+from backend.executor.execCompare import (get_opfamily_proc);
+from backend.executor.execnodes import (TupleDesc);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED);
+from common.pg_prng import (PgPrngState, pg_global_prng_state);
+
+## The columns of one index tuple: lanes as a slot has them.
+pub class GistKeys {
+    pub var words: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var isnull: list[bool] = [];
+
+    pub func constructor() { }
+}
+
+func procSrcOf(cache: SysCache, procoid: int): string {
+    if (procoid == 0) { return ""; }
+    match SearchSysCache1(cache, PROCOID, CatDatum.Int(procoid)) {
+        Some(t) => { return t.getText(Anum_pg_proc_prosrc); }
+        None => { return ""; }
+    }
+}
+
+## The Loup implementation of the operator class whose consistent function is `consistentSrc`.
+safe func gistOpclassFor(consistentSrc: string, opcname: string): GistOpclass {
+    if (consistentSrc == "gist_box_consistent") { return BoxOps(); }
+    if (consistentSrc == "gist_point_consistent") { return PointOps(); }
+    if (consistentSrc == "gist_poly_consistent") { return PolyOps(); }
+    if (consistentSrc == "gist_circle_consistent") { return CircleOps(); }
+    if (consistentSrc == "range_gist_consistent") { return RangeOps(); }
+    throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "GiST operator class " + opcname +
+        " is not supported yet", "gist.c", 1537, "initGISTstate"));
+}
+
+## initGISTstate: the operator class of each key column (from its family's support functions).
+pub safe func initGISTstate(cache: SysCache, info: IndexRelInfo, index: Relation, itupDesc: TupleDesc): GistState {
+    var ops: list[GistOpclass] = [];
+    for (var i = 0; i < info.nkeyatts; i = i + 1) {
+        let fam = info.opfamily[i];
+        let typ = info.opcintype[i];
+        let src = procSrcOf(cache, get_opfamily_proc(cache, fam, typ, typ, GIST_CONSISTENT_PROC));
+        let op = gistOpclassFor(src, src);
+        ops.push(op);
+    }
+    return GistState(info, index.desc, index.desc, ops, itupDesc);
+}
+
+## The first `natts` columns of tuple `t` (a stand-alone tuple).
+pub safe func gistKeysOf(st: GistState, t: PageData, natts: int): GistKeys {
+    var s = st;
+    s.deform(t, natts);
+    let w = st.work;
+    var k = GistKeys();
+    k.words = w.values;
+    k.refs = w.refs;
+    k.isnull = w.isnull;
+    return k;
+}
+
+## The first `natts` columns of the item at `off` of page `p`.
+pub safe func gistPageKeysOf(st: GistState, p: PageData, off: int, natts: int): GistKeys {
+    var w = st.work;
+    index_deform_into(st.leafDesc, p, ItemIdGetOffset(p, off), edits: w, natts);
+    var k = GistKeys();
+    k.words = w.values;
+    k.refs = w.refs;
+    k.isnull = w.isnull;
+    return k;
+}
+
+## The union function of column `attno` over the non-NULL keys (a single key is passed twice).
+safe func unionOf(st: GistState, attno: int, keys: list[Datum]): Datum {
+    if (keys.length() == 1) {
+        let two = [keys[0], keys[0]];
+        return st.ops[attno].union(two);
+    }
+    return st.ops[attno].union(keys);
+}
+
+## gistMakeUnionItVec: the union key of each key column over the tuples (NULL when every key is NULL).
+pub safe func gistMakeUnionItVec(st: GistState, itvec: list[PageData]): GistKeys {
+    let n = st.nkeyatts;
+    var out = GistKeys();
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    var words: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) {
+        var c: list[Datum] = [];
+        for (t in itvec) {
+            let k = gistKeysOf(st, t, i + 1);
+            if (not k.isnull[i]) { c.push(k.refs[i]); }
+        }
+        words.push(0);
+        if (c.length() == 0) {
+            refs.push(noRef());
+            nulls.push(true);
+        } else {
+            refs.push(unionOf(st, i, c));
+            nulls.push(false);
+        }
+    }
+    out.words = words;
+    out.refs = refs;
+    out.isnull = nulls;
+    return out;
+}
+
+## gistunion: a non-leaf tuple of the union keys of the tuples.
+pub safe func gistunion(st: GistState, itvec: list[PageData]): PageData {
+    let u = gistMakeUnionItVec(st, itvec);
+    return st.formTuple(u.words, u.refs, u.isnull, false);
+}
+
+## gistMakeUnionKey: the union of two keys of column `attno` (None: both NULL).
+pub safe func gistMakeUnionKey(st: GistState, attno: int, k1: Datum, isnull1: bool, k2: Datum,
+        isnull2: bool): Option[Datum] {
+    if (isnull1 and isnull2) { return None; }
+    if (not isnull1 and not isnull2) {
+        let two = [k1, k2];
+        return Some(st.ops[attno].union(two));
+    }
+    if (not isnull1) {
+        let two = [k1, k1];
+        return Some(st.ops[attno].union(two));
+    }
+    let two = [k2, k2];
+    return Some(st.ops[attno].union(two));
+}
+
+## gistgetadjusted: the downlink `oldtup` enlarged to cover `addtup`, or None when it already does.
+pub safe func gistgetadjusted(st: GistState, oldtup: PageData, addtup: PageData): Option[PageData] {
+    let n = st.nkeyatts;
+    let oldk = gistKeysOf(st, oldtup, n);
+    let addk = gistKeysOf(st, addtup, n);
+    var neednew = false;
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    for (var i = 0; i < n; i = i + 1) {
+        words.push(0);
+        let u = gistMakeUnionKey(st, i, oldk.refs[i], oldk.isnull[i], addk.refs[i], addk.isnull[i]);
+        match u {
+            Some(d) => {
+                refs.push(d);
+                nulls.push(false);
+                if (not neednew and not addk.isnull[i]) {
+                    if (oldk.isnull[i] or not st.keyIsEQ(i, oldk.refs[i], d)) { neednew = true; }
+                }
+            }
+            None => {
+                refs.push(noRef());
+                nulls.push(true);
+            }
+        }
+    }
+    if (not neednew) { return None; }
+    var t = st.formTuple(words, refs, nulls, false);
+    itSetBlock(edits: t, 0, itBlock(oldtup, 0));
+    itSetOffset(edits: t, 0, itOffset(oldtup, 0));
+    return Some(t);
+}
+
+## pg_prng_bool on the global state: the top bit of the next value.
+safe func prngBool(): bool {
+    var s = pg_global_prng_state();
+    let v = s.next64();
+    return (v[0] >> 31) != 0;
+}
+
+## gistchoose: the offset of the downlink of inner page `p` whose subtree takes `it` with the least penalty
+## (column by column; ties broken at random, as upstream does).
+pub safe func gistchoose(st: GistState, p: PageData, it: PageData): int {
+    let n = st.nkeyatts;
+    let ident = gistKeysOf(st, it, n);
+    var result = FirstOffsetNumber;
+    var best: list[float] = [];
+    for (var j = 0; j < n; j = j + 1) { best.push(-1.0); }
+    var keepCurrentBest = -1;
+    let maxoff = PageGetMaxOffsetNumber(p);
+    for (var i = FirstOffsetNumber; i <= maxoff; i = i + 1) {
+        let k = gistPageKeysOf(st, p, i, n);
+        var zeroPenalty = true;
+        var j = 0;
+        while (j < n) {
+            let usize = st.penalty(j, k.refs[j], k.isnull[j], ident.refs[j], ident.isnull[j]);
+            if (usize > 0.0) { zeroPenalty = false; }
+            if (best[j] < 0.0 or usize < best[j]) {
+                result = i;
+                best[j] = usize;
+                if (j < n - 1) { best[j + 1] = -1.0; }
+                keepCurrentBest = -1;
+            } else if (best[j] == usize) {
+                # tied on this column: look at the next one
+            } else {
+                zeroPenalty = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (j == n and result != i) {
+            if (keepCurrentBest == -1) {
+                if (prngBool()) { keepCurrentBest = 1; } else { keepCurrentBest = 0; }
+            }
+            if (keepCurrentBest == 0) {
+                result = i;
+                keepCurrentBest = -1;
+            }
+        }
+        if (zeroPenalty) {
+            if (keepCurrentBest == -1) {
+                if (prngBool()) { keepCurrentBest = 1; } else { keepCurrentBest = 0; }
+            }
+            if (keepCurrentBest == 1) { break; }
+        }
+    }
+    return result;
+}
+
+## gistFetchTuple: the indexed values of a leaf tuple (the fetch function's, the stored key when the class
+## has no compress function, NULL otherwise), then the INCLUDE columns.
+pub safe func gistFetchKeys(st: GistState, t: PageData): GistKeys {
+    let k = gistKeysOf(st, t, st.natts);
+    var out = GistKeys();
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    for (var i = 0; i < st.natts; i = i + 1) {
+        if (i >= st.nkeyatts) {
+            words.push(k.words[i]);
+            refs.push(k.refs[i]);
+            nulls.push(k.isnull[i]);
+            continue;
+        }
+        let op = st.ops[i];
+        words.push(0);
+        if (op.hasFetch) {
+            if (k.isnull[i]) {
+                refs.push(noRef());
+                nulls.push(true);
+            } else {
+                refs.push(op.fetchRef(k.refs[i]));
+                nulls.push(false);
+            }
+        } else if (not op.hasCompress) {
+            refs.push(k.refs[i]);
+            nulls.push(k.isnull[i]);
+        } else {
+            refs.push(noRef());
+            nulls.push(true);
+        }
+    }
+    out.words = words;
+    out.refs = refs;
+    out.isnull = nulls;
+    return out;
+}
