@@ -81,6 +81,9 @@ FAMILIES = [
     ("network", ["network", "mac", "mac8"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
     ("record", ["rowtypes", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "lockfuncs"]),
+    # full text search (tsvector.c, tsquery*.c, tsvector_op.c, tsrank.c, src/backend/tsearch)
+    ("tsearch", ["tsvector", "tsquery", "tsvector_op", "tsquery_op", "tsrank", "tsquery_rewrite",
+        "backend.tsearch.to_tsany", "backend.tsearch.wparser", "backend.tsearch.ts_stat"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
@@ -95,6 +98,7 @@ FAMILY_FMGRAPI_EXTRA = {
     "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
     "json": ["fcMaxStackDepth", "fmgrInternalError"],
     "jsonpath": ["fmgrInternalError"],
+    "tsearch": ["fcSession", "fcMaxStackDepth"],
 }
 
 # Loup parameter type -> expression reading SQL argument {i} out of `fc`
@@ -141,9 +145,12 @@ STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json
 # jsonb (upstream's Jsonb without the varlena header: the root container); jsonpath (upstream's JsonPath without
 # the varlena header: the uint32 header, then the flattened items); the geometric types (their structs, path and
 # polygon without the varlena header: source/backend/utils/adt/geo_decls.loup); inet and cidr (upstream's
-# inet_struct: family, bits, the 4 or 16 address bytes), macaddr (6 bytes) and macaddr8 (8 bytes)
+# inet_struct: family, bits, the 4 or 16 address bytes), macaddr (6 bytes) and macaddr8 (8 bytes); tsvector,
+# tsquery and gtsvector (upstream's structs without the varlena header: source/backend/utils/adt/tsvector.loup,
+# ts_type.loup)
 BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath",
-               "point", "lseg", "path", "box", "polygon", "line", "circle", "inet", "cidr", "macaddr", "macaddr8"}
+               "point", "lseg", "path", "box", "polygon", "line", "circle", "inet", "cidr", "macaddr", "macaddr8",
+               "tsvector", "tsquery", "gtsvector"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}

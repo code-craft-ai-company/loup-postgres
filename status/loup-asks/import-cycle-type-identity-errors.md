@@ -48,3 +48,26 @@ so that its `Datum` exists as two distinct types.
 Keep the import graph acyclic. analyzejoins_unique has its own `distinct_eqops_compatible` (the body of
 lsyscache's equality_ops_are_compatible), and it gives up with notYet on the one grouping-sets case that needs
 expand_grouping_sets.
+
+## Second in-tree case (wave 14d, 2026-12-13, Loup 1.36.1)
+
+A module that imports only `backend.commands.define` (or `backend.parser.parse_type`) together with
+`backend.utils.adt.varlena` gives about 249 errors like these when checked on its own
+(`LOUPPATH=source loup check that.loup`), all of them in modules nobody touched (heaptuple, printtup, scankey, ...):
+
+```
+@mode(host.dual)
+from backend.commands.define import (defGetString);
+from backend.utils.adt.varlena import (textBytes);
+pub func f(): int { return 0; }
+```
+
+```
+heaptuple.loup:249:19: error: the variant pattern `Datum.Array` names `Datum`, but the scrutinee is a 'Datum'
+printtup.loup:51:22: error: E_BOUND_METHOD_VALUE: the method 'natts' of 'TupleDesc' is named without a call ...
+printtup.loup:151:41: error: argument 1 of 'SendRowDescriptionMessage': expected 'TupleDesc', found 'TupleDesc'
+```
+
+Either import alone checks clean. The full check (`loup check`, entry main.lphc) failed the same way once the text
+search dictionaries, which the fmgr adapters reach, imported commands.define. Workaround in 14d: they do not;
+ts_utils has its own `tsDefGetString` / `tsDefGetBoolean` (the bodies of define.c's).
