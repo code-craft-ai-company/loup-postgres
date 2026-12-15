@@ -60,6 +60,16 @@
   New Loup repro native-and-guard-clobbers-bool.md (2nd case of the and-guard miscompile; CLAUDE.md rule added).
   Wave 14g started from 10cd098: foreign-data + publication/subscription DDL (foreign_data, publication,
   subscription; 563xx, wave14-fdw-pub). 14d must merge main (conflicts with 14e in execTypes, fmgr_test).
+- 2026-12-14: wave 14f MERGED (9434074, tree = agent HEAD 7470871, includes 14e): trigger transition tables
+  (REFERENCING NEW/OLD TABLE, ENRs in PL/pgSQL, restrictions on INHERIT/ATTACH), MERGE into views (rewriter + INSTEAD
+  OF triggers + check options), SQL function plan cache, PL/pgSQL compiled per trigger, ANALYZE no longer clears
+  relhastriggers/relhasrules (it silently disabled triggers and rules incl. FK triggers), ON CONFLICT on a never-used
+  unique index ("list index 1 out of range"), native crash on MERGE DO NOTHING into a trigger-less view. Agent-
+  verified: check 0, build 5, 37/37 wire identical (new transition-tables, merge-views), units 173 + 69 timeouts all
+  passing on rerun. Regress: triggers 679 -> 71, updatable_views 373 -> 126, plpgsql 293 -> 155, insert_conflict
+  456 -> 136, update 287 -> 203. Left: non-inlined SQL functions leak 12-20 KB per call (160 KB multi-statement;
+  updatable_views grows ~0.9 GB per run): needs one executor state per call site; session_replication_role,
+  CheckTableNotInUse, ALTER FUNCTION, CREATE TABLE AS/matviews; status/wave14f-notes.md.
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
