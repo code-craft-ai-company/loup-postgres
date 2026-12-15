@@ -40,7 +40,8 @@ executors per call, as upstream's fcache does (functions.c keeps the plans and t
 - Utility statements in SQL function bodies now run (ProcessUtility with the statement's UtilityContext:
   select_into's `make_table`, `CREATE TABLE AS` in a function).
 
-### Measurements (native, `$S/sqlfleak.py`, 3 runs of 3000 calls on one connection; leak-main.txt / leak-b1.txt)
+### Measurements (native, `$S/sqlfleak.py`, 3 runs of 3000 calls on one connection; leak-main.txt / leak-b1.txt;
+build 4 on the merged source, leak-b4.txt, is within 2% of build 1 on every line)
 
 | Loop | before | after |
 |---|---|---|
@@ -100,33 +101,36 @@ Agg / Hash / Sort would be the next steps; neither is done here.
   its matview is created): the TOAST table, an internal dependent, could be deleted on its own before its
   table, whose heap_drop_with_catalog then looked it up. heap.loup skips a TOAST table that is gone.
 
-## Results (regress_each, one test at a time; diff lines / peak MB / s; before = main dcc00d9, after = build 2)
+## Results (regress_each, one test at a time; diff lines / peak MB / s)
+
+Before = main dcc00d9; after = build 4 (this branch merged with main 79455b9, wave 14d included: the ~25 MB
+higher peak of every test comes with 14d's text search catalogs; s vary with the machine's load).
 
 | test | before | after |
 |---|---|---|
-| matview | 763 / 1393 / 18 | 6 / 1569 / 21 |
-| select_into | 49 / 1365 / 16 | 0 / 1367 / 12 |
-| updatable_views | 126 / 2149 / 76 | 126 / 2152 / 63 |
-| create_function_sql | 474 / 1522 / 25 | 435 / 1525 / 14 |
-| rangefuncs | 603 / 1474 / 32 | 603 / 1476 / 20 |
-| triggers | 71 / 1716 / 74 | 67 / 1718 / 52 |
-| plpgsql | 155 / 1602 / 56 | 147 / 1604 / 38 |
-| create_am | 488 / 1976 / 59 | 458 / 1994 / 44 |
-| create_view | 138 / 1620 / 35 | 138 / 1626 / 28 |
-| rules | 267 / 1640 / 36 | 267 / 1641 / 24 |
-| insert | 162 / 1704 / 42 | 162 / 1709 / 28 |
-| update | 203 / 1489 / 26 | 203 / 1491 / 21 |
-| sysviews | 190 / 1369 / 14 | 190 / 1374 / 9 |
-| misc_functions | 826 / 1386 / 16 | 826 / 1388 / 9 |
-| polymorphism | 797 / 1441 / 24 | 797 / 1442 / 15 |
-| rowtypes | 680 / 1458 / 22 | 680 / 1459 / 16 |
-| with | 164 / 1555 / 21 | 164 / 1557 / 17 |
+| matview | 763 / 1393 / 18 | 6 / 1592 / 27 |
+| select_into | 49 / 1365 / 16 | 0 / 1391 / 15 |
+| updatable_views | 126 / 2149 / 76 | 126 / 2173 / 73 |
+| create_function_sql | 474 / 1522 / 25 | 435 / 1549 / 26 |
+| rangefuncs | 603 / 1474 / 32 | 603 / 1500 / 29 |
+| triggers | 71 / 1716 / 74 | 67 / 1740 / 74 |
+| plpgsql | 155 / 1602 / 56 | 147 / 1626 / 72 |
+| create_am | 488 / 1976 / 59 | 458 / 2015 / 59 |
+| create_view | 138 / 1620 / 35 | 129 / 1649 / 42 |
+| rules | 267 / 1640 / 36 | 267 / 1664 / 34 |
+| insert | 162 / 1704 / 42 | 162 / 1731 / 41 |
+| update | 203 / 1489 / 26 | 203 / 1515 / 25 |
+| sysviews | 190 / 1369 / 14 | 190 / 1398 / 12 |
+| misc_functions | 826 / 1386 / 16 | 826 / 1412 / 13 |
+| polymorphism | 797 / 1441 / 24 | 797 / 1467 / 21 |
+| rowtypes | 680 / 1458 / 22 | 680 / 1483 / 20 |
+| with | 164 / 1555 / 21 | 164 / 1580 / 21 |
 
-matview's 6 lines are DROP OWNED BY (not implemented) and the DROP ROLE that fails after it. New lines
-against before: create_am (create_index part) shows the REINDEX section's output that the missing matview
-used to cut short, plus "cache lookup failed" at DROP SCHEMA (fixed after build 2, see above); sysviews'
-pg_timezone_abbrevs queries now get past the planner to "pg_timezone_abbrevs_zone is not implemented"
-instead of "unrecognized node type: 6" (same line count).
+matview's 6 lines are DROP OWNED BY (not implemented) and the DROP ROLE that fails after it. Lines that are new
+against before: create_am (its create_index part) shows the REINDEX section's output that the missing matview
+used to cut short; sysviews' pg_timezone_abbrevs queries now get past the planner to "pg_timezone_abbrevs_zone
+is not implemented" instead of "unrecognized node type: 6" (same count); create_view's DROP SCHEMA now succeeds
+(two "cache lookup failed" errors gone), so its NOTICE counts 80 objects where upstream counts more.
 
 ## Left
 
