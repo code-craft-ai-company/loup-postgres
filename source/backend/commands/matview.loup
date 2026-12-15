@@ -1,0 +1,486 @@
+@mode(host.dual)
+
+# REFRESH MATERIALIZED VIEW, and the population of a new materialized view by CREATE MATERIALIZED VIEW: the
+# view's stored query (its "_RETURN" rule) runs as the view's owner and its rows replace the view's contents.
+# Upstream: src/backend/commands/matview.c (ExecRefreshMatView, RefreshMatViewByOid, refresh_matview_datafill,
+# transientrel_*, refresh_by_heap_swap, refresh_by_match_merge, is_usable_unique_index).
+#
+# Without CONCURRENTLY the view gets new storage (RelationSetNewRelfilenumber, as TRUNCATE: upstream fills a new
+# heap and swaps the relfilenumbers, which a client sees the same way), the rows are inserted, and its indexes
+# are built again. With CONCURRENTLY upstream fills a temporary table and merges it in with SQL (a FULL JOIN on
+# the unique index columns and the rows' binary images, then DELETE and INSERT); here the same diff is made in
+# memory: the old rows whose image no new row has are deleted, then the new rows no old row matched are
+# inserted (with their index entries), so the rows that did not change keep their ctid.
+#
+# Not here yet: RestrictSearchPath during the refresh, the statistics counters.
+
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.generated.parsenodes import (Query, RefreshMatViewStmt, CreateTableAsStmt);
+from backend.nodes.generated.node_enums import (OBJECT_MATVIEW);
+from backend.nodes.generated.primnodes import (RangeVar);
+from backend.parser.parse_node import (ParseEnv);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.optimizer.plan.planner import (standard_planner);
+from backend.rewrite.rewriteHandler import (QueryRewrite, viewRuleAction);
+from backend.executor.execMain import (ExecutorStart, ExecutorRun, ExecutorEnd, ExecutorAbortTeardown);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot, slot_getallattrs, ParamListInfo);
+from backend.executor.execIndexing import (ExecOpenIndices, ExecInsertIndexTuples);
+from backend.access.common.printtup import (DestReceiver);
+from backend.access.common.heaptuple import (heap_form_tuple);
+from backend.access.heap.heapam import (heap_insert, heap_delete, TM_FailureData);
+from backend.access.heap.hio import (BulkInsertState, HEAP_INSERT_SKIP_FSM, HEAP_INSERT_FROZEN);
+from backend.access.table.tableam import (table_beginscan, RelationGetDescr);
+from backend.access.transam.xact import (CommandCounterIncrement, GetCurrentCommandId);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.relnames import (RangeVarGetRelid);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relkind,
+    Anum_pg_class_relowner, Anum_pg_class_relispopulated, Anum_pg_class_relnamespace, Anum_pg_class_reltoastrelid);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indpred, Anum_pg_index_indexprs);
+from backend.commands.createas import (SetMatViewPopulatedState, checkCreateTableAsSupported, checkMatViewQuery,
+    CreateTableAsRelExists, intoOf, create_ctas_nodata, IntoRelReceiver);
+from backend.commands.tablecmds_truncate import (RelationSetNewRelfilenumber, reindex_relation);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (RelationGetIndexList, RelationGetIndexInfo, IndexRelInfo);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.adt.format_type import (quote_qualified_identifier);
+from backend.utils.adt.rowtypes import (recordOutText);
+from backend.utils.fmgr.datum import (Datum, datumIsEqual, compositeDatum, datumComposite);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, InvalidOid);
+from backend.utils.fmgr.fmgr import (fmgr_info);
+from backend.utils.init.miscinit import (GetUserId, GetSecurityRestrictionContext, SetUserIdAndSecContext,
+    SECURITY_RESTRICTED_OPERATION);
+from backend.utils.time.snapmgr import (PushActiveSnapshot, PopActiveSnapshot, GetActiveSnapshot, CopySnapshot);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_CARDINALITY_VIOLATION, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE);
+from backend.catalog.aclchk import (ACL_MAINTAIN);
+from backend.catalog.aclchk_check import (pg_class_aclcheck, aclcheck_error, get_relkind_objtype, ACLCHECK_OK);
+
+## CURSOR_OPT_PARALLEL_OK (parsenodes.h).
+const MV_CURSOR_OPT_PARALLEL_OK: int = 2048;
+
+func mvError(message: string, line: int): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "matview.c", line, "RefreshMatViewByOid"));
+}
+
+## The DR_transientrel receiver: every row into the materialized view's (new) storage, with the bulk-insert
+## state, frozen and without the free space map (TABLE_INSERT_SKIP_FSM | TABLE_INSERT_FROZEN).
+class TransientRelReceiver : DestReceiver {
+    let rel: Relation;
+    var cid: int = 0;
+    var bistate: Option[BulkInsertState] = None;
+    pub var processed: int = 0;
+
+    pub func constructor(rel: Relation) {
+        super();
+        self.rel = rel;
+    }
+
+    override pub safe modifier func startup(desc: TupleDesc, targetlist: NodeList?): void {
+        self.cid = GetCurrentCommandId(true);
+        self.bistate = Some(BulkInsertState());
+    }
+
+    override pub safe modifier func receiveSlot(edits slot: TupleTableSlot): bool {
+        slot_getallattrs(edits: slot);
+        let r = self.rel;
+        let desc = r.desc;
+        let values = slot.values;
+        let refs = slot.refs;
+        let nulls = slot.isnull;
+        let tup = heap_form_tuple(desc, values, refs, nulls);
+        let bs = self.bistate;
+        let cid = self.cid;
+        heap_insert(r, tup, cid, HEAP_INSERT_SKIP_FSM | HEAP_INSERT_FROZEN, bs);
+        self.processed = self.processed + 1;
+        return true;
+    }
+}
+
+## The new rows of a concurrent refresh, kept in memory (upstream's temporary table).
+class RowCollector : DestReceiver {
+    pub var natts: int = 0;
+    pub var nrows: int = 0;
+    pub var values: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var nulls: list[bool] = [];
+
+    pub func constructor(natts: int) {
+        super();
+        self.natts = natts;
+    }
+
+    override pub safe modifier func receiveSlot(edits slot: TupleTableSlot): bool {
+        slot_getallattrs(edits: slot);
+        for (var i = 0; i < self.natts; i = i + 1) {
+            self.values.push(slot.values[i]);
+            self.refs.push(slot.refs[i]);
+            self.nulls.push(slot.isnull[i]);
+        }
+        self.nrows = self.nrows + 1;
+        return true;
+    }
+}
+
+## refresh_matview_datafill: plan and run the view's query, its rows to `dest`; the number of rows.
+safe func refreshMatviewDatafill(env: ParseEnv, penv: PlannerEnv, query: Query, edits dest: DestReceiver,
+        isCreate: bool): int {
+    let copied = copyObject(Some(query));
+    let cq: Query = copied! as Query;
+    let rewritten = QueryRewrite(env, cq);
+    if (rewritten.length() != 1) {
+        var what = "REFRESH MATERIALIZED VIEW";
+        if (isCreate) { what = "CREATE MATERIALIZED VIEW "; }
+        throw mvError("unexpected rewrite result for " + what, 420);
+    }
+    let pstmt = standard_planner(penv, rewritten[0], MV_CURSOR_OPT_PARALLEL_OK);
+    # a snapshot with an updated command ID, to see what the statements before did
+    let snap = CopySnapshot(GetActiveSnapshot());
+    var s = snap;
+    s.curcid = GetCurrentCommandId(false);
+    PushActiveSnapshot(snap);
+    var processed = 0;
+    try {
+        var qd = ExecutorStart(pstmt, env.cache, None);
+        try {
+            ExecutorRun(edits: qd, edits: dest, 0, true);
+        } catch (PgError as e) {
+            ExecutorAbortTeardown(qd);
+            throw e;
+        }
+        processed = qd.estate.es_processed;
+        ExecutorEnd(edits: qd, edits: dest);
+    } catch (PgError as e) {
+        PopActiveSnapshot();
+        throw e;
+    }
+    PopActiveSnapshot();
+    return processed;
+}
+
+## is_usable_unique_index: a unique, immediate, valid index without a predicate whose key columns are all
+## plain columns.
+safe func isUsableUniqueIndex(info: IndexRelInfo): bool {
+    if (not info.isUnique or not info.immediate or not info.valid) { return false; }
+    if (not info.pgIndex.isNull(Anum_pg_index_indpred)) { return false; }
+    if (not info.pgIndex.isNull(Anum_pg_index_indexprs)) { return false; }
+    if (info.nkeyatts == 0) { return false; }
+    for (var i = 0; i < info.nkeyatts; i = i + 1) {
+        if (info.indkey[i] <= 0) { return false; }
+    }
+    return true;
+}
+
+## The key columns (attribute numbers) of the usable unique indexes of the view, each once.
+safe func usableUniqueKeyColumns(cache: SysCache, relid: int): list[int] {
+    var cols: list[int] = [];
+    let ids = RelationGetIndexList(cache, relid);
+    for (indexoid in ids) {
+        let info = RelationGetIndexInfo(cache, indexoid);
+        if (not isUsableUniqueIndex(info)) { continue; }
+        for (var i = 0; i < info.nkeyatts; i = i + 1) {
+            let a = info.indkey[i];
+            var have = false;
+            for (c in cols) { if (c == a) { have = true; } }
+            if (not have) { cols.push(a); }
+        }
+    }
+    return cols;
+}
+
+## Whether the view has a usable unique index.
+safe func hasUsableUniqueIndex(cache: SysCache, relid: int): bool {
+    let ids = RelationGetIndexList(cache, relid);
+    for (indexoid in ids) {
+        let info = RelationGetIndexInfo(cache, indexoid);
+        if (isUsableUniqueIndex(info)) { return true; }
+    }
+    return false;
+}
+
+## Two rows have the same binary image (record_image_eq: NULLs equal each other).
+func rowsImageEqual(av: list[int], ar: list[Datum], an: list[bool], a0: int, bv: list[int], br: list[Datum],
+        bn: list[bool], b0: int, natts: int): bool {
+    for (var i = 0; i < natts; i = i + 1) {
+        if (an[a0 + i] != bn[b0 + i]) { return false; }
+        if (an[a0 + i]) { continue; }
+        if (av[a0 + i] != bv[b0 + i]) { return false; }
+        if (not datumIsEqual(ar[a0 + i], br[b0 + i])) { return false; }
+    }
+    return true;
+}
+
+## The text of row `k` of the new data (newdata.*::text).
+safe func newRowText(rows: RowCollector, types: list[int], k: int): string {
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    let base = k * rows.natts;
+    for (var i = 0; i < rows.natts; i = i + 1) {
+        words.push(rows.values[base + i]);
+        refs.push(rows.refs[base + i]);
+        nulls.push(rows.nulls[base + i]);
+    }
+    let d = compositeDatum(2249, -1, types, words, refs, nulls);
+    let c = datumComposite(d);
+    # record_out (2291)
+    let flinfo = fmgr_info(2291);
+    let fc = FunctionCallInfo(flinfo, 1, InvalidOid, None, None);
+    return recordOutText(fc, c);
+}
+
+## refresh_by_match_merge: make the view's rows those of `rows`, changing only what differs.
+safe func refreshByMatchMerge(cache: SysCache, relid: int, relname: string, rows: RowCollector): void {
+    let natts = rows.natts;
+    let rel = RelationIdGetRelation(cache, relid);
+    let desc = RelationGetDescr(cache, relid);
+    let types = desc.atttypid;
+    # a new row without NULLs that is there twice cannot be matched to the old rows
+    for (var k = 0; k < rows.nrows; k = k + 1) {
+        let kb = k * natts;
+        var anyNull = false;
+        for (var i = 0; i < natts; i = i + 1) { if (rows.nulls[kb + i]) { anyNull = true; } }
+        if (anyNull) { continue; }
+        for (var j = 0; j < rows.nrows; j = j + 1) {
+            if (j == k) { continue; }
+            if (rowsImageEqual(rows.values, rows.refs, rows.nulls, kb, rows.values, rows.refs, rows.nulls, j * natts,
+                    natts)) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CARDINALITY_VIOLATION,
+                    message = "new data for materialized view \"" + relname +
+                        "\" contains duplicate rows without any null columns",
+                    detail = "Row: " + newRowText(rows, types, k), file = "matview.c", line = 668,
+                    routine = "refresh_by_match_merge"));
+            }
+        }
+    }
+    let keyCols = usableUniqueKeyColumns(cache, relid);
+    if (keyCols.length() == 0) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "could not find suitable unique index on materialized view \"" +
+            relname + "\"", "matview.c", 824, "refresh_by_match_merge"));
+    }
+    # the old rows, with their TIDs
+    var oldTids: list[int] = [];
+    var oldValues: list[int] = [];
+    var oldRefs: list[Datum] = [];
+    var oldNulls: list[bool] = [];
+    var slot = TupleTableSlot(desc);
+    var scan = table_beginscan(cache, relid, edits: slot);
+    while (scan.getNextSlot(edits: slot)) {
+        slot_getallattrs(edits: slot);
+        oldTids.push(slot.deformer.tid());
+        for (var i = 0; i < natts; i = i + 1) {
+            oldValues.push(slot.values[i]);
+            oldRefs.push(slot.refs[i]);
+            oldNulls.push(slot.isnull[i]);
+        }
+    }
+    scan.end();
+    # the FULL JOIN on the key columns (equal and not NULL) and the rows' images
+    var newMatched: list[bool] = [];
+    for (var k = 0; k < rows.nrows; k = k + 1) { newMatched.push(false); }
+    var deletes: list[int] = [];
+    for (var o = 0; o < oldTids.length(); o = o + 1) {
+        let ob = o * natts;
+        var keysNull = false;
+        for (a in keyCols) { if (oldNulls[ob + a - 1]) { keysNull = true; } }
+        var found = false;
+        if (not keysNull) {
+            for (var k = 0; k < rows.nrows; k = k + 1) {
+                if (newMatched[k]) { continue; }
+                if (rowsImageEqual(oldValues, oldRefs, oldNulls, ob, rows.values, rows.refs, rows.nulls, k * natts,
+                        natts)) {
+                    newMatched[k] = true;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (not found) { deletes.push(oldTids[o]); }
+    }
+    # DELETE FROM mv WHERE ctid = ANY (the old rows nothing matched), then INSERT the new rows nothing matched
+    CommandCounterIncrement();
+    let dcid = GetCurrentCommandId(true);
+    for (tid in deletes) {
+        var tmfd = TM_FailureData();
+        heap_delete(rel, tid / 65536, tid % 65536, dcid, edits: tmfd);
+    }
+    CommandCounterIncrement();
+    let icid = GetCurrentCommandId(true);
+    let targets = ExecOpenIndices(cache, rel);
+    for (var k = 0; k < rows.nrows; k = k + 1) {
+        if (newMatched[k]) { continue; }
+        let kb = k * natts;
+        var vs: list[int] = [];
+        var rs: list[Datum] = [];
+        var ns: list[bool] = [];
+        for (var i = 0; i < natts; i = i + 1) {
+            vs.push(rows.values[kb + i]);
+            rs.push(rows.refs[kb + i]);
+            ns.push(rows.nulls[kb + i]);
+        }
+        let tup = heap_form_tuple(rel.desc, vs, rs, ns);
+        let none: Option[BulkInsertState] = None;
+        heap_insert(rel, tup, icid, 0, none);
+        if (targets.any()) {
+            ExecInsertIndexTuples(cache, targets, vs, rs, ns, tup.blk * 65536 + tup.posid, false);
+        }
+    }
+    CommandCounterIncrement();
+}
+
+## RefreshMatViewByOid: refill materialized view `matviewOid` (CREATE MATERIALIZED VIEW: `isCreate`), or empty
+## it (`skipData`). Returns the number of rows the query returned.
+pub safe func RefreshMatViewByOid(env: ParseEnv, penv: PlannerEnv, matviewOid: int, isCreate: bool, skipData: bool,
+        concurrent: bool, notices: NoticeSink): int {
+    let cache = env.cache;
+    let ct = classTuple(cache, matviewOid);
+    let relowner = ct.getOid(Anum_pg_class_relowner);
+    let relname = ct.getText(Anum_pg_class_relname);
+    # run as the owner, in a security-restricted operation
+    let saveUserid = GetUserId();
+    let saveSec = GetSecurityRestrictionContext();
+    SetUserIdAndSecContext(relowner, saveSec | SECURITY_RESTRICTED_OPERATION);
+    var processed = 0;
+    try {
+        processed = refreshMatView(env, penv, matviewOid, ct.getText(Anum_pg_class_relkind), relname,
+            ct.getBool(Anum_pg_class_relispopulated), ct.getOid(Anum_pg_class_relnamespace),
+            ct.getOid(Anum_pg_class_reltoastrelid), isCreate, skipData, concurrent);
+    } catch (PgError as e) {
+        SetUserIdAndSecContext(saveUserid, saveSec);
+        throw e;
+    }
+    SetUserIdAndSecContext(saveUserid, saveSec);
+    return processed;
+}
+
+safe func refreshMatView(env: ParseEnv, penv: PlannerEnv, matviewOid: int, relkind: string, relname: string,
+        populated: bool, relnamespace: int, toastRelid: int, isCreate: bool, skipData: bool, concurrent: bool): int {
+    let cache = env.cache;
+    if (relkind != "m") {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "\"" + relname + "\" is not a materialized view",
+            "matview.c", 198, "RefreshMatViewByOid"));
+    }
+    if (concurrent and not populated) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "CONCURRENTLY cannot be used when the materialized view is not populated", "matview.c", 205,
+            "RefreshMatViewByOid"));
+    }
+    if (concurrent and skipData) {
+        throw PgError(makeError(ERRCODE_SYNTAX_ERROR,
+            "REFRESH options CONCURRENTLY and WITH NO DATA cannot be used together", "matview.c", 211,
+            "RefreshMatViewByOid"));
+    }
+    let action = viewRuleAction(cache, matviewOid);
+    if (action == None) {
+        throw mvError("materialized view \"" + relname + "\" is missing rewrite information", 222);
+    }
+    let dataQuery: Query = action!;
+    if (concurrent and not hasUsableUniqueIndex(cache, matviewOid)) {
+        var nspname: Option[string] = get_namespace_name(cache, relnamespace);
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "cannot refresh materialized view \"" + quote_qualified_identifier(nspname, relname) +
+                "\" concurrently",
+            hint = "Create a unique index with no WHERE clause on one or more columns of the materialized view.",
+            file = "matview.c", line = 270, routine = "RefreshMatViewByOid"));
+    }
+    # tentatively populated or not (rolled back if the refresh fails)
+    SetMatViewPopulatedState(cache, matviewOid, not skipData);
+    var processed = 0;
+    if (concurrent) {
+        let desc = RelationGetDescr(cache, matviewOid);
+        var rows = RowCollector(desc.natts);
+        var dest: DestReceiver = rows;
+        processed = refreshMatviewDatafill(env, penv, dataQuery, edits: dest, isCreate);
+        refreshByMatchMerge(cache, matviewOid, relname, rows);
+        return processed;
+    }
+    # refresh_by_heap_swap: new storage, filled, its indexes built again
+    RelationSetNewRelfilenumber(cache, matviewOid);
+    if (toastRelid != 0) { RelationSetNewRelfilenumber(cache, toastRelid); }
+    if (not skipData) {
+        let rel = RelationIdGetRelation(cache, matviewOid);
+        var recv = TransientRelReceiver(rel);
+        var dest: DestReceiver = recv;
+        processed = refreshMatviewDatafill(env, penv, dataQuery, edits: dest, isCreate);
+    }
+    CommandCounterIncrement();
+    reindex_relation(cache, matviewOid);
+    return processed;
+}
+
+## ExecRefreshMatView: REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA].
+pub safe func ExecRefreshMatView(env: ParseEnv, penv: PlannerEnv, stmt: RefreshMatViewStmt, notices: NoticeSink): int {
+    let cache = env.cache;
+    let rv: RangeVar = stmt.relation! as RangeVar;
+    var relname = "";
+    match (rv.relname) { Some(n) => { relname = n; } None => {} }
+    let relid = RangeVarGetRelid(cache, env.searchPath, env.dbname, rv.catalogname, rv.schemaname, relname, false);
+    if (relid == 0) {
+        match (rv.schemaname) {
+            Some(sn) => {
+                throw PgError(makeError(ERRCODE_UNDEFINED_TABLE, "relation \"" + sn + "." + relname +
+                    "\" does not exist", "namespace.c", 632, "RangeVarGetRelidExtended"));
+            }
+            None => {}
+        }
+        throw PgError(makeError(ERRCODE_UNDEFINED_TABLE, "relation \"" + relname + "\" does not exist",
+            "namespace.c", 637, "RangeVarGetRelidExtended"));
+    }
+    # RangeVarCallbackMaintainsTable
+    let ct = classTuple(cache, relid);
+    let relkind = ct.getText(Anum_pg_class_relkind);
+    if (relkind != "r" and relkind != "t" and relkind != "m" and relkind != "p") {
+        throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + relname + "\" is not a table or materialized view",
+            "tablecmds.c", 20838, "RangeVarCallbackMaintainsTable"));
+    }
+    let aclresult = pg_class_aclcheck(cache, relid, GetUserId(), ACL_MAINTAIN);
+    if (aclresult != ACLCHECK_OK) { aclcheck_error(aclresult, get_relkind_objtype(relkind), relname); }
+    return RefreshMatViewByOid(env, penv, relid, false, stmt.skipData, stmt.concurrent, notices);
+}
+
+## ExecCreateTableAs (createas.c) for a query (CREATE TABLE ... AS EXECUTE is the session's): CREATE TABLE AS,
+## SELECT INTO, CREATE MATERIALIZED VIEW. Returns the completion tag.
+pub safe func ExecCreateTableAs(env: ParseEnv, penv: PlannerEnv, stmt: CreateTableAsStmt, sourceText: string,
+        notices: NoticeSink, params: Option[ParamListInfo]): string {
+    checkCreateTableAsSupported(stmt);
+    checkMatViewQuery(env, stmt);
+    let isMatview = stmt.objtype == OBJECT_MATVIEW;
+    var tag = "CREATE TABLE AS";
+    if (stmt.is_select_into) { tag = "SELECT"; }
+    if (isMatview) { tag = "CREATE MATERIALIZED VIEW"; }
+    if (CreateTableAsRelExists(env, stmt, notices)) { return tag; }
+    let into = intoOf(stmt);
+    let q: Query = stmt.query! as Query;
+    if (isMatview) {
+        # always made without data, then filled by the REFRESH code (as its owner, security-restricted)
+        let relid = create_ctas_nodata(env, sourceText, q, into, notices);
+        if (into.skipData) { return tag; }
+        let n = RefreshMatViewByOid(env, penv, relid, true, false, false, notices);
+        return "SELECT " + n.to_string();
+    }
+    if (into.skipData) {
+        create_ctas_nodata(env, sourceText, q, into, notices);
+        return tag;
+    }
+    let rewritten = QueryRewrite(env, q);
+    if (rewritten.length() != 1) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "unexpected rewrite result for CREATE TABLE AS SELECT",
+            "createas.c", 322, "ExecCreateTableAs"));
+    }
+    let pstmt = standard_planner(penv, rewritten[0], MV_CURSOR_OPT_PARALLEL_OK);
+    var qd = ExecutorStart(pstmt, env.cache, params);
+    var dest: DestReceiver = IntoRelReceiver(env, sourceText, into, notices);
+    var n = 0;
+    try {
+        n = ExecutorRun(edits: qd, edits: dest, 0, true);
+    } catch (PgError as e) {
+        ExecutorAbortTeardown(qd);
+        throw e;
+    }
+    ExecutorEnd(edits: qd, edits: dest);
+    return "SELECT " + n.to_string();
+}
