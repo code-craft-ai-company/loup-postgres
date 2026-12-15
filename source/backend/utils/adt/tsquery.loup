@@ -1,0 +1,804 @@
+@mode(host.dual)
+
+# The tsquery type: its parser (the standard, plain and websearch tokenizers, makepol, parse_tsquery), output
+# (infix), binary send / receive and tsquerytree. Upstream: src/backend/utils/adt/tsquery.c.
+#
+# The push functions (upstream's PushFunction and its opaque argument) are a TSQueryPusher subclass whose
+# pushval method is called for every operand; tsqueryin's pushes the operand as it is, to_tsquery's
+# (backend.tsearch.to_tsany) runs it through the configuration first. Soft errors (the escontext) are kept in
+# the parser state: the first one stops the parse and parse_tsquery returns it.
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.notices import (makeNotice);
+from backend.utils.adt.varlena import (textBytes);
+from backend.libpq.pqformat_getmsg import (MsgBuf, pq_getmsgint, pq_getmsgstring);
+from backend.utils.misc.stack_depth import (check_stack_depth);
+from backend.utils.fmgr.fmgrsession import (FmgrSession, runningFmgrSession);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, fmgrError);
+from backend.utils.fmgr.datum import (Datum, datumText);
+from backend.utils.adt.ts_type import (TSQueryData, QI_VAL, QI_OPR, QI_VALSTOP, OP_NOT, OP_AND, OP_OR, OP_PHRASE,
+    OP_PRIORITY, tsqAddOperand, tsqAddOperator, tsqAddStop, tsqEncode, tsqDecode, legacyCrc32, tsqInternalError, tsqueryTooBig);
+from backend.utils.adt.tsvector import (TSVectorParseState, init_tsvector_parser, gettoken_tsvector, tsvUtf8CharLen,
+    tsvIsSpaceByte, tsvIsDigitByte, isOperatorByte, MAXSTRLEN, MAXSTRPOS, MAXENTRYPOS, P_TSV_OPR_IS_DELIM, P_TSV_IS_TSQUERY,
+    P_TSV_IS_WEB);
+from backend.utils.adt.tsquery_cleanup import (cleanup_tsquery_stopwords, clean_NOT);
+
+## parse_tsquery flags (ts_utils.h).
+pub const P_TSQ_PLAIN: int = 1;
+pub const P_TSQ_WEB: int = 2;
+
+const WAITOPERAND: int = 1;
+const WAITOPERATOR: int = 2;
+const WAITFIRSTOPERAND: int = 3;
+
+const PT_END: int = 0;
+const PT_ERR: int = 1;
+const PT_VAL: int = 2;
+const PT_OPR: int = 3;
+const PT_OPEN: int = 4;
+const PT_CLOSE: int = 5;
+
+const TOK_STANDARD: int = 0;
+const TOK_PLAIN: int = 1;
+const TOK_WEB: int = 2;
+
+const STACKDEPTH: int = 32;
+
+## TSQueryParserStateData. `polstr` collects the items in push order (upstream lcons-es them, so the finished
+## query is that list reversed) with their operand strings in `polstr.operand`.
+pub class TSQueryParserState {
+    pub var tokenizer: int = TOK_STANDARD;
+    pub var buffer: string = "";
+    pub var buf: list[int] = [];
+    pub var p: int = 0;
+    pub var count: int = 0;
+    pub var state: int = WAITFIRSTOPERAND;
+    pub var polstr: TSQueryData = TSQueryData();
+    pub var valstate: TSVectorParseState = TSVectorParseState();
+    pub var err: Option[ErrorData] = None;
+    ## the outputs of a token
+    pub var operator: int = 0;
+    pub var tokWeight: int = 0;
+    pub var tokPrefix: bool = false;
+    pub var strval: list[int] = [];
+
+    pub func constructor() {}
+
+    pub func softErrorOccurred(): bool {
+        match self.err {
+            Some(_) => { return true; }
+            None => { return false; }
+        }
+    }
+}
+
+## Record a soft error (the first one wins, as SOFT_ERROR_OCCURRED callers ensure).
+pub safe func tsqSaveError(edits state: TSQueryParserState, e: ErrorData): void {
+    if (not state.softErrorOccurred()) { state.err = Some(e); }
+}
+
+## PushFunction with its opaque state.
+pub class TSQueryPusher {
+    pub func constructor() {}
+
+    ## Push the operand `strval` (and whatever it expands to) with pushValue / pushOperator / pushStop.
+    pub func pushval(edits state: TSQueryParserState, strval: list[int], weight: int, prefix: bool): void {
+        pushValue(edits: state, strval, weight, prefix);
+    }
+}
+
+## pushOperator.
+pub safe func pushOperator(edits state: TSQueryParserState, oper: int, distance: int): void {
+    var d = 0;
+    if (oper == OP_PHRASE) { d = distance; }
+    var pol = state.polstr;
+    tsqAddOperator(edits: pol, oper, d, 0);
+    state.polstr = pol;
+}
+
+## pushValue.
+pub safe func pushValue(edits state: TSQueryParserState, strval: list[int], weight: int, prefix: bool): void {
+    let lenval = strval.length();
+    if (lenval > MAXSTRLEN) {
+        tsqSaveError(edits: state, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "word is too long in tsquery: \"" +
+            state.buffer + "\"", "tsquery.c", 585, "pushValue"));
+        return;
+    }
+    let valcrc = legacyCrc32(strval, 0, lenval);
+    var pol = state.polstr;
+    let distance = pol.operand.length();
+    if (distance > MAXSTRPOS) {
+        tsqSaveError(edits: state, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "value is too big in tsquery: \"" +
+            state.buffer + "\"", "tsquery.c", 552, "pushValue_internal"));
+        return;
+    }
+    tsqAddOperand(edits: pol, weight, prefix, valcrc, lenval, distance);
+    for (c in strval) { pol.operand.push(c); }
+    pol.operand.push(0);
+    state.polstr = pol;
+}
+
+## pushStop.
+pub safe func pushStop(edits state: TSQueryParserState): void {
+    var pol = state.polstr;
+    tsqAddStop(edits: pol);
+    state.polstr = pol;
+}
+
+func isAsciiAlnum(c: int): bool { return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122); }
+
+## get_modifiers from state.p.
+safe func get_modifiers(edits state: TSQueryParserState): void {
+    state.tokWeight = 0;
+    state.tokPrefix = false;
+    let buf = state.buf;
+    var p = state.p;
+    if (buf[p] != 58) { return; }
+    p = p + 1;
+    var w = 0;
+    while (buf[p] != 0 and tsvUtf8CharLen(buf[p]) == 1) {
+        let c = buf[p];
+        if (c == 97 or c == 65) {
+            w = w | 8;
+        } else if (c == 98 or c == 66) {
+            w = w | 4;
+        } else if (c == 99 or c == 67) {
+            w = w | 2;
+        } else if (c == 100 or c == 68) {
+            w = w | 1;
+        } else if (c == 42) {
+            state.tokPrefix = true;
+        } else {
+            break;
+        }
+        p = p + 1;
+    }
+    state.tokWeight = w;
+    state.p = p;
+}
+
+## strtol of the digits at buf[p] (base 10, no sign: the caller saw a digit): the value and the end, or -1 for
+## ERANGE.
+func strtolDigits(buf: list[int], p: int, edits endp: list[int]): int {
+    var v = 0;
+    var i = p;
+    var range = false;
+    while (tsvIsDigitByte(buf[i])) {
+        if (not range) {
+            if (v > 922337203685477580) { range = true; } else { v = v * 10 + (buf[i] - 48); }
+        }
+        i = i + 1;
+    }
+    endp[0] = i;
+    if (range) { return -1; }
+    return v;
+}
+
+## parse_phrase_operator: true with state.tokWeight the distance and state.p after the operator.
+safe func parse_phrase_operator(edits state: TSQueryParserState): bool {
+    let buf = state.buf;
+    var p = state.p;
+    var st = 0;
+    var l = 1;
+    while (buf[p] != 0) {
+        if (st == 0) {
+            if (buf[p] == 60) {
+                st = 1;
+                p = p + 1;
+            } else {
+                return false;
+            }
+        } else if (st == 1) {
+            if (buf[p] == 45) {
+                st = 2;
+                p = p + 1;
+                continue;
+            }
+            if (not tsvIsDigitByte(buf[p])) { return false; }
+            var endp: list[int] = [0];
+            l = strtolDigits(buf, p, edits: endp);
+            if (l < 0 or l > MAXENTRYPOS) {
+                tsqSaveError(edits: state, makeError(ERRCODE_INVALID_PARAMETER_VALUE,
+                    "distance in phrase operator must be an integer value between zero and " +
+                    MAXENTRYPOS.to_string() + " inclusive", "tsquery.c", 208, "parse_phrase_operator"));
+                return false;
+            }
+            st = 2;
+            p = endp[0];
+        } else if (st == 2) {
+            if (buf[p] == 62) {
+                st = 3;
+                p = p + 1;
+            } else {
+                return false;
+            }
+        } else {
+            state.tokWeight = l;
+            state.p = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+## parse_or_operator (websearch).
+safe func parse_or_operator(edits state: TSQueryParserState): bool {
+    let buf = state.buf;
+    var p = state.p;
+    let c0 = buf[p];
+    if (not (c0 == 111 or c0 == 79)) { return false; }
+    let c1 = buf[p + 1];
+    if (not (c1 == 114 or c1 == 82)) { return false; }
+    p = p + 2;
+    if (buf[p] == 0) { return false; }
+    if (buf[p] == 45 or buf[p] == 95 or isAsciiAlnum(buf[p])) { return false; }
+    while (true) {
+        p = p + tsvUtf8CharLen(buf[p]);
+        if (buf[p] == 0) { return false; }
+        if (not tsvIsSpaceByte(buf[p])) { break; }
+    }
+    state.p = state.p + 2;
+    return true;
+}
+
+## Run the tsvector parser from state.p: PT_VAL / ok, else false (with valstate's soft error copied).
+safe func valueToken(edits state: TSQueryParserState): bool {
+    var vs = state.valstate;
+    vs.p = state.p;
+    vs.err = None;
+    let ok = gettoken_tsvector(edits: vs);
+    state.p = vs.p;
+    if (ok) {
+        state.strval = vs.word;
+        return true;
+    }
+    match vs.err {
+        Some(e) => { tsqSaveError(edits: state, e); }
+        None => {}
+    }
+    return false;
+}
+
+safe func gettoken_query_standard(edits state: TSQueryParserState): int {
+    state.tokWeight = 0;
+    state.tokPrefix = false;
+    let buf = state.buf;
+    while (true) {
+        let c = buf[state.p];
+        if (state.state == WAITFIRSTOPERAND or state.state == WAITOPERAND) {
+            if (c == 33) {
+                state.p = state.p + 1;
+                state.state = WAITOPERAND;
+                state.operator = OP_NOT;
+                return PT_OPR;
+            } else if (c == 40) {
+                state.p = state.p + 1;
+                state.state = WAITOPERAND;
+                state.count = state.count + 1;
+                return PT_OPEN;
+            } else if (c == 58) {
+                return PT_ERR;
+            } else if (not tsvIsSpaceByte(c)) {
+                if (valueToken(edits: state)) {
+                    get_modifiers(edits: state);
+                    state.state = WAITOPERATOR;
+                    return PT_VAL;
+                } else if (state.softErrorOccurred()) {
+                    return PT_ERR;
+                } else if (state.state == WAITFIRSTOPERAND) {
+                    return PT_END;
+                } else {
+                    tsqSaveError(edits: state, makeError(ERRCODE_SYNTAX_ERROR, "no operand in tsquery: \"" +
+                        state.buffer + "\"", "tsquery.c", 342, "gettoken_query_standard"));
+                    return PT_ERR;
+                }
+            }
+        } else {
+            if (c == 38) {
+                state.p = state.p + 1;
+                state.state = WAITOPERAND;
+                state.operator = OP_AND;
+                return PT_OPR;
+            } else if (c == 124) {
+                state.p = state.p + 1;
+                state.state = WAITOPERAND;
+                state.operator = OP_OR;
+                return PT_OPR;
+            } else if (parse_phrase_operator(edits: state)) {
+                state.state = WAITOPERAND;
+                state.operator = OP_PHRASE;
+                return PT_OPR;
+            } else if (state.softErrorOccurred()) {
+                return PT_ERR;
+            } else if (c == 41) {
+                state.p = state.p + 1;
+                state.count = state.count - 1;
+                if (state.count < 0) { return PT_ERR; }
+                return PT_CLOSE;
+            } else if (c == 0) {
+                if (state.count != 0) { return PT_ERR; }
+                return PT_END;
+            } else if (not tsvIsSpaceByte(c)) {
+                return PT_ERR;
+            }
+        }
+        state.p = state.p + tsvUtf8CharLen(c);
+    }
+    return PT_END;
+}
+
+safe func gettoken_query_websearch(edits state: TSQueryParserState): int {
+    state.tokWeight = 0;
+    state.tokPrefix = false;
+    let buf = state.buf;
+    while (true) {
+        let c = buf[state.p];
+        if (state.state == WAITFIRSTOPERAND or state.state == WAITOPERAND) {
+            if (c == 45) {
+                state.p = state.p + 1;
+                state.state = WAITOPERAND;
+                state.operator = OP_NOT;
+                return PT_OPR;
+            } else if (c == 34) {
+                state.p = state.p + 1;
+                var s: list[int] = [];
+                while (buf[state.p] != 0 and buf[state.p] != 34) {
+                    s.push(buf[state.p]);
+                    state.p = state.p + 1;
+                }
+                if (buf[state.p] != 0) { state.p = state.p + 1; }
+                state.strval = s;
+                state.state = WAITOPERATOR;
+                state.count = state.count + 1;
+                return PT_VAL;
+            } else if (isOperatorByte(c)) {
+                state.p = state.p + 1;
+                state.state = WAITOPERAND;
+                continue;
+            } else if (not tsvIsSpaceByte(c)) {
+                if (valueToken(edits: state)) {
+                    state.state = WAITOPERATOR;
+                    return PT_VAL;
+                } else if (state.softErrorOccurred()) {
+                    return PT_ERR;
+                } else if (state.state == WAITFIRSTOPERAND) {
+                    return PT_END;
+                } else {
+                    pushStop(edits: state);
+                    return PT_END;
+                }
+            }
+        } else {
+            if (c == 0) {
+                return PT_END;
+            } else if (parse_or_operator(edits: state)) {
+                state.state = WAITOPERAND;
+                state.operator = OP_OR;
+                return PT_OPR;
+            } else if (isOperatorByte(c)) {
+                state.p = state.p + 1;
+                continue;
+            } else if (not tsvIsSpaceByte(c)) {
+                state.state = WAITOPERAND;
+                state.operator = OP_AND;
+                return PT_OPR;
+            }
+        }
+        state.p = state.p + tsvUtf8CharLen(c);
+    }
+    return PT_END;
+}
+
+safe func gettoken_query_plain(edits state: TSQueryParserState): int {
+    state.tokWeight = 0;
+    state.tokPrefix = false;
+    let buf = state.buf;
+    if (buf[state.p] == 0) { return PT_END; }
+    var s: list[int] = [];
+    var p = state.p;
+    while (buf[p] != 0) {
+        s.push(buf[p]);
+        p = p + 1;
+    }
+    state.strval = s;
+    state.p = p;
+    state.count = state.count + 1;
+    return PT_VAL;
+}
+
+safe func gettoken(edits state: TSQueryParserState): int {
+    if (state.tokenizer == TOK_PLAIN) { return gettoken_query_plain(edits: state); }
+    if (state.tokenizer == TOK_WEB) { return gettoken_query_websearch(edits: state); }
+    return gettoken_query_standard(edits: state);
+}
+
+## The operator stack of makepol (opstack / lenstack).
+safe func pushOpStack(edits state: TSQueryParserState, edits ops: list[int], edits dists: list[int], op: int,
+        distance: int): void {
+    if (ops.length() >= STACKDEPTH) {
+        tsqSaveError(edits: state, makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "tsquery is too complex", "tsquery.c",
+            641, "pushOpStack"));
+        return;
+    }
+    ops.push(op);
+    dists.push(distance);
+}
+
+safe func cleanOpStack(edits state: TSQueryParserState, edits ops: list[int], edits dists: list[int], op: int): void {
+    let opPriority = OP_PRIORITY(op);
+    while (ops.length() > 0) {
+        let top = ops[ops.length() - 1];
+        if ((op != OP_NOT and opPriority > OP_PRIORITY(top)) or (op == OP_NOT and opPriority >= OP_PRIORITY(top))) {
+            break;
+        }
+        ops.pop();
+        let d = dists.pop();
+        pushOperator(edits: state, top, d);
+    }
+}
+
+## makepol.
+safe func makepol(edits state: TSQueryParserState, pusher: TSQueryPusher): void {
+    check_stack_depth();
+    var ops: list[int] = [];
+    var dists: list[int] = [];
+    while (true) {
+        let t = gettoken(edits: state);
+        if (t == PT_END) { break; }
+        if (t == PT_VAL) {
+            let sv = state.strval;
+            pusher.pushval(edits: state, sv, state.tokWeight, state.tokPrefix);
+        } else if (t == PT_OPR) {
+            cleanOpStack(edits: state, edits: ops, edits: dists, state.operator);
+            pushOpStack(edits: state, edits: ops, edits: dists, state.operator, state.tokWeight);
+        } else if (t == PT_OPEN) {
+            makepol(edits: state, pusher);
+        } else if (t == PT_CLOSE) {
+            cleanOpStack(edits: state, edits: ops, edits: dists, OP_OR);
+            return;
+        } else {
+            if (not state.softErrorOccurred()) {
+                tsqSaveError(edits: state, makeError(ERRCODE_SYNTAX_ERROR, "syntax error in tsquery: \"" +
+                    state.buffer + "\"", "tsquery.c", 715, "makepol"));
+            }
+            return;
+        }
+        if (state.softErrorOccurred()) { return; }
+    }
+    cleanOpStack(edits: state, edits: ops, edits: dists, OP_OR);
+}
+
+## findoprnd_recurse: fills in q.left from position pos[0]; pos[1] is set to 1 when a QI_VALSTOP is met.
+func findoprnd_recurse(edits lefts: list[int], typ: list[int], oper: list[int], edits pos: list[int]): void {
+    check_stack_depth();
+    let nnodes = typ.length();
+    let i = pos[0];
+    if (i >= nnodes) {
+        throw tsqInternalError("malformed tsquery: operand not found", "tsquery.c", 736, "findoprnd_recurse");
+    }
+    if (typ[i] == QI_VAL) {
+        pos[0] = i + 1;
+    } else if (typ[i] == QI_VALSTOP) {
+        pos[1] = 1;
+        pos[0] = i + 1;
+    } else if (oper[i] == OP_NOT) {
+        lefts[i] = 1;
+        pos[0] = i + 1;
+        findoprnd_recurse(edits: lefts, typ, oper, edits: pos);
+    } else {
+        pos[0] = i + 1;
+        findoprnd_recurse(edits: lefts, typ, oper, edits: pos);
+        lefts[i] = pos[0] - i;
+        findoprnd_recurse(edits: lefts, typ, oper, edits: pos);
+    }
+}
+
+## findoprnd: fill in the left offsets; true when there are QI_VALSTOP nodes.
+pub safe func findoprnd(edits q: TSQueryData): bool {
+    var lefts = q.left;
+    let typ = q.typ;
+    let oper = q.oper;
+    var pos: list[int] = [0, 0];
+    findoprnd_recurse(edits: lefts, typ, oper, edits: pos);
+    if (pos[0] != typ.length()) {
+        throw tsqInternalError("malformed tsquery: extra nodes", "tsquery.c", 797, "findoprnd");
+    }
+    q.left = lefts;
+    return pos[1] != 0;
+}
+
+## Emit a NOTICE from the text search code through the running session (dropped outside one).
+pub func tsNotice(sess: Option[FmgrSession], e: ErrorData): void {
+    match sess {
+        Some(s) => { s.emitNotice(e); }
+        None => {}
+    }
+}
+
+## parse_tsquery: the query's bytes, or the soft error (`soft`: escontext is an ErrorSaveContext; otherwise
+## errors are thrown and the NOTICEs are emitted through `sess`).
+pub safe func parse_tsquery(input: string, pusher: TSQueryPusher, flags: int, soft: bool,
+        sess: Option[FmgrSession]): Result[bytes, ErrorData] {
+    var state = TSQueryParserState();
+    var tsvFlags = P_TSV_OPR_IS_DELIM | P_TSV_IS_TSQUERY;
+    if ((flags & P_TSQ_PLAIN) != 0) {
+        state.tokenizer = TOK_PLAIN;
+    } else if ((flags & P_TSQ_WEB) != 0) {
+        state.tokenizer = TOK_WEB;
+        tsvFlags = tsvFlags | P_TSV_IS_WEB;
+    }
+    let noisy = not soft;
+    state.buffer = input;
+    var b = textBytes(input);
+    b.push(0);
+    state.buf = b;
+    state.valstate = init_tsvector_parser(input, textBytes(input), tsvFlags);
+    makepol(edits: state, pusher);
+    match state.err {
+        Some(e) => {
+            if (soft) { return Err(e); }
+            throw PgError(e);
+        }
+        None => {}
+    }
+    let pol = state.polstr;
+    let n = pol.size();
+    if (n == 0) {
+        if (noisy) {
+            tsNotice(sess, makeNotice("00000", "text-search query doesn't contain lexemes: \"" + state.buffer + "\"",
+                "tsquery.c", 882, "parse_tsquery"));
+        }
+        return Ok(bytesFromInts([0, 0, 0, 0]));
+    }
+    # TSQUERY_TOO_BIG
+    if (tsqueryTooBig(n, pol.operand.length())) {
+        let e = makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "tsquery is too large", "tsquery.c", 892, "parse_tsquery");
+        if (soft) { return Err(e); }
+        throw PgError(e);
+    }
+    # reverse the push order into prefix order
+    var q = TSQueryData();
+    for (var k = n - 1; k >= 0; k = k - 1) {
+        let t = pol.typ[k];
+        if (t == QI_VAL) {
+            tsqAddOperand(edits: q, pol.weight[k], pol.prefix[k], pol.valcrc[k], pol.length[k], pol.dist[k]);
+        } else if (t == QI_OPR) {
+            tsqAddOperator(edits: q, pol.oper[k], pol.dist[k], 0);
+        } else {
+            tsqAddStop(edits: q);
+        }
+    }
+    q.operand = pol.operand;
+    let needcleanup = findoprnd(edits: q);
+    if (needcleanup) {
+        let c = cleanup_tsquery_stopwords(q);
+        if (c.size() == 0 and noisy) {
+            tsNotice(sess, makeNotice("00000",
+                "text-search query contains only stop words or doesn't contain lexemes, ignored",
+                "tsquery_cleanup.c", 408, "cleanup_tsquery_stopwords"));
+        }
+        return Ok(tsqEncode(c));
+    }
+    return Ok(tsqEncode(q));
+}
+
+## tsqueryin without the session: soft errors, no NOTICEs.
+pub safe func tsqueryinText(input: string): Result[bytes, ErrorData] {
+    let p = TSQueryPusher();
+    return parse_tsquery(input, p, 0, true, None);
+}
+
+## The call's session, else the running one (None outside a session).
+pub func fcSessionOpt(fc: FunctionCallInfo): Option[FmgrSession] {
+    match fc.session {
+        Some(s) => { return Some(s); }
+        None => {}
+    }
+    return runningFmgrSession();
+}
+
+## Whether the call has a soft-error context (escontext is an ErrorSaveContext).
+pub func fcIsSoft(fc: FunctionCallInfo): bool {
+    match fc.escontext {
+        Some(_) => { return true; }
+        None => { return false; }
+    }
+}
+
+## tsqueryin.
+pub func tsqueryin(edits fc: FunctionCallInfo): int {
+    let input = datumText(fc.argref[0]);
+    let p = TSQueryPusher();
+    let soft = fcIsSoft(fc);
+    match parse_tsquery(input, p, 0, soft, fcSessionOpt(fc)) {
+        Ok(b) => {
+            safe { fc.setResult(Datum.Bytes(b)); }
+            return 0;
+        }
+        Err(e) => { return fmgrError(edits: fc, e); }
+    }
+}
+
+## infix: the text of the subtree at pos[0] (advanced past it) of `q`.
+func infix(q: TSQueryData, edits pos: list[int], edits out: list[int], parentPriority: int, rightPhraseOp: bool): void {
+    check_stack_depth();
+    let i = pos[0];
+    let t = q.typ[i];
+    if (t == QI_VAL) {
+        let ops = q.operand;
+        var k = q.dist[i];
+        out.push(39);
+        while (ops[k] != 0) {
+            let c = ops[k];
+            if (c == 39) { out.push(39); } else if (c == 92) { out.push(92); }
+            var len = tsvUtf8CharLen(c);
+            for (var m = 0; m < len; m = m + 1) { out.push(ops[k + m]); }
+            k = k + len;
+        }
+        out.push(39);
+        let w = q.weight[i];
+        if (w != 0 or q.prefix[i]) {
+            out.push(58);
+            if (q.prefix[i]) { out.push(42); }
+            if ((w & 8) != 0) { out.push(65); }
+            if ((w & 4) != 0) { out.push(66); }
+            if ((w & 2) != 0) { out.push(67); }
+            if ((w & 1) != 0) { out.push(68); }
+        }
+        pos[0] = i + 1;
+    } else if (q.oper[i] == OP_NOT) {
+        let priority = OP_PRIORITY(OP_NOT);
+        if (priority < parentPriority) {
+            out.push(40);
+            out.push(32);
+        }
+        out.push(33);
+        pos[0] = i + 1;
+        infix(q, edits: pos, edits: out, priority, false);
+        if (priority < parentPriority) {
+            out.push(32);
+            out.push(41);
+        }
+    } else {
+        let op = q.oper[i];
+        let priority = OP_PRIORITY(op);
+        let distance = q.dist[i];
+        pos[0] = i + 1;
+        var needParen = false;
+        if (priority < parentPriority or (op == OP_PHRASE and rightPhraseOp)) {
+            needParen = true;
+            out.push(40);
+            out.push(32);
+        }
+        var right: list[int] = [];
+        infix(q, edits: pos, edits: right, priority, op == OP_PHRASE);
+        infix(q, edits: pos, edits: out, priority, false);
+        var opText = "";
+        if (op == OP_OR) {
+            opText = " | ";
+        } else if (op == OP_AND) {
+            opText = " & ";
+        } else if (op == OP_PHRASE) {
+            if (distance != 1) { opText = " <" + distance.to_string() + "> "; } else { opText = " <-> "; }
+        } else {
+            throw tsqInternalError("unrecognized operator type: " + op.to_string(), "tsquery.c", 1134, "infix");
+        }
+        for (c in textBytes(opText)) { out.push(c); }
+        for (c in right) { out.push(c); }
+        if (needParen) {
+            out.push(32);
+            out.push(41);
+        }
+    }
+}
+
+## The infix text of a decoded, non-empty query.
+pub func tsqInfixText(q: TSQueryData): string {
+    var pos: list[int] = [0];
+    var out: list[int] = [];
+    infix(q, edits: pos, edits: out, -1, false);
+    return bytesFromInts(out).toString();
+}
+
+## tsqueryout.
+pub func tsqueryout(d: bytes): string {
+    let q = tsqDecode(d);
+    if (q.size() == 0) { return ""; }
+    return tsqInfixText(q);
+}
+
+## tsquerysend.
+pub func tsquerysend(d: bytes): bytes {
+    let q = tsqDecode(d);
+    let n = q.size();
+    var out: list[int] = [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255];
+    let ops = q.operand;
+    for (var i = 0; i < n; i = i + 1) {
+        let t = q.typ[i];
+        out.push(t);
+        if (t == QI_VAL) {
+            out.push(q.weight[i]);
+            if (q.prefix[i]) { out.push(1); } else { out.push(0); }
+            var k = q.dist[i];
+            while (ops[k] != 0) {
+                out.push(ops[k]);
+                k = k + 1;
+            }
+            out.push(0);
+        } else if (t == QI_OPR) {
+            out.push(q.oper[i]);
+            if (q.oper[i] == OP_PHRASE) {
+                let d16 = q.dist[i] & 65535;
+                out.push((d16 >> 8) & 255);
+                out.push(d16 & 255);
+            }
+        } else {
+            throw tsqInternalError("unrecognized tsquery node type: " + t.to_string(), "tsquery.c", 1219,
+                "tsquerysend");
+        }
+    }
+    return bytesFromInts(out);
+}
+
+func tsqRecvError(message: string, line: int): PgError {
+    return tsqInternalError(message, "tsquery.c", line, "tsqueryrecv");
+}
+
+## tsqueryrecv.
+pub func tsqueryrecv(buf: bytes): bytes {
+    var m = MsgBuf(buf);
+    let size = pq_getmsgint(edits: m, 4) & 4294967295;
+    if (size > 89478485) { throw tsqRecvError("invalid size of tsquery", 1245); }
+    var q = TSQueryData();
+    var datalen = 0;
+    var operand: list[int] = [];
+    for (var i = 0; i < size; i = i + 1) {
+        var t = pq_getmsgint(edits: m, 1) & 255;
+        if (t >= 128) { t = t - 256; }
+        if (t == QI_VAL) {
+            let weight = pq_getmsgint(edits: m, 1) & 255;
+            let prefix = pq_getmsgint(edits: m, 1) & 255;
+            let val = textBytes(pq_getmsgstring(edits: m));
+            let valLen = val.length();
+            if (weight > 15) { throw tsqRecvError("invalid tsquery: invalid weight bitmap", 1278); }
+            if (valLen == 0) { throw tsqRecvError("invalid tsquery: empty operand", 1281); }
+            if (valLen > MAXSTRLEN) { throw tsqRecvError("invalid tsquery: operand too long", 1284); }
+            if (datalen > MAXSTRPOS) { throw tsqRecvError("invalid tsquery: total operand length exceeded", 1287); }
+            tsqAddOperand(edits: q, weight, prefix != 0, legacyCrc32(val, 0, valLen), valLen, datalen);
+            for (c in val) { operand.push(c); }
+            operand.push(0);
+            datalen = datalen + valLen + 1;
+        } else if (t == QI_OPR) {
+            var oper = pq_getmsgint(edits: m, 1) & 255;
+            if (oper >= 128) { oper = oper - 256; }
+            if (oper != OP_NOT and oper != OP_OR and oper != OP_AND and oper != OP_PHRASE) {
+                throw tsqRecvError("invalid tsquery: unrecognized operator type " + oper.to_string(), 1315);
+            }
+            if (i == size - 1) { throw tsqRecvError("invalid pointer to right operand", 1318); }
+            var dist = 0;
+            if (oper == OP_PHRASE) {
+                dist = pq_getmsgint(edits: m, 2) & 65535;
+                if (dist > MAXENTRYPOS) {
+                    throw tsqRecvError("invalid tsquery: invalid phrase distance " + dist.to_string(), 1326);
+                }
+            }
+            tsqAddOperator(edits: q, oper, dist, 0);
+        } else {
+            throw tsqRecvError("unrecognized tsquery node type: " + t.to_string(), 1332);
+        }
+    }
+    safe { q.operand = operand; }
+    if (size > 0) { safe { findoprnd(edits: q); } }
+    return tsqEncode(q);
+}
+
+## tsquerytree.
+pub func tsquerytree(d: bytes): string {
+    let q = tsqDecode(d);
+    if (q.size() == 0) { return ""; }
+    let c = clean_NOT(q);
+    if (c.size() == 0) { return "T"; }
+    return tsqInfixText(c);
+}

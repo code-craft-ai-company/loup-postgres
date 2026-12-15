@@ -1,0 +1,624 @@
+@mode(host.dual)
+
+# Ranking a tsvector against a tsquery: ts_rank and ts_rank_cd (cover density). Upstream:
+# src/backend/utils/adt/tsrank.c. The arithmetic keeps upstream's float / double mix: the weights and the
+# ts_rank accumulators are float4 (float32), word_distance and the cover density sums are double.
+
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_NULL_VALUE_NOT_ALLOWED,
+    ERRCODE_INVALID_PARAMETER_VALUE);
+from backend.utils.misc.stack_depth import (check_stack_depth);
+from backend.utils.fmgr.datum import (Datum, ArrayType, datumArray);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo);
+from backend.utils.adt.arrayfuncs import (argArray, array_contains_nulls);
+from common.ryu_common import (bits_to_float, float_to_bits);
+from port.libm import (exp, log, sqrt);
+from backend.utils.adt.ts_type import (TSQueryData, QI_VAL, QI_OPR, OP_AND, OP_PHRASE, tsqDecode);
+from backend.utils.adt.tsvector import (TSVectorData, tsvDecode, tsCompareString, WEP_GETPOS, WEP_GETWEIGHT,
+    WEP_SETPOS, MAXENTRYPOS);
+from backend.utils.adt.tsvector_op import (TSExecuteCallback, ExecPhraseData, TS_execute, TS_EXEC_EMPTY, TS_NO,
+    TS_YES);
+
+const RANK_NORM_LOGLENGTH: int = 1;
+const RANK_NORM_LENGTH: int = 2;
+const RANK_NORM_EXTDIST: int = 4;
+const RANK_NORM_UNIQ: int = 8;
+const RANK_NORM_LOGUNIQ: int = 16;
+const RANK_NORM_RDIVRPLUS1: int = 32;
+
+## default_weights.
+pub func defaultWeights(): list[float32] { return [0.1f32, 0.2f32, 0.4f32, 1.0f32]; }
+
+## word_distance.
+func word_distance(w: int): float32 {
+    if (w > 100) { return 1e-30f32; }
+    let wf = (w as float32) as float;
+    return (1.0 / (1.005 + 0.05 * exp(wf / 1.5 - 2.0))) as float32;
+}
+
+## cnt_length.
+func cnt_length(t: TSVectorData): int {
+    var len = 0;
+    for (var i = 0; i < t.size(); i = i + 1) {
+        let clen = t.posLen[i];
+        if (not t.haspos[i] or clen == 0) { len = len + 1; } else { len = len + clen; }
+    }
+    return len;
+}
+
+## find_wordentry: the first matching entry and the match count (nitem[0]); -1 when none.
+func find_wordentry(t: TSVectorData, q: TSQueryData, item: int, edits nitem: list[int]): int {
+    let ts = t.str;
+    let ops = q.operand;
+    let off = q.dist[item];
+    let len = q.length[item];
+    var lo = 0;
+    var hi = t.size();
+    var mid = hi;
+    nitem[0] = 0;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        let diff = tsCompareString(ops, off, len, ts, t.lexOff[mid], t.lexLen[mid], false);
+        if (diff == 0) {
+            hi = mid;
+            nitem[0] = 1;
+            break;
+        } else if (diff > 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (q.prefix[item]) {
+        if (lo >= hi) { mid = hi; }
+        nitem[0] = 0;
+        while (mid < t.size() and tsCompareString(ops, off, len, ts, t.lexOff[mid], t.lexLen[mid], true) == 0) {
+            nitem[0] = nitem[0] + 1;
+            mid = mid + 1;
+        }
+    }
+    if (nitem[0] > 0) { return hi; }
+    return -1;
+}
+
+## SortAndUniqItems: the operand items of `q`, sorted by their text and de-duplicated.
+func SortAndUniqItems(q: TSQueryData): list[int] {
+    var items: list[int] = [];
+    for (var i = 0; i < q.size(); i = i + 1) {
+        if (q.typ[i] == QI_VAL) { items.push(i); }
+    }
+    if (items.length() < 2) { return items; }
+    let ops = q.operand;
+    # insertion sort (the order of equal operands does not matter: they are dropped)
+    var r = items;
+    for (var i = 1; i < r.length(); i = i + 1) {
+        let x = r[i];
+        var j = i - 1;
+        while (j >= 0 and tsCompareString(ops, q.dist[r[j]], q.length[r[j]], ops, q.dist[x], q.length[x], false) > 0) {
+            r[j + 1] = r[j];
+            j = j - 1;
+        }
+        r[j + 1] = x;
+    }
+    var out: list[int] = [r[0]];
+    for (var i = 1; i < r.length(); i = i + 1) {
+        let p = out[out.length() - 1];
+        if (tsCompareString(ops, q.dist[r[i]], q.length[r[i]], ops, q.dist[p], q.length[p], false) != 0) {
+            out.push(r[i]);
+        }
+    }
+    return out;
+}
+
+## The positions of entry e (the dummy POSNULL vector when it has none: `nullPos`).
+func entryPositions(t: TSVectorData, e: int, nullPos: int): list[int] {
+    var out: list[int] = [];
+    if (t.haspos[e]) {
+        let p = t.pos;
+        for (var k = 0; k < t.posLen[e]; k = k + 1) { out.push(p[t.posOff[e] + k]); }
+    } else {
+        out.push(nullPos);
+    }
+    return out;
+}
+
+func calc_rank_and(w: list[float32], t: TSVectorData, q: TSQueryData): float32 {
+    let item = SortAndUniqItems(q);
+    let size = item.length();
+    if (size < 2) { return calc_rank_or(w, t, q); }
+    var res: float32 = -1.0f32;
+    let posnull = WEP_SETPOS(0, MAXENTRYPOS - 1);
+    # pos[k]: the positions of operand k found so far (and whether they are POSNULL)
+    var pos: list[list[int]] = [];
+    var have: list[bool] = [];
+    var isnull: list[bool] = [];
+    for (var i = 0; i < size; i = i + 1) {
+        pos.push([]);
+        have.push(false);
+        isnull.push(false);
+    }
+    var nitem: list[int] = [0];
+    for (var i = 0; i < size; i = i + 1) {
+        let first = find_wordentry(t, q, item[i], edits: nitem);
+        if (first < 0) { continue; }
+        var e = first;
+        while (e - first < nitem[0]) {
+            let post = entryPositions(t, e, posnull);
+            let inull = not t.haspos[e];
+            var np = pos;
+            np[i] = post;
+            pos = np;
+            var nh = have;
+            nh[i] = true;
+            have = nh;
+            var nn = isnull;
+            nn[i] = inull;
+            isnull = nn;
+            for (var k = 0; k < i; k = k + 1) {
+                if (not have[k]) { continue; }
+                let ct = pos[k];
+                for (var l = 0; l < post.length(); l = l + 1) {
+                    for (var p = 0; p < ct.length(); p = p + 1) {
+                        var dist = WEP_GETPOS(post[l]) - WEP_GETPOS(ct[p]);
+                        if (dist < 0) { dist = -dist; }
+                        if (dist != 0 or (inull or isnull[k])) {
+                            if (dist == 0) { dist = MAXENTRYPOS; }
+                            let prod: float32 = w[WEP_GETWEIGHT(post[l])] * w[WEP_GETWEIGHT(ct[p])] *
+                                word_distance(dist);
+                            let curw = sqrt(prod as float) as float32;
+                            if (res < 0.0f32) {
+                                res = curw;
+                            } else {
+                                res = (1.0 - (1.0 - (res as float)) * (1.0 - (curw as float))) as float32;
+                            }
+                        }
+                    }
+                }
+            }
+            e = e + 1;
+        }
+    }
+    return res;
+}
+
+func calc_rank_or(w: list[float32], t: TSVectorData, q: TSQueryData): float32 {
+    var res: float32 = 0.0f32;
+    let item = SortAndUniqItems(q);
+    let size = item.length();
+    var nitem: list[int] = [0];
+    for (var i = 0; i < size; i = i + 1) {
+        let first = find_wordentry(t, q, item[i], edits: nitem);
+        if (first < 0) { continue; }
+        var e = first;
+        while (e - first < nitem[0]) {
+            let post = entryPositions(t, e, 0);
+            var resj: float32 = 0.0f32;
+            var wjm: float32 = -1.0f32;
+            var jm = 0;
+            for (var j = 0; j < post.length(); j = j + 1) {
+                let wj = w[WEP_GETWEIGHT(post[j])];
+                resj = resj + wj / (((j + 1) * (j + 1)) as float32);
+                if (wj > wjm) {
+                    wjm = wj;
+                    jm = j;
+                }
+            }
+            let inner: float32 = resj - wjm / (((jm + 1) * (jm + 1)) as float32) + wjm;
+            res = ((res as float) + (inner as float) / 1.64493406685) as float32;
+            e = e + 1;
+        }
+    }
+    if (size > 0) { res = res / (size as float32); }
+    return res;
+}
+
+## calc_rank.
+pub func calc_rank(w: list[float32], t: TSVectorData, q: TSQueryData, method: int): float32 {
+    if (t.size() == 0 or q.size() == 0) { return 0.0f32; }
+    var res: float32 = 0.0f32;
+    if (q.typ[0] == QI_OPR and (q.oper[0] == OP_AND or q.oper[0] == OP_PHRASE)) {
+        res = calc_rank_and(w, t, q);
+    } else {
+        res = calc_rank_or(w, t, q);
+    }
+    if (res < 0.0f32) { res = 1e-20f32; }
+    if ((method & RANK_NORM_LOGLENGTH) != 0 and t.size() > 0) {
+        res = ((res as float) / (log((cnt_length(t) + 1) as float) / log(2.0))) as float32;
+    }
+    if ((method & RANK_NORM_LENGTH) != 0) {
+        let len = cnt_length(t);
+        if (len > 0) { res = res / (len as float32); }
+    }
+    if ((method & RANK_NORM_UNIQ) != 0 and t.size() > 0) { res = res / (t.size() as float32); }
+    if ((method & RANK_NORM_LOGUNIQ) != 0 and t.size() > 0) {
+        res = ((res as float) / (log((t.size() + 1) as float) / log(2.0))) as float32;
+    }
+    if ((method & RANK_NORM_RDIVRPLUS1) != 0) { res = res / (res + 1.0f32); }
+    return res;
+}
+
+## The float4 elements of a weight array (getWeights checks it first).
+func arrayFloats(a: ArrayType): list[float32] {
+    var out: list[float32] = [];
+    for (x in a.words) { out.push(bits_to_float(x)); }
+    return out;
+}
+
+func checkWeightArray(a: ArrayType): list[float32] {
+    if (a.ndim != 1) {
+        throw PgError(makeError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "array of weight must be one-dimensional",
+            "tsrank.c", 436, "getWeights"));
+    }
+    if (a.dims[0] < 4) {
+        throw PgError(makeError(ERRCODE_ARRAY_SUBSCRIPT_ERROR, "array of weight is too short", "tsrank.c", 441,
+            "getWeights"));
+    }
+    if (array_contains_nulls(a)) {
+        throw PgError(makeError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "array of weight must not contain nulls",
+            "tsrank.c", 446, "getWeights"));
+    }
+    return arrayFloats(a);
+}
+
+## getWeights.
+func getWeights(a: ArrayType): list[float32] {
+    let arr = checkWeightArray(a);
+    let dw = defaultWeights();
+    var ws: list[float32] = [];
+    for (var i = 0; i < 4; i = i + 1) {
+        var v = dw[i];
+        if (arr[i] >= 0.0f32) { v = arr[i]; }
+        if (v > 1.0f32) {
+            throw PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "weight out of range", "tsrank.c", 455,
+                "getWeights"));
+        }
+        ws.push(v);
+    }
+    return ws;
+}
+
+func argBytes(fc: FunctionCallInfo, i: int): bytes {
+    match fc.argref[i] {
+        Datum.Bytes(b) => { return b; }
+        _ => { return bytesFromInts([0, 0, 0, 0]); }
+    }
+}
+
+## ts_rank(float4[], tsvector, tsquery, int4).
+pub func ts_rank_wttf(edits fc: FunctionCallInfo): int {
+    let w = getWeights(argArray(fc, 0));
+    let r = calc_rank(w, tsvDecode(argBytes(fc, 1)), tsqDecode(argBytes(fc, 2)), fc.args[3]);
+    return float_to_bits(r);
+}
+
+## ts_rank(float4[], tsvector, tsquery).
+pub func ts_rank_wtt(edits fc: FunctionCallInfo): int {
+    let w = getWeights(argArray(fc, 0));
+    let r = calc_rank(w, tsvDecode(argBytes(fc, 1)), tsqDecode(argBytes(fc, 2)), 0);
+    return float_to_bits(r);
+}
+
+## ts_rank(tsvector, tsquery, int4).
+pub func ts_rank_ttf(t: bytes, q: bytes, method: int): float32 {
+    return calc_rank(defaultWeights(), tsvDecode(t), tsqDecode(q), method);
+}
+
+## ts_rank(tsvector, tsquery).
+pub func ts_rank_tt(t: bytes, q: bytes): float32 { return calc_rank(defaultWeights(), tsvDecode(t), tsqDecode(q), 0); }
+
+# ---------------------------------------------------------------- cover density
+
+## The document representation: one row per (position, entry) with the query operands found there.
+class DocRep {
+    pub var pos: list[int] = [];
+    pub var entry: list[int] = [];
+    pub var items: list[list[int]] = [];
+
+    pub func constructor() {}
+
+    pub func len(): int { return self.pos.length(); }
+}
+
+## QueryRepresentation: per query item, whether it was seen and its positions (ascending).
+class QueryRep : TSExecuteCallback {
+    pub var exists: list[bool] = [];
+    pub var reverse: bool = false;
+    pub var positions: list[list[int]] = [];
+
+    pub func constructor(size: int) {
+        super();
+        for (var i = 0; i < size; i = i + 1) {
+            self.exists.push(false);
+            self.positions.push([]);
+        }
+    }
+
+    override pub func check(q: TSQueryData, i: int, edits data: ExecPhraseData, wantPos: bool): int {
+        if (not self.exists[i]) { return TS_NO; }
+        if (wantPos) {
+            let p = self.positions[i];
+            safe { data.pos = p; }
+        }
+        return TS_YES;
+    }
+}
+
+safe func resetQR(edits qr: QueryRep, reverse: bool): void {
+    var ex: list[bool] = [];
+    var ps: list[list[int]] = [];
+    for (var i = 0; i < qr.exists.length(); i = i + 1) {
+        ex.push(false);
+        ps.push([]);
+    }
+    qr.exists = ex;
+    qr.positions = ps;
+    qr.reverse = reverse;
+}
+
+## fillQueryRepresentationData for row r of `doc`.
+safe func fillQR(edits qr: QueryRep, q: TSQueryData, doc: DocRep, r: int): void {
+    let items = doc.items[r];
+    let p = doc.pos[r];
+    var ex = qr.exists;
+    var ps = qr.positions;
+    for (it in items) {
+        if (q.typ[it] != QI_VAL) { continue; }
+        ex[it] = true;
+        let cur = ps[it];
+        if (cur.length() == 0) {
+            ps[it] = [p];
+            continue;
+        }
+        var last = cur[cur.length() - 1];
+        if (qr.reverse) { last = cur[0]; }
+        if (WEP_GETPOS(last) != WEP_GETPOS(p)) {
+            var n: list[int] = [];
+            if (qr.reverse) {
+                n.push(p);
+                for (x in cur) { n.push(x); }
+            } else {
+                for (x in cur) { n.push(x); }
+                n.push(p);
+            }
+            ps[it] = n;
+        }
+    }
+    qr.exists = ex;
+    qr.positions = ps;
+}
+
+## CoverExt: pos, p, q, begin, end (rows of doc).
+class CoverExt {
+    pub var pos: int = 0;
+    pub var p: int = 0;
+    pub var q: int = 0;
+    pub var begin: int = 0;
+    pub var end: int = 0;
+
+    pub func constructor() {}
+}
+
+## Cover.
+safe func Cover(doc: DocRep, q: TSQueryData, edits qr: QueryRep, edits ext: CoverExt): bool {
+    while (true) {
+        check_stack_depth();
+        var lastpos = ext.pos;
+        var found = false;
+        resetQR(edits: qr, false);
+        ext.p = 2147483647;
+        ext.q = 0;
+        var r = ext.pos;
+        let len = doc.len();
+        while (r < len) {
+            fillQR(edits: qr, q, doc, r);
+            if (TS_execute(q, TS_EXEC_EMPTY, qr)) {
+                if (WEP_GETPOS(doc.pos[r]) > ext.q) {
+                    ext.q = WEP_GETPOS(doc.pos[r]);
+                    ext.end = r;
+                    lastpos = r;
+                    found = true;
+                }
+                break;
+            }
+            r = r + 1;
+        }
+        if (not found) { return false; }
+        resetQR(edits: qr, true);
+        r = lastpos;
+        while (r >= ext.pos) {
+            fillQR(edits: qr, q, doc, r);
+            if (TS_execute(q, TS_EXEC_EMPTY, qr)) {
+                if (WEP_GETPOS(doc.pos[r]) < ext.p) {
+                    ext.begin = r;
+                    ext.p = WEP_GETPOS(doc.pos[r]);
+                }
+                break;
+            }
+            r = r - 1;
+        }
+        if (ext.p <= ext.q) {
+            ext.pos = r + 1;
+            return true;
+        }
+        ext.pos = ext.pos + 1;
+    }
+    return false;
+}
+
+## compareDocR on (pos, entry) pairs.
+func cmpDocR(pa: int, ea: int, pb: int, eb: int): int {
+    if (WEP_GETPOS(pa) == WEP_GETPOS(pb)) {
+        if (WEP_GETWEIGHT(pa) == WEP_GETWEIGHT(pb)) {
+            if (ea == eb) { return 0; }
+            if (ea > eb) { return 1; }
+            return -1;
+        }
+        if (WEP_GETWEIGHT(pa) > WEP_GETWEIGHT(pb)) { return 1; }
+        return -1;
+    }
+    if (WEP_GETPOS(pa) > WEP_GETPOS(pb)) { return 1; }
+    return -1;
+}
+
+## get_docrep (empty when nothing matches).
+func get_docrep(t: TSVectorData, q: TSQueryData): DocRep {
+    var rpos: list[int] = [];
+    var rent: list[int] = [];
+    var ritem: list[int] = [];
+    var nitem: list[int] = [0];
+    let tp = t.pos;
+    for (var i = 0; i < q.size(); i = i + 1) {
+        if (q.typ[i] != QI_VAL) { continue; }
+        let first = find_wordentry(t, q, i, edits: nitem);
+        if (first < 0) { continue; }
+        var e = first;
+        while (e - first < nitem[0]) {
+            if (t.haspos[e]) {
+                for (var j = 0; j < t.posLen[e]; j = j + 1) {
+                    let pj = tp[t.posOff[e] + j];
+                    if (q.weight[i] == 0 or (q.weight[i] & (1 << WEP_GETWEIGHT(pj))) != 0) {
+                        rpos.push(pj);
+                        rent.push(e);
+                        ritem.push(i);
+                    }
+                }
+            }
+            e = e + 1;
+        }
+    }
+    var doc = DocRep();
+    let cur = rpos.length();
+    if (cur == 0) { return doc; }
+    # sort the rows
+    var idx: list[int] = [];
+    for (var k = 0; k < cur; k = k + 1) { idx.push(k); }
+    let sorted = sortRows(rpos, rent, idx);
+    var gpos = rpos[sorted[0]];
+    var gent = rent[sorted[0]];
+    var gitems: list[int] = [ritem[sorted[0]]];
+    for (var k = 1; k < cur; k = k + 1) {
+        let s = sorted[k];
+        if (rpos[s] == gpos and rent[s] == gent) {
+            if (gitems.length() < q.size()) { gitems.push(ritem[s]); }
+        } else {
+            doc.pos.push(gpos);
+            doc.entry.push(gent);
+            doc.items.push(gitems);
+            gpos = rpos[s];
+            gent = rent[s];
+            gitems = [ritem[s]];
+        }
+    }
+    doc.pos.push(gpos);
+    doc.entry.push(gent);
+    doc.items.push(gitems);
+    return doc;
+}
+
+func sortRows(rpos: list[int], rent: list[int], idx: list[int]): list[int] {
+    let n = idx.length();
+    if (n <= 1) { return idx; }
+    var left: list[int] = [];
+    var right: list[int] = [];
+    let h = n / 2;
+    for (var i = 0; i < h; i = i + 1) { left.push(idx[i]); }
+    for (var i = h; i < n; i = i + 1) { right.push(idx[i]); }
+    let l = sortRows(rpos, rent, left);
+    let r = sortRows(rpos, rent, right);
+    var out: list[int] = [];
+    var i = 0;
+    var j = 0;
+    while (i < l.length() and j < r.length()) {
+        if (cmpDocR(rpos[l[i]], rent[l[i]], rpos[r[j]], rent[r[j]]) <= 0) {
+            out.push(l[i]);
+            i = i + 1;
+        } else {
+            out.push(r[j]);
+            j = j + 1;
+        }
+    }
+    while (i < l.length()) {
+        out.push(l[i]);
+        i = i + 1;
+    }
+    while (j < r.length()) {
+        out.push(r[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+## calc_rank_cd.
+pub func calc_rank_cd(arrdata: list[float32], t: TSVectorData, q: TSQueryData, method: int): float32 {
+    let dw = defaultWeights();
+    var invws: list[float] = [];
+    for (var i = 0; i < 4; i = i + 1) {
+        var v = dw[i] as float;
+        if (arrdata[i] >= 0.0f32) { v = arrdata[i] as float; }
+        if (v > 1.0) {
+            throw PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "weight out of range", "tsrank.c", 907,
+                "calc_rank_cd"));
+        }
+        invws.push(1.0 / v);
+    }
+    let doc = get_docrep(t, q);
+    if (doc.len() == 0) { return 0.0f32; }
+    var qr = QueryRep(q.size());
+    var ext = CoverExt();
+    var wdoc = 0.0;
+    var sumDist = 0.0;
+    var prevExtPos = 0.0;
+    var nExtent = 0;
+    while (Cover(doc, q, edits: qr, edits: ext)) {
+        var invSum = 0.0;
+        for (var r = ext.begin; r <= ext.end; r = r + 1) { invSum = invSum + invws[WEP_GETWEIGHT(doc.pos[r])]; }
+        let cpos = ((ext.end - ext.begin + 1) as float) / invSum;
+        var nNoise = (ext.q - ext.p) - (ext.end - ext.begin);
+        if (nNoise < 0) { nNoise = (ext.end - ext.begin) / 2; }
+        wdoc = wdoc + cpos / ((1 + nNoise) as float);
+        let curExtPos = ((ext.q + ext.p) as float) / 2.0;
+        if (nExtent > 0 and curExtPos > prevExtPos) { sumDist = sumDist + 1.0 / (curExtPos - prevExtPos); }
+        prevExtPos = curExtPos;
+        nExtent = nExtent + 1;
+    }
+    if ((method & RANK_NORM_LOGLENGTH) != 0 and t.size() > 0) {
+        wdoc = wdoc / log((cnt_length(t) + 1) as float);
+    }
+    if ((method & RANK_NORM_LENGTH) != 0) {
+        let len = cnt_length(t);
+        if (len > 0) { wdoc = wdoc / (len as float); }
+    }
+    if ((method & RANK_NORM_EXTDIST) != 0 and nExtent > 0 and sumDist > 0.0) {
+        wdoc = wdoc / ((nExtent as float) / sumDist);
+    }
+    if ((method & RANK_NORM_UNIQ) != 0 and t.size() > 0) { wdoc = wdoc / (t.size() as float); }
+    if ((method & RANK_NORM_LOGUNIQ) != 0 and t.size() > 0) {
+        wdoc = wdoc / (log((t.size() + 1) as float) / log(2.0));
+    }
+    if ((method & RANK_NORM_RDIVRPLUS1) != 0) { wdoc = wdoc / (wdoc + 1.0); }
+    return wdoc as float32;
+}
+
+## ts_rank_cd(float4[], tsvector, tsquery, int4).
+pub func ts_rankcd_wttf(edits fc: FunctionCallInfo): int {
+    let w = getWeights(argArray(fc, 0));
+    let r = calc_rank_cd(w, tsvDecode(argBytes(fc, 1)), tsqDecode(argBytes(fc, 2)), fc.args[3]);
+    return float_to_bits(r);
+}
+
+## ts_rank_cd(float4[], tsvector, tsquery).
+pub func ts_rankcd_wtt(edits fc: FunctionCallInfo): int {
+    let w = getWeights(argArray(fc, 0));
+    let r = calc_rank_cd(w, tsvDecode(argBytes(fc, 1)), tsqDecode(argBytes(fc, 2)), 0);
+    return float_to_bits(r);
+}
+
+## ts_rank_cd(tsvector, tsquery, int4).
+pub func ts_rankcd_ttf(t: bytes, q: bytes, method: int): float32 {
+    return calc_rank_cd(defaultWeights(), tsvDecode(t), tsqDecode(q), method);
+}
+
+## ts_rank_cd(tsvector, tsquery).
+pub func ts_rankcd_tt(t: bytes, q: bytes): float32 {
+    return calc_rank_cd(defaultWeights(), tsvDecode(t), tsqDecode(q), 0);
+}
