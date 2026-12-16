@@ -86,6 +86,9 @@
   is a compatibility goal per specs, so this is a gap). Conflicts with 14d in 6 files (object-type lists, fmgr tables)
   resolved by the lead in lead-integrate-14g 9d4f1a4 (fmgr regenerated: 2083 implemented); lead verify running in
   $LOUP_PG_SCRATCH/lead/verify-int14g/.
+- 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
+  create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
+  statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
 - Wave 14 started 2026-12-13 from main 854ae81: 14a crashes/robustness (lock DROP CASCADE cycle, stack depth +
   max_stack_depth, version(), audit of the 11 var-from-param sites, Memoize cache; 557xx, wave14-robustness), 14b
   generated columns STORED/VIRTUAL + MERGE (558xx, wave14-generated-merge), 14c row-level security + updatable views
