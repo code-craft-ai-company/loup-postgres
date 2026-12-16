@@ -140,6 +140,21 @@ is not implemented" instead of "unrecognized node type: 6" (same count); create_
 - EXPLAIN ANALYZE of a bitmap heap scan lacks "Heap Blocks: exact=N" (seen while writing the corpus).
 - Site state for set-returning and composite SQL functions (they still start an executor per call).
 
+## Verification (final source: main 79455b9 merged, 181d7a2; later merges of main changed only status/)
+
+All logs under `$LOUP_PG_SCRATCH/wave14-sqlfunc-matview/`.
+- `loup check` rc 0 (check4.log). fmgr tables regenerated after the merge: unchanged (this wave adds no
+  built-ins); fmgr_test counts already 3149 / 2048.
+- Native build 4 rc 0 (build4.log; binary postgres-b4).
+- tools/test.sh (lints included): 183 passed, 0 failed, 66 timeouts (unitall3.log, beside native builds); the 66
+  rerun with `loup test --strict --jobs 2 --timeout 2400`: 66 passed (unitall3-rerun.log).
+- Wire corpora on build 4: all 39 identical (after-b4.log, wire-b4-*.txt), textsearch and matview among them.
+- regress_each on build 4: the table above (regress-b4/, regress-b4b/ for matview and select_into, whose first
+  server start timed out while initdb took 25 s on the loaded machine).
+- Leak on build 4: leak-b4.txt (one-statement 148 B/call, two-statement 163 B/call).
+- dupfuncs: 194 entries, no new duplicate (dup-final.txt).
+- Loup repro built natively: repro1/ prints "tag 6 (expected 20)", `loup run` "tag 20".
+
 ## Shared files touched
 
 fmgr.loup, fmgrapi.loup, fmgrsession.loup (SqlCallSite / SqlCallSiteList), execnodes.loup (EState fields,
