@@ -1,0 +1,794 @@
+@mode(host.dual)
+
+# Clause selectivity with extended statistics: which clauses a statistics object can estimate, the best object
+# for a set of clauses, the MCV list's matching items, and functional dependencies. The drivers that recurse
+# into clause selectivity (statext_clauselist_selectivity, dependencies_clauselist_selectivity) are in
+# optimizer/path/clausesel.loup.
+# Upstream: src/backend/statistics/extended_stats.c (choose_best_statistics, statext_is_compatible_clause,
+# examine_opclause_args, stat_covers_expressions), mcv.c (mcv_get_match_bitmap, mcv_clauselist_selectivity,
+# mcv_clause_selectivity_or, mcv_combine_selectivities), dependencies.c (dependency_is_compatible_clause,
+# dependency_is_compatible_expression, find_strongest_dependency), selfuncs.c (all_rows_selectable).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.bitmapset import (bms_add_member, bms_is_member, bms_members, bms_num_members, bms_next_member);
+from backend.nodes.generated.nodetags import (T_RestrictInfo, T_Var, T_Const, T_OpExpr, T_ScalarArrayOpExpr,
+    T_BoolExpr, T_NullTest, T_RelabelType);
+from backend.nodes.generated.primnodes import (Var, Const, OpExpr, ScalarArrayOpExpr, BoolExpr, NullTest,
+    RelabelType);
+from backend.nodes.generated.pathnodes import (RestrictInfo, RelOptInfo, StatisticExtInfo, AppendRelInfo);
+from backend.nodes.generated.node_enums import (AND_EXPR, OR_EXPR, NOT_EXPR, IS_NULL, IS_NOT_NULL, RTE_RELATION);
+from backend.nodes.nodeFuncs import (exprCollation);
+from backend.utils.fmgroids import (F_EQSEL, F_NEQSEL, F_SCALARLTSEL, F_SCALARLESEL, F_SCALARGTSEL,
+    F_SCALARGESEL);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.fmgr.fmgr import (getTypeInputInfo, OidInputFunctionCall);
+from backend.utils.cache.lsyscache import (get_opcode, get_element_type);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.catalog.aclchk import (ACL_SELECT);
+from backend.catalog.aclchk_check import (pg_class_aclcheck, pg_attribute_aclcheck, pg_attribute_aclcheck_all,
+    ACLCHECK_OK, ACLMASK_ALL);
+from backend.optimizer.util.optnodes import (planError, bms_is_subset, bms_add_members, bms_get_singleton_member);
+from backend.optimizer.util.plancore import (PRoot, rtFetch);
+from backend.optimizer.util.vars import (pull_varattnos, FirstLowInvalidHeapAttributeNumber);
+from backend.optimizer.util.constfold import (get_func_leakproof);
+from backend.optimizer.util.clauses import (is_pseudo_constant_clause);
+from backend.optimizer.util.datumimage import (constDatum, typInfo, deconstructArray, imageDatum);
+from backend.utils.adt.selfuncs import (oprrestOf);
+from backend.utils.adt.selfuncs_stats import (OpProc, opCall);
+from backend.statistics.extstats_data import (MCVList, MVDependency, MVDependencies, statext_mcv_deserialize);
+from backend.statistics.extstats_load import (statext_mcv_text, STATS_EXT_KIND_DEPENDENCIES);
+
+## STATS_MAX_DIMENSIONS (statistics.h).
+const MAX_DIMENSIONS: int = 8;
+
+## AttrNumberIsForUserDefinedAttr.
+func userAttr(attnum: int): bool { return attnum > 0; }
+
+## bms_member_index(a, x): the number of members of `a` below `x`, -1 when `x` is not a member.
+pub func bms_member_index(a: Bitmapset?, x: int): int {
+    if (not bms_is_member(x, a)) { return -1; }
+    var idx = 0;
+    for (m in bms_members(a)) {
+        if (m < x) { idx = idx + 1; }
+    }
+    return idx;
+}
+
+func isBool(n: Node?, boolop: int): bool {
+    if (n == None or n!.tag != T_BoolExpr) { return false; }
+    let b: BoolExpr = n! as BoolExpr;
+    return b.boolop == boolop;
+}
+
+func stripRelabel(n: Node?): Node? {
+    if (n != None and n!.tag == T_RelabelType) {
+        let r: RelabelType = n! as RelabelType;
+        return r.arg;
+    }
+    return n;
+}
+
+# ---------------------------------------------------------------- matching clauses to statistics objects
+
+## stat_find_expression(stat, expr): the position of `expr` among the object's expressions, -1 if absent.
+func stat_find_expression(stat: StatisticExtInfo, expr: Node?): int {
+    var idx = 0;
+    for (e in listCells(stat.exprs)) {
+        if (equal(e, expr)) { return idx; }
+        idx = idx + 1;
+    }
+    return -1;
+}
+
+## stat_covers_expressions(stat, exprs, NULL).
+pub func stat_covers_expressions(stat: StatisticExtInfo, exprs: list[Node?]): bool {
+    for (e in exprs) {
+        if (stat_find_expression(stat, e) == -1) { return false; }
+    }
+    return true;
+}
+
+## choose_best_statistics(stats, requiredkind, inh, clause_attnums, clause_exprs, nclauses).
+pub func choose_best_statistics(stats: NodeList?, requiredkind: int, inh: bool, clauseAttnums: list[Bitmapset?],
+        clauseExprs: list[list[Node?]]): StatisticExtInfo? {
+    var best: StatisticExtInfo? = None;
+    var best_num_matched = 2;
+    var best_match_keys = MAX_DIMENSIONS + 1;
+    for (n in listCells(stats)) {
+        let info: StatisticExtInfo = n! as StatisticExtInfo;
+        if (info.kind != requiredkind) { continue; }
+        if (info.inherit != inh) { continue; }
+        var matched_attnums: Bitmapset? = None;
+        var matched_exprs: Bitmapset? = None;
+        for (var i = 0; i < clauseAttnums.length(); i = i + 1) {
+            let ca = clauseAttnums[i];
+            let ce = clauseExprs[i];
+            if (ca == None and ce.length() == 0) { continue; }
+            if (not bms_is_subset(ca, info.keys)) { continue; }
+            var covered = true;
+            var idxs: Bitmapset? = None;
+            for (e in ce) {
+                let ix = stat_find_expression(info, e);
+                if (ix == -1) {
+                    covered = false;
+                    break;
+                }
+                let b = bms_add_member(idxs, ix);
+                idxs = Some(b);
+            }
+            if (not covered) { continue; }
+            matched_attnums = bms_add_members(matched_attnums, ca);
+            matched_exprs = bms_add_members(matched_exprs, idxs);
+        }
+        let num_matched = bms_num_members(matched_attnums) + bms_num_members(matched_exprs);
+        let numkeys = bms_num_members(info.keys) + list_length(info.exprs);
+        if (num_matched > best_num_matched or (num_matched == best_num_matched and numkeys < best_match_keys)) {
+            best = Some(info);
+            best_num_matched = num_matched;
+            best_match_keys = numkeys;
+        }
+    }
+    return best;
+}
+
+## What statext_is_compatible_clause collects from one clause: the attnums and expressions it references, and
+## whether the operators it applies are all leakproof.
+pub class ClauseRefs {
+    pub var attnums: Bitmapset? = None;
+    pub var exprs: list[Node?] = [];
+    pub var leakproof: bool = true;
+
+    pub func constructor() { }
+}
+
+## examine_opclause_args(args, &expr, &cst, &expronleft): None when neither argument is a Const.
+pub class OpclauseArgs {
+    pub var expr: Node? = None;
+    pub var cst: Const;
+    pub var expronleft: bool = true;
+
+    pub func constructor(expr: Node?, cst: Const, expronleft: bool) {
+        self.expr = expr;
+        self.cst = cst;
+        self.expronleft = expronleft;
+    }
+}
+
+pub func examine_opclause_args(args: NodeList?): OpclauseArgs? {
+    let cells = listCells(args);
+    let leftop = stripRelabel(cells[0]);
+    let rightop = stripRelabel(cells[1]);
+    if (rightop != None and rightop!.tag == T_Const) {
+        let c: Const = rightop! as Const;
+        return Some(OpclauseArgs(leftop, c, true));
+    }
+    if (leftop != None and leftop!.tag == T_Const) {
+        let c: Const = leftop! as Const;
+        return Some(OpclauseArgs(rightop, c, false));
+    }
+    return None;
+}
+
+func isSupportedRest(rest: int): bool {
+    return rest == F_EQSEL or rest == F_NEQSEL or rest == F_SCALARLTSEL or rest == F_SCALARLESEL
+        or rest == F_SCALARGTSEL or rest == F_SCALARGESEL;
+}
+
+func pushExpr(refs: ClauseRefs, e: Node?): void {
+    var r = refs;
+    var xs = refs.exprs;
+    xs.push(e);
+    safe { r.exprs = xs; }
+}
+
+## statext_is_compatible_clause_internal(root, clause, relid, &attnums, &exprs, &leakproof).
+safe func compatible_clause_internal(root: PRoot, clause0: Node?, relid: int, refs: ClauseRefs): bool {
+    var r = refs;
+    let clause = stripRelabel(clause0);
+    if (clause == None) { return true; }
+    let tag = clause!.tag;
+    if (tag == T_Var) {
+        let v: Var = clause! as Var;
+        if (v.varno != relid) { return false; }
+        if (v.varlevelsup > 0) { return false; }
+        if (not userAttr(v.varattno)) { return false; }
+        let cur = refs.attnums;
+        let b = bms_add_member(cur, v.varattno);
+        r.attnums = Some(b);
+        return true;
+    }
+    if (tag == T_OpExpr) {
+        let expr: OpExpr = clause! as OpExpr;
+        if (list_length(expr.args) != 2) { return false; }
+        var clause_expr: Node? = None;
+        match (examine_opclause_args(expr.args)) {
+            Some(oa) => { clause_expr = oa.expr; }
+            None => { return false; }
+        }
+        if (not isSupportedRest(oprrestOf(root.env, expr.opno))) { return false; }
+        if (refs.leakproof) {
+            r.leakproof = get_func_leakproof(root.env.cache, get_opcode(root.env.cache, expr.opno));
+        }
+        if (clause_expr != None and clause_expr!.tag == T_Var) {
+            return compatible_clause_internal(root, clause_expr, relid, refs);
+        }
+        pushExpr(refs, clause_expr);
+        return true;
+    }
+    if (tag == T_ScalarArrayOpExpr) {
+        let expr: ScalarArrayOpExpr = clause! as ScalarArrayOpExpr;
+        if (list_length(expr.args) != 2) { return false; }
+        var clause_expr: Node? = None;
+        match (examine_opclause_args(expr.args)) {
+            Some(oa) => {
+                if (not oa.expronleft) { return false; }
+                clause_expr = oa.expr;
+            }
+            None => { return false; }
+        }
+        if (not isSupportedRest(oprrestOf(root.env, expr.opno))) { return false; }
+        if (refs.leakproof) {
+            r.leakproof = get_func_leakproof(root.env.cache, get_opcode(root.env.cache, expr.opno));
+        }
+        if (clause_expr != None and clause_expr!.tag == T_Var) {
+            return compatible_clause_internal(root, clause_expr, relid, refs);
+        }
+        pushExpr(refs, clause_expr);
+        return true;
+    }
+    if (isBool(clause, AND_EXPR) or isBool(clause, OR_EXPR) or isBool(clause, NOT_EXPR)) {
+        let b: BoolExpr = clause! as BoolExpr;
+        for (a in listCells(b.args)) {
+            if (not compatible_clause_internal(root, a, relid, refs)) { return false; }
+        }
+        return true;
+    }
+    if (tag == T_NullTest) {
+        let nt: NullTest = clause! as NullTest;
+        if (nt.arg != None and nt.arg!.tag == T_Var) {
+            return compatible_clause_internal(root, nt.arg, relid, refs);
+        }
+        pushExpr(refs, nt.arg);
+        return true;
+    }
+    pushExpr(refs, clause);
+    return true;
+}
+
+## statext_is_compatible_clause(root, clause, relid, &attnums, &exprs): None when the clause cannot be estimated
+## by extended statistics.
+pub safe func statext_is_compatible_clause(root: PRoot, clause: Node?, relid: int, refs: ClauseRefs): bool {
+    if (isBool(clause, AND_EXPR)) {
+        let b: BoolExpr = clause! as BoolExpr;
+        for (a in listCells(b.args)) {
+            if (not statext_is_compatible_clause(root, a, relid, refs)) { return false; }
+        }
+        return true;
+    }
+    if (clause == None or clause!.tag != T_RestrictInfo) { return false; }
+    let rinfo: RestrictInfo = clause! as RestrictInfo;
+    if (rinfo.pseudoconstant) { return false; }
+    let clause_relid = bms_get_singleton_member(rinfo.clause_relids);
+    if (clause_relid < 0 or clause_relid != relid) { return false; }
+    var r = refs;
+    r.leakproof = true;
+    if (not compatible_clause_internal(root, rinfo.clause, relid, refs)) { return false; }
+    if (not refs.leakproof) {
+        var clause_attnums: Bitmapset? = None;
+        for (a in bms_members(refs.attnums)) {
+            let b = bms_add_member(clause_attnums, a - FirstLowInvalidHeapAttributeNumber);
+            clause_attnums = Some(b);
+        }
+        if (refs.exprs.length() > 0) {
+            for (e in refs.exprs) { clause_attnums = pull_varattnos(e, relid, clause_attnums); }
+        }
+        if (not all_rows_selectable(root, relid, clause_attnums)) { return false; }
+    }
+    return true;
+}
+
+## all_rows_selectable(root, varno, varattnos): may the user read every row of the relation (and the columns
+## in `varattnos`, offset by FirstLowInvalidHeapAttributeNumber; None for the whole table)?
+pub safe func all_rows_selectable(root: PRoot, varno0: int, varattnos0: Bitmapset?): bool {
+    let cache = root.env.cache;
+    var varno = varno0;
+    var varattnos = varattnos0;
+    let userid = GetUserId();
+    # an inheritance child: check the root parent's permissions, mapping the columns up
+    while (varno < root.appinfos.length() and root.appinfos[varno] != None) {
+        let appinfo: AppendRelInfo = root.appinfos[varno]!;
+        let prte = rtFetch(root, appinfo.parent_relid);
+        if (prte.rtekind != RTE_RELATION) { break; }
+        var colnos: list[int] = [];
+        match (appinfo.parent_colnos) {
+            Some(c) => { colnos = c; }
+            None => { }
+        }
+        var parent_varattnos: Bitmapset? = None;
+        for (va in bms_members(varattnos)) {
+            let attno = va + FirstLowInvalidHeapAttributeNumber;
+            if (attno == 0) {
+                for (var a = 1; a <= appinfo.num_child_cols; a = a + 1) {
+                    if (a - 1 >= colnos.length() or colnos[a - 1] == 0) { return false; }
+                    let b = bms_add_member(parent_varattnos, colnos[a - 1] - FirstLowInvalidHeapAttributeNumber);
+                    parent_varattnos = Some(b);
+                }
+            } else {
+                var parent_attno = attno;
+                if (attno > 0) {
+                    if (attno > appinfo.num_child_cols or attno - 1 >= colnos.length()) { return false; }
+                    parent_attno = colnos[attno - 1];
+                    if (parent_attno == 0) { return false; }
+                }
+                let b = bms_add_member(parent_varattnos, parent_attno - FirstLowInvalidHeapAttributeNumber);
+                parent_varattnos = Some(b);
+            }
+        }
+        varno = appinfo.parent_relid;
+        varattnos = parent_varattnos;
+    }
+    let rte = rtFetch(root, varno);
+    if (rte.securityQuals != None and list_length(rte.securityQuals) > 0) { return false; }
+    if (pg_class_aclcheck(cache, rte.relid, userid, ACL_SELECT) == ACLCHECK_OK) { return true; }
+    if (varattnos == None) { return false; }
+    for (va in bms_members(varattnos)) {
+        let attno = va + FirstLowInvalidHeapAttributeNumber;
+        if (attno == 0) {
+            if (pg_attribute_aclcheck_all(cache, rte.relid, userid, ACL_SELECT, ACLMASK_ALL) != ACLCHECK_OK) {
+                return false;
+            }
+        } else {
+            if (pg_attribute_aclcheck(cache, rte.relid, attno, userid, ACL_SELECT) != ACLCHECK_OK) { return false; }
+        }
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- MCV lists
+
+## An MCV list with its values converted to datums of the dimensions' types (statext_mcv_load).
+pub class MCVPlan {
+    pub var nitems: int = 0;
+    pub var frequency: list[float] = [];
+    pub var base_frequency: list[float] = [];
+    ## per item, per dimension
+    pub var isnull: list[list[bool]] = [];
+    pub var values: list[list[Datum]] = [];
+
+    pub func constructor() { }
+}
+
+# the last MCV list loaded (key: statistics object, inh and the stored text)
+var MCV_PLAN_KEY: string = "";
+var MCV_PLAN_CACHE: list[MCVPlan] = [];
+
+safe func buildMcvPlan(m: MCVList): MCVPlan {
+    var p = MCVPlan();
+    var inputs: list[int] = [];
+    var ioparams: list[int] = [];
+    for (t in m.types) {
+        let io = getTypeInputInfo(t);
+        inputs.push(io.procOid);
+        ioparams.push(io.typioparam);
+    }
+    var freqs: list[float] = [];
+    var bases: list[float] = [];
+    var nulls: list[list[bool]] = [];
+    var vals: list[list[Datum]] = [];
+    for (item in m.items) {
+        freqs.push(item.frequency);
+        bases.push(item.base_frequency);
+        let inulls = item.isnull;
+        let ivals = item.values;
+        var row: list[Datum] = [];
+        for (var d = 0; d < inulls.length(); d = d + 1) {
+            if (inulls[d]) {
+                row.push(Datum.Word(0));
+                continue;
+            }
+            let r = OidInputFunctionCall(inputs[d], Some(ivals[d]), ioparams[d], -1);
+            row.push(r.value);
+        }
+        nulls.push(inulls);
+        vals.push(row);
+    }
+    p.nitems = freqs.length();
+    p.frequency = freqs;
+    p.base_frequency = bases;
+    p.isnull = nulls;
+    p.values = vals;
+    return p;
+}
+
+## statext_mcv_load(mvoid, inh).
+pub func statext_mcv_load(root: PRoot, mvoid: int, inh: bool): MCVPlan {
+    let text = statext_mcv_text(root.env.cache, mvoid, inh);
+    var key = mvoid.to_string() + ":f:" + text;
+    if (inh) { key = mvoid.to_string() + ":t:" + text; }
+    if (key == MCV_PLAN_KEY and MCV_PLAN_CACHE.length() == 1) { return MCV_PLAN_CACHE[0]; }
+    let m = statext_mcv_deserialize(text);
+    let p = buildMcvPlan(m);
+    MCV_PLAN_KEY = key;
+    MCV_PLAN_CACHE = [p];
+    return p;
+}
+
+## RESULT_MERGE(value, is_or, match).
+func resultMerge(value: bool, is_or: bool, match_: bool): bool {
+    if (is_or) { return value or match_; }
+    return value and match_;
+}
+
+## RESULT_IS_FINAL(value, is_or).
+func resultIsFinal(value: bool, is_or: bool): bool {
+    if (is_or) { return value; }
+    return not value;
+}
+
+## mcv_match_expression(expr, keys, exprs, &collid): [dimension index, collation].
+func mcv_match_expression(expr: Node?, keys: Bitmapset?, exprs: NodeList?): list[int] {
+    if (expr != None and expr!.tag == T_Var) {
+        let v: Var = expr! as Var;
+        let idx = bms_member_index(keys, v.varattno);
+        if (idx < 0) { throw planError("variable not found in statistics object", "mcv.c", 1548, "mcv_match_expression"); }
+        return [idx, v.varcollid];
+    }
+    let collid = exprCollation(expr);
+    var idx = bms_num_members(keys);
+    for (e in listCells(exprs)) {
+        if (equal(expr, e)) { return [idx, collid]; }
+        idx = idx + 1;
+    }
+    throw planError("expression not found in statistics object", "mcv.c", 1571, "mcv_match_expression");
+}
+
+func datumTrue(d: Datum): bool {
+    match (d) {
+        Datum.Word(w) => { return w != 0; }
+        _ => { return false; }
+    }
+}
+
+## mcv_get_match_bitmap(root, clauses, keys, exprs, mcvlist, is_or).
+pub safe func mcv_get_match_bitmap(root: PRoot, clauses: list[Node?], keys: Bitmapset?, exprs: NodeList?,
+        mcv: MCVPlan, is_or: bool): list[bool] {
+    let cache = root.env.cache;
+    let n = mcv.nitems;
+    var matches: list[bool] = [];
+    for (var i = 0; i < n; i = i + 1) { matches.push(not is_or); }
+    let allnulls = mcv.isnull;
+    let allvals = mcv.values;
+    for (c0 in clauses) {
+        var clause = c0;
+        if (clause != None and clause!.tag == T_RestrictInfo) {
+            let ri: RestrictInfo = clause! as RestrictInfo;
+            clause = ri.clause;
+        }
+        let tag = clause!.tag;
+        var next: list[bool] = [];
+        if (tag == T_OpExpr) {
+            let expr: OpExpr = clause! as OpExpr;
+            var oa: OpclauseArgs? = examine_opclause_args(expr.args);
+            if (oa == None) { throw planError("incompatible clause", "mcv.c", 1645, "mcv_get_match_bitmap"); }
+            let args: OpclauseArgs = oa!;
+            let cst = args.cst;
+            let mi = mcv_match_expression(args.expr, keys, exprs);
+            let idx = mi[0];
+            let opproc = OpProc(get_opcode(cache, expr.opno), mi[1]);
+            var cval = Datum.Word(0);
+            if (not cst.constisnull) { cval = constDatum(cache, cst); }
+            for (var i = 0; i < n; i = i + 1) {
+                let m = matches[i];
+                if (allnulls[i][idx] or cst.constisnull) {
+                    next.push(resultMerge(m, is_or, false));
+                    continue;
+                }
+                if (resultIsFinal(m, is_or)) {
+                    next.push(m);
+                    continue;
+                }
+                var match_ = false;
+                if (args.expronleft) { match_ = opCall(opproc, allvals[i][idx], cval); }
+                else { match_ = opCall(opproc, cval, allvals[i][idx]); }
+                next.push(resultMerge(m, is_or, match_));
+            }
+        } else if (tag == T_ScalarArrayOpExpr) {
+            let expr: ScalarArrayOpExpr = clause! as ScalarArrayOpExpr;
+            var oa: OpclauseArgs? = examine_opclause_args(expr.args);
+            if (oa == None) { throw planError("incompatible clause", "mcv.c", 1733, "mcv_get_match_bitmap"); }
+            let args: OpclauseArgs = oa!;
+            if (not args.expronleft) { throw planError("incompatible clause", "mcv.c", 1737, "mcv_get_match_bitmap"); }
+            let cst = args.cst;
+            var elemVals: list[Datum] = [];
+            var elemNulls: list[bool] = [];
+            if (not cst.constisnull) {
+                let elemtype = get_element_type(cache, cst.consttype);
+                let ti = typInfo(cache, elemtype);
+                let arr = deconstructArray(cst.constvalue, ti.typlen, ti.typbyval, ti.typalign);
+                for (e in arr.elems) {
+                    elemNulls.push(e.isnull);
+                    if (e.isnull) { elemVals.push(Datum.Word(0)); }
+                    else { elemVals.push(imageDatum(cache, elemtype, ti.typlen, ti.typbyval, e.img)); }
+                }
+            }
+            let mi = mcv_match_expression(args.expr, keys, exprs);
+            let idx = mi[0];
+            let opproc = OpProc(get_opcode(cache, expr.opno), mi[1]);
+            for (var i = 0; i < n; i = i + 1) {
+                let m = matches[i];
+                if (allnulls[i][idx] or cst.constisnull) {
+                    next.push(resultMerge(m, is_or, false));
+                    continue;
+                }
+                if (resultIsFinal(m, is_or)) {
+                    next.push(m);
+                    continue;
+                }
+                var match_ = not expr.useOr;
+                for (var j = 0; j < elemVals.length(); j = j + 1) {
+                    if (elemNulls[j]) {
+                        match_ = resultMerge(match_, expr.useOr, false);
+                        continue;
+                    }
+                    if (resultIsFinal(match_, expr.useOr)) { break; }
+                    let em = opCall(opproc, allvals[i][idx], elemVals[j]);
+                    match_ = resultMerge(match_, expr.useOr, em);
+                }
+                next.push(resultMerge(m, is_or, match_));
+            }
+        } else if (tag == T_NullTest) {
+            let expr: NullTest = clause! as NullTest;
+            let mi = mcv_match_expression(expr.arg, keys, exprs);
+            let idx = mi[0];
+            for (var i = 0; i < n; i = i + 1) {
+                var match_ = false;
+                if (expr.nulltesttype == IS_NULL) { match_ = allnulls[i][idx]; }
+                else if (expr.nulltesttype == IS_NOT_NULL) { match_ = not allnulls[i][idx]; }
+                next.push(resultMerge(matches[i], is_or, match_));
+            }
+        } else if (isBool(clause, OR_EXPR) or isBool(clause, AND_EXPR)) {
+            let b: BoolExpr = clause! as BoolExpr;
+            let sub = listCells(b.args);
+            let bool_matches = mcv_get_match_bitmap(root, sub, keys, exprs, mcv, isBool(clause, OR_EXPR));
+            for (var i = 0; i < n; i = i + 1) { next.push(resultMerge(matches[i], is_or, bool_matches[i])); }
+        } else if (isBool(clause, NOT_EXPR)) {
+            let b: BoolExpr = clause! as BoolExpr;
+            let sub = listCells(b.args);
+            let not_matches = mcv_get_match_bitmap(root, sub, keys, exprs, mcv, false);
+            for (var i = 0; i < n; i = i + 1) { next.push(resultMerge(matches[i], is_or, not not_matches[i])); }
+        } else if (tag == T_Var) {
+            let v: Var = clause! as Var;
+            let idx = bms_member_index(keys, v.varattno);
+            for (var i = 0; i < n; i = i + 1) {
+                let match_ = not allnulls[i][idx] and datumTrue(allvals[i][idx]);
+                next.push(resultMerge(matches[i], is_or, match_));
+            }
+        } else {
+            let mi = mcv_match_expression(clause, keys, exprs);
+            let idx = mi[0];
+            for (var i = 0; i < n; i = i + 1) {
+                let match_ = not allnulls[i][idx] and datumTrue(allvals[i][idx]);
+                next.push(resultMerge(matches[i], is_or, match_));
+            }
+        }
+        matches = next;
+    }
+    return matches;
+}
+
+## CLAMP_PROBABILITY.
+pub func clampProbability(p: float): float {
+    if (p < 0.0) { return 0.0; }
+    if (p > 1.0) { return 1.0; }
+    return p;
+}
+
+## mcv_combine_selectivities(simple_sel, mcv_sel, mcv_basesel, mcv_totalsel).
+pub func mcv_combine_selectivities(simple_sel: float, mcv_sel: float, mcv_basesel: float, mcv_totalsel: float): float {
+    var other_sel = clampProbability(simple_sel - mcv_basesel);
+    if (other_sel > 1.0 - mcv_totalsel) { other_sel = 1.0 - mcv_totalsel; }
+    return clampProbability(mcv_sel + other_sel);
+}
+
+## mcv_clauselist_selectivity(root, stat, clauses, ...): [selectivity, basesel, totalsel].
+pub safe func mcv_clauselist_selectivity(root: PRoot, stat: StatisticExtInfo, clauses: list[Node?], inh: bool): list[float] {
+    let mcv = statext_mcv_load(root, stat.statOid, inh);
+    let matches = mcv_get_match_bitmap(root, clauses, stat.keys, stat.exprs, mcv, false);
+    var s = 0.0;
+    var basesel = 0.0;
+    var totalsel = 0.0;
+    let freqs = mcv.frequency;
+    let bases = mcv.base_frequency;
+    for (var i = 0; i < mcv.nitems; i = i + 1) {
+        totalsel = totalsel + freqs[i];
+        if (matches[i]) {
+            basesel = basesel + bases[i];
+            s = s + freqs[i];
+        }
+    }
+    return [s, basesel, totalsel];
+}
+
+## The or_matches state of mcv_clause_selectivity_or across the clauses of one OR list.
+pub class McvOrState {
+    pub var or_matches: list[bool] = [];
+
+    pub func constructor() { }
+}
+
+## mcv_clause_selectivity_or(root, stat, mcv, clause, &or_matches, ...): [selectivity, basesel, overlap_mcvsel,
+## overlap_basesel, totalsel].
+pub safe func mcv_clause_selectivity_or(root: PRoot, stat: StatisticExtInfo, mcv: MCVPlan, clause: Node?,
+        st: McvOrState): list[float] {
+    var state = st;
+    var orm = st.or_matches;
+    if (orm.length() == 0) {
+        for (var i = 0; i < mcv.nitems; i = i + 1) { orm.push(false); }
+    }
+    let one = [clause];
+    let new_matches = mcv_get_match_bitmap(root, one, stat.keys, stat.exprs, mcv, false);
+    var s = 0.0;
+    var basesel = 0.0;
+    var overlap_mcvsel = 0.0;
+    var overlap_basesel = 0.0;
+    var totalsel = 0.0;
+    let freqs = mcv.frequency;
+    let bases = mcv.base_frequency;
+    var nextOr: list[bool] = [];
+    for (var i = 0; i < mcv.nitems; i = i + 1) {
+        totalsel = totalsel + freqs[i];
+        if (new_matches[i]) {
+            s = s + freqs[i];
+            basesel = basesel + bases[i];
+            if (orm[i]) {
+                overlap_mcvsel = overlap_mcvsel + freqs[i];
+                overlap_basesel = overlap_basesel + bases[i];
+            }
+        }
+        nextOr.push(orm[i] or new_matches[i]);
+    }
+    state.or_matches = nextOr;
+    return [s, basesel, overlap_mcvsel, overlap_basesel, totalsel];
+}
+
+# ---------------------------------------------------------------- functional dependencies
+
+## dependency_is_compatible_clause(clause, relid, &attnum): the attnum, 0 when not compatible.
+pub safe func dependency_is_compatible_clause(root: PRoot, clause0: Node?, relid: int): int {
+    var clause = clause0;
+    if (clause != None and clause!.tag == T_RestrictInfo) {
+        let rinfo: RestrictInfo = clause! as RestrictInfo;
+        if (rinfo.pseudoconstant) { return 0; }
+        if (bms_num_members(rinfo.clause_relids) != 1) { return 0; }
+        clause = rinfo.clause;
+    }
+    if (clause == None) { return 0; }
+    var clause_expr: Node? = None;
+    if (clause!.tag == T_OpExpr) {
+        let expr: OpExpr = clause! as OpExpr;
+        if (list_length(expr.args) != 2) { return 0; }
+        let a0 = expr.args!.elems[0];
+        let a1 = expr.args!.elems[1];
+        if (is_pseudo_constant_clause(root.env, a1)) { clause_expr = a0; }
+        else if (is_pseudo_constant_clause(root.env, a0)) { clause_expr = a1; }
+        else { return 0; }
+        if (oprrestOf(root.env, expr.opno) != F_EQSEL) { return 0; }
+    } else if (clause!.tag == T_ScalarArrayOpExpr) {
+        let expr: ScalarArrayOpExpr = clause! as ScalarArrayOpExpr;
+        if (not expr.useOr) { return 0; }
+        if (list_length(expr.args) != 2) { return 0; }
+        if (not is_pseudo_constant_clause(root.env, expr.args!.elems[1])) { return 0; }
+        clause_expr = expr.args!.elems[0];
+        if (oprrestOf(root.env, expr.opno) != F_EQSEL) { return 0; }
+    } else if (isBool(clause, OR_EXPR)) {
+        let b: BoolExpr = clause! as BoolExpr;
+        var attnum = 0;
+        for (a in listCells(b.args)) {
+            let ca = dependency_is_compatible_clause(root, a, relid);
+            if (ca == 0) { return 0; }
+            if (attnum == 0) { attnum = ca; }
+            if (attnum != ca) { return 0; }
+        }
+        return attnum;
+    } else if (isBool(clause, NOT_EXPR)) {
+        let b: BoolExpr = clause! as BoolExpr;
+        clause_expr = b.args!.elems[0];
+    } else {
+        clause_expr = clause;
+    }
+    clause_expr = stripRelabel(clause_expr);
+    if (clause_expr == None or clause_expr!.tag != T_Var) { return 0; }
+    let v: Var = clause_expr! as Var;
+    if (v.varno != relid) { return 0; }
+    if (v.varlevelsup != 0) { return 0; }
+    if (not userAttr(v.varattno)) { return 0; }
+    return v.varattno;
+}
+
+## dependency_is_compatible_expression(clause, relid, statlist, &expr): the statistics expression matched,
+## None when not compatible.
+pub safe func dependency_is_compatible_expression(root: PRoot, clause0: Node?, relid: int,
+        statlist: NodeList?): Node? {
+    var clause = clause0;
+    if (clause != None and clause!.tag == T_RestrictInfo) {
+        let rinfo: RestrictInfo = clause! as RestrictInfo;
+        if (rinfo.pseudoconstant) { return None; }
+        if (bms_num_members(rinfo.clause_relids) != 1) { return None; }
+        clause = rinfo.clause;
+    }
+    if (clause == None) { return None; }
+    var clause_expr: Node? = None;
+    if (clause!.tag == T_OpExpr) {
+        let expr: OpExpr = clause! as OpExpr;
+        if (list_length(expr.args) != 2) { return None; }
+        let a0 = expr.args!.elems[0];
+        let a1 = expr.args!.elems[1];
+        if (is_pseudo_constant_clause(root.env, a1)) { clause_expr = a0; }
+        else if (is_pseudo_constant_clause(root.env, a0)) { clause_expr = a1; }
+        else { return None; }
+        if (oprrestOf(root.env, expr.opno) != F_EQSEL) { return None; }
+    } else if (clause!.tag == T_ScalarArrayOpExpr) {
+        let expr: ScalarArrayOpExpr = clause! as ScalarArrayOpExpr;
+        if (not expr.useOr) { return None; }
+        if (list_length(expr.args) != 2) { return None; }
+        if (not is_pseudo_constant_clause(root.env, expr.args!.elems[1])) { return None; }
+        clause_expr = expr.args!.elems[0];
+        if (oprrestOf(root.env, expr.opno) != F_EQSEL) { return None; }
+    } else if (isBool(clause, OR_EXPR)) {
+        let b: BoolExpr = clause! as BoolExpr;
+        var found: Node? = None;
+        for (a in listCells(b.args)) {
+            let or_expr = dependency_is_compatible_expression(root, a, relid, statlist);
+            if (or_expr == None) { return None; }
+            if (found == None) { found = or_expr; }
+            if (not equal(or_expr, found)) { return None; }
+        }
+        return found;
+    } else if (isBool(clause, NOT_EXPR)) {
+        let b: BoolExpr = clause! as BoolExpr;
+        clause_expr = b.args!.elems[0];
+    } else {
+        clause_expr = clause;
+    }
+    clause_expr = stripRelabel(clause_expr);
+    for (sn in listCells(statlist)) {
+        let info: StatisticExtInfo = sn! as StatisticExtInfo;
+        if (info.kind != STATS_EXT_KIND_DEPENDENCIES) { continue; }
+        for (e in listCells(info.exprs)) {
+            if (equal(clause_expr, e)) { return e; }
+        }
+    }
+    return None;
+}
+
+## dependency_is_fully_matched(dependency, attnums).
+func dependency_is_fully_matched(dep: MVDependency, attnums: Bitmapset?): bool {
+    for (a in dep.attributes) {
+        if (not bms_is_member(a, attnums)) { return false; }
+    }
+    return true;
+}
+
+## find_strongest_dependency(dependencies, ndependencies, attnums).
+pub func find_strongest_dependency(dependencies: list[MVDependencies], attnums: Bitmapset?): MVDependency? {
+    var strongest: MVDependency? = None;
+    let nattnums = bms_num_members(attnums);
+    for (deps in dependencies) {
+        for (dep in deps.deps) {
+            let na = dep.attributes.length();
+            if (na > nattnums) { continue; }
+            match (strongest) {
+                Some(s) => {
+                    let sn = s.attributes.length();
+                    if (na < sn) { continue; }
+                    if (sn == na and s.degree > dep.degree) { continue; }
+                }
+                None => { }
+            }
+            if (dependency_is_fully_matched(dep, attnums)) { strongest = Some(dep); }
+        }
+    }
+    return strongest;
+}
