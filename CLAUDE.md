@@ -79,6 +79,10 @@ The server runs for a long time, and these patterns make native code grow on eve
   if `f` is overwritten while `x` lives, `x` is freed under you (planner `curOuterRels`, wave 13a;
   status/loup-asks/native-release-recursion-param-nestloop.md). Copy it (`bms_copy(o.f)`) or read through a variable
   typed as the declaring class before overwriting the field.
+- Natively, `let t: T = o.f! as T;` (a downcast of a field) is a borrow too: clearing or overwriting `o.f` while
+  `t` is used frees it when the field was its only owner (REFRESH of a UNION ALL matview, wave 14h;
+  status/loup-asks/native-downcast-of-field-borrows.md). Hold it in a list (`let keep: list[Node?] = [o.f];`)
+  until `t` is done.
 - Never pass a list field of a local straight to a call that may raise (`check(item.nspace)` where `item`
   holds a call's result): on the raise edge the local is freed before the field's count is dropped, which writes to
   freed memory (loup#2648; corrupted the heap after "table name specified more than once", wave 13d;
