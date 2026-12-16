@@ -9,12 +9,14 @@
 # parsed here with array_in for the slot's element type (cached per text). pg_statistic's stanullfrac,
 # stadistinct and stanumbers are float4: they are rounded to float4 before use, as upstream widens a float4.
 #
-# Access checks: upstream's acl_ok comes from all_rows_selectable (the user may read every row) or, failing
-# that, a leakproof operator function. The planner here plans for a superuser (the regression suite's
-# role), so acl_ok is always true.
+# Access checks: acl_ok comes from all_rows_selectable (the user may read every row: SELECT on the table or
+# the columns, no securityQuals); without it only leakproof operator functions see pg_statistic data
+# (statistic_proc_security_check). The privileges checked are the current user's (RelOptInfo.userid is not
+# set here).
 #
 # Upstream: src/backend/utils/adt/selfuncs.c (examine_variable, examine_simple_variable,
 # get_restriction_variable, get_join_variables, get_variable_numdistinct, statistic_proc_security_check,
+# all_rows_selectable,
 # strip_all_phvs_deep), src/backend/utils/cache/lsyscache.c (get_attstatsslot, comparison_ops_are_compatible),
 # src/backend/optimizer/util/plancat.c (has_unique_index).
 
@@ -52,6 +54,15 @@ from backend.nodes.generated.primnodes import (Alias);
 from backend.nodes.generated.pathnodes import (StatisticExtInfo);
 from backend.statistics.extstats_load import (STATS_EXT_KIND_EXPRESSIONS, statext_expressions_text);
 from backend.statistics.stat_expr_codec import (statExprElementFields, statExprInt);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.catalog.aclchk import (ACL_SELECT);
+from backend.catalog.aclchk_check import (pg_class_aclcheck, pg_attribute_aclcheck, pg_attribute_aclcheck_all,
+    ACLCHECK_OK, ACLMASK_ALL);
+from backend.nodes.bitmapset import (bms_members, bms_add_member, bms_make_singleton);
+from backend.nodes.generated.pathnodes import (AppendRelInfo);
+from backend.optimizer.util.vars import (FirstLowInvalidHeapAttributeNumber);
+from backend.optimizer.util.constfold import (get_func_leakproof);
+from backend.utils.cache.syscache import (SysCache);
 from backend.utils.adt.float import (float4in);
 
 pub const DEFAULT_EQ_SEL: float = 0.005;
@@ -118,6 +129,8 @@ pub class VarStat {
     pub var atttypmod: int = -1;
     pub var isunique: bool = false;
     pub var acl_ok: bool = true;
+    ## the catalogs statistic_proc_security_check reads proleakproof from when acl_ok is false
+    pub var aclCache: SysCache? = None;
 
     pub func constructor() { }
 }
@@ -316,6 +329,13 @@ pub safe func examine_variable(root: PRoot, node0: Node?, varRelid: int): VarSta
                             }
                             if (ix.indpred == None) {
                                 vd.stats = statsByKey(root, ix.indexoid, pos + 1, false);
+                                if (vd.stats != None) {
+                                    # the whole table must be selectable (selfuncs.c 5872)
+                                    vd.acl_ok = all_rows_selectable(root, rel.relid, None);
+                                    if (not vd.acl_ok) { vd.aclCache = Some(root.env.cache); }
+                                } else {
+                                    vd.acl_ok = true;
+                                }
                             }
                             if (vd.stats != None) { break; }
                         }
@@ -342,8 +362,8 @@ pub safe func examine_variable(root: PRoot, node0: Node?, varRelid: int): VarSta
                         }
                         if (equal(node, expr)) {
                             vd.stats = statext_expressions_load(root.env, info.statOid, rte.inh, pos);
-                            # all_rows_selectable: the planner plans for a superuser (see the header)
-                            vd.acl_ok = true;
+                            vd.acl_ok = all_rows_selectable(root, rel.relid, None);
+                            if (not vd.acl_ok) { vd.aclCache = Some(root.env.cache); }
                             break;
                         }
                         pos = pos + 1;
@@ -424,7 +444,14 @@ safe func examine_simple_variable(root: PRoot, v: Var, vd: VarStat): void {
     let rte = rtFetch(root, v.varno);
     if (rte.rtekind == RTE_RELATION) {
         d.stats = statsByKey(root, rte.relid, v.varattno, rte.inh);
-        d.acl_ok = true;
+        if (d.stats != None) {
+            let cols = bms_make_singleton(v.varattno - FirstLowInvalidHeapAttributeNumber);
+            d.acl_ok = all_rows_selectable(root, v.varno, Some(cols));
+            if (not d.acl_ok) { d.aclCache = Some(root.env.cache); }
+        } else {
+            # suppress any possible leakproofness checks later
+            d.acl_ok = true;
+        }
         return;
     }
     let isSub = rte.rtekind == RTE_SUBQUERY and not rte.inh;
@@ -732,10 +759,71 @@ pub safe func estimate_array_length_stats(env: PlannerEnv, root: PlannerInfo?, a
     return 10.0;
 }
 
+## all_rows_selectable(root, varno, varattnos): may the user read every row of the relation (and the columns
+## in `varattnos`, offset by FirstLowInvalidHeapAttributeNumber; None for the whole table)?
+pub safe func all_rows_selectable(root: PRoot, varno0: int, varattnos0: Bitmapset?): bool {
+    let cache = root.env.cache;
+    var varno = varno0;
+    var varattnos = varattnos0;
+    let userid = GetUserId();
+    # an inheritance child: check the root parent's permissions, mapping the columns up
+    while (varno < root.appinfos.length() and root.appinfos[varno] != None) {
+        let appinfo: AppendRelInfo = root.appinfos[varno]!;
+        let prte = rtFetch(root, appinfo.parent_relid);
+        if (prte.rtekind != RTE_RELATION) { break; }
+        var colnos: list[int] = [];
+        match (appinfo.parent_colnos) {
+            Some(c) => { colnos = c; }
+            None => { }
+        }
+        var parent_varattnos: Bitmapset? = None;
+        for (va in bms_members(varattnos)) {
+            let attno = va + FirstLowInvalidHeapAttributeNumber;
+            if (attno == 0) {
+                for (var a = 1; a <= appinfo.num_child_cols; a = a + 1) {
+                    if (a - 1 >= colnos.length() or colnos[a - 1] == 0) { return false; }
+                    let b = bms_add_member(parent_varattnos, colnos[a - 1] - FirstLowInvalidHeapAttributeNumber);
+                    parent_varattnos = Some(b);
+                }
+            } else {
+                var parent_attno = attno;
+                if (attno > 0) {
+                    if (attno > appinfo.num_child_cols or attno - 1 >= colnos.length()) { return false; }
+                    parent_attno = colnos[attno - 1];
+                    if (parent_attno == 0) { return false; }
+                }
+                let b = bms_add_member(parent_varattnos, parent_attno - FirstLowInvalidHeapAttributeNumber);
+                parent_varattnos = Some(b);
+            }
+        }
+        varno = appinfo.parent_relid;
+        varattnos = parent_varattnos;
+    }
+    let rte = rtFetch(root, varno);
+    if (rte.securityQuals != None and list_length(rte.securityQuals) > 0) { return false; }
+    if (pg_class_aclcheck(cache, rte.relid, userid, ACL_SELECT) == ACLCHECK_OK) { return true; }
+    if (varattnos == None) { return false; }
+    for (va in bms_members(varattnos)) {
+        let attno = va + FirstLowInvalidHeapAttributeNumber;
+        if (attno == 0) {
+            if (pg_attribute_aclcheck_all(cache, rte.relid, userid, ACL_SELECT, ACLMASK_ALL) != ACLCHECK_OK) {
+                return false;
+            }
+        } else {
+            if (pg_attribute_aclcheck(cache, rte.relid, attno, userid, ACL_SELECT) != ACLCHECK_OK) { return false; }
+        }
+    }
+    return true;
+}
+
 ## statistic_proc_security_check(vardata, func_oid).
 pub func statistic_proc_security_check(vd: VarStat, func_oid: int): bool {
     if (vd.acl_ok) { return true; }
-    return false;
+    if (func_oid == 0) { return false; }
+    match (vd.aclCache) {
+        Some(c) => { return get_func_leakproof(c, func_oid); }
+        None => { return false; }
+    }
 }
 
 ## comparison_ops_are_compatible(opno1, opno2) (lsyscache.c): both in one opfamily of an index AM with
