@@ -84,8 +84,12 @@
 - 2026-12-15: wave 14g finished (agent HEAD f52f3d8): foreign_data 2304 -> 25, publication 2229 -> 59, subscription
   795 -> 48 (no walreceiver: commands that must reach a publisher fail after upstream's checks; logical replication
   is a compatibility goal per specs, so this is a gap). Conflicts with 14d in 6 files (object-type lists, fmgr tables)
-  resolved by the lead in lead-integrate-14g 9d4f1a4 (fmgr regenerated: 2083 implemented); lead verify running in
-  $LOUP_PG_SCRATCH/lead/verify-int14g/.
+  resolved by the lead in lead-integrate-14g 9d4f1a4 (fmgr regenerated: 2083 implemented).
+- 2026-12-16: wave 14g MERGED (0623611, tree = lead-integrate-14g 9d4f1a4). Lead verify: check 0, build, 39/39 wire
+  identical, regress as above, units 190 + 61 timeouts all passing on rerun. Harness fix bf4942c: loup_server.sh
+  waits up to 300 s (LOUP_SERVER_START_SECS); a new binary's first start bootstraps the catalog in 52 s under load
+  ~14, past the old 30 s, and regress_each left the half-started server running (14h's first verify reported every
+  wire corpus as failing). 14h's verify (lead-integrate-14h 228d216 = 14g integration + 14h) rerunning.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).

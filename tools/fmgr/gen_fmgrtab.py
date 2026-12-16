@@ -53,7 +53,7 @@ FMGR = os.path.join(UTILS, "fmgr")
 
 # family -> the ADT modules whose functions its adapter module wraps (first module wins on a duplicate name)
 FAMILIES = [
-    ("int", ["bool", "int", "int8", "oid", "xid"]),
+    ("int", ["bool", "int", "int8", "oid", "xid", "pg_lsn"]),
     ("float", ["float", "pseudorandomfuncs"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
               "backend.utils.mb.mbutils_sql"]),
@@ -62,7 +62,7 @@ FAMILIES = [
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
-             "backend.catalog.pg_publication",
+             "backend.catalog.pg_publication", "backend.foreign.foreign",
              "backend.catalog.objectaddress", "amutils"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
