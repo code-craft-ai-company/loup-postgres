@@ -90,6 +90,18 @@
   waits up to 300 s (LOUP_SERVER_START_SECS); a new binary's first start bootstraps the catalog in 52 s under load
   ~14, past the old 30 s, and regress_each left the half-started server running (14h's first verify reported every
   wire corpus as failing). 14h's verify (lead-integrate-14h 228d216 = 14g integration + 14h) rerunning.
+- 2026-12-16: wave 14i finished (agent HEAD 60278a9, merged with main 91d02d6): GiST, SP-GiST (incl. inet/range
+  ops), GIN (fastupdate, VACUUM, jsonb, array_ops, tsvector), hash/btree EXCLUDE, REINDEX, CREATE INDEX
+  CONCURRENTLY, CHECKPOINT, amutils, opclass options, range/multirange ANALYZE + selectivity. Agent-verified: check 0,
+  build 7, 40/40 wire identical (new index-am.cases), units 179 + 79 timeouts all passing on rerun. Regress: spgist
+  40 -> 0, create_index_spgist 1154 -> 0, gist 248 -> 0, gin 173 -> 0, tsearch 168 -> 0, index_including_gist
+  119 -> 0, btree_index 4 -> 0, create_index 1222 -> 316, amutils 192 -> 33 (BRIN only), rangetypes 321 -> 33,
+  multirangetypes 726 -> 95, inherit 504 -> 420. Left: BRIN, DECLARE CURSOR (hash_index), jsonpath GIN ops scan
+  everything; status/wave14i-notes.md. A 3rd and-guard case (regexp_replace replaced only matches at offset 0 in one
+  build) added to native-and-guard-clobbers-var.md. Lead integration lead-integrate-14i 62f7484 (= 14h integration
+  + 14i, no conflicts, fmgr 2087) being verified in $LOUP_PG_SCRATCH/lead/verify-int14i/.
+  Wave 14k started from 91d02d6: SQL cursors (DECLARE/FETCH/MOVE/CLOSE, WITH HOLD, SCROLL, WHERE CURRENT OF,
+  pg_cursors, PL/pgSQL cursors; portals 1769, portals_p2 156; 567xx, wave14-cursors).
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
