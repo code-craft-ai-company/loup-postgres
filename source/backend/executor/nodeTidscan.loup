@@ -1,0 +1,270 @@
+@mode(host.dual)
+
+# The TidScan node: the rows of a relation at the TIDs its quals name (ctid = expr, ctid = ANY (array), an OR of
+# those, or WHERE CURRENT OF a cursor, whose row is followed along its update chain to the version the statement
+# sees).
+# Upstream: src/backend/executor/nodeTidscan.c (TidExprListCreate, TidListEval, TidNext, ExecInitTidScan,
+# ExecReScanTidScan), fetch_cursor_param_value (execCurrent.c).
+#
+# The cursor's row comes from the session's cursors through the resolver it installs (CurrentOfResolver: the
+# portals sit above the executor).
+
+from backend.nodes.nodes import (Node);
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.nodetags import (T_OpExpr, T_ScalarArrayOpExpr, T_CurrentOfExpr, T_Var);
+from backend.nodes.generated.plannodes import (TidScan);
+from backend.nodes.generated.primnodes import (OpExpr, ScalarArrayOpExpr, CurrentOfExpr, Var);
+from backend.utils.fmgr.datum import (Datum, arrayRefs);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.lsyscache import (get_rel_name);
+from backend.utils.time.snapmgr import (GetActiveSnapshot);
+from backend.access.table.tableam import (RelationGetDescr);
+from backend.access.heap.heapam import (HeapSlotDeformer, heap_fetch, heap_get_latest_tid);
+from backend.executor.execnodes import (PlanState, EState, ExprState, TupleTableSlot, CurrentOfResolver,
+    GetCurrentOfResolver, execError);
+from backend.executor.execExpr import (ExecInitExpr);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.executor.execScan import (ScanState, buildContext);
+from backend.executor.nodeSeqscan import (scanRelid);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_UNDEFINED_OBJECT, ERRCODE_DATATYPE_MISMATCH,
+    ERRCODE_FEATURE_NOT_SUPPORTED);
+
+## REFCURSOROID.
+const REFCURSOROID: int = 1790;
+
+## A TID datum (6 bytes) as block * 65536 + offset; -1 when it is not a valid item pointer (offset 0).
+func tidWord(d: Datum): int {
+    match d {
+        Datum.Bytes(b) => {
+            if (b.length() < 6) { return -1; }
+            let hi = b[0] | (b[1] << 8);
+            let lo = b[2] | (b[3] << 8);
+            let off = b[4] | (b[5] << 8);
+            if (off == 0) { return -1; }
+            return ((hi << 16) | lo) * 65536 + off;
+        }
+        _ => { return -1; }
+    }
+}
+
+## A ctid Var (IsCTIDVar after setrefs).
+func isCtidVar(n: Node): bool {
+    if (n.tag != T_Var) { return false; }
+    let v = n as Var;
+    return v.varattno == -1;
+}
+
+## TidExpr: how one tidqual gives TIDs.
+class TidExpr {
+    ## The ctid = expr / ctid = ANY (array) argument (None for CURRENT OF).
+    pub var expr: ExprState? = None;
+    pub var isArray: bool = false;
+    pub var cexpr: CurrentOfExpr? = None;
+    pub func constructor() { }
+}
+
+pub class TidScanState : ScanState {
+    var relid: int = 0;
+    var rel: Relation? = None;
+    var deformer: HeapSlotDeformer? = None;
+    var tidexprs: list[TidExpr] = [];
+    var isCurrentOf: bool = false;
+    ## The TIDs to fetch (TidListEval), sorted and unique but for CURRENT OF, and the next one.
+    var tids: list[int] = [];
+    var evaluated: bool = false;
+    var pos: int = 0;
+
+    pub func constructor(plan: Node?, estate: EState, relid: int) {
+        super(plan, estate);
+        self.relid = relid;
+    }
+
+    modifier func addTidExpr(t: TidExpr): void {
+        self.tidexprs.push(t);
+        if (t.cexpr != None) { self.isCurrentOf = true; }
+    }
+
+    modifier func setRelation(r: Relation, d: HeapSlotDeformer): void {
+        self.rel = Some(r);
+        self.deformer = Some(d);
+    }
+
+    ## fetch_cursor_param_value: the cursor name in refcursor parameter `paramId`.
+    func cursorParam(paramId: int): string {
+        let prm = self.state.es_param_list_info;
+        if (paramId > 0 and paramId <= prm.numParams) {
+            let i = paramId - 1;
+            if (prm.ptype[i] != 0 and not prm.isnull[i]) {
+                if (prm.ptype[i] != REFCURSOROID) {
+                    throw PgError(makeError(ERRCODE_DATATYPE_MISMATCH, "type of parameter " + paramId.to_string()
+                        + " does not match that when preparing the plan (refcursor)", "execCurrent.c", 278,
+                        "fetch_cursor_param_value"));
+                }
+                match prm.refs[i] {
+                    Datum.Text(t) => { return t; }
+                    _ => {}
+                }
+            }
+        }
+        throw PgError(makeError(ERRCODE_UNDEFINED_OBJECT, "no value found for parameter " + paramId.to_string(),
+            "execCurrent.c", 290, "fetch_cursor_param_value"));
+    }
+
+    ## TidListEval.
+    safe modifier func evalTids(): void {
+        var out: list[int] = [];
+        var nblocks = 0;
+        match (self.rel) {
+            Some(r) => { nblocks = r.br.nblocks; }
+            None => {}
+        }
+        for (te in self.tidexprs) {
+            match (te.cexpr) {
+                Some(c) => {
+                    var name = c.cursor_name ?? "";
+                    if (c.cursor_name == None) { name = self.cursorParam(c.cursor_param); }
+                    var tableName = "";
+                    match (get_rel_name(self.state.es_catalog, self.relid)) {
+                        Some(n) => { tableName = n; }
+                        None => {
+                            throw execError("cache lookup failed for relation " + self.relid.to_string(),
+                                "execCurrent.c", 63, "execCurrentOf");
+                        }
+                    }
+                    var t = -1;
+                    match (GetCurrentOfResolver()) {
+                        Some(res) => { t = res.resolve(name, self.relid, tableName); }
+                        None => {
+                            throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                                "WHERE CURRENT OF needs the session's cursors", "execCurrent.c", 0, "execCurrentOf"));
+                        }
+                    }
+                    if (t >= 0 and t % 65536 != 0 and t / 65536 < nblocks) { out.push(t); }
+                    continue;
+                }
+                None => {}
+            }
+            var st: ExprState = te.expr!;
+            let w = ExecEvalExpr(edits: st, edits: self.ps_ExprContext);
+            if (st.regnull[0]) { continue; }
+            if (not te.isArray) {
+                let t = tidWord(st.regref[0]);
+                if (t >= 0 and t / 65536 < nblocks) { out.push(t); }
+                continue;
+            }
+            match st.regref[0] {
+                Datum.Array(a) => {
+                    let lane = arrayRefs(a);
+                    var count = 1;
+                    if (a.dims.length() == 0) { count = 0; }
+                    for (d in a.dims) { count = count * d; }
+                    for (var i = 0; i < count; i = i + 1) {
+                        if (a.nulls.length() > 0 and a.nulls[i]) { continue; }
+                        let t = tidWord(lane[i]);
+                        if (t >= 0 and t / 65536 < nblocks) { out.push(t); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if (out.length() > 1) {
+            # sort and drop duplicates (the TIDs are block * 65536 + offset)
+            let sorted = sortTidWords(out);
+            var uniq: list[int] = [];
+            for (t in sorted) {
+                if (uniq.length() == 0 or uniq[uniq.length() - 1] != t) { uniq.push(t); }
+            }
+            out = uniq;
+        }
+        self.tids = out;
+        self.evaluated = true;
+        self.pos = 0;
+    }
+
+    ## TidNext.
+    override pub safe modifier func accessNext(): TupleTableSlot {
+        if (not self.evaluated) { self.evalTids(); }
+        var slot = self.ss_ScanTupleSlot;
+        let r: Relation = self.rel!;
+        let d: HeapSlotDeformer = self.deformer!;
+        while (self.pos < self.tids.length()) {
+            var t = self.tids[self.pos];
+            self.pos = self.pos + 1;
+            let snap = GetActiveSnapshot();
+            if (self.isCurrentOf) { t = heap_get_latest_tid(r, t, snap); }
+            slot.clear();
+            if (heap_fetch(r, t / 65536, t % 65536, snap, d, edits: slot)) { return slot; }
+        }
+        slot.clear();
+        return slot;
+    }
+
+    override pub safe modifier func rescan(): void {
+        self.evaluated = false;
+        self.tids = [];
+        self.pos = 0;
+    }
+
+    override pub safe modifier func end(): void { }
+}
+
+## ExecInitTidScan.
+pub safe func ExecInitTidScan(node: Node, estate: EState, eflags: int): PlanState {
+    let s = node as TidScan;
+    let relid = scanRelid(estate, s.scanrelid);
+    var ts = TidScanState(Some(node), estate, relid);
+    if (estate.es_catalog.version().hasRelation(relid)) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "TID scans of system catalogs are not supported yet",
+            "nodeTidscan.c", 0, "ExecInitTidScan"));
+    }
+    ts.setScanType(RelationGetDescr(estate.es_catalog, relid));
+    let rel = RelationIdGetRelation(estate.es_catalog, relid);
+    let d = HeapSlotDeformer(rel.desc, relid);
+    var slot = ts.ss_ScanTupleSlot;
+    slot.setDeformer(d);
+    ts.setRelation(rel, d);
+    ts.initScanCommon(s.scanrelid);
+    # TidExprListCreate
+    for (c in listCells(s.tidquals)) {
+        let n: Node = c!;
+        var te = TidExpr();
+        if (n.tag == T_OpExpr) {
+            let op = n as OpExpr;
+            let args = listCells(op.args);
+            var arg = args[1];
+            let a0: Node = args[0]!;
+            if (not isCtidVar(a0)) { arg = args[0]; }
+            let es = ExecInitExpr(arg, buildContext(ts));
+            te.expr = Some(es);
+        } else if (n.tag == T_ScalarArrayOpExpr) {
+            let sa = n as ScalarArrayOpExpr;
+            let args = listCells(sa.args);
+            let es = ExecInitExpr(args[1], buildContext(ts));
+            te.expr = Some(es);
+            te.isArray = true;
+        } else if (n.tag == T_CurrentOfExpr) {
+            let ce: CurrentOfExpr = n as CurrentOfExpr;
+            te.cexpr = Some(ce);
+        } else {
+            throw execError("could not identify CTID expression", "nodeTidscan.c", 109, "TidExprListCreate");
+        }
+        ts.addTidExpr(te);
+    }
+    return ts;
+}
+
+## The TIDs in ascending order (insertion sort: the lists are short).
+func sortTidWords(xs: list[int]): list[int] {
+    var out: list[int] = [];
+    for (x in xs) {
+        var i = out.length();
+        out.push(x);
+        while (i > 0 and out[i - 1] > x) {
+            out[i] = out[i - 1];
+            i = i - 1;
+        }
+        out[i] = x;
+    }
+    return out;
+}

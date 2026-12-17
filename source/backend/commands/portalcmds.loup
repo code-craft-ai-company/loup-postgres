@@ -1,0 +1,269 @@
+@mode(host.dual)
+
+# SQL cursors: DECLARE CURSOR (PerformCursorOpen), FETCH and MOVE (PerformPortalFetch), CLOSE and CLOSE ALL
+# (PerformPortalClose), and what happens to cursors when a transaction or subtransaction ends
+# (PreCommit_Portals, AtAbort_Portals, AtSubCommit_Portals, AtSubAbort_Portals). The session, SQL functions and
+# PL/pgSQL each run these with their own CursorEnv over the session's portals.
+# Upstream: src/backend/commands/portalcmds.c, the transaction-end parts of src/backend/utils/mmgr/portalmem.c.
+
+from backend.nodes.nodes import (Node);
+from backend.nodes.generated.parsenodes import (DeclareCursorStmt, FetchStmt, ClosePortalStmt, Query);
+from backend.nodes.generated.plannodes import (PlannedStmt);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.generated.node_enums import (CMD_SELECT);
+from backend.parser.parse_node import (ParseEnv);
+from backend.rewrite.rewriteHandler import (QueryRewrite);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.optimizer.plan.planner import (standard_planner);
+from backend.executor.execnodes import (ParamListInfo, QueryEnvBase);
+from backend.executor.execAmi import (ExecSupportsBackwardScan);
+from backend.access.common.printtup import (DestReceiver);
+from backend.access.transam.xact import (currentXact, haveCurrentXact, GetCurrentTransactionNestLevel);
+from backend.nodes.generated.nodetags import (T_DeclareCursorStmt, T_FetchStmt, T_ClosePortalStmt);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.time.snapmgr import (Snapshot, GetActiveSnapshot, CopySnapshot);
+from backend.utils.mmgr.portalmem import (Portal, PortalTable, PORTAL_READY, PORTAL_ACTIVE, CURSOR_OPT_SCROLL,
+    CURSOR_OPT_NO_SCROLL, CURSOR_OPT_HOLD);
+from backend.tcop.pquery_fetch import (PortalStartCursor, PortalRunFetch, PortalCleanupCursor,
+    PersistHoldablePortal);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INVALID_CURSOR_NAME, ERRCODE_UNDEFINED_CURSOR, ERRCODE_INTERNAL_ERROR);
+
+## What running a cursor statement needs: the session's portals and catalog, the statement's analysis and
+## planner environments and parameters, the (sub)transaction nesting level new cursors belong to, the statement's
+## start (pg_cursors.creation_time) and text.
+pub class CursorEnv {
+    pub let portals: PortalTable;
+    pub let env: ParseEnv;
+    pub let penv: PlannerEnv;
+    pub let catalog: SysCache;
+    pub var params: ParamListInfo? = None;
+    pub var queryEnv: Option[QueryEnvBase] = None;
+    pub var level: int = 1;
+    pub var creationTime: int = 0;
+    pub var sourceText: string = "";
+    ## The statement is the client's (not a function's): DECLARE outside a transaction block is an error.
+    pub var isTopLevel: bool = true;
+
+    pub func constructor(portals: PortalTable, env: ParseEnv, penv: PlannerEnv, catalog: SysCache) {
+        self.portals = portals;
+        self.env = env;
+        self.penv = penv;
+        self.catalog = catalog;
+    }
+}
+
+## The session's portals, for the cursor statements of SQL functions (which run below the session).
+var SESSION_PORTALS: list[PortalTable] = [];
+
+## The session registers its portals.
+pub safe func SetSessionPortals(pt: PortalTable): void { SESSION_PORTALS = [pt]; }
+
+## A cursor statement (DECLARE, FETCH / MOVE, CLOSE) of a SQL function's body, run as ProcessUtility does for a
+## statement that is not the client's (isTopLevel false; a FETCH's rows go nowhere). False when `stmt` is no
+## cursor statement or there is no session.
+pub safe func RunCursorUtility(stmt: Node?, env: ParseEnv, penv: PlannerEnv, params: ParamListInfo?,
+        sourceText: string): bool {
+    if (SESSION_PORTALS.length() == 0 or stmt == None) { return false; }
+    let pt = SESSION_PORTALS[0];
+    let n: Node = stmt!;
+    let tag = n.tag;
+    if (tag != T_DeclareCursorStmt and tag != T_FetchStmt and tag != T_ClosePortalStmt) { return false; }
+    var cx = CursorEnv(pt, env, penv, env.cache);
+    cx.params = params;
+    cx.level = GetCurrentTransactionNestLevel();
+    if (haveCurrentXact()) { cx.creationTime = currentXact().stmtStartTimestamp; }
+    cx.sourceText = sourceText;
+    cx.isTopLevel = false;
+    if (tag == T_DeclareCursorStmt) {
+        let d: DeclareCursorStmt = n as DeclareCursorStmt;
+        PerformCursorOpen(cx, d);
+    } else if (tag == T_FetchStmt) {
+        let f: FetchStmt = n as FetchStmt;
+        var none = DestReceiver();
+        PerformPortalFetch(cx, f, edits: none);
+    } else {
+        let c: ClosePortalStmt = n as ClosePortalStmt;
+        PerformPortalClose(pt, c);
+    }
+    return true;
+}
+
+func emptyNameError(line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INVALID_CURSOR_NAME, "invalid cursor name: must not be empty", "portalcmds.c",
+        line, routine));
+}
+
+func noCursorError(name: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_UNDEFINED_CURSOR, "cursor \"" + name + "\" does not exist", "portalcmds.c", line,
+        routine));
+}
+
+## copyParamList: a cursor keeps its own copy of the parameters it was opened with.
+pub safe func copyCursorParams(params: ParamListInfo?): ParamListInfo? {
+    match (params) {
+        Some(p) => {
+            var c = ParamListInfo();
+            for (var i = 0; i < p.numParams; i = i + 1) { c.add(p.ptype[i], p.values[i], p.refs[i], p.isnull[i]); }
+            return Some(c);
+        }
+        None => { return None; }
+    }
+}
+
+## A cursor declared with neither SCROLL nor NO SCROLL is scrollable when its plan locks no rows and can run
+## backwards (PerformCursorOpen, SPI_cursor_open).
+pub func cursorScrollOption(catalog: SysCache, options: int, stmt: PlannedStmt): int {
+    if ((options & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL)) != 0) { return options; }
+    if (stmt.rowMarks == None and ExecSupportsBackwardScan(catalog, stmt.planTree)) {
+        return options | CURSOR_OPT_SCROLL;
+    }
+    return options | CURSOR_OPT_NO_SCROLL;
+}
+
+## The snapshot a cursor reads with: the running statement's.
+pub safe func cursorSnapshot(): Snapshot {
+    return CopySnapshot(GetActiveSnapshot());
+}
+
+## PerformCursorOpen: DECLARE name CURSOR FOR query.
+pub safe func PerformCursorOpen(cx: CursorEnv, cstmt: DeclareCursorStmt): void {
+    let name = cstmt.portalname ?? "";
+    if (name == "") { throw emptyNameError(61, "PerformCursorOpen"); }
+    if ((cstmt.options & CURSOR_OPT_HOLD) == 0 and haveCurrentXact()) {
+        var x = currentXact();
+        x.CheckTransactionBlock(cx.isTopLevel, true, "DECLARE CURSOR");
+    }
+    # the query was analyzed with the DECLARE; a cached statement is planned again, so rewrite a copy
+    let qn = copyObject(cstmt.query);
+    let query: Query = qn! as Query;
+    let rewritten = QueryRewrite(cx.env, query);
+    if (rewritten.length() != 1) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "non-SELECT statement in DECLARE CURSOR", "portalcmds.c", 94,
+            "PerformCursorOpen"));
+    }
+    let rq = rewritten[0];
+    if (rq.commandType != CMD_SELECT) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "non-SELECT statement in DECLARE CURSOR", "portalcmds.c", 99,
+            "PerformCursorOpen"));
+    }
+    let plan = standard_planner(cx.penv, rq, cstmt.options);
+    var warnings: list[ErrorData] = [];
+    var pt = cx.portals;
+    let p = pt.create(name, false, false, edits: warnings, cx.level);
+    var pp = p;
+    pp.sourceText = cx.sourceText;
+    pp.commandTag = "SELECT";
+    pp.stmts = [plan];
+    pp.creationTime = cx.creationTime;
+    pp.cursorOptions = cursorScrollOption(cx.catalog, cstmt.options, plan);
+    pp.visible = true;
+    try {
+        PortalStartCursor(p, plan, cx.catalog, copyCursorParams(cx.params), cursorSnapshot(), cx.queryEnv);
+    } catch (PgError as e) {
+        # the portal is dropped with its transaction (or subtransaction); upstream leaves it failed
+        pp.status = 5;
+        throw e;
+    }
+}
+
+## PerformPortalFetch: FETCH / MOVE; returns the command tag ("FETCH n" / "MOVE n"). Rows go to `dest`.
+pub safe func PerformPortalFetch(cx: CursorEnv, stmt: FetchStmt, edits dest: DestReceiver): string {
+    let name = stmt.portalname ?? "";
+    if (name == "") { throw emptyNameError(190, "PerformPortalFetch"); }
+    var target = Portal("");
+    match (cx.portals.get(name)) {
+        Some(p) => { target = p; }
+        None => { throw noCursorError(name, 198, "PerformPortalFetch"); }
+    }
+    let n = PortalRunFetch(target, stmt.direction, stmt.howMany, edits: dest, stmt.ismove);
+    if (stmt.ismove) { return "MOVE " + n.to_string(); }
+    return "FETCH " + n.to_string();
+}
+
+## The portal FETCH reads (for the row type of an extended-protocol FETCH); the errors of PerformPortalFetch.
+pub func FetchTargetPortal(portals: PortalTable, stmt: FetchStmt): Portal {
+    let name = stmt.portalname ?? "";
+    if (name == "") { throw emptyNameError(190, "PerformPortalFetch"); }
+    match (portals.get(name)) {
+        Some(p) => { return p; }
+        None => { throw noCursorError(name, 198, "PerformPortalFetch"); }
+    }
+}
+
+## PortalDrop of a cursor: its executor is shut down.
+pub safe func DropCursorPortal(portals: PortalTable, p: Portal): void {
+    var pt = portals;
+    pt.drop(p);
+    PortalCleanupCursor(p);
+}
+
+## PerformPortalClose: CLOSE name, or CLOSE ALL (no name).
+pub safe func PerformPortalClose(portals: PortalTable, stmt: ClosePortalStmt): void {
+    match (stmt.portalname) {
+        None => {
+            var pt = portals;
+            let dropped = pt.takeAll();
+            for (p in dropped) { PortalCleanupCursor(p); }
+        }
+        Some(name) => {
+            if (name == "") { throw emptyNameError(241, "PerformPortalClose"); }
+            match (portals.get(name)) {
+                Some(p) => { DropCursorPortal(portals, p); }
+                None => { throw noCursorError(name, 251, "PerformPortalClose"); }
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- transaction end
+
+## PreCommit_Portals: the holdable cursors the transaction made keep their rows (PersistHoldablePortal) and are
+## held over; an error here makes the commit an abort.
+pub safe func PreCommitPortals(portals: PortalTable): void {
+    for (p in portals.portals) {
+        if ((p.cursorOptions & CURSOR_OPT_HOLD) != 0 and not p.isHeld() and p.status == PORTAL_READY) {
+            PersistHoldablePortal(p);
+            var q = p;
+            q.createLevel = 0;
+        }
+    }
+}
+
+## AtAbort_Portals / AtCleanup_Portals and AtCommit's drop: the portals the transaction made go (the active
+## ones too at abort); their executors are shut down (torn down at abort).
+pub safe func AtEndPortals(portals: PortalTable, isCommit: bool): void {
+    var pt = portals;
+    if (pt.portals.length() == 0) { return; }
+    let dropped = pt.takeAtTransactionEnd(not isCommit);
+    for (p in dropped) {
+        if (not isCommit) {
+            var q = p;
+            q.status = 5;
+        }
+        try {
+            PortalCleanupCursor(p);
+        } catch (PgError as e) {
+            # the cleanup of a dropped portal cannot fail the transaction end
+        }
+    }
+}
+
+## AtSubCommit_Portals / AtSubAbort_Portals + AtSubCleanup_Portals for the subtransaction at nest level `level`.
+pub safe func AtSubEndPortals(portals: PortalTable, isCommit: bool, level: int): void {
+    var pt = portals;
+    if (pt.portals.length() == 0) { return; }
+    if (isCommit) {
+        pt.atSubCommit(level);
+        return;
+    }
+    let dropped = pt.takeAtSubAbort(level);
+    for (p in dropped) {
+        var q = p;
+        q.status = 5;
+        try {
+            PortalCleanupCursor(p);
+        } catch (PgError as e) {
+        }
+    }
+}
