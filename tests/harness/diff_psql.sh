@@ -3,6 +3,9 @@
 # cluster and the Loup server, and diff the outputs. Exit 0 when identical.
 # Lines between "@begin" and "@end" form one script fed to psql on stdin (psql -f -): for meta-commands mixed
 # with SQL (\bind, \parse, pipelines) and for several commands in one session.
+# A line with several statements whose later ones raise NOTICE/INFO is not deterministic: psql (15+) fetches the
+# next result before printing the current one, so a notice can come out before the previous command's tag
+# depending on server timing. Put such cases in an @begin/@end block (one statement at a time).
 #   tests/harness/diff_psql.sh tests/compat/wire/syntax-errors.cases
 set -euo pipefail
 cd "$(dirname "$0")/../.."
