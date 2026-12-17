@@ -115,6 +115,8 @@
   checks clean with and without it. 14h itself: SQL functions keep one executor state per call site (leak
   12,404 -> 148 B/call, 164,195 -> 163 multi-statement), CTAS/SELECT INTO/matviews (matview 763 -> 6, select_into
   49 -> 0); left: information_schema rows grow (Datum payloads never freed); status/wave14h-notes.md.
+  Wave 14l started from main 9078e93 + lead-integrate-14i: temporal constraints (WITHOUT OVERLAPS PK/UNIQUE,
+  PERIOD foreign keys, FOR PORTION OF; without_overlaps 2173; 568xx, wave14-temporal).
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
