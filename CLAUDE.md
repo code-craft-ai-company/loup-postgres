@@ -42,7 +42,9 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   variable names). Lists are values: `var xs = o.items;` is a copy, so changes to `xs` must be stored back
   (`o.items = xs;`); forgetting it made every btree split take the leftmost split point (nbtsplitloc, fixed 1e9d2eb). Repros in `status/loup-asks/`. A method that writes a `var` field must be `modifier`, and calling one on anything but `self` needs `safe { }` (or a `safe func`;
   a parameter it mutates is `edits p` / `f(edits: x)`). A module-level `let` initialised from an IMPORTED const sees
-  None (status/loup-asks/module-let-imported-const.md): build such tables lazily. Floats: never call `core.math` directly, use `source/port/libm.loup`
+  None (status/loup-asks/module-let-imported-const.md): build such tables lazily. In a class body, use as a value (`FmgrInfo(fn, ...)`) only module functions declared ABOVE the class:
+  a later-declared one made 1.36.1's front end bind the class's constructor calls to an unrelated built-in in some
+  module graphs (status/loup-asks/frontend-constructor-resolves-to-builtin.md). Floats: never call `core.math` directly, use `source/port/libm.loup`
   (integer-exponent `pow` is inexact and huge exponents throw; the libOS lane's sin/exp/... are not glibc's);
   widen `float32` with an explicit `x as float` (implicit widening keeps the float32 bits under `reinterpret`). Natively every `Result`/`Option`
   return heap-allocates (115-180 ns a call against 7 ns for a plain return): mind it on per-row paths (specs/fmgr.md). Natively each empty list field of a new object costs ~100 ns and `let x = o.f` of a
@@ -79,6 +81,10 @@ The server runs for a long time, and these patterns make native code grow on eve
   if `f` is overwritten while `x` lives, `x` is freed under you (planner `curOuterRels`, wave 13a;
   status/loup-asks/native-release-recursion-param-nestloop.md). Copy it (`bms_copy(o.f)`) or read through a variable
   typed as the declaring class before overwriting the field.
+- Natively, `let t: T = o.f! as T;` (a downcast of a field) is a borrow too: clearing or overwriting `o.f` while
+  `t` is used frees it when the field was its only owner (REFRESH of a UNION ALL matview, wave 14h;
+  status/loup-asks/native-downcast-of-field-borrows.md). Hold it in a list (`let keep: list[Node?] = [o.f];`)
+  until `t` is done.
 - Never pass a list field of a local straight to a call that may raise (`check(item.nspace)` where `item`
   holds a call's result): on the raise edge the local is freed before the field's count is dropped, which writes to
   freed memory (loup#2648; corrupted the heap after "table name specified more than once", wave 13d;
