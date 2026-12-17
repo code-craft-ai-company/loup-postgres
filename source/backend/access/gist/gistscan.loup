@@ -1,0 +1,489 @@
+@mode(host.dual)
+
+# Scans of a GiST index: a best-first search driven by a pairing heap of pages and heap items, ordered by the
+# ORDER BY distances (then heap items before pages, which makes a plain scan depth-first); a plain scan returns
+# a leaf page's matches in page order.
+# Upstream: src/backend/access/gist/gistget.c (gistindex_keytest, gistScanPage, getNextGISTSearchItem,
+# getNextNearest, gistgettuple, gistgetbitmap), gistscan.c (pairingheap_GISTSearchItem_cmp, gistbeginscan,
+# gistrescan), src/backend/lib/pairingheap.c (the heap, kept here as an arena of item numbers).
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdIsDead, ItemIdGetOffset,
+    FirstOffsetNumber);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage);
+from backend.access.gist.gist_private import (GistState, gistError, gistcheckpage, GistPageIsLeaf,
+    GistPageIsDeleted, GistTupleIsInvalid, gistPageTuple, GIST_ROOT_BLKNO, InvalidBlockNumber);
+from backend.access.gist.gistutil import (GistKeys, gistPageKeysOf, gistFetchKeys, initGISTstate);
+from backend.access.nbtree.nbtpage import (readTid, itBlock);
+from backend.access.common.scankey import (ScanKey, SK_ISNULL, SK_SEARCHNULL, SK_SEARCHNOTNULL, SK_SEARCHARRAY);
+from backend.access.index.genam import (IndexScanDesc, TIDBitmap);
+from backend.access.heap.heapam import (HeapSlotDeformer, heap_hot_fetch);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.time.snapmgr import (Snapshot);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.adt.float import (float8_cmp_internal);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from port.libm import (get_float8_infinity);
+
+## A scan of a GiST index of a heap relation.
+pub class GistScanDesc : IndexScanDesc {
+    let st: GistState;
+    let index: Relation;
+    let heap: Relation;
+    let snapshot: Snapshot;
+    let heapDeformer: HeapSlotDeformer;
+    var qualOk: bool = true;
+    var firstCall: bool = true;
+    # the search items (GISTSearchItem): block (InvalidBlockNumber for a heap item), heap TID, rechecks, the
+    # distances (norderbys per item) and the fetched values (index-only scans)
+    var qBlk: list[int] = [];
+    var qTid: list[int] = [];
+    var qRecheck: list[bool] = [];
+    var qRecheckDist: list[bool] = [];
+    var qDist: list[float] = [];
+    var qDistNull: list[bool] = [];
+    var qFetch: list[int] = [];
+    var fetched: list[GistKeys] = [];
+    # the pairing heap over item numbers (-1: none)
+    var phFirstChild: list[int] = [];
+    var phNextSibling: list[int] = [];
+    var phRoot: int = -1;
+    # the matches of the current leaf page of a plain scan
+    var pageTid: list[int] = [];
+    var pageRecheck: list[bool] = [];
+    var pageFetch: list[int] = [];
+    var curPageData: int = 0;
+    # gistindex_keytest's results
+    var curDist: list[float] = [];
+    var curDistNull: list[bool] = [];
+    var curRecheck: bool = false;
+    var curRecheckDist: bool = false;
+    # an array key's current element (bitmap scans of `= ANY (array)`): per key, -1 when not an array
+    var arrayPos: list[int] = [];
+
+    pub func constructor(info: IndexRelInfo, itupDesc: TupleDesc, st: GistState, index: Relation, heap: Relation,
+            snapshot: Snapshot, heapDeformer: HeapSlotDeformer) {
+        super(info, itupDesc);
+        self.st = st;
+        self.index = index;
+        self.heap = heap;
+        self.snapshot = snapshot;
+        self.heapDeformer = heapDeformer;
+    }
+
+    ## gistrescan.
+    override pub safe modifier func rescan(keys: list[ScanKey], forward: bool): void {
+        self.keys = keys;
+        self.forward = forward;
+        self.tid = -1;
+        self.resetQueue();
+        self.firstCall = true;
+        self.qualOk = true;
+        var ap: list[int] = [];
+        for (k in keys) {
+            if ((k.flags & SK_ISNULL) != 0 and (k.flags & (SK_SEARCHNULL | SK_SEARCHNOTNULL)) == 0) {
+                self.qualOk = false;
+            }
+            if ((k.flags & SK_SEARCHARRAY) != 0) { ap.push(0); } else { ap.push(-1); }
+        }
+        self.arrayPos = ap;
+    }
+
+    safe modifier func resetQueue(): void {
+        self.qBlk = [];
+        self.qTid = [];
+        self.qRecheck = [];
+        self.qRecheckDist = [];
+        self.qDist = [];
+        self.qDistNull = [];
+        self.qFetch = [];
+        self.fetched = [];
+        self.phFirstChild = [];
+        self.phNextSibling = [];
+        self.phRoot = -1;
+        self.pageTid = [];
+        self.pageRecheck = [];
+        self.pageFetch = [];
+        self.curPageData = 0;
+    }
+
+    # ------------------------------------------------------------ the pairing heap
+
+    ## pairingheap_GISTSearchItem_cmp: > 0 when `a` comes first.
+    func itemCmp(a: int, b: int): int {
+        let n = self.orderBys.length();
+        for (var i = 0; i < n; i = i + 1) {
+            let na = self.qDistNull[a * n + i];
+            let nb = self.qDistNull[b * n + i];
+            if (na) {
+                if (not nb) { return -1; }
+            } else if (nb) {
+                return 1;
+            } else {
+                let c = 0 - float8_cmp_internal(self.qDist[a * n + i], self.qDist[b * n + i]);
+                if (c != 0) { return c; }
+            }
+        }
+        let ha = self.qBlk[a] == InvalidBlockNumber;
+        let hb = self.qBlk[b] == InvalidBlockNumber;
+        if (ha and not hb) { return 1; }
+        if (not ha and hb) { return -1; }
+        return 0;
+    }
+
+    ## merge: the root of the heap made of `a` and `b`.
+    modifier func phMerge(a0: int, b0: int): int {
+        var a = a0;
+        var b = b0;
+        if (a == -1) { return b; }
+        if (b == -1) { return a; }
+        if (self.itemCmp(a, b) < 0) {
+            let t = a;
+            a = b;
+            b = t;
+        }
+        self.phNextSibling[b] = self.phFirstChild[a];
+        self.phFirstChild[a] = b;
+        return a;
+    }
+
+    modifier func phAdd(node: int): void {
+        self.phFirstChild[node] = -1;
+        self.phRoot = self.phMerge(self.phRoot, node);
+        self.phNextSibling[self.phRoot] = -1;
+    }
+
+    modifier func phMergeChildren(children: int): int {
+        if (children == -1 or self.phNextSibling[children] == -1) { return children; }
+        var next = children;
+        var pairs = -1;
+        while (true) {
+            var curr = next;
+            if (curr == -1) { break; }
+            if (self.phNextSibling[curr] == -1) {
+                self.phNextSibling[curr] = pairs;
+                pairs = curr;
+                break;
+            }
+            let sib = self.phNextSibling[curr];
+            next = self.phNextSibling[sib];
+            curr = self.phMerge(curr, sib);
+            self.phNextSibling[curr] = pairs;
+            pairs = curr;
+        }
+        var newroot = pairs;
+        next = self.phNextSibling[pairs];
+        while (next != -1) {
+            let curr = next;
+            next = self.phNextSibling[curr];
+            newroot = self.phMerge(newroot, curr);
+        }
+        return newroot;
+    }
+
+    modifier func phRemoveFirst(): int {
+        let result = self.phRoot;
+        let children = self.phFirstChild[result];
+        self.phRoot = self.phMergeChildren(children);
+        if (self.phRoot != -1) { self.phNextSibling[self.phRoot] = -1; }
+        return result;
+    }
+
+    ## A new search item with the current distances.
+    modifier func newItem(blk: int, tid: int, recheck: bool, recheckDist: bool, fetch: int): int {
+        let id = self.qBlk.length();
+        self.qBlk.push(blk);
+        self.qTid.push(tid);
+        self.qRecheck.push(recheck);
+        self.qRecheckDist.push(recheckDist);
+        self.qFetch.push(fetch);
+        let n = self.orderBys.length();
+        for (var i = 0; i < n; i = i + 1) {
+            self.qDist.push(self.curDist[i]);
+            self.qDistNull.push(self.curDistNull[i]);
+        }
+        self.phFirstChild.push(-1);
+        self.phNextSibling.push(-1);
+        return id;
+    }
+
+    # ------------------------------------------------------------ the search
+
+    ## The argument of key `k` (the current element of an array key).
+    func keyArgRef(ki: int, k: ScanKey): Datum {
+        if (self.arrayPos[ki] >= 0) { return k.arrRefs[self.arrayPos[ki]]; }
+        return k.argRef;
+    }
+
+    func keyArgWord(ki: int, k: ScanKey): int {
+        if (self.arrayPos[ki] >= 0 and k.argByval) { return k.arrWords[self.arrayPos[ki]]; }
+        return k.argWord;
+    }
+
+    ## gistindex_keytest: whether the tuple at `off` can match (sets curRecheck, curRecheckDist, curDist).
+    safe modifier func keytest(page: PageData, off: int, leaf: bool, k: GistKeys): bool {
+        self.curRecheck = false;
+        self.curRecheckDist = false;
+        let n = self.orderBys.length();
+        let st = self.st;
+        let keys = self.keys;
+        for (var ki = 0; ki < keys.length(); ki = ki + 1) {
+            let key = keys[ki];
+            let a = key.attno - 1;
+            let isNull = k.isnull[a];
+            if ((key.flags & SK_ISNULL) != 0) {
+                if ((key.flags & SK_SEARCHNULL) != 0) {
+                    if (leaf and not isNull) { return false; }
+                } else {
+                    if (isNull) { return false; }
+                }
+            } else if (isNull) {
+                return false;
+            } else {
+                let r = st.ops[a].consistent(k.refs[a], leaf, self.keyArgWord(ki, key), self.keyArgRef(ki, key),
+                    key.strategy, key.subtype);
+                if (not r[0]) { return false; }
+                if (r[1]) { self.curRecheck = true; }
+            }
+        }
+        var dist: list[float] = [];
+        var distNull: list[bool] = [];
+        let obs = self.orderBys;
+        for (var i = 0; i < n; i = i + 1) {
+            let key = obs[i];
+            let a = key.attno - 1;
+            if ((key.flags & SK_ISNULL) != 0 or k.isnull[a]) {
+                dist.push(0.0);
+                distNull.push(true);
+            } else {
+                let r = st.ops[a].distance(k.refs[a], leaf, key.argWord, key.argRef, key.strategy, key.subtype);
+                dist.push(r[0]);
+                distNull.push(false);
+                if (r[1] != 0.0) { self.curRecheckDist = true; }
+            }
+        }
+        self.curDist = dist;
+        self.curDistNull = distNull;
+        return true;
+    }
+
+    ## The fetched values of a leaf tuple (index-only scans), as an index into `fetched`; -1 when not wanted.
+    safe modifier func fetchOf(page: PageData, off: int): int {
+        if (not self.wantItup) { return -1; }
+        let t = pageItem(page, off);
+        let f = gistFetchKeys(self.st, t);
+        self.fetched.push(f);
+        return self.fetched.length() - 1;
+    }
+
+    ## gistScanPage: test the page's tuples; matches go into the bitmap, the page list or the queue.
+    safe modifier func scanPage(blkno: int, tbm: Option[TIDBitmap]): bool {
+        var lossy = false;
+        let buffer = ReadBuffer(self.index.br, blkno);
+        let page = BufferGetPage(buffer);
+        gistcheckpage(self.index.relname, page, blkno);
+        if (GistPageIsDeleted(page)) {
+            ReleaseBuffer(buffer);
+            return false;
+        }
+        self.pageTid = [];
+        self.pageRecheck = [];
+        self.pageFetch = [];
+        self.curPageData = 0;
+        let leaf = GistPageIsLeaf(page);
+        let n = self.orderBys.length();
+        let maxoff = PageGetMaxOffsetNumber(page);
+        let st = self.st;
+        for (var i = FirstOffsetNumber; i <= maxoff; i = i + 1) {
+            if (ItemIdIsDead(page, i)) { continue; }
+            let o = ItemIdGetOffset(page, i);
+            if (GistTupleIsInvalid(pageItem(page, i))) {
+                if (leaf) {
+                    throw gistError("invalid GiST tuple found on leaf page", "gistget.c", 161, "gistindex_keytest");
+                }
+                var d: list[float] = [];
+                var dn: list[bool] = [];
+                for (var j = 0; j < n; j = j + 1) {
+                    d.push(0.0 - get_float8_infinity());
+                    dn.push(false);
+                }
+                self.curDist = d;
+                self.curDistNull = dn;
+                self.curRecheck = false;
+                self.curRecheckDist = false;
+            } else {
+                let k = gistPageKeysOf(st, page, i, st.nkeyatts);
+                if (not self.keytest(page, i, leaf, k)) { continue; }
+            }
+            match tbm {
+                Some(b) => {
+                    if (leaf) {
+                        var bm = b;
+                        bm.add(readTid(page, o));
+                        if (self.curRecheck) { lossy = true; }
+                        continue;
+                    }
+                }
+                None => { }
+            }
+            if (n == 0 and leaf) {
+                self.pageTid.push(readTid(page, o));
+                self.pageRecheck.push(self.curRecheck);
+                self.pageFetch.push(self.fetchOf(page, i));
+            } else if (leaf) {
+                let id = self.newItem(InvalidBlockNumber, readTid(page, o), self.curRecheck, self.curRecheckDist,
+                    self.fetchOf(page, i));
+                self.phAdd(id);
+            } else {
+                let id = self.newItem(itBlock(page, o), -1, false, false, -1);
+                self.phAdd(id);
+            }
+        }
+        ReleaseBuffer(buffer);
+        return lossy;
+    }
+
+    ## The fetched values into `itup`.
+    safe modifier func storeFetched(f: int): void {
+        if (f < 0) { return; }
+        let k = self.fetched[f];
+        var it = self.itup;
+        it.clear();
+        for (var i = 0; i < self.st.natts; i = i + 1) { it.setValue(i, k.words[i], k.refs[i], k.isnull[i]); }
+        it.storeVirtual();
+    }
+
+    ## getNextNearest.
+    safe modifier func nextNearest(): bool {
+        let n = self.orderBys.length();
+        while (self.phRoot != -1) {
+            let item = self.phRemoveFirst();
+            if (self.qBlk[item] == InvalidBlockNumber) {
+                self.tid = self.qTid[item];
+                self.recheck = self.qRecheck[item];
+                var vals: list[float] = [];
+                var nulls: list[bool] = [];
+                for (var i = 0; i < n; i = i + 1) {
+                    vals.push(self.qDist[item * n + i]);
+                    nulls.push(self.qDistNull[item * n + i]);
+                }
+                self.orderByVals = vals;
+                self.orderByNulls = nulls;
+                self.recheckOrderBy = self.qRecheckDist[item];
+                self.storeFetched(self.qFetch[item]);
+                return true;
+            }
+            self.scanPage(self.qBlk[item], None);
+        }
+        self.tid = -1;
+        return false;
+    }
+
+    ## gistgettuple.
+    override pub safe modifier func getNextTid(): bool {
+        if (not self.qualOk) { return false; }
+        if (self.firstCall) {
+            self.firstCall = false;
+            self.scanPage(GIST_ROOT_BLKNO, None);
+        }
+        if (self.orderBys.length() > 0) { return self.nextNearest(); }
+        while (true) {
+            if (self.curPageData < self.pageTid.length()) {
+                let i = self.curPageData;
+                self.tid = self.pageTid[i];
+                self.recheck = self.pageRecheck[i];
+                self.storeFetched(self.pageFetch[i]);
+                self.curPageData = i + 1;
+                return true;
+            }
+            var more = false;
+            while (self.phRoot != -1) {
+                let item = self.phRemoveFirst();
+                self.scanPage(self.qBlk[item], None);
+                if (self.pageTid.length() > 0) {
+                    more = true;
+                    break;
+                }
+            }
+            if (not more) {
+                self.tid = -1;
+                return false;
+            }
+        }
+        return false;
+    }
+
+    ## gistgetbitmap (once per combination of array key elements, as MultiExecBitmapIndexScan runs it).
+    override pub safe modifier func getBitmap(edits tbm: TIDBitmap): bool {
+        if (not self.qualOk) { return false; }
+        var lossy = false;
+        while (true) {
+            if (self.arrayKeysEmpty()) { return lossy; }
+            self.resetQueue();
+            if (self.scanPage(GIST_ROOT_BLKNO, Some(tbm))) { lossy = true; }
+            while (self.phRoot != -1) {
+                let item = self.phRemoveFirst();
+                if (self.scanPage(self.qBlk[item], Some(tbm))) { lossy = true; }
+            }
+            if (not self.nextArrayElements()) { break; }
+        }
+        return lossy;
+    }
+
+    ## Whether an array key has no elements (nothing can match).
+    func arrayKeysEmpty(): bool {
+        let keys = self.keys;
+        for (var ki = 0; ki < keys.length(); ki = ki + 1) {
+            if (self.arrayPos[ki] < 0) { continue; }
+            let k = keys[ki];
+            if ((k.flags & SK_ISNULL) != 0) { return true; }
+            if (k.argByval) {
+                if (k.arrWords.length() == 0) { return true; }
+            } else if (k.arrRefs.length() == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## Advance to the next combination of array elements; false after the last.
+    safe modifier func nextArrayElements(): bool {
+        let keys = self.keys;
+        var ap = self.arrayPos;
+        var ki = keys.length() - 1;
+        while (ki >= 0) {
+            if (ap[ki] >= 0) {
+                let k = keys[ki];
+                var len = k.arrRefs.length();
+                if (k.argByval) { len = k.arrWords.length(); }
+                if (ap[ki] + 1 < len) {
+                    ap[ki] = ap[ki] + 1;
+                    self.arrayPos = ap;
+                    return true;
+                }
+                ap[ki] = 0;
+            }
+            ki = ki - 1;
+        }
+        self.arrayPos = ap;
+        return false;
+    }
+
+    override pub safe modifier func fetchHeap(edits slot: TupleTableSlot): bool {
+        return heap_hot_fetch(self.heap, self.tid / 65536, self.tid % 65536, self.snapshot, self.heapDeformer,
+            edits: slot) != 0;
+    }
+}
+
+## The item at `off` as a stand-alone tuple.
+safe func pageItem(page: PageData, off: int): PageData { return gistPageTuple(page, off); }
+
+## gistbeginscan: a scan of `index` whose heap tuples go into `slot`.
+pub safe func gistbeginscan(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, heap: Relation,
+        index: Relation, snapshot: Snapshot, edits slot: TupleTableSlot): IndexScanDesc {
+    let st = initGISTstate(cache, info, index, itupDesc);
+    let d = HeapSlotDeformer(heap.desc, heap.relid);
+    slot.setDeformer(d);
+    return GistScanDesc(info, itupDesc, st, index, heap, snapshot, d);
+}

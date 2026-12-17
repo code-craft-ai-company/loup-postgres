@@ -1,0 +1,444 @@
+@mode(host.dual)
+
+# Inserting into a GiST index: descend choosing the subtree of least penalty, enlarging the downlinks on the
+# way, and place the tuple on the leaf; a page that overflows is split (gistSplit) and the new downlinks go into
+# the parent, which can split in turn up to the root (whose split adds a level).
+# Upstream: src/backend/access/gist/gist.c (gistbuildempty, gistinsert, gistplacetopage, gistdoinsert,
+# gistFindPath, gistFindCorrectParent, gistinserttuples, gistfinishsplit).
+#
+# One backend at a time writes an index, and a split's downlinks are inserted before anything else reads the
+# index, so there are no concurrent splits to follow: no NSN checks, no incomplete splits to fix, no locks.
+# WAL is not written (the on-disk format is ours).
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageIndexTupleOverwrite,
+    PageIndexTupleDelete, PageAddItemExtended, PageGetTempPageCopySpecial, pageCopyInto, InvalidOffsetNumber,
+    FirstOffsetNumber);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty, ExtendBufferedRelBy, InvalidBuffer);
+from backend.access.gist.gist_private import (GistState, gistError, gistinitpage, gistcheckpage, gistnospace,
+    gistextractpage, gistfillbuffer, gistjoinvector, gistPageTuple, IndexTupleSize, GistPageIsLeaf,
+    GistPageIsDeleted, GistPageGetRightlink, GistPageSetRightlink, GistPageGetNSN, GistPageSetNSN,
+    GistPageSetFlags, GistMarkFollowRight, GistClearFollowRight, GistTupleGetBlock, GistTupleSetBlock,
+    GistTupleIsInvalid, GistTupleSetValid, GistTupleSetTid, F_LEAF, GIST_ROOT_BLKNO, GIST_MAX_SPLIT_PAGES,
+    InvalidBlockNumber);
+from backend.access.gist.gistutil import (gistchoose, gistgetadjusted, gistunion);
+from backend.access.gist.gistsplit import (SplitPage, gistSplit);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.error.elog import (PgError, ErrorData, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_INDEX_CORRUPTED);
+
+## GISTInsertStack: one page of the descent.
+pub class GistInsertStack {
+    pub var blkno: int;
+    pub var buffer: int = 0;
+    pub var page: PageData;
+    ## The downlink of this page in the parent (InvalidOffsetNumber when unknown).
+    pub var downlinkoffnum: int;
+    pub var parent: Option[GistInsertStack] = None;
+    pub var retryFromParent: bool = false;
+
+    pub func constructor(blkno: int, downlinkoffnum: int, page: PageData) {
+        self.blkno = blkno;
+        self.downlinkoffnum = downlinkoffnum;
+        self.page = page;
+    }
+}
+
+## GISTInsertState.
+pub class GistInsertState {
+    pub let index: Relation;
+    pub let freespace: int;
+    pub let isBuild: bool;
+
+    pub func constructor(index: Relation, freespace: int, isBuild: bool) {
+        self.index = index;
+        self.freespace = freespace;
+        self.isBuild = isBuild;
+    }
+}
+
+## GISTPageSplitInfo: a page of a finished split and its downlink.
+pub class GistSplitInfo {
+    pub let buf: int;
+    pub let downlink: PageData;
+
+    pub func constructor(buf: int, downlink: PageData) {
+        self.buf = buf;
+        self.downlink = downlink;
+    }
+}
+
+## What gistplacetopage did.
+pub class PlaceResult {
+    pub var isSplit: bool = false;
+    pub var splitinfo: list[GistSplitInfo] = [];
+
+    pub func constructor() { }
+}
+
+## gistNewBuffer: a new page at the end of the index (pinned).
+pub safe func gistNewBuffer(index: Relation): int {
+    let bufs = ExtendBufferedRelBy(index.br, 1);
+    return bufs[0];
+}
+
+## gistbuildempty: the empty root leaf.
+pub safe func gistbuildempty(index: Relation): void {
+    let buf = gistNewBuffer(index);
+    var p = BufferGetPage(buf);
+    gistinitpage(edits: p, F_LEAF);
+    MarkBufferDirty(buf);
+    ReleaseBuffer(buf);
+}
+
+## gistplacetopage: put `itup` on the page of `buffer` (replacing the tuple at `oldoffnum` when valid), splitting
+## it when they do not fit; the split's pages and downlinks are returned (none for a root split, which keeps
+## the root at block 0 and moves its tuples one level down).
+pub safe func gistplacetopage(index: Relation, freespace: int, st: GistState, buffer: int, itup: list[PageData],
+        oldoffnum: int, leftchildbuf: int, markfollowright: bool): PlaceResult {
+    var res = PlaceResult();
+    let blkno = BufferGetBlockNumber(buffer);
+    var page = BufferGetPage(buffer);
+    let isLeaf = GistPageIsLeaf(page);
+    var isSplit = gistnospace(page, itup, oldoffnum, freespace);
+    if (isSplit) {
+        let isRootsplit = blkno == GIST_ROOT_BLKNO;
+        let extracted = gistextractpage(page);
+        var itvec: list[PageData] = [];
+        for (var i = 0; i < extracted.length(); i = i + 1) {
+            if (oldoffnum != InvalidOffsetNumber and i == oldoffnum - FirstOffsetNumber) { continue; }
+            itvec.push(extracted[i]);
+        }
+        itvec = gistjoinvector(itvec, itup);
+        let dist = gistSplit(st, index.relname, itvec);
+        var npage = dist.length();
+        if (isRootsplit) { npage = npage + 1; }
+        if (npage > GIST_MAX_SPLIT_PAGES) {
+            throw gistError("GiST page split into too many halves (" + npage.to_string() + ", maximum " +
+                GIST_MAX_SPLIT_PAGES.to_string() + ")", "gist.c", 328, "gistplacetopage");
+        }
+        var flags = 0;
+        if (isLeaf) { flags = F_LEAF; }
+        # the buffer and the (temporary) page of each part: the first part stays on the original page unless
+        # this is the root
+        var bufs: list[int] = [];
+        var pages: list[PageData] = [];
+        var oldrlink = InvalidBlockNumber;
+        var oldnsn = 0;
+        var first = 0;
+        if (not isRootsplit) {
+            oldrlink = GistPageGetRightlink(page);
+            oldnsn = GistPageGetNSN(page);
+            bufs.push(buffer);
+            var tp = PageGetTempPageCopySpecial(page);
+            GistPageSetFlags(edits: tp, flags);
+            pages.push(tp);
+            first = 1;
+        }
+        for (var i = first; i < dist.length(); i = i + 1) {
+            let nb = gistNewBuffer(index);
+            var np = BufferGetPage(nb);
+            gistinitpage(edits: np, flags);
+            bufs.push(nb);
+            pages.push(np);
+        }
+        var downlinks: list[PageData] = [];
+        for (var i = 0; i < dist.length(); i = i + 1) {
+            let part = dist[i];
+            var dl = part.downlink;
+            GistTupleSetBlock(edits: dl, BufferGetBlockNumber(bufs[i]));
+            GistTupleSetValid(edits: dl);
+            downlinks.push(dl);
+        }
+        # the parts in page order (the root first after a root split)
+        var allBufs: list[int] = [];
+        var allPages: list[PageData] = [];
+        var allTuples: list[list[PageData]] = [];
+        if (isRootsplit) {
+            allBufs.push(buffer);
+            var rp = PageGetTempPageCopySpecial(page);
+            GistPageSetFlags(edits: rp, 0);
+            allPages.push(rp);
+            allTuples.push(downlinks);
+        }
+        for (var i = 0; i < dist.length(); i = i + 1) {
+            allBufs.push(bufs[i]);
+            allPages.push(pages[i]);
+            let part = dist[i];
+            allTuples.push(part.tuples);
+        }
+        if (not isRootsplit) {
+            var si: list[GistSplitInfo] = [];
+            for (var i = 0; i < dist.length(); i = i + 1) { si.push(GistSplitInfo(bufs[i], downlinks[i])); }
+            res.splitinfo = si;
+        }
+        let n = allPages.length();
+        for (var k = 0; k < n; k = k + 1) {
+            var tp = allPages[k];
+            let tuples = allTuples[k];
+            for (var i = 0; i < tuples.length(); i = i + 1) {
+                let t = tuples[i];
+                let off = PageAddItemExtended(edits: tp, t, 0, IndexTupleSize(t), i + FirstOffsetNumber, 0);
+                if (off == InvalidOffsetNumber) {
+                    throw gistError("failed to add item to index page in \"" + index.relname + "\"", "gist.c", 435,
+                        "gistplacetopage");
+                }
+            }
+            let isRootPage = isRootsplit and k == 0;
+            if (k + 1 < n and not isRootPage) {
+                GistPageSetRightlink(edits: tp, BufferGetBlockNumber(allBufs[k + 1]));
+            } else {
+                GistPageSetRightlink(edits: tp, oldrlink);
+            }
+            if (k + 1 < n and not isRootsplit and markfollowright) {
+                GistMarkFollowRight(edits: tp);
+            } else {
+                GistClearFollowRight(edits: tp);
+            }
+            GistPageSetNSN(edits: tp, oldnsn);
+        }
+        for (b in allBufs) { MarkBufferDirty(b); }
+        if (leftchildbuf != InvalidBuffer) { MarkBufferDirty(leftchildbuf); }
+        # PageRestoreTempPage: the first part (or the new root) goes onto the original page
+        let p0 = allPages[0];
+        pageCopyInto(edits: page, p0);
+        if (isRootsplit) {
+            for (var k = 1; k < n; k = k + 1) { ReleaseBuffer(allBufs[k]); }
+        }
+    } else {
+        if (oldoffnum != InvalidOffsetNumber) {
+            if (itup.length() == 1) {
+                let t = itup[0];
+                if (not PageIndexTupleOverwrite(edits: page, oldoffnum, t, 0, IndexTupleSize(t))) {
+                    throw gistError("failed to add item to index page in \"" + index.relname + "\"", "gist.c", 556,
+                        "gistplacetopage");
+                }
+            } else {
+                PageIndexTupleDelete(edits: page, oldoffnum);
+                gistfillbuffer(edits: page, itup, InvalidOffsetNumber);
+            }
+        } else {
+            gistfillbuffer(edits: page, itup, InvalidOffsetNumber);
+        }
+        MarkBufferDirty(buffer);
+        if (leftchildbuf != InvalidBuffer) { MarkBufferDirty(leftchildbuf); }
+    }
+    if (leftchildbuf != InvalidBuffer) {
+        var lp = BufferGetPage(leftchildbuf);
+        GistClearFollowRight(edits: lp);
+    }
+    res.isSplit = isSplit;
+    return res;
+}
+
+## gistFindPath: the stack from the root down to the parent of `child`, found breadth-first (when the parent we
+## remembered no longer has the downlink, after a root split).
+safe func gistFindPath(index: Relation, child: int): GistInsertStack {
+    let rootPage = BufferGetPage(ReadBuffer(index.br, GIST_ROOT_BLKNO));
+    var top = GistInsertStack(GIST_ROOT_BLKNO, InvalidOffsetNumber, rootPage);
+    var fifo: list[GistInsertStack] = [top];
+    var head = 0;
+    while (head < fifo.length()) {
+        let cur = fifo[head];
+        head = head + 1;
+        let buffer = ReadBuffer(index.br, cur.blkno);
+        gistcheckpage(index.relname, BufferGetPage(buffer), cur.blkno);
+        let page = BufferGetPage(buffer);
+        if (GistPageIsLeaf(page)) {
+            ReleaseBuffer(buffer);
+            break;
+        }
+        let maxoff = PageGetMaxOffsetNumber(page);
+        for (var i = FirstOffsetNumber; i <= maxoff; i = i + 1) {
+            let t = gistPageTuple(page, i);
+            let blkno = GistTupleGetBlock(t);
+            if (blkno == child) {
+                ReleaseBuffer(buffer);
+                var found = cur;
+                found.downlinkoffnum = i;
+                return found;
+            }
+            var item = GistInsertStack(blkno, i, page);
+            item.parent = Some(cur);
+            fifo.push(item);
+        }
+        ReleaseBuffer(buffer);
+    }
+    throw gistError("failed to re-find parent of a page in index \"" + index.relname + "\", block " +
+        child.to_string(), "gist.c", 1016, "gistFindPath");
+}
+
+## The parent of a stack entry (present by construction).
+safe func stackParent(s: GistInsertStack): GistInsertStack {
+    match s.parent {
+        Some(p) => { return p; }
+        None => { throw gistError("GiST insert stack has no parent", "gist.c", 0, "gistFindCorrectParent"); }
+    }
+}
+
+## gistFindCorrectParent: make child.parent the page that holds the child's downlink now (it can have moved
+## right by a split of the parent, or down by a root split) and child.downlinkoffnum its offset.
+safe func gistFindCorrectParent(index: Relation, child: GistInsertStack): void {
+    var c = child;
+    var parent = stackParent(child);
+    parent.buffer = ReadBuffer(index.br, parent.blkno);
+    var page = BufferGetPage(parent.buffer);
+    gistcheckpage(index.relname, page, parent.blkno);
+    parent.page = page;
+    var maxoff = PageGetMaxOffsetNumber(page);
+    if (child.downlinkoffnum != InvalidOffsetNumber and child.downlinkoffnum <= maxoff) {
+        let t = gistPageTuple(page, child.downlinkoffnum);
+        if (GistTupleGetBlock(t) == child.blkno) {
+            ReleaseBuffer(parent.buffer);
+            return;
+        }
+    }
+    while (true) {
+        maxoff = PageGetMaxOffsetNumber(parent.page);
+        for (var i = FirstOffsetNumber; i <= maxoff; i = i + 1) {
+            let t = gistPageTuple(parent.page, i);
+            if (GistTupleGetBlock(t) == child.blkno) {
+                c.downlinkoffnum = i;
+                ReleaseBuffer(parent.buffer);
+                return;
+            }
+        }
+        parent.blkno = GistPageGetRightlink(parent.page);
+        parent.downlinkoffnum = InvalidOffsetNumber;
+        ReleaseBuffer(parent.buffer);
+        if (parent.blkno == InvalidBlockNumber) { break; }
+        parent.buffer = ReadBuffer(index.br, parent.blkno);
+        let np = BufferGetPage(parent.buffer);
+        gistcheckpage(index.relname, np, parent.blkno);
+        parent.page = np;
+    }
+    # not on that level any more: search from the root
+    let found = gistFindPath(index, child.blkno);
+    c.downlinkoffnum = found.downlinkoffnum;
+    var newParent = found;
+    newParent.page = BufferGetPage(ReadBuffer(index.br, found.blkno));
+    ReleaseBuffer(BufferGetBlockNumberBuf(index, found.blkno));
+    c.parent = Some(newParent);
+    gistFindCorrectParent(index, child);
+}
+
+## The buffer of a resident block (the one ReadBuffer just pinned).
+safe func BufferGetBlockNumberBuf(index: Relation, blkno: int): int { return index.br.blocks[blkno]; }
+
+## gistinserttuples: place `tuples` on the stack entry's page (replacing `oldoffnum`) and, after a split,
+## insert the new downlinks into the parent.
+safe func gistinserttuples(state: GistInsertState, st: GistState, stack: GistInsertStack, tuples: list[PageData],
+        oldoffnum: int, leftchild: int, rightchild: int): bool {
+    let r = gistplacetopage(state.index, state.freespace, st, stack.buffer, tuples, oldoffnum, leftchild, true);
+    if (rightchild != InvalidBuffer) { ReleaseBuffer(rightchild); }
+    if (r.splitinfo.length() > 0) { gistfinishsplit(state, st, stack, r.splitinfo); }
+    return r.isSplit;
+}
+
+## gistinserttuple.
+safe func gistinserttuple(state: GistInsertState, st: GistState, stack: GistInsertStack, tuple: PageData,
+        oldoffnum: int): bool {
+    let one = [tuple];
+    return gistinserttuples(state, st, stack, one, oldoffnum, InvalidBuffer, InvalidBuffer);
+}
+
+## gistfinishsplit: insert the downlinks of a split's pages into the parent, right to left; the leftmost two
+## replace the old downlink.
+safe func gistfinishsplit(state: GistInsertState, st: GistState, stack: GistInsertStack,
+        splitinfo: list[GistSplitInfo]): void {
+    var s = stack;
+    var pos = splitinfo.length() - 1;
+    while (pos > 1) {
+        let right = splitinfo[pos];
+        let left = splitinfo[pos - 1];
+        gistFindCorrectParent(state.index, stack);
+        var parent = stackParent(stack);
+        parent.buffer = ReadBuffer(state.index.br, parent.blkno);
+        let dl = [right.downlink];
+        if (gistinserttuples(state, st, parent, dl, InvalidOffsetNumber, left.buf, right.buf)) {
+            s.downlinkoffnum = InvalidOffsetNumber;
+        }
+        ReleaseBuffer(parent.buffer);
+        pos = pos - 1;
+    }
+    let right = splitinfo[1];
+    let left = splitinfo[0];
+    gistFindCorrectParent(state.index, stack);
+    var parent = stackParent(stack);
+    parent.buffer = ReadBuffer(state.index.br, parent.blkno);
+    let two = [left.downlink, right.downlink];
+    gistinserttuples(state, st, parent, two, stack.downlinkoffnum, left.buf, right.buf);
+    ReleaseBuffer(parent.buffer);
+    s.downlinkoffnum = InvalidOffsetNumber;
+    s.retryFromParent = true;
+}
+
+## gistdoinsert: insert leaf tuple `itup`, leaving `freespace` bytes free on the pages it touches.
+pub safe func gistdoinsert(index: Relation, itup: PageData, freespace: int, st: GistState, isBuild: bool): void {
+    let state = GistInsertState(index, freespace, isBuild);
+    let rootPage = BufferGetPage(ReadBuffer(index.br, GIST_ROOT_BLKNO));
+    ReleaseBuffer(BufferGetBlockNumberBuf(index, GIST_ROOT_BLKNO));
+    var stack = GistInsertStack(GIST_ROOT_BLKNO, InvalidOffsetNumber, rootPage);
+    while (true) {
+        while (stack.retryFromParent) {
+            let up = stackParent(stack);
+            stack = up;
+        }
+        stack.buffer = ReadBuffer(index.br, stack.blkno);
+        let page = BufferGetPage(stack.buffer);
+        gistcheckpage(index.relname, page, stack.blkno);
+        stack.page = page;
+        if (stack.blkno != GIST_ROOT_BLKNO and GistPageIsDeleted(page)) {
+            ReleaseBuffer(stack.buffer);
+            let up = stackParent(stack);
+            stack = up;
+            continue;
+        }
+        if (not GistPageIsLeaf(page)) {
+            let downlinkoffnum = gistchoose(st, page, itup);
+            let idxtuple = gistPageTuple(page, downlinkoffnum);
+            let childblkno = GistTupleGetBlock(idxtuple);
+            if (GistTupleIsInvalid(idxtuple)) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INDEX_CORRUPTED,
+                    message = "index \"" + index.relname + "\" contains an inner tuple marked as invalid",
+                    detail = "This is caused by an incomplete page split at crash recovery before upgrading to PostgreSQL 9.1.",
+                    hint = "Please REINDEX it.", file = "gist.c", line = 764, routine = "gistdoinsert"));
+            }
+            match gistgetadjusted(st, idxtuple, itup) {
+                Some(nt) => {
+                    let newtup: PageData = nt;
+                    if (gistinserttuple(state, st, stack, newtup, downlinkoffnum)) {
+                        # the page was split: go back up and descend again
+                        ReleaseBuffer(stack.buffer);
+                        if (stack.blkno != GIST_ROOT_BLKNO) {
+                            let up = stackParent(stack);
+                            stack = up;
+                        }
+                        continue;
+                    }
+                }
+                None => { }
+            }
+            ReleaseBuffer(stack.buffer);
+            let childPage = BufferGetPage(ReadBuffer(index.br, childblkno));
+            ReleaseBuffer(BufferGetBlockNumberBuf(index, childblkno));
+            var item = GistInsertStack(childblkno, downlinkoffnum, childPage);
+            item.parent = Some(stack);
+            stack = item;
+        } else {
+            gistinserttuple(state, st, stack, itup, InvalidOffsetNumber);
+            ReleaseBuffer(stack.buffer);
+            break;
+        }
+    }
+}
+
+## gistinsert: the leaf tuple of one heap row.
+pub safe func gistinsert(st: GistState, index: Relation, values: list[int], refs: list[Datum], isnull: list[bool],
+        tid: int): bool {
+    var itup = st.formTuple(values, refs, isnull, true);
+    GistTupleSetTid(edits: itup, tid);
+    gistdoinsert(index, itup, 0, st, false);
+    return false;
+}

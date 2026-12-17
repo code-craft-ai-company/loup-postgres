@@ -50,3 +50,12 @@ program (not tried).
 ## Workaround in the tree
 
 parse_oper.loup uses the nested form. Other `if (x == c and ...) { x = ... }` sites may be affected.
+
+## Another site (wave 14i, 2026-12-15)
+
+`replace_text_regexp` (source/backend/utils/adt/regexp.loup) went wrong natively in one build (HEAD 88488f3 of
+wave 14i) and not in the two before it, with no change to the regex modules: `regexp_replace('abc', 'b', 'N')`
+returned `abc` and `regexp_replace('abc', '.', 'N', 'g')` returned `Nbc` (only a match at offset 0 was
+replaced), while `~`, `regexp_match` and `regexp_matches(.., 'g')` over the same compiled pattern were right
+and `loup test` of the function was right. The loop has `if (n > 0 and nmatches != n) { searchStart = eo; ...
+continue; }`; it is now nested (`if (n > 0) { if (nmatches != n) { ... } }`).

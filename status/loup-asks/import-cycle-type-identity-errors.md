@@ -71,3 +71,15 @@ printtup.loup:151:41: error: argument 1 of 'SendRowDescriptionMessage': expected
 Either import alone checks clean. The full check (`loup check`, entry main.lphc) failed the same way once the text
 search dictionaries, which the fmgr adapters reach, imported commands.define. Workaround in 14d: they do not;
 ts_utils has its own `tsDefGetString` / `tsDefGetBoolean` (the bodies of define.c's).
+
+## Third in-tree case (wave 14i, 2026-12-15, Loup 1.36.1)
+
+`utils/adt/amutils.loup` (pg_index_has_property and friends, which the fmgr adapters in `fmgrtab_reg.loup`
+import) imported `get_opfamily_proc` from `backend.executor.execCompare`, which imports `backend.utils.fmgr.fmgr`.
+`LOUPPATH=source loup check source/backend/access/common/heaptuple.loup` then gave about 495 errors of the same
+kind (heaptuple, printtup, catstore, catphys, strtod's `Scanned`), and the whole-program check failed the same way.
+With every other change of the branch reverted, fmgrtab_reg + amutils + amapi alone reproduced it; replacing the
+one import with a local copy of the function made the check clean. Workaround: amutils has its own
+`amutilsOpfamilyProc`. Rule of thumb so far: a module the fmgr adapter tables import must not import, directly or
+through others, a module that imports `utils.fmgr.fmgr` (the SP-GiST box opclasses live in `geo_spgist_ops.loup`
+for that reason; `spg_poly_quad_compress`, an fmgr built-in, stays in `geo_spgist.loup`).

@@ -37,7 +37,8 @@ deps_of() {
         horology) echo "date time timetz timestamp timestamptz interval" ;;
         create_index) echo "point" ;;
         memoize) echo "point create_index" ;;
-        amutils) echo "$geo geometry create_misc create_index" ;;
+        amutils) echo "$geo geometry create_misc create_index create_index_spgist hash_index brin" ;;
+        btree_index) echo "point create_index" ;;
         join|alter_table|brin|brin_bloom|brin_multi|create_am) echo "point create_misc create_index" ;;
         select_parallel|with) echo "create_misc" ;;
         select_views) echo "create_view" ;;
@@ -47,7 +48,8 @@ for t in "$@"; do
     s="$setup"; [ -n "$s" ] || s=$(deps_of "$t")
     o="$out/$t"; rm -rf "$o"; mkdir -p "$o"
     systemd-run --user --scope -q -p MemoryMax="$mem" -p MemorySwapMax=0 \
-        tests/harness/loup_server.sh start "$port" > "$o/server-start.txt" 2>&1 || { echo "$t NA 0 0 NOSTART" | tee -a "$out/summary.txt"; continue; }
+        tests/harness/loup_server.sh start "$port" > "$o/server-start.txt" 2>&1 || { echo "$t NA 0 0 NOSTART" | tee -a "$out/summary.txt"
+             tests/harness/loup_server.sh stop "$port" > /dev/null; continue; }
     pid=$(cat "$pidfile")
     start=$(date +%s)
     ( cd "$o" && PGTZ=America/Los_Angeles PGDATESTYLE="Postgres, MDY" timeout "$tmo" "$R/bin/pg_regress" \
