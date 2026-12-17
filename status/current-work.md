@@ -108,6 +108,13 @@
   (execIndexKeys.loup:163, nbtutils.loup:215) to an unrelated runtime built-in (isNan once, _host_mlog once). A
   helper agent is looking for a workaround and a repro (status/loup-asks/frontend-constructor-resolves-to-builtin.md);
   14h (and 14i on top of it) wait for it.
+- 2026-12-17: wave 14h MERGED (b0a7af8, tree = lead-integrate-14h a7b9dc4). Workaround a7b9dc4: ScanKey's
+  constructor used noScanFunction, declared after the class, as a value; declaring it above the class makes the
+  check clean (renaming the class or a factory did not; experiments in the loup-asks file; not filed). CLAUDE.md rule
+  added (cd829c7). With it: extended_test passes, server check 0, 6 index/matview unit tests pass; lead-integrate-14i
+  checks clean with and without it. 14h itself: SQL functions keep one executor state per call site (leak
+  12,404 -> 148 B/call, 164,195 -> 163 multi-statement), CTAS/SELECT INTO/matviews (matview 763 -> 6, select_into
+  49 -> 0); left: information_schema rows grow (Datum payloads never freed); status/wave14h-notes.md.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).

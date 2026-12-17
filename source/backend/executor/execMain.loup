@@ -10,7 +10,11 @@
 from backend.nodes.nodes import (Node, NodeList, listLength);
 from backend.nodes.list import (listCells, listInts);
 from backend.nodes.generated.primnodes import (TargetEntry);
-from backend.nodes.generated.plannodes import (PlannedStmt, Plan);
+from backend.nodes.generated.plannodes import (PlannedStmt, Plan, PlanRowMark);
+from backend.nodes.list import (list_nth);
+from backend.nodes.generated.parsenodes import (RangeTblEntry);
+from backend.utils.error.elog import (makeError);
+from backend.utils.errcodes import (ERRCODE_WRONG_OBJECT_TYPE);
 from backend.nodes.generated.node_enums import (CMD_SELECT, CMD_INSERT, CMD_UPDATE, CMD_DELETE, CMD_MERGE);
 from backend.utils.cache.syscache import (SysCache);
 from backend.access.common.printtup import (DestReceiver);
@@ -67,6 +71,7 @@ pub class QueryDesc {
     }
 
     pub modifier func setDone(): void { self.done = true; }
+    pub modifier func resetDone(): void { self.done = false; }
 
     pub modifier func setTriggerLevel(level: int): void { self.triggerLevel = level; }
 
@@ -84,13 +89,17 @@ pub class QueryDesc {
 ## that ExecutorEnd closes (AfterTriggerBeginQuery / AfterTriggerEndQuery in ExecutorFinish).
 ## `queryEnv` is the query environment (es_queryEnv: a trigger function's transition tables).
 pub safe func ExecutorStart(stmt: PlannedStmt, catalog: SysCache, params: ParamListInfo?, instrument: int = 0,
-        skipTriggers: bool = false, queryEnv: Option[QueryEnvBase] = None): QueryDesc {
+        skipTriggers: bool = false, queryEnv: Option[QueryEnvBase] = None, trackNodes: bool = false,
+        eflags: int = 0): QueryDesc {
     let cmd = stmt.commandType;
     if (cmd != CMD_SELECT and cmd != CMD_INSERT and cmd != CMD_UPDATE and cmd != CMD_DELETE and cmd != CMD_MERGE) {
         throw execNotSupported("statements other than SELECT, INSERT, UPDATE and DELETE");
     }
     ExecCheckPermissions(catalog, stmt.permInfos);
     var estate = EState(catalog);
+    estate.es_managed = true;
+    estate.es_trackNodes = trackNodes;
+    estate.es_top_eflags = eflags;
     if (instrument > 0) { estate.setInstrument(instrument == 2); }
     estate.setInitNode(ExecInitNode);
     estate.setInitSubPlan(ExecInitSubPlan);
@@ -107,9 +116,11 @@ pub safe func ExecutorStart(stmt: PlannedStmt, catalog: SysCache, params: ParamL
     } catch (PgError as e) {
         # the plan states made so far point back at the EState (ExecutorEnd's teardown)
         estate.releasePlanStates();
+        estate.shutdownSqlSites();
         throw e;
     } catch (Exception as x) {
         estate.releasePlanStates();
+        estate.shutdownSqlSites();
         throw x;
     }
 }
@@ -214,6 +225,7 @@ safe func ExecCheckPermissionsModified(catalog: SysCache, relOid: int, userid: i
 ## after-trigger query level.
 safe func InitPlanStates(stmt: PlannedStmt, estate0: EState, cmd: int, skipTriggers: bool): QueryDesc {
     var estate = estate0;
+    CheckRowMarkRels(stmt, estate.es_catalog);
     let rewind = bmsMembers(stmt.rewindPlanIDs);
     var planId = 1;
     for (sp in listCells(stmt.subplans)) {
@@ -252,6 +264,25 @@ safe func InitPlanStates(stmt: PlannedStmt, estate0: EState, cmd: int, skipTrigg
         qd.setTriggerLevel(AfterTriggerBeginQuery());
     }
     return qd;
+}
+
+## InitPlan's CheckValidRowMarkRel for the plan's row marks (the relation kinds whose rows cannot be locked;
+## only a materialized view can get here).
+safe func CheckRowMarkRels(stmt: PlannedStmt, catalog: SysCache): void {
+    for (c in listCells(stmt.rowMarks)) {
+        let rc = nodeOf(c) as PlanRowMark;
+        # ROW_MARK_REFERENCE (4) and ROW_MARK_COPY (5) lock nothing
+        if (rc.markType >= 4) { continue; }
+        let rte = nodeOf(list_nth(stmt.rtable, rc.rti - 1)) as RangeTblEntry;
+        if (rte.relkind != 109) { continue; }
+        match (SearchSysCache1(catalog, RELOID, Datum.Int(rte.relid))) {
+            Some(t) => {
+                throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "cannot lock rows in materialized view \"" +
+                    t.getText(2) + "\"", "execMain.c", 1227, "CheckValidRowMarkRel"));
+            }
+            None => {}
+        }
+    }
 }
 
 ## ExecutorRun + ExecutePlan: send up to `count` rows (0: all) to `dest`, starting it first when `startDest`.
@@ -318,6 +349,54 @@ pub safe func ExecutorEnd(edits qd: QueryDesc, edits dest: DestReceiver): void {
     dest.shutdown();
     var es = qd.estate;
     es.releasePlanStates();
+    es.shutdownSqlSites();
+}
+
+## Run a started execution again from the start (no upstream counterpart: a SQL function's call site keeps the
+## executor of a SELECT of its body between calls, SqlFunctionSite in tcop/sqlfunc_session.loup, where upstream
+## starts one per call). The $n parameters (es_param_list_info) were changed in place, so every node recomputes
+## its rows: each gets a changed parameter (-1, which no expression reads; ExecutorStart(trackNodes) listed the
+## nodes), as when a parameter it depends on changes, every initplan output is computed again when next read
+## (`execPlan`, as ExecutorSavedExecPlan saved it after ExecutorStart) and hashed SubPlans rebuild their table.
+## Only for plans of the node types whose rescan honours changed parameters (sqlfunc_session.loup).
+pub safe func ExecutorRestart(edits qd: QueryDesc, execPlan: list[int]): void {
+    var es = qd.estate;
+    var px = es.es_param_exec_vals;
+    for (var i = 0; i < execPlan.length(); i = i + 1) {
+        if (i < px.execPlan.length()) { px.setExecPlan(i, execPlan[i]); }
+    }
+    let subs = es.es_subplanExec;
+    for (s in subs) {
+        var x = s;
+        x.markStale();
+    }
+    let nodes = es.es_tracked;
+    for (n in nodes) {
+        var m = n;
+        m.addChgParam(-1);
+    }
+    qd.resetDone();
+    es.es_processed = 0;
+}
+
+## The EState's PARAM_EXEC initplan markers (ParamExecData.execPlan) as ExecutorStart left them.
+pub func ExecutorSavedExecPlan(qd: QueryDesc): list[int] {
+    var out: list[int] = [];
+    for (p in qd.estate.es_param_exec_vals.execPlan) { out.push(p); }
+    return out;
+}
+
+## ExecutorEnd after an error in a restarted execution: the nodes end, as far as they can, and the plan states'
+## cycles through the EState are broken.
+pub safe func ExecutorEndQuietly(qd: QueryDesc): void {
+    var ps = qd.planstate;
+    try {
+        ps.end();
+    } catch (PgError as e) {
+    }
+    var es = qd.estate;
+    es.releasePlanStates();
+    es.shutdownSqlSites();
 }
 
 ## After an error in ExecutorRun or ExecutorEnd (no upstream counterpart: upstream's abort frees the query's
@@ -326,4 +405,5 @@ pub safe func ExecutorEnd(edits qd: QueryDesc, edits dest: DestReceiver): void {
 pub safe func ExecutorAbortTeardown(qd: QueryDesc): void {
     var es = qd.estate;
     es.releasePlanStates();
+    es.shutdownSqlSites();
 }
