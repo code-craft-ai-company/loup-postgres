@@ -1,0 +1,242 @@
+@mode(host.dual)
+
+# VACUUM of an SP-GiST index: leaf tuples pointing at dead heap rows are removed (chains kept intact with
+# placeholders, moves and re-links), redirections older than every snapshot become placeholders, and the
+# placeholders at the end of a page are removed.
+# Upstream: src/backend/access/spgist/spgvacuum.c (vacuumLeafPage, vacuumLeafRoot,
+# vacuumRedirectAndPlaceholder, spgvacuumpage, spgvacuumscan, spgbulkdelete).
+#
+# With one writer at a time no scan can be following a redirection made by an in-progress insertion, so the
+# pending-list pass (spgprocesspending) has nothing to do and is left out.
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageIndexMultiDelete, ItemIdGetOffset,
+    ItemIdRaw, itemIdPos, getU32, setU32, PageIsNew, PageIsEmpty, InvalidOffsetNumber, FirstOffsetNumber);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, MarkBufferDirty);
+from backend.access.spgist.spgist_private import (SpGistState, spgError, spgPageIndexMultiDelete,
+    SpGistPageIsLeaf, SpGistBlockIsRoot, SpGistPageGetNRedirection, SpGistPageSetNRedirection,
+    SpGistPageGetNPlaceholder, SpGistPageSetNPlaceholder, sgTupstate, SGLT_GET_NEXTOFFSET, SGLT_SET_NEXTOFFSET,
+    sgltHeapPtr, sgdtXid, sgdtSetPointer, SPGIST_LIVE, SPGIST_REDIRECT, SPGIST_DEAD, SPGIST_PLACEHOLDER,
+    SPGIST_METAPAGE_BLKNO, InvalidBlockNumber);
+from backend.access.spgist.spgutils import (initSpGistState);
+from backend.access.nbtree.nbtree import (IndexBulkDeleteResult);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.time.snapmgr import (GetActiveSnapshot);
+
+## Whether `tid` is in the sorted list `dead`.
+func spgIsDeadTid(dead: list[int], tid: int): bool {
+    var lo = 0;
+    var hi = dead.length();
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (dead[mid] < tid) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo < dead.length() and dead[lo] == tid;
+}
+
+## The counts of a pass.
+class VacStats {
+    pub var removed: float = 0.0;
+    pub var remaining: float = 0.0;
+
+    pub func constructor() { }
+}
+
+## vacuumLeafPage.
+safe func vacuumLeafPage(st: SpGistState, edits page: PageData, blkno: int, indexName: string, dead: list[int],
+        edits stats: VacStats): bool {
+    let max = PageGetMaxOffsetNumber(page);
+    var predecessor: list[int] = [];
+    var deletable: list[bool] = [];
+    for (var i = 0; i <= max; i = i + 1) {
+        predecessor.push(0);
+        deletable.push(false);
+    }
+    var nDeletable = 0;
+    for (var i = FirstOffsetNumber; i <= max; i = i + 1) {
+        let o = ItemIdGetOffset(page, i);
+        if (sgTupstate(page, o) == SPGIST_LIVE) {
+            if (spgIsDeadTid(dead, sgltHeapPtr(page, o))) {
+                stats.removed = stats.removed + 1.0;
+                deletable[i] = true;
+                nDeletable = nDeletable + 1;
+            } else {
+                stats.remaining = stats.remaining + 1.0;
+            }
+            let next = SGLT_GET_NEXTOFFSET(page, o);
+            if (next != InvalidOffsetNumber) {
+                if (next < FirstOffsetNumber or next > max or predecessor[next] != InvalidOffsetNumber) {
+                    throw spgError("inconsistent tuple chain links in page " + blkno.to_string() + " of index \"" +
+                        indexName + "\"", "spgvacuum.c", 177, "vacuumLeafPage");
+                }
+                predecessor[next] = i;
+            }
+        }
+    }
+    if (nDeletable == 0) { return false; }
+    var toDead: list[int] = [];
+    var toPlaceholder: list[int] = [];
+    var moveSrc: list[int] = [];
+    var moveDest: list[int] = [];
+    var chainSrc: list[int] = [];
+    var chainDest: list[int] = [];
+    for (var i = FirstOffsetNumber; i <= max; i = i + 1) {
+        let ho = ItemIdGetOffset(page, i);
+        if (sgTupstate(page, ho) != SPGIST_LIVE) { continue; }
+        if (predecessor[i] != 0) { continue; }
+        var interveningDeletable = false;
+        var prevLive = i;
+        if (deletable[i]) { prevLive = InvalidOffsetNumber; }
+        var j = SGLT_GET_NEXTOFFSET(page, ho);
+        while (j != InvalidOffsetNumber) {
+            let lo = ItemIdGetOffset(page, j);
+            let state = sgTupstate(page, lo);
+            if (state != SPGIST_LIVE) {
+                throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgvacuum.c", 265,
+                    "vacuumLeafPage");
+            }
+            if (deletable[j]) {
+                toPlaceholder.push(j);
+                interveningDeletable = true;
+            } else if (prevLive == InvalidOffsetNumber) {
+                moveSrc.push(j);
+                moveDest.push(i);
+                prevLive = i;
+                interveningDeletable = false;
+            } else {
+                if (interveningDeletable) {
+                    chainSrc.push(prevLive);
+                    chainDest.push(j);
+                }
+                prevLive = j;
+                interveningDeletable = false;
+            }
+            j = SGLT_GET_NEXTOFFSET(page, lo);
+        }
+        if (prevLive == InvalidOffsetNumber) {
+            toDead.push(i);
+        } else if (interveningDeletable) {
+            chainSrc.push(prevLive);
+            chainDest.push(InvalidOffsetNumber);
+        }
+    }
+    if (nDeletable != toDead.length() + toPlaceholder.length() + moveSrc.length()) {
+        throw spgError("inconsistent counts of deletable tuples", "spgvacuum.c", 326, "vacuumLeafPage");
+    }
+    spgPageIndexMultiDelete(st, edits: page, toDead, SPGIST_DEAD, SPGIST_DEAD, InvalidBlockNumber,
+        InvalidOffsetNumber);
+    spgPageIndexMultiDelete(st, edits: page, toPlaceholder, SPGIST_PLACEHOLDER, SPGIST_PLACEHOLDER,
+        InvalidBlockNumber, InvalidOffsetNumber);
+    for (var k = 0; k < moveSrc.length(); k = k + 1) {
+        let a = ItemIdRaw(page, moveSrc[k]);
+        let b = ItemIdRaw(page, moveDest[k]);
+        setU32(edits: page, itemIdPos(moveSrc[k]), b);
+        setU32(edits: page, itemIdPos(moveDest[k]), a);
+    }
+    spgPageIndexMultiDelete(st, edits: page, moveSrc, SPGIST_PLACEHOLDER, SPGIST_PLACEHOLDER, InvalidBlockNumber,
+        InvalidOffsetNumber);
+    for (var k = 0; k < chainSrc.length(); k = k + 1) {
+        SGLT_SET_NEXTOFFSET(edits: page, ItemIdGetOffset(page, chainSrc[k]), chainDest[k]);
+    }
+    return true;
+}
+
+## vacuumLeafRoot.
+safe func vacuumLeafRoot(edits page: PageData, dead: list[int], edits stats: VacStats): bool {
+    let max = PageGetMaxOffsetNumber(page);
+    var toDelete: list[int] = [];
+    for (var i = FirstOffsetNumber; i <= max; i = i + 1) {
+        let o = ItemIdGetOffset(page, i);
+        let state = sgTupstate(page, o);
+        if (state != SPGIST_LIVE) {
+            throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgvacuum.c", 444,
+                "vacuumLeafRoot");
+        }
+        if (spgIsDeadTid(dead, sgltHeapPtr(page, o))) {
+            stats.removed = stats.removed + 1.0;
+            toDelete.push(i);
+        } else {
+            stats.remaining = stats.remaining + 1.0;
+        }
+    }
+    if (toDelete.length() == 0) { return false; }
+    PageIndexMultiDelete(edits: page, toDelete);
+    return true;
+}
+
+## vacuumRedirectAndPlaceholder: redirections made before `xmin` become placeholders; the trailing
+## placeholders go.
+safe func vacuumRedirectAndPlaceholder(edits page: PageData, xmin: int): bool {
+    let max = PageGetMaxOffsetNumber(page);
+    var firstPlaceholder = InvalidOffsetNumber;
+    var hasNonPlaceholder = false;
+    var hasUpdate = false;
+    var i = max;
+    while (i >= FirstOffsetNumber and (SpGistPageGetNRedirection(page) > 0 or not hasNonPlaceholder)) {
+        let o = ItemIdGetOffset(page, i);
+        var state = sgTupstate(page, o);
+        if (state == SPGIST_REDIRECT) {
+            let xid = sgdtXid(page, o);
+            if (xid == 0 or xid < xmin) {
+                setU32(edits: page, o, (getU32(page, o) & (4294967295 - 3)) | SPGIST_PLACEHOLDER);
+                SpGistPageSetNRedirection(edits: page, SpGistPageGetNRedirection(page) - 1);
+                SpGistPageSetNPlaceholder(edits: page, SpGistPageGetNPlaceholder(page) + 1);
+                sgdtSetPointer(edits: page, o, InvalidBlockNumber * 65536);
+                hasUpdate = true;
+                state = SPGIST_PLACEHOLDER;
+            }
+        }
+        if (state == SPGIST_PLACEHOLDER) {
+            if (not hasNonPlaceholder) { firstPlaceholder = i; }
+        } else {
+            hasNonPlaceholder = true;
+        }
+        i = i - 1;
+    }
+    if (firstPlaceholder != InvalidOffsetNumber) {
+        var itemnos: list[int] = [];
+        for (var k = firstPlaceholder; k <= max; k = k + 1) { itemnos.push(k); }
+        SpGistPageSetNPlaceholder(edits: page, SpGistPageGetNPlaceholder(page) - itemnos.length());
+        PageIndexMultiDelete(edits: page, itemnos);
+        hasUpdate = true;
+    }
+    return hasUpdate;
+}
+
+## spgbulkdelete (with spgvacuumscan): remove the entries pointing at the heap TIDs `dead` (sorted).
+pub safe func spgbulkdelete(cache: SysCache, info: IndexRelInfo, index: Relation,
+        dead: list[int]): IndexBulkDeleteResult {
+    var st = initSpGistState(cache, info, index, true);
+    let xmin = GetActiveSnapshot().xmin;
+    var stats = VacStats();
+    let nblocks = index.br.nblocks;
+    for (var blkno = SPGIST_METAPAGE_BLKNO + 1; blkno < nblocks; blkno = blkno + 1) {
+        let buf = ReadBuffer(index.br, blkno);
+        var page = BufferGetPage(buf);
+        var changed = false;
+        if (PageIsNew(page) or PageIsEmpty(page)) {
+            # nothing to do
+        } else if (SpGistPageIsLeaf(page)) {
+            if (SpGistBlockIsRoot(blkno)) {
+                if (vacuumLeafRoot(edits: page, dead, edits: stats)) { changed = true; }
+            } else {
+                if (vacuumLeafPage(st, edits: page, blkno, index.relname, dead, edits: stats)) { changed = true; }
+                if (vacuumRedirectAndPlaceholder(edits: page, xmin)) { changed = true; }
+            }
+        } else {
+            if (vacuumRedirectAndPlaceholder(edits: page, xmin)) { changed = true; }
+        }
+        if (changed) { MarkBufferDirty(buf); }
+        if (not SpGistBlockIsRoot(blkno) and not PageIsNew(page) and not PageIsEmpty(page)) {
+            st.setLastUsedPage(buf);
+        }
+        ReleaseBuffer(buf);
+    }
+    st.updateMetaPage();
+    var res = IndexBulkDeleteResult();
+    res.numPages = nblocks;
+    res.numIndexTuples = stats.remaining;
+    res.tuplesRemoved = stats.removed;
+    return res;
+}

@@ -1,0 +1,936 @@
+@mode(host.dual)
+
+# Insertion into an SP-GiST index: the descent through inner tuples (the operator class's choose function),
+# leaf chains, moving a small chain to another page, picksplit (a new inner tuple over a split leaf chain),
+# adding a node to an inner tuple and splitting an inner tuple; and the build and insert entry points.
+# Upstream: src/backend/access/spgist/spgdoinsert.c (addNode, saveNodeLink, addLeafTuple, checkSplitConditions,
+# moveLeafs, setRedirectionTuple, checkAllTheSame, doPickSplit, spgMatchNodeAction, spgAddNodeAction,
+# spgSplitNodeAction, spgdoinsert), spginsert.c (spgbuild, spgbuildempty, spginsert).
+#
+# One backend writes an index at a time, so there are no buffer locks and a descent never has to restart;
+# WAL is not written.
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdGetOffset, PageGetExactFreeSpace,
+    PageIndexTupleDelete, PageAddItemExtended, copyBytes, InvalidOffsetNumber, FirstOffsetNumber);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty, InvalidBuffer);
+from backend.access.spgist.spgist_private import (SpGistState, LeafValues, SpgChooseIn, SpgChooseOut, SpgPickSplitOut,
+    spgError, SpGistInitPage, SpGistInitMetapage, SpGistPageIsLeaf, SpGistPageStoresNulls, SpGistPageGetFreeSpace,
+    SpGistPageGetNPlaceholder, SpGistPageSetNPlaceholder, SpGistPageGetNRedirection, SpGistPageSetNRedirection,
+    SpGistBlockIsRoot, SpGistPageAddNewItem, spgAddItem, spgUpdateNodeLink, spgPageIndexMultiDelete, sgTupstate,
+    sgSize, SGLT_GET_NEXTOFFSET, SGLT_SET_NEXTOFFSET, sgltHeapPtr, sgdtSetPointer, sgitAllTheSame,
+    sgitSetAllTheSame, sgitNNodes, sgitPrefixSize, sgitSize, sgitNodeOffsets, sgntTid, ItemPointerIsValidTid,
+    innerNodes, spgRandomRange, SPGIST_METAPAGE_BLKNO, SPGIST_ROOT_BLKNO, SPGIST_NULL_BLKNO, SPGIST_LEAF,
+    SPGIST_NULLS, SPGIST_META, SPGIST_LIVE, SPGIST_REDIRECT, SPGIST_DEAD, SPGIST_PLACEHOLDER, SGDTSIZE,
+    SGITMAXNNODES, SPGIST_PAGE_CAPACITY, SizeOfItemIdData, GBUF_LEAF, GBUF_NULLS, InvalidBlockNumber, BLCKSZ_SPG,
+    GBUF_INNER_PARITY, spgMatchNode, spgAddNode, spgSplitTuple);
+from backend.access.spgist.spgutils import (initSpGistState);
+from backend.access.heap.heapam_handler import (heapam_index_build_range_scan);
+from backend.access.nbtree.nbtsort import (IndexBuildResult);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.error.elog import (PgError, ErrorData);
+from backend.utils.errcodes import (ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+
+## SPPageDesc: a page being worked on (buffer InvalidBuffer when none is held).
+class PageDesc {
+    pub var blkno: int = 0;
+    pub var buffer: int = 0;
+    pub var page: PageData;
+    pub var offnum: int = 0;
+    pub var node: int = -1;
+
+    pub func constructor() {
+        self.buffer = InvalidBuffer;
+        self.page = PageData(1);
+    }
+
+    pub safe func copy(): PageDesc {
+        var d = PageDesc();
+        d.blkno = self.blkno;
+        d.buffer = self.buffer;
+        d.page = self.page;
+        d.offnum = self.offnum;
+        d.node = self.node;
+        return d;
+    }
+}
+
+## The values of the row being inserted: the leaf datum of the key column and the INCLUDE columns' lanes.
+class InsertValues {
+    pub var key: Datum;
+    pub var words: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var nulls: list[bool] = [];
+
+    pub func constructor() { self.key = noRef(); }
+}
+
+func spgSizeError(st: SpGistState, leafSize: int, line: int): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+        message = "index row size " + (leafSize - SizeOfItemIdData).to_string() + " exceeds maximum " +
+            (SPGIST_PAGE_CAPACITY - SizeOfItemIdData).to_string() + " for index \"" + st.index.relname + "\"",
+        hint = "Values larger than a buffer page cannot be indexed.", file = "spgdoinsert.c", line = line,
+        routine = "spgdoinsert"));
+}
+
+## The column lanes of a leaf tuple whose key column holds `key` (NULL when `keyNull`).
+safe func leafLanes(st: SpGistState, key: Datum, keyNull: bool, v: LeafValues): LeafValues {
+    var out = LeafValues();
+    for (var i = 0; i < st.natts; i = i + 1) {
+        if (i == 0) {
+            if (keyNull) {
+                out.words.push(0);
+                out.refs.push(noRef());
+                out.nulls.push(true);
+            } else if (st.attLeafType.attbyval) {
+                match key {
+                    Datum.Word(w) => { out.words.push(w); }
+                    _ => { out.words.push(0); }
+                }
+                out.refs.push(noRef());
+                out.nulls.push(false);
+            } else {
+                out.words.push(0);
+                out.refs.push(key);
+                out.nulls.push(false);
+            }
+        } else {
+            out.words.push(v.words[i]);
+            out.refs.push(v.refs[i]);
+            out.nulls.push(v.nulls[i]);
+        }
+    }
+    return out;
+}
+
+## The leaf tuple of the row with leaf datum `key`.
+safe func formLeaf(st: SpGistState, heapPtr: int, key: Datum, keyNull: bool, v: LeafValues): PageData {
+    let lanes = leafLanes(st, key, keyNull, v);
+    return st.formLeafTuple(heapPtr, lanes.words, lanes.refs, lanes.nulls);
+}
+
+## The item at `offnum` of `p` (its byte offset).
+func itemAt(p: PageData, offnum: int): int { return ItemIdGetOffset(p, offnum); }
+
+## addNode: the inner tuple `t` (at byte 0) with a node labelled `label` inserted at `offset` (-1: at the end).
+safe func addNode(st: SpGistState, t: PageData, label: Datum, offset0: int): PageData {
+    let n = sgitNNodes(t, 0);
+    var offset = offset0;
+    if (offset < 0) {
+        offset = n;
+    } else if (offset > n) {
+        throw spgError("invalid offset for adding node to SPGiST inner tuple", "spgdoinsert.c", 90, "addNode");
+    }
+    let old = innerNodes(t);
+    var nodes: list[PageData] = [];
+    for (var i = 0; i < n; i = i + 1) {
+        if (i == offset) { nodes.push(st.formNodeTuple(Some(label))); }
+        nodes.push(old[i]);
+    }
+    if (offset == n) { nodes.push(st.formNodeTuple(Some(label))); }
+    var res = st.formInnerTuple(sgitPrefixSize(t, 0) > 0, st.innerPrefix(t, 0), nodes);
+    return res;
+}
+
+## saveNodeLink: point the parent's node at (blkno, offnum).
+safe func saveNodeLink(parent: PageDesc, blkno: int, offnum: int): void {
+    var p = parent.page;
+    spgUpdateNodeLink(edits: p, itemAt(p, parent.offnum), parent.node, blkno, offnum);
+    MarkBufferDirty(parent.buffer);
+}
+
+## Put `item` at `offnum` in place of the tuple there.
+safe func replaceItem(edits p: PageData, offnum: int, item: PageData): void {
+    PageIndexTupleDelete(edits: p, offnum);
+    let size = sgSize(item, 0);
+    if (PageAddItemExtended(edits: p, item, 0, size, offnum, 0) != offnum) {
+        throw spgError("failed to add item of size " + size.to_string() + " to SPGiST index page", "spgdoinsert.c",
+            1548, "spgAddNodeAction");
+    }
+}
+
+## The size of the inner tuple at `offnum` (or of a stand-alone one).
+func innerSizeAt(p: PageData, offnum: int): int { return sgitSize(p, itemAt(p, offnum)); }
+
+## addLeafTuple.
+safe func addLeafTuple(st: SpGistState, leafTuple: PageData, edits current: PageDesc, parent: PageDesc): void {
+    var lt = leafTuple;
+    var page = current.page;
+    if (current.offnum == InvalidOffsetNumber or SpGistBlockIsRoot(current.blkno)) {
+        SGLT_SET_NEXTOFFSET(edits: lt, 0, InvalidOffsetNumber);
+        current.offnum = spgAddItem(edits: page, lt, sgSize(lt, 0));
+        if (parent.buffer != InvalidBuffer) { saveNodeLink(parent, current.blkno, current.offnum); }
+    } else {
+        let head = itemAt(page, current.offnum);
+        let state = sgTupstate(page, head);
+        if (state == SPGIST_LIVE) {
+            SGLT_SET_NEXTOFFSET(edits: lt, 0, SGLT_GET_NEXTOFFSET(page, head));
+            let offnum = spgAddItem(edits: page, lt, sgSize(lt, 0));
+            SGLT_SET_NEXTOFFSET(edits: page, itemAt(page, current.offnum), offnum);
+        } else if (state == SPGIST_DEAD) {
+            SGLT_SET_NEXTOFFSET(edits: lt, 0, InvalidOffsetNumber);
+            PageIndexTupleDelete(edits: page, current.offnum);
+            let size = sgSize(lt, 0);
+            if (PageAddItemExtended(edits: page, lt, 0, size, current.offnum, 0) != current.offnum) {
+                throw spgError("failed to add item of size " + size.to_string() + " to SPGiST index page",
+                    "spgdoinsert.c", 278, "addLeafTuple");
+            }
+        } else {
+            throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgdoinsert.c", 286,
+                "addLeafTuple");
+        }
+    }
+    MarkBufferDirty(current.buffer);
+}
+
+## checkSplitConditions: [the number of live tuples of the chain, their total size].
+func checkSplitConditions(current: PageDesc): list[int] {
+    if (SpGistBlockIsRoot(current.blkno)) { return [BLCKSZ_SPG, BLCKSZ_SPG]; }
+    let page = current.page;
+    var n = 0;
+    var totalSize = 0;
+    var i = current.offnum;
+    while (i != InvalidOffsetNumber) {
+        let o = itemAt(page, i);
+        let state = sgTupstate(page, o);
+        if (state == SPGIST_LIVE) {
+            n = n + 1;
+            totalSize = totalSize + sgSize(page, o) + SizeOfItemIdData;
+        } else if (state != SPGIST_DEAD) {
+            throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgdoinsert.c", 368,
+                "checkSplitConditions");
+        }
+        i = SGLT_GET_NEXTOFFSET(page, o);
+    }
+    return [n, totalSize];
+}
+
+## moveLeafs: move the chain at `current` with the new tuple to another leaf page.
+safe func moveLeafs(st: SpGistState, current: PageDesc, parent: PageDesc, newLeafTuple: PageData,
+        isNulls: bool): void {
+    var cpage = current.page;
+    var size = sgSize(newLeafTuple, 0) + SizeOfItemIdData;
+    var toDelete: list[int] = [];
+    var replaceDead = false;
+    var i = current.offnum;
+    while (i != InvalidOffsetNumber) {
+        let o = itemAt(cpage, i);
+        let state = sgTupstate(cpage, o);
+        if (state == SPGIST_LIVE) {
+            toDelete.push(i);
+            size = size + sgSize(cpage, o) + SizeOfItemIdData;
+        } else if (state == SPGIST_DEAD) {
+            toDelete.push(i);
+            replaceDead = true;
+        } else {
+            throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgdoinsert.c", 445, "moveLeafs");
+        }
+        i = SGLT_GET_NEXTOFFSET(cpage, o);
+    }
+    var flags = GBUF_LEAF;
+    if (isNulls) { flags = flags | GBUF_NULLS; }
+    var s = st;
+    let got = s.getBuffer(flags, size);
+    let nbuf = got[0];
+    var npage = BufferGetPage(nbuf);
+    let nblkno = BufferGetBlockNumber(nbuf);
+    var r = InvalidOffsetNumber;
+    var startOffset: list[int] = [InvalidOffsetNumber];
+    if (not replaceDead) {
+        for (d in toDelete) {
+            let o = itemAt(cpage, d);
+            SGLT_SET_NEXTOFFSET(edits: cpage, o, r);
+            let n = sgSize(cpage, o);
+            var it = PageData((n + 7) >> 3);
+            copyBytes(edits: it, 0, cpage, o, n);
+            r = SpGistPageAddNewItem(edits: npage, it, n, edits: startOffset, true, false);
+        }
+    }
+    var nt = newLeafTuple;
+    SGLT_SET_NEXTOFFSET(edits: nt, 0, r);
+    r = SpGistPageAddNewItem(edits: npage, nt, sgSize(nt, 0), edits: startOffset, true, false);
+    var first = SPGIST_REDIRECT;
+    if (st.isBuild) { first = SPGIST_PLACEHOLDER; }
+    spgPageIndexMultiDelete(st, edits: cpage, toDelete, first, SPGIST_PLACEHOLDER, nblkno, r);
+    saveNodeLink(parent, nblkno, r);
+    MarkBufferDirty(current.buffer);
+    MarkBufferDirty(nbuf);
+    s.setLastUsedPage(nbuf);
+    ReleaseBuffer(nbuf);
+}
+
+## setRedirectionTuple.
+safe func setRedirectionTuple(current: PageDesc, position: int, blkno: int, offnum: int): void {
+    var p = current.page;
+    sgdtSetPointer(edits: p, itemAt(p, position), blkno * 65536 + offnum);
+}
+
+## checkAllTheSame: whether picksplit put every tuple into one node (then they are spread over 8 nodes at
+## random); includeNew[0] says whether the new tuple can be part of the split.
+safe func checkAllTheSame(nTuples: int, edits out: SpgPickSplitOut, tooBig: bool, edits includeNew: list[bool]): bool {
+    includeNew[0] = true;
+    if (nTuples <= 1) { return false; }
+    var limit = nTuples;
+    if (tooBig) { limit = nTuples - 1; }
+    let theNode = out.mapTuplesToNodes[0];
+    for (var i = 1; i < limit; i = i + 1) {
+        if (out.mapTuplesToNodes[i] != theNode) { return false; }
+    }
+    if (tooBig and out.mapTuplesToNodes[nTuples - 1] != theNode) { includeNew[0] = false; }
+    out.nNodes = 8;
+    var m: list[int] = [];
+    for (var i = 0; i < nTuples; i = i + 1) { m.push(i % 8); }
+    out.mapTuplesToNodes = m;
+    match out.nodeLabels {
+        Some(labels) => {
+            let theLabel = labels[theNode];
+            var nl: list[Datum] = [];
+            for (var i = 0; i < 8; i = i + 1) { nl.push(theLabel); }
+            out.nodeLabels = Some(nl);
+        }
+        None => { }
+    }
+    return true;
+}
+
+## doPickSplit: split the chain at `current` (with the new tuple) under a new inner tuple; true when the new
+## tuple was placed. On return `current` is the new inner tuple.
+safe func doPickSplit(st: SpGistState, edits current: PageDesc, parent: PageDesc, newLeafTuple: PageData,
+        level: int, isNulls: bool, isNew: bool): bool {
+    var s = st;
+    var insertedNew = false;
+    var cpage = current.page;
+    let max = PageGetMaxOffsetNumber(cpage);
+    var datums: list[Datum] = [];
+    var oldOff: list[int] = [];
+    var toDelete: list[int] = [];
+    var spaceToDelete = 0;
+    let isRoot = SpGistBlockIsRoot(current.blkno);
+    if (isRoot) {
+        for (var i = FirstOffsetNumber; i <= max; i = i + 1) {
+            let o = itemAt(cpage, i);
+            if (sgTupstate(cpage, o) != SPGIST_LIVE) {
+                throw spgError("unexpected SPGiST tuple state: " + sgTupstate(cpage, o).to_string(),
+                    "spgdoinsert.c", 763, "doPickSplit");
+            }
+            if (isNulls) { datums.push(noRef()); } else { datums.push(st.leafDatum(cpage, o)); }
+            oldOff.push(o);
+            toDelete.push(i);
+            spaceToDelete = spaceToDelete + sgSize(cpage, o) + SizeOfItemIdData;
+        }
+    } else {
+        var i = current.offnum;
+        while (i != InvalidOffsetNumber) {
+            let o = itemAt(cpage, i);
+            let state = sgTupstate(cpage, o);
+            if (state == SPGIST_LIVE) {
+                if (isNulls) { datums.push(noRef()); } else { datums.push(st.leafDatum(cpage, o)); }
+                oldOff.push(o);
+                toDelete.push(i);
+                spaceToDelete = spaceToDelete + sgSize(cpage, o) - SGDTSIZE;
+            } else if (state == SPGIST_DEAD) {
+                toDelete.push(i);
+            } else {
+                throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgdoinsert.c", 799,
+                    "doPickSplit");
+            }
+            i = SGLT_GET_NEXTOFFSET(cpage, o);
+        }
+    }
+    var nToInsert = oldOff.length();
+    let nToDelete = toDelete.length();
+    if (isNulls) { datums.push(noRef()); } else { datums.push(st.leafDatum(newLeafTuple, 0)); }
+    let nTuples = nToInsert + 1;
+    # the heap pointers and the INCLUDE values of the tuples, the new one last
+    var heapPtrs: list[int] = [];
+    var others: list[LeafValues] = [];
+    for (var k = 0; k < nToInsert; k = k + 1) {
+        heapPtrs.push(sgltHeapPtr(cpage, oldOff[k]));
+        if (st.natts > 1) { others.push(st.deformLeaf(cpage, oldOff[k], st.natts, isNulls)); }
+    }
+    heapPtrs.push(sgltHeapPtr(newLeafTuple, 0));
+    if (st.natts > 1) { others.push(st.deformLeaf(newLeafTuple, 0, st.natts, isNulls)); }
+    var out = SpgPickSplitOut();
+    var newLeafs: list[PageData] = [];
+    var totalLeafSizes = 0;
+    if (not isNulls) {
+        st.opclass.picksplit(datums, level, edits: out);
+        for (var i = 0; i < nTuples; i = i + 1) {
+            var v = LeafValues();
+            if (st.natts > 1) { v = others[i]; }
+            let lt = formLeaf(st, heapPtrs[i], out.leafTupleDatums[i], false, v);
+            totalLeafSizes = totalLeafSizes + sgSize(lt, 0) + SizeOfItemIdData;
+            newLeafs.push(lt);
+        }
+    } else {
+        out.hasPrefix = false;
+        out.nNodes = 1;
+        out.nodeLabels = None;
+        var m: list[int] = [];
+        for (var i = 0; i < nTuples; i = i + 1) { m.push(0); }
+        out.mapTuplesToNodes = m;
+        for (var i = 0; i < nTuples; i = i + 1) {
+            var v = LeafValues();
+            if (st.natts > 1) { v = others[i]; }
+            let lt = formLeaf(st, heapPtrs[i], noRef(), true, v);
+            totalLeafSizes = totalLeafSizes + sgSize(lt, 0) + SizeOfItemIdData;
+            newLeafs.push(lt);
+        }
+    }
+    var includeNewBox: list[bool] = [true];
+    let allTheSame = checkAllTheSame(nTuples, edits: out, totalLeafSizes > SPGIST_PAGE_CAPACITY,
+        edits: includeNewBox);
+    let includeNew = includeNewBox[0];
+    var maxToInclude = nTuples;
+    if (not includeNew) {
+        maxToInclude = nTuples - 1;
+        totalLeafSizes = totalLeafSizes - (sgSize(newLeafs[nTuples - 1], 0) + SizeOfItemIdData);
+    }
+    # the nodes and the inner tuple
+    var nodes: list[PageData] = [];
+    for (var i = 0; i < out.nNodes; i = i + 1) {
+        match out.nodeLabels {
+            Some(labels) => { nodes.push(st.formNodeTuple(Some(labels[i]))); }
+            None => { nodes.push(st.formNodeTuple(None)); }
+        }
+    }
+    var innerTuple = st.formInnerTuple(out.hasPrefix, out.prefixDatum, nodes);
+    sgitSetAllTheSame(edits: innerTuple, 0, allTheSame);
+    let nodeOffs = sgitNodeOffsets(innerTuple, 0);
+    var leafSizes: list[int] = [];
+    for (var i = 0; i < out.nNodes; i = i + 1) { leafSizes.push(0); }
+    for (var i = 0; i < maxToInclude; i = i + 1) {
+        let n = out.mapTuplesToNodes[i];
+        if (n < 0 or n >= out.nNodes) {
+            throw spgError("inconsistent result of SPGiST picksplit function", "spgdoinsert.c", 953, "doPickSplit");
+        }
+        leafSizes[n] = leafSizes[n] + sgSize(newLeafs[i], 0) + SizeOfItemIdData;
+    }
+    let innerTupleSize = sgitSize(innerTuple, 0);
+    # where the inner tuple goes
+    var newInnerBuffer = InvalidBuffer;
+    var innerOnParent = false;
+    if (parent.buffer != InvalidBuffer and not SpGistBlockIsRoot(parent.blkno) and
+            SpGistPageGetFreeSpace(parent.page, 1) >= innerTupleSize + SizeOfItemIdData) {
+        newInnerBuffer = parent.buffer;
+        innerOnParent = true;
+    } else if (parent.buffer != InvalidBuffer) {
+        var f = GBUF_INNER_PARITY(parent.blkno + 1);
+        if (isNulls) { f = f | GBUF_NULLS; }
+        let g = s.getBuffer(f, innerTupleSize + SizeOfItemIdData);
+        newInnerBuffer = g[0];
+    }
+    # where the leaf tuples go
+    var currentFreeSpace = 0;
+    if (not isRoot) { currentFreeSpace = PageGetExactFreeSpace(cpage) + spaceToDelete; }
+    var newLeafBuffer = InvalidBuffer;
+    var leafPageSelect: list[int] = [];
+    if (totalLeafSizes <= currentFreeSpace) {
+        if (includeNew) {
+            nToInsert = nToInsert + 1;
+            insertedNew = true;
+        }
+        for (var i = 0; i < nToInsert; i = i + 1) { leafPageSelect.push(0); }
+    } else if (nTuples == 1 and totalLeafSizes > SPGIST_PAGE_CAPACITY) {
+        newLeafBuffer = InvalidBuffer;
+    } else {
+        var f = GBUF_LEAF;
+        if (isNulls) { f = f | GBUF_NULLS; }
+        var want = totalLeafSizes;
+        if (want > SPGIST_PAGE_CAPACITY) { want = SPGIST_PAGE_CAPACITY; }
+        let g = s.getBuffer(f, want);
+        newLeafBuffer = g[0];
+        let newFree = PageGetExactFreeSpace(BufferGetPage(newLeafBuffer));
+        var nodePageSelect = assignNodes(leafSizes, currentFreeSpace, newFree);
+        if (nodePageSelect.length() > 0) {
+            if (includeNew) {
+                nToInsert = nToInsert + 1;
+                insertedNew = true;
+            }
+        } else if (includeNew) {
+            let nodeOfNewTuple = out.mapTuplesToNodes[nTuples - 1];
+            leafSizes[nodeOfNewTuple] = leafSizes[nodeOfNewTuple] - (sgSize(newLeafs[nTuples - 1], 0) +
+                SizeOfItemIdData);
+            nodePageSelect = assignNodes(leafSizes, currentFreeSpace, newFree);
+            if (nodePageSelect.length() == 0) {
+                throw spgError("failed to divide leaf tuple groups across pages", "spgdoinsert.c", 1108,
+                    "doPickSplit");
+            }
+        } else {
+            throw spgError("failed to divide leaf tuple groups across pages", "spgdoinsert.c", 1113, "doPickSplit");
+        }
+        for (var i = 0; i < nToInsert; i = i + 1) { leafPageSelect.push(nodePageSelect[out.mapTuplesToNodes[i]]); }
+    }
+    # take the old leaf tuples off the current page
+    var redirectTuplePos = InvalidOffsetNumber;
+    if (not isRoot) {
+        if (st.isBuild and nToDelete + SpGistPageGetNPlaceholder(cpage) == PageGetMaxOffsetNumber(cpage)) {
+            var pf = SPGIST_LEAF;
+            if (isNulls) { pf = pf | SPGIST_NULLS; }
+            SpGistInitPage(edits: cpage, pf);
+        } else if (isNew) {
+            # nothing to delete on a new page
+        } else if (not st.isBuild) {
+            if (nToDelete > 0) { redirectTuplePos = toDelete[0]; }
+            spgPageIndexMultiDelete(st, edits: cpage, toDelete, SPGIST_REDIRECT, SPGIST_PLACEHOLDER,
+                SPGIST_METAPAGE_BLKNO, FirstOffsetNumber);
+        } else {
+            spgPageIndexMultiDelete(st, edits: cpage, toDelete, SPGIST_PLACEHOLDER, SPGIST_PLACEHOLDER,
+                InvalidBlockNumber, InvalidOffsetNumber);
+        }
+    }
+    # the leaf tuples onto their pages, chained per node
+    var nodeTid: list[int] = [];
+    for (var i = 0; i < out.nNodes; i = i + 1) { nodeTid.push(sgntTid(innerTuple, nodeOffs[i])); }
+    var startOffsets: list[int] = [InvalidOffsetNumber];
+    var startOffsetsNew: list[int] = [InvalidOffsetNumber];
+    var newLeafPage = cpage;
+    if (newLeafBuffer != InvalidBuffer) { newLeafPage = BufferGetPage(newLeafBuffer); }
+    for (var i = 0; i < nToInsert; i = i + 1) {
+        var it = newLeafs[i];
+        let n = out.mapTuplesToNodes[i];
+        if (ItemPointerIsValidTid(nodeTid[n])) {
+            SGLT_SET_NEXTOFFSET(edits: it, 0, nodeTid[n] % 65536);
+        } else {
+            SGLT_SET_NEXTOFFSET(edits: it, 0, InvalidOffsetNumber);
+        }
+        var newoffset = 0;
+        var leafBlock = 0;
+        if (leafPageSelect[i] != 0) {
+            leafBlock = BufferGetBlockNumber(newLeafBuffer);
+            newoffset = SpGistPageAddNewItem(edits: newLeafPage, it, sgSize(it, 0), edits: startOffsetsNew, true,
+                false);
+        } else {
+            leafBlock = BufferGetBlockNumber(current.buffer);
+            newoffset = SpGistPageAddNewItem(edits: cpage, it, sgSize(it, 0), edits: startOffsets, true, false);
+        }
+        nodeTid[n] = leafBlock * 65536 + newoffset;
+    }
+    for (var i = 0; i < out.nNodes; i = i + 1) {
+        if (ItemPointerIsValidTid(nodeTid[i])) {
+            spgUpdateNodeLink(edits: innerTuple, 0, i, nodeTid[i] / 65536, nodeTid[i] % 65536);
+        }
+    }
+    if (newLeafBuffer != InvalidBuffer) { MarkBufferDirty(newLeafBuffer); }
+    let saveCurrent = current.copy();
+    var saveCurrentValid = true;
+    if (innerOnParent) {
+        current.blkno = parent.blkno;
+        current.buffer = parent.buffer;
+        current.page = parent.page;
+        var pp = parent.page;
+        current.offnum = spgAddItem(edits: pp, innerTuple, innerTupleSize);
+        saveNodeLink(parent, current.blkno, current.offnum);
+        if (redirectTuplePos != InvalidOffsetNumber) {
+            setRedirectionTuple(saveCurrent, redirectTuplePos, current.blkno, current.offnum);
+        }
+        MarkBufferDirty(saveCurrent.buffer);
+    } else if (parent.buffer != InvalidBuffer) {
+        current.buffer = newInnerBuffer;
+        current.blkno = BufferGetBlockNumber(newInnerBuffer);
+        current.page = BufferGetPage(newInnerBuffer);
+        var ip = current.page;
+        current.offnum = spgAddItem(edits: ip, innerTuple, innerTupleSize);
+        MarkBufferDirty(current.buffer);
+        saveNodeLink(parent, current.blkno, current.offnum);
+        if (redirectTuplePos != InvalidOffsetNumber) {
+            setRedirectionTuple(saveCurrent, redirectTuplePos, current.blkno, current.offnum);
+        }
+        MarkBufferDirty(saveCurrent.buffer);
+    } else {
+        var rp = current.page;
+        var pf = 0;
+        if (isNulls) { pf = SPGIST_NULLS; }
+        SpGistInitPage(edits: rp, pf);
+        current.offnum = PageAddItemExtended(edits: rp, innerTuple, 0, innerTupleSize, InvalidOffsetNumber, 0);
+        if (current.offnum != FirstOffsetNumber) {
+            throw spgError("failed to add item of size " + innerTupleSize.to_string() + " to SPGiST index page",
+                "spgdoinsert.c", 1342, "doPickSplit");
+        }
+        MarkBufferDirty(current.buffer);
+        saveCurrentValid = false;
+    }
+    if (newLeafBuffer != InvalidBuffer) {
+        s.setLastUsedPage(newLeafBuffer);
+        ReleaseBuffer(newLeafBuffer);
+    }
+    if (saveCurrentValid) {
+        s.setLastUsedPage(saveCurrent.buffer);
+        ReleaseBuffer(saveCurrent.buffer);
+    }
+    return insertedNew;
+}
+
+## The node groups' pages: 0 (the current page) or 1 (the new one); empty when they do not fit.
+func assignNodes(leafSizes: list[int], currentFree: int, newFree: int): list[int] {
+    var curspace = currentFree;
+    var newspace = newFree;
+    var sel: list[int] = [];
+    for (sz in leafSizes) {
+        if (sz <= curspace) {
+            sel.push(0);
+            curspace = curspace - sz;
+        } else {
+            sel.push(1);
+            newspace = newspace - sz;
+        }
+    }
+    if (curspace >= 0 and newspace >= 0) { return sel; }
+    let none: list[int] = [];
+    return none;
+}
+
+## spgMatchNodeAction: descend to node `nodeN` of the inner tuple at `current`.
+safe func spgMatchNodeAction(st: SpGistState, edits current: PageDesc, edits parent: PageDesc, nodeN: int): void {
+    var s = st;
+    if (parent.buffer != InvalidBuffer and parent.buffer != current.buffer) {
+        s.setLastUsedPage(parent.buffer);
+        ReleaseBuffer(parent.buffer);
+    }
+    parent.blkno = current.blkno;
+    parent.buffer = current.buffer;
+    parent.page = current.page;
+    parent.offnum = current.offnum;
+    parent.node = nodeN;
+    let p = current.page;
+    let nodes = sgitNodeOffsets(p, itemAt(p, current.offnum));
+    if (nodeN < 0 or nodeN >= nodes.length()) {
+        throw spgError("failed to find requested node " + nodeN.to_string() + " in SPGiST inner tuple",
+            "spgdoinsert.c", 1485, "spgMatchNodeAction");
+    }
+    let tid = sgntTid(p, nodes[nodeN]);
+    if (ItemPointerIsValidTid(tid)) {
+        current.blkno = tid / 65536;
+        current.offnum = tid % 65536;
+    } else {
+        current.blkno = InvalidBlockNumber;
+        current.offnum = InvalidOffsetNumber;
+    }
+    current.buffer = InvalidBuffer;
+    current.page = PageData(1);
+}
+
+## spgAddNodeAction: add a node labelled `nodeLabel` at `nodeN` to the inner tuple at `current`.
+safe func spgAddNodeAction(st: SpGistState, edits current: PageDesc, parent: PageDesc, nodeN: int,
+        nodeLabel: Datum): void {
+    var s = st;
+    var cpage = current.page;
+    let o = itemAt(cpage, current.offnum);
+    let oldSize = sgitSize(cpage, o);
+    let n = oldSize;
+    var old = PageData((n + 7) >> 3);
+    copyBytes(edits: old, 0, cpage, o, n);
+    let newInner = addNode(st, old, nodeLabel, nodeN);
+    let newSize = sgitSize(newInner, 0);
+    if (PageGetExactFreeSpace(cpage) >= newSize - oldSize) {
+        PageIndexTupleDelete(edits: cpage, current.offnum);
+        if (PageAddItemExtended(edits: cpage, newInner, 0, newSize, current.offnum, 0) != current.offnum) {
+            throw spgError("failed to add item of size " + newSize.to_string() + " to SPGiST index page",
+                "spgdoinsert.c", 1548, "spgAddNodeAction");
+        }
+        MarkBufferDirty(current.buffer);
+        return;
+    }
+    if (SpGistBlockIsRoot(current.blkno)) {
+        throw spgError("cannot enlarge root tuple any more", "spgdoinsert.c", 1584, "spgAddNodeAction");
+    }
+    let saveCurrent = current.copy();
+    let g = s.getBuffer(GBUF_INNER_PARITY(current.blkno), newSize + SizeOfItemIdData);
+    current.buffer = g[0];
+    current.blkno = BufferGetBlockNumber(current.buffer);
+    current.page = BufferGetPage(current.buffer);
+    if (current.blkno == saveCurrent.blkno) {
+        throw spgError("SPGiST new buffer shouldn't be same as old buffer", "spgdoinsert.c", 1612,
+            "spgAddNodeAction");
+    }
+    var np = current.page;
+    current.offnum = spgAddItem(edits: np, newInner, newSize);
+    MarkBufferDirty(current.buffer);
+    saveNodeLink(parent, current.blkno, current.offnum);
+    var dt = PageData(2);
+    if (st.isBuild) {
+        dt = st.formDeadTuple(SPGIST_PLACEHOLDER, InvalidBlockNumber, InvalidOffsetNumber);
+    } else {
+        dt = st.formDeadTuple(SPGIST_REDIRECT, current.blkno, current.offnum);
+    }
+    var sp = saveCurrent.page;
+    PageIndexTupleDelete(edits: sp, saveCurrent.offnum);
+    if (PageAddItemExtended(edits: sp, dt, 0, SGDTSIZE, saveCurrent.offnum, 0) != saveCurrent.offnum) {
+        throw spgError("failed to add item of size " + SGDTSIZE.to_string() + " to SPGiST index page",
+            "spgdoinsert.c", 1656, "spgAddNodeAction");
+    }
+    if (st.isBuild) {
+        SpGistPageSetNPlaceholder(edits: sp, SpGistPageGetNPlaceholder(sp) + 1);
+    } else {
+        SpGistPageSetNRedirection(edits: sp, SpGistPageGetNRedirection(sp) + 1);
+    }
+    MarkBufferDirty(saveCurrent.buffer);
+    if (saveCurrent.buffer != current.buffer and saveCurrent.buffer != parent.buffer) {
+        s.setLastUsedPage(saveCurrent.buffer);
+        ReleaseBuffer(saveCurrent.buffer);
+    }
+}
+
+## spgSplitNodeAction: split the inner tuple at `current` into a prefix tuple and a postfix tuple below it.
+safe func spgSplitNodeAction(st: SpGistState, current: PageDesc, out: SpgChooseOut): void {
+    var s = st;
+    if (out.prefixNNodes <= 0 or out.prefixNNodes > SGITMAXNNODES) {
+        throw spgError("invalid number of prefix nodes: " + out.prefixNNodes.to_string(), "spgdoinsert.c", 1731,
+            "spgSplitNodeAction");
+    }
+    if (out.childNodeN < 0 or out.childNodeN >= out.prefixNNodes) {
+        throw spgError("invalid child node number: " + out.childNodeN.to_string(), "spgdoinsert.c", 1736,
+            "spgSplitNodeAction");
+    }
+    var nodes: list[PageData] = [];
+    for (var i = 0; i < out.prefixNNodes; i = i + 1) {
+        match out.prefixNodeLabels {
+            Some(labels) => { nodes.push(st.formNodeTuple(Some(labels[i]))); }
+            None => { nodes.push(st.formNodeTuple(None)); }
+        }
+    }
+    var prefixTuple = st.formInnerTuple(out.prefixHasPrefix, out.prefixPrefixDatum, nodes);
+    var cpage = current.page;
+    let o = itemAt(cpage, current.offnum);
+    let innerSize = sgitSize(cpage, o);
+    var inner = PageData((innerSize + 7) >> 3);
+    copyBytes(edits: inner, 0, cpage, o, innerSize);
+    let prefixSize = sgitSize(prefixTuple, 0);
+    if (prefixSize > innerSize) {
+        throw spgError("SPGiST inner-tuple split must not produce longer prefix", "spgdoinsert.c", 1764,
+            "spgSplitNodeAction");
+    }
+    let oldNodes = innerNodes(inner);
+    var postfixTuple = st.formInnerTuple(out.postfixHasPrefix, out.postfixPrefixDatum, oldNodes);
+    sgitSetAllTheSame(edits: postfixTuple, 0, sgitAllTheSame(inner, 0));
+    let postfixSize = sgitSize(postfixTuple, 0);
+    var newBuffer = InvalidBuffer;
+    if (SpGistBlockIsRoot(current.blkno) or
+            SpGistPageGetFreeSpace(cpage, 1) + innerSize < prefixSize + postfixSize + SizeOfItemIdData) {
+        let g = s.getBuffer(GBUF_INNER_PARITY(current.blkno + 1), postfixSize + SizeOfItemIdData);
+        newBuffer = g[0];
+    }
+    PageIndexTupleDelete(edits: cpage, current.offnum);
+    if (PageAddItemExtended(edits: cpage, prefixTuple, 0, prefixSize, current.offnum, 0) != current.offnum) {
+        throw spgError("failed to add item of size " + prefixSize.to_string() + " to SPGiST index page",
+            "spgdoinsert.c", 1819, "spgSplitNodeAction");
+    }
+    var postfixBlkno = current.blkno;
+    var postfixOffset = 0;
+    if (newBuffer == InvalidBuffer) {
+        postfixOffset = spgAddItem(edits: cpage, postfixTuple, postfixSize);
+    } else {
+        postfixBlkno = BufferGetBlockNumber(newBuffer);
+        var np = BufferGetPage(newBuffer);
+        postfixOffset = spgAddItem(edits: np, postfixTuple, postfixSize);
+        MarkBufferDirty(newBuffer);
+    }
+    spgUpdateNodeLink(edits: cpage, itemAt(cpage, current.offnum), out.childNodeN, postfixBlkno, postfixOffset);
+    MarkBufferDirty(current.buffer);
+    if (newBuffer != InvalidBuffer) {
+        s.setLastUsedPage(newBuffer);
+        ReleaseBuffer(newBuffer);
+    }
+}
+
+## spgdoinsert: insert the row (`v`, the key column's input value first) pointing at heap TID `heapPtr`.
+pub safe func spgdoinsert(st: SpGistState, heapPtr: int, v: LeafValues): void {
+    var s = st;
+    let isnull = v.nulls[0];
+    var leafKey = noRef();
+    var inputDatum = noRef();
+    if (not isnull) {
+        inputDatum = st.opclass.inputDatum(v.words[0], v.refs[0]);
+        leafKey = st.opclass.compress(inputDatum);
+    }
+    var leafSize = sgSize(formLeaf(st, heapPtr, leafKey, isnull, v), 0) + SizeOfItemIdData;
+    if (leafSize > SPGIST_PAGE_CAPACITY and (isnull or not st.config.longValuesOK)) { throw spgSizeError(st, leafSize, 1994); }
+    var bestLeafSize = leafSize;
+    var numNoProgressCycles = 0;
+    var level = 0;
+    var current = PageDesc();
+    current.blkno = SPGIST_ROOT_BLKNO;
+    if (isnull) { current.blkno = SPGIST_NULL_BLKNO; }
+    current.offnum = FirstOffsetNumber;
+    var parent = PageDesc();
+    parent.blkno = InvalidBlockNumber;
+    parent.offnum = InvalidOffsetNumber;
+    # true while the next pass works on the inner tuple at `current` (process_inner_tuple)
+    var innerPass = false;
+    while (true) {
+        var isNew = false;
+        if (not innerPass) {
+            if (current.blkno == InvalidBlockNumber) {
+                var f = GBUF_LEAF;
+                if (isnull) { f = f | GBUF_NULLS; }
+                var want = leafSize;
+                if (want > SPGIST_PAGE_CAPACITY) { want = SPGIST_PAGE_CAPACITY; }
+                let g = s.getBuffer(f, want);
+                current.buffer = g[0];
+                isNew = g[1] != 0;
+                current.blkno = BufferGetBlockNumber(current.buffer);
+            } else if (parent.buffer == InvalidBuffer or current.blkno != parent.blkno) {
+                current.buffer = ReadBuffer(st.index.br, current.blkno);
+            } else {
+                current.buffer = parent.buffer;
+            }
+            current.page = BufferGetPage(current.buffer);
+            if (isnull != SpGistPageStoresNulls(current.page)) {
+                throw spgError("SPGiST index page " + current.blkno.to_string() + " has wrong nulls flag",
+                    "spgdoinsert.c", 2099, "spgdoinsert");
+            }
+            if (SpGistPageIsLeaf(current.page)) {
+                let leafTuple = formLeaf(st, heapPtr, leafKey, isnull, v);
+                let ltSize = sgSize(leafTuple, 0);
+                if (ltSize + SizeOfItemIdData <= SpGistPageGetFreeSpace(current.page, 1)) {
+                    addLeafTuple(st, leafTuple, edits: current, parent);
+                    break;
+                }
+                let cs = checkSplitConditions(current);
+                if (cs[1] < SPGIST_PAGE_CAPACITY / 2 and cs[0] < 64 and
+                        ltSize + SizeOfItemIdData + cs[1] <= SPGIST_PAGE_CAPACITY) {
+                    moveLeafs(st, current, parent, leafTuple, isnull);
+                    break;
+                }
+                if (doPickSplit(st, edits: current, parent, leafTuple, level, isnull, isNew)) { break; }
+                innerPass = true;
+                continue;
+            }
+        }
+        innerPass = false;
+        # process_inner_tuple
+        let cp = current.page;
+        let io = itemAt(cp, current.offnum);
+        var cin = SpgChooseIn();
+        cin.datum = inputDatum;
+        cin.leafDatum = leafKey;
+        cin.level = level;
+        cin.allTheSame = sgitAllTheSame(cp, io);
+        cin.hasPrefix = sgitPrefixSize(cp, io) > 0;
+        cin.prefixDatum = st.innerPrefix(cp, io);
+        cin.nNodes = sgitNNodes(cp, io);
+        cin.nodeLabels = st.extractNodeLabels(cp, io);
+        var out = SpgChooseOut();
+        if (not isnull) {
+            st.opclass.choose(cin, edits: out);
+        } else {
+            out.resultType = spgMatchNode;
+        }
+        if (cin.allTheSame) {
+            if (out.resultType == spgAddNode) {
+                throw spgError("cannot add a node to an allTheSame inner tuple", "spgdoinsert.c", 2207,
+                    "spgdoinsert");
+            } else if (out.resultType == spgMatchNode) {
+                out.nodeN = spgRandomRange(0, cin.nNodes - 1);
+            }
+        }
+        if (out.resultType == spgMatchNode) {
+            spgMatchNodeAction(st, edits: current, edits: parent, out.nodeN);
+            level = level + out.levelAdd;
+            if (not isnull) {
+                leafKey = out.restDatum;
+                leafSize = sgSize(formLeaf(st, heapPtr, leafKey, isnull, v), 0) + SizeOfItemIdData;
+            }
+            if (leafSize > SPGIST_PAGE_CAPACITY) {
+                var ok = false;
+                if (st.config.longValuesOK and not isnull) {
+                    if (leafSize < bestLeafSize) {
+                        ok = true;
+                        bestLeafSize = leafSize;
+                        numNoProgressCycles = 0;
+                    } else {
+                        numNoProgressCycles = numNoProgressCycles + 1;
+                        if (numNoProgressCycles < 10) { ok = true; }
+                    }
+                }
+                if (not ok) { throw spgSizeError(st, leafSize, 2271); }
+            }
+        } else if (out.resultType == spgAddNode) {
+            match cin.nodeLabels {
+                None => {
+                    throw spgError("cannot add a node to an inner tuple without node labels", "spgdoinsert.c", 2290,
+                        "spgdoinsert");
+                }
+                Some(l) => { }
+            }
+            spgAddNodeAction(st, edits: current, parent, out.nodeN, out.nodeLabel);
+            innerPass = true;
+        } else if (out.resultType == spgSplitTuple) {
+            spgSplitNodeAction(st, current, out);
+            innerPass = true;
+        } else {
+            throw spgError("unrecognized SPGiST choose result: " + out.resultType.to_string(), "spgdoinsert.c", 2312,
+                "spgdoinsert");
+        }
+    }
+    if (current.buffer != InvalidBuffer) {
+        s.setLastUsedPage(current.buffer);
+        ReleaseBuffer(current.buffer);
+    }
+    if (parent.buffer != InvalidBuffer and parent.buffer != current.buffer) {
+        s.setLastUsedPage(parent.buffer);
+        ReleaseBuffer(parent.buffer);
+    }
+}
+
+## spgbuildempty's pages: the metapage and the two empty root leaves.
+pub safe func spgInitIndexPages(st: SpGistState): void {
+    var s = st;
+    let metabuffer = s.newBuffer();
+    let rootbuffer = s.newBuffer();
+    let nullbuffer = s.newBuffer();
+    var mp = BufferGetPage(metabuffer);
+    SpGistInitMetapage(edits: mp);
+    MarkBufferDirty(metabuffer);
+    var rp = BufferGetPage(rootbuffer);
+    SpGistInitPage(edits: rp, SPGIST_LEAF);
+    MarkBufferDirty(rootbuffer);
+    var np = BufferGetPage(nullbuffer);
+    SpGistInitPage(edits: np, SPGIST_LEAF | SPGIST_NULLS);
+    MarkBufferDirty(nullbuffer);
+    ReleaseBuffer(metabuffer);
+    ReleaseBuffer(rootbuffer);
+    ReleaseBuffer(nullbuffer);
+}
+
+## spgbuild.
+pub safe func spgbuild(cache: SysCache, info: IndexRelInfo, heap: Relation, index: Relation): IndexBuildResult {
+    if (index.br.nblocks != 0) {
+        throw spgError("index \"" + index.relname + "\" already contains data", "spginsert.c", 83, "spgbuild");
+    }
+    var st = initSpGistState(cache, info, index, false);
+    spgInitIndexPages(st);
+    st.isBuild = true;
+    let scan = heapam_index_build_range_scan(cache, heap, info);
+    var indtuples = 0.0;
+    for (e in scan.entries) {
+        let ev = e.values;
+        var v = LeafValues();
+        v.words = ev.vals;
+        v.refs = ev.refs;
+        v.nulls = ev.nulls;
+        spgdoinsert(st, e.tid, v);
+        indtuples = indtuples + 1.0;
+    }
+    st.updateMetaPage();
+    var res = IndexBuildResult();
+    res.heapTuples = scan.reltuples;
+    res.indexTuples = indtuples;
+    return res;
+}
+
+## spginsert: the leaf tuple of one heap row.
+pub safe func spginsert(cache: SysCache, info: IndexRelInfo, index: Relation, values: list[int], refs: list[Datum],
+        isnull: list[bool], tid: int): bool {
+    let st = initSpGistState(cache, info, index, true);
+    var v = LeafValues();
+    v.words = values;
+    v.refs = refs;
+    v.nulls = isnull;
+    spgdoinsert(st, tid, v);
+    st.updateMetaPage();
+    return false;
+}

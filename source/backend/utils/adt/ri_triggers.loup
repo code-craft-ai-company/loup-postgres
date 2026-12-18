@@ -9,9 +9,11 @@
 #
 # The queries are upstream's, run through the session's SPI (FmgrSession.spiExecute). Not yet: FOR KEY SHARE
 # row locks on the referenced rows (no row locks yet: the clause is left out), the fast path that probes the
-# referenced table's index directly (ri_FastPathCheck; the query does the same), cached plans, PERIOD foreign
-# keys, partitioned tables. The queries run as the
-# table owner with row-level security not forced (SECURITY_NOFORCE_RLS).
+# referenced table's index directly (ri_FastPathCheck; the query does the same), cached plans. The queries run
+# as the table owner with row-level security not forced (SECURITY_NOFORCE_RLS).
+#
+# Temporal foreign keys (PERIOD): the referencing row's range must be covered by the range_agg of the
+# referenced rows' ranges; NO ACTION checks only the part of the referencing ranges the changed row covered.
 
 from backend.utils.error.elog import (ErrorData, PgError, makeError);
 from backend.utils.errcodes import (ERRCODE_FOREIGN_KEY_VIOLATION, ERRCODE_RESTRICT_VIOLATION,
@@ -23,7 +25,7 @@ from backend.utils.cache.relcache import (Relation, RelationIdGetRelation, errta
 from backend.utils.cache.lsyscache import (get_namespace_name);
 from backend.utils.adt.ruleutils_quote import (quote_identifier);
 from backend.catalog.catstore import (Datum as CatDatum, CatTuple);
-from backend.catalog.generated.syscache_ids import (CONSTROID, OPEROID, TYPEOID, COLLOID, RELOID);
+from backend.catalog.generated.syscache_ids import (CONSTROID, OPEROID, TYPEOID, COLLOID, RELOID, INDEXRELID);
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_relowner);
 from backend.catalog.generated.pg_authid_d import (BOOTSTRAP_SUPERUSERID);
 from backend.utils.init.miscinit import (GetUserId, GetSecurityRestrictionContext, SetUserIdAndSecContext,
@@ -35,7 +37,14 @@ from backend.catalog.generated.pg_constraint_d import (Anum_pg_constraint_connam
     Anum_pg_constraint_confrelid, Anum_pg_constraint_confupdtype, Anum_pg_constraint_confdeltype,
     Anum_pg_constraint_confmatchtype, Anum_pg_constraint_conkey, Anum_pg_constraint_confkey,
     Anum_pg_constraint_conpfeqop, Anum_pg_constraint_conppeqop, Anum_pg_constraint_conffeqop,
-    Anum_pg_constraint_confdelsetcols, Anum_pg_constraint_conperiod, Anum_pg_constraint_contype);
+    Anum_pg_constraint_confdelsetcols, Anum_pg_constraint_conperiod, Anum_pg_constraint_contype,
+    Anum_pg_constraint_conindid);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indclass);
+from backend.catalog.generated.pg_type_d import (ANYMULTIRANGEOID);
+from backend.catalog.pg_constraint_period import (FindFKPeriodOpers);
+from backend.utils.cache.lsyscache import (get_opcode);
+from backend.utils.fmgr.fmgr import (fmgr_info);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArgRef);
 from backend.catalog.generated.pg_operator_d import (Anum_pg_operator_oprname, Anum_pg_operator_oprnamespace,
     Anum_pg_operator_oprleft, Anum_pg_operator_oprright);
 from backend.catalog.generated.pg_type_d import (Anum_pg_type_typname, Anum_pg_type_typnamespace);
@@ -91,6 +100,11 @@ pub class RIConstraintInfo {
     pub var ppEqOprs: list[int] = [];
     pub var ffEqOprs: list[int] = [];
     pub var confdelsetcols: list[int] = [];
+    ## PERIOD: anyrange <@ anyrange (or the multirange one), fkattr <@ range_agg(pkattr), and * of the
+    ## PERIOD type (FindFKPeriodOpers).
+    pub var periodContainedByOper: int = 0;
+    pub var aggedPeriodContainedByOper: int = 0;
+    pub var periodIntersectOper: int = 0;
 
     pub func constructor() { }
 }
@@ -143,6 +157,13 @@ pub safe func ri_LoadConstraintInfo(cache: SysCache, conoid: int): RIConstraintI
             info.ffEqOprs = riIntArray(t, Anum_pg_constraint_conffeqop);
             info.confdelsetcols = riIntArray(t, Anum_pg_constraint_confdelsetcols);
             info.nkeys = info.fkAttnums.length();
+            if (info.hasperiod) {
+                let opclass = riIndexColumnOpclass(cache, t.getOid(Anum_pg_constraint_conindid), info.nkeys);
+                let po = FindFKPeriodOpers(cache, opclass);
+                info.periodContainedByOper = po.containedBy;
+                info.aggedPeriodContainedByOper = po.aggedContainedBy;
+                info.periodIntersectOper = po.intersect;
+            }
         }
         None => {
             throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for constraint " + conoid.to_string(),
@@ -150,6 +171,19 @@ pub safe func ri_LoadConstraintInfo(cache: SysCache, conoid: int): RIConstraintI
         }
     }
     return info;
+}
+
+## get_index_column_opclass: the operator class of key column `attno` (from 1) of index `indexoid`, 0 (InvalidOid)
+## when there is no such index or column.
+safe func riIndexColumnOpclass(cache: SysCache, indexoid: int, attno: int): int {
+    match (SearchSysCache1(cache, INDEXRELID, CatDatum.Int(indexoid))) {
+        Some(ix) => {
+            let classes = riIntArray(ix, Anum_pg_index_indclass);
+            if (attno <= classes.length()) { return classes[attno - 1]; }
+            return 0;
+        }
+        None => { return 0; }
+    }
 }
 
 ## ri_FetchConstraintInfo: the constraint of an RI trigger on `relid` (the referenced table when `relIsPk`).
@@ -518,9 +552,25 @@ safe func RI_FKey_check(cache: SysCache, td: TriggerData, rel: Relation): void {
         return;
     }
     let pkRel = RelationIdGetRelation(cache, info.pkRelid);
-    var sql = "SELECT 1 FROM " + onlyOf(pkRel) + quoteRelationName(cache, pkRel) + " x";
-    var sep = "WHERE";
     var argtypes: list[int] = [];
+    let sql = riCheckLookupQuery(cache, info, pkRel, fkRel, edits: argtypes);
+    let ns: Option[TupleTableSlot] = Some(newslot);
+    ri_PerformCheck(cache, info, RI_PLAN_CHECK_LOOKUPPK, sql, argtypes, fkRel, pkRel, None, ns, false, true);
+}
+
+## The query of RI_FKey_check (RI_PLAN_CHECK_LOOKUPPK), its parameter types appended to `argtypes`:
+##   SELECT 1 FROM [ONLY] pktable x WHERE pkatt1 = $1 [AND ...]
+## or, with PERIOD, the referencing range covered by the referenced rows' ranges:
+##   SELECT 1 FROM (SELECT pkperiodatt AS r FROM [ONLY] pktable x WHERE pkatt1 = $1 [AND ...]
+##       AND pkperiodatt && $n) x1 HAVING $n <@ range_agg(x1.r)
+safe func riCheckLookupQuery(cache: SysCache, info: RIConstraintInfo, pkRel: Relation, fkRel: Relation,
+        edits argtypes: list[int]): string {
+    var sql = "SELECT 1 FROM " + onlyOf(pkRel) + quoteRelationName(cache, pkRel) + " x";
+    if (info.hasperiod) {
+        sql = "SELECT 1 FROM (SELECT " + quoteOneName(attName(pkRel, info.pkAttnums[info.nkeys - 1])) + " AS r FROM " +
+            onlyOf(pkRel) + quoteRelationName(cache, pkRel) + " x";
+    }
+    var sep = "WHERE";
     for (var i = 0; i < info.nkeys; i = i + 1) {
         let pkType = attType(pkRel, info.pkAttnums[i]);
         let fkType = attType(fkRel, info.fkAttnums[i]);
@@ -529,8 +579,12 @@ safe func RI_FKey_check(cache: SysCache, td: TriggerData, rel: Relation): void {
         sep = "AND";
         argtypes.push(fkType);
     }
-    let ns: Option[TupleTableSlot] = Some(newslot);
-    ri_PerformCheck(cache, info, RI_PLAN_CHECK_LOOKUPPK, sql, argtypes, fkRel, pkRel, None, ns, false, true);
+    if (info.hasperiod) {
+        let fkType = attType(fkRel, info.fkAttnums[info.nkeys - 1]);
+        sql = sql + ") x1 HAVING " + riQual(cache, "", "$" + info.nkeys.to_string(), fkType,
+            info.aggedPeriodContainedByOper, "pg_catalog.range_agg", ANYMULTIRANGEOID) + "(x1.r)";
+    }
+    return sql;
 }
 
 ## ri_Check_Pk_Match: another row of the referenced table has the old row's key (so nothing is orphaned).
@@ -569,10 +623,38 @@ safe func ri_restrict(cache: SysCache, td: TriggerData, rel: Relation, isNoActio
         sep = "AND";
         argtypes.push(pkType);
     }
+    if (isNoAction) {
+        if (info.hasperiod) { sql = sql + riPeriodNoActionQual(cache, info, pkRel, fkRel); }
+    }
     var queryno = RI_PLAN_RESTRICT;
     if (isNoAction) { queryno = RI_PLAN_NO_ACTION; }
     let os: Option[TupleTableSlot] = Some(oldslot);
     ri_PerformCheck(cache, info, queryno, sql, argtypes, fkRel, pkRel, os, None, not isNoAction, true);
+}
+
+## The NO ACTION condition of a temporal foreign key: the part of the referencing range the old referenced row
+## covered is not covered by the referenced rows that remain:
+##   AND NOT coalesce((x.fkperiod * $n) <@ (SELECT range_agg(r) FROM (SELECT y.pkperiod r FROM [ONLY] pktable y
+##       WHERE $1 = y.pkatt1 [AND ...]) y2), false)
+safe func riPeriodNoActionQual(cache: SysCache, info: RIConstraintInfo, pkRel: Relation, fkRel: Relation): string {
+    let last = info.nkeys - 1;
+    let pkPeriodType = attType(pkRel, info.pkAttnums[last]);
+    let fkPeriodType = attType(fkRel, info.fkAttnums[last]);
+    let param = "$" + info.nkeys.to_string();
+    let intersect = "(" + riQual(cache, "", quoteOneName(attName(fkRel, info.fkAttnums[last])), fkPeriodType,
+        info.periodIntersectOper, param, pkPeriodType) + ")";
+    var repl = "(SELECT pg_catalog.range_agg(r) FROM (SELECT y." + quoteOneName(attName(pkRel, info.pkAttnums[last])) +
+        " r FROM " + onlyOf(pkRel) + quoteRelationName(cache, pkRel) + " y";
+    var sep = "WHERE";
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let pkType = attType(pkRel, info.pkAttnums[i]);
+        repl = repl + riQual(cache, sep, "$" + (i + 1).to_string(), pkType, info.ppEqOprs[i],
+            quoteOneName(attName(pkRel, info.pkAttnums[i])), pkType);
+        sep = "AND";
+    }
+    repl = repl + ") y2)";
+    return " AND NOT coalesce(" + riQual(cache, "", intersect, fkPeriodType, info.aggedPeriodContainedByOper, repl,
+        ANYMULTIRANGEOID) + ", false)";
 }
 
 ## RI_FKey_cascade_del: the referencing rows of the deleted row go too.
@@ -708,8 +790,45 @@ pub safe func RI_FKey_fk_upd_check_required(cache: SysCache, trigger: Trigger, r
     }
     # slot_is_current_xact_tuple
     if (oldXmin != 0 and TransactionIdIsCurrentTransactionId(oldXmin)) { return true; }
+    if (info.hasperiod) {
+        if (riFkPeriodKeysEqual(cache, oldslot, newslot, info, rel)) { return false; }
+        return true;
+    }
     if (ri_KeysEqual(oldslot, newslot, info, false)) { return false; }
     return true;
+}
+
+## ri_KeysEqual on the referencing side of a temporal foreign key: the PERIOD column compares with
+## contained-by (a range that stayed equal or shrank needs no check), the others as ri_KeysEqual.
+safe func riFkPeriodKeysEqual(cache: SysCache, oldslot: TupleTableSlot, newslot: TupleTableSlot,
+        info: RIConstraintInfo, rel: Relation): bool {
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let a = info.fkAttnums[i];
+        if (oldslot.isnull[a - 1] or newslot.isnull[a - 1]) { return false; }
+        if (i == info.nkeys - 1) {
+            let newRef = newslot.refs[a - 1];
+            let oldRef = oldslot.refs[a - 1];
+            if (not riCallBoolOperator(cache, info.periodContainedByOper, rel.desc.attcollation[a - 1], newRef,
+                    oldRef)) {
+                return false;
+            }
+            continue;
+        }
+        if (oldslot.values[a - 1] != newslot.values[a - 1]) { return false; }
+        if (not datumIsEqual(oldslot.refs[a - 1], newslot.refs[a - 1])) { return false; }
+    }
+    return true;
+}
+
+## The boolean result of operator `opno` on two by-reference values (ri_CompareWithCast without a cast: both
+## sides are of the PERIOD column's type).
+safe func riCallBoolOperator(cache: SysCache, opno: int, collation: int, left: Datum, right: Datum): bool {
+    var fc = FunctionCallInfo(fmgr_info(get_opcode(cache, opno)), 2, collation, None, None);
+    setArgRef(edits: fc, 0, left);
+    setArgRef(edits: fc, 1, right);
+    let r = FunctionCallInvoke(edits: fc);
+    if (fc.isnull) { return false; }
+    return r != 0;
 }
 
 # ---------------------------------------------------------------- RI_Initial_Check
@@ -720,6 +839,10 @@ pub safe func RI_Initial_Check(cache: SysCache, conoid: int): void {
     let info = ri_LoadConstraintInfo(cache, conoid);
     let fkRel = RelationIdGetRelation(cache, info.fkRelid);
     let pkRel = RelationIdGetRelation(cache, info.pkRelid);
+    if (info.hasperiod) {
+        riCheckEachRow(cache, info, fkRel, pkRel);
+        return;
+    }
     var sql = "SELECT ";
     var sep = "";
     var names: list[string] = [];
@@ -778,6 +901,55 @@ pub safe func RI_Initial_Check(cache: SysCache, conoid: int): void {
         throw matchFullError(cache, fkRel, info.conname, 1879, "RI_Initial_Check");
     }
     riReport(cache, info, pkRel, fkRel, names, typids, vals, refs, nulls, true, false);
+}
+
+## validateForeignKeyConstraint's fallback (a temporal foreign key, which has no single-join check): each row
+## of the referencing table, in heap order, checked as RI_FKey_check_ins would.
+safe func riCheckEachRow(cache: SysCache, info: RIConstraintInfo, fkRel: Relation, pkRel: Relation): void {
+    var sql = "SELECT ";
+    var sep = "";
+    var names: list[string] = [];
+    var typids: list[int] = [];
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let a = info.fkAttnums[i];
+        sql = sql + sep + "fk." + quoteOneName(attName(fkRel, a));
+        names.push(attName(fkRel, a));
+        typids.push(attType(fkRel, a));
+        sep = ", ";
+    }
+    sql = sql + " FROM " + onlyOf(fkRel) + quoteRelationName(cache, fkRel) + " fk";
+    let sess = riSession();
+    let none: list[int] = [];
+    let noneRefs: list[Datum] = [];
+    let noneNulls: list[bool] = [];
+    let rows = riExecuteAs(sess, BOOTSTRAP_SUPERUSERID, sql, none, none, noneRefs, noneNulls, 0);
+    var argtypes: list[int] = [];
+    let check = riCheckLookupQuery(cache, info, pkRel, fkRel, edits: argtypes);
+    let owner = riRelationOwner(cache, pkRel.relid);
+    for (var r = 0; r < rows.nrows; r = r + 1) {
+        var vals: list[int] = [];
+        var refs: list[Datum] = [];
+        var nulls: list[bool] = [];
+        var nnull = 0;
+        for (var i = 0; i < info.nkeys; i = i + 1) {
+            let at = r * rows.ncols + i;
+            vals.push(rows.values[at]);
+            refs.push(rows.refs[at]);
+            nulls.push(rows.isnull[at]);
+            if (rows.isnull[at]) { nnull = nnull + 1; }
+        }
+        if (nnull == info.nkeys) { continue; }
+        if (nnull > 0) {
+            if (info.confmatchtype == FKCONSTR_MATCH_FULL) {
+                throw matchFullError(cache, fkRel, info.conname, 397, "RI_FKey_check");
+            }
+            continue;
+        }
+        let found = riExecuteAs(sess, owner, check, argtypes, vals, refs, nulls, 1);
+        if (found.nrows == 0) {
+            riReport(cache, info, pkRel, fkRel, names, typids, vals, refs, nulls, true, false);
+        }
+    }
 }
 
 ## ri_GenerateQualCollation: " COLLATE schema.collation".

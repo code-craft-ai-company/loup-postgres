@@ -1,0 +1,300 @@
+@mode(host.dual)
+
+# Building a GiST index. When every key column's operator class has a sort support function and the buffering
+# option is not "on", the leaf tuples are sorted (Z-order for points) and the tree is packed bottom-up, a level
+# at a time, splitting each group of pages with the operator classes' picksplit; otherwise every heap tuple is
+# inserted as by gistinsert, leaving the fillfactor's free space on the pages it touches.
+# Upstream: src/backend/access/gist/gistbuild.c (gistbuild, gistSortedBuildCallback, gist_indexsortbuild,
+# gist_indexsortbuild_levelstate_add / _flush, gistBuildCallback).
+#
+# A buffering build (buffering = on, or auto once the index outgrows effective_cache_size) inserts its tuples
+# through buffers attached to inner pages; it produces the same kind of tree, and is done here as the plain
+# insertion build.
+
+from backend.storage.page.bufpage import (PageData, newPageData, PageGetFreeSpace, PageAddItemExtended,
+    pageCopyInto, InvalidOffsetNumber, FirstOffsetNumber, BLCKSZ);
+from backend.storage.buffer.bufmgr import (BufferGetPage, MarkBufferDirty, ReleaseBuffer, ExtendBufferedRelBy);
+from backend.access.gist.gist_private import (GistState, gistError, gistinitpage, gistextractpage, gistfillbuffer,
+    gistjoinvector, IndexTupleSize, GistPageIsLeaf, GistPageGetFlags, GistPageSetRightlink, GistTupleSetBlock,
+    GistTupleSetTid, F_LEAF, SizeOfItemIdData, GIST_DEFAULT_FILLFACTOR);
+from backend.access.gist.gistutil import (GistKeys, initGISTstate, gistKeysOf, gistunion);
+from backend.access.gist.gistsplit import (SplitPage, gistSplit);
+from backend.access.gist.gist import (gistdoinsert, gistNewBuffer, gistbuildempty);
+from backend.access.gist.gistproc import (ucmp64);
+from backend.access.nbtree.nbtsort import (IndexBuildResult);
+from backend.access.heap.heapam_handler import (heapam_index_build_range_scan);
+from backend.catalog.catstore import (Datum as CatDatum, CatTuple);
+from backend.catalog.generated.syscache_ids import (RELOID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_reloptions);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.executor.execnodes import (TupleDesc);
+from backend.utils.fmgr.datum import (Datum);
+
+const GIST_SORTED_BUILD_PAGE_NUM: int = 4;
+
+## The buffering reloption of an index ("auto" when not set).
+safe func gistBufferingOption(cache: SysCache, indexoid: int): string {
+    match SearchSysCache1(cache, RELOID, CatDatum.Int(indexoid)) {
+        Some(t) => {
+            match t.get(Anum_pg_class_reloptions) {
+                CatDatum.TextArray(opts) => {
+                    for (o in opts) {
+                        if (o.startsWith("buffering=")) { return o.substring(10, o.byteLength()); }
+                    }
+                }
+                _ => { }
+            }
+        }
+        None => { }
+    }
+    return "auto";
+}
+
+## The sort order of the sorted build: each key column by its sort support comparison (NULLs last), then the
+## heap TID (comparetup_index_btree with its tiebreak).
+class SortedBuildOrder {
+    let st: GistState;
+    let keys: list[GistKeys];
+    let tids: list[int];
+
+    func constructor(st: GistState, keys: list[GistKeys], tids: list[int]) {
+        self.st = st;
+        self.keys = keys;
+        self.tids = tids;
+    }
+
+    safe func cmp(a: int, b: int): int {
+        let ka = self.keys[a];
+        let kb = self.keys[b];
+        for (var i = 0; i < self.st.nkeyatts; i = i + 1) {
+            let na = ka.isnull[i];
+            let nb = kb.isnull[i];
+            if (na and nb) { continue; }
+            if (na) { return 1; }
+            if (nb) { return -1; }
+            let c = self.st.ops[i].sortCompare(ka.refs[i], kb.refs[i]);
+            if (c != 0) { return c; }
+        }
+        let ta = self.tids[a];
+        let tb = self.tids[b];
+        if (ta < tb) { return -1; }
+        if (ta > tb) { return 1; }
+        return 0;
+    }
+
+    ## The positions 0..n-1 in order (a bottom-up merge sort: no closures).
+    safe func sorted(n: int): list[int] {
+        var a: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { a.push(i); }
+        var width = 1;
+        while (width < n) {
+            var out: list[int] = [];
+            var lo = 0;
+            while (lo < n) {
+                var mid = lo + width;
+                if (mid > n) { mid = n; }
+                var hi = lo + 2 * width;
+                if (hi > n) { hi = n; }
+                var i = lo;
+                var j = mid;
+                while (i < mid and j < hi) {
+                    if (self.cmp(a[i], a[j]) <= 0) {
+                        out.push(a[i]);
+                        i = i + 1;
+                    } else {
+                        out.push(a[j]);
+                        j = j + 1;
+                    }
+                }
+                while (i < mid) { out.push(a[i]); i = i + 1; }
+                while (j < hi) { out.push(a[j]); j = j + 1; }
+                lo = hi;
+            }
+            a = out;
+            width = width * 2;
+        }
+        return a;
+    }
+}
+
+## GistSortedBuildLevelState: the pages being filled on one level.
+class LevelState {
+    pub var pages: list[PageData] = [];
+    pub var currentPage: int = 0;
+    pub var lastBlkno: int = 0;
+    pub var parent: Option[LevelState] = None;
+
+    func constructor(flags: int) {
+        var ps: list[PageData] = [];
+        for (var i = 0; i < GIST_SORTED_BUILD_PAGE_NUM; i = i + 1) { ps.push(newPageData()); }
+        var p0 = ps[0];
+        gistinitpage(edits: p0, flags);
+        self.pages = ps;
+    }
+}
+
+## The state of a sorted build.
+class SortedBuild {
+    pub let st: GistState;
+    pub let index: Relation;
+
+    func constructor(st: GistState, index: Relation) {
+        self.st = st;
+        self.index = index;
+    }
+
+    ## Write a finished page at the next block (block 0, the root, is reserved and written last).
+    safe func writePage(p: PageData): int {
+        let bufs = ExtendBufferedRelBy(self.index.br, 1);
+        let buf = bufs[0];
+        var target = BufferGetPage(buf);
+        pageCopyInto(edits: target, p);
+        MarkBufferDirty(buf);
+        ReleaseBuffer(buf);
+        return self.index.br.nblocks - 1;
+    }
+
+    ## gist_indexsortbuild_levelstate_add.
+    safe func add(ls: LevelState, itup: PageData): void {
+        var l = ls;
+        let sizeNeeded = IndexTupleSize(itup) + SizeOfItemIdData;
+        let cur = l.pages[l.currentPage];
+        if (PageGetFreeSpace(cur) < sizeNeeded) {
+            let oldFlags = GistPageGetFlags(cur);
+            if (l.currentPage + 1 == GIST_SORTED_BUILD_PAGE_NUM) {
+                self.flush(ls);
+            } else {
+                l.currentPage = l.currentPage + 1;
+            }
+            var np = l.pages[l.currentPage];
+            gistinitpage(edits: np, oldFlags);
+        }
+        var target = l.pages[l.currentPage];
+        let one = [itup];
+        gistfillbuffer(edits: target, one, InvalidOffsetNumber);
+    }
+
+    ## gist_indexsortbuild_levelstate_flush: write the level's pages (split into as many as needed) and add
+    ## their downlinks to the parent level.
+    safe func flush(ls: LevelState): void {
+        var l = ls;
+        let isleaf = GistPageIsLeaf(l.pages[0]);
+        var itvec = gistextractpage(l.pages[0]);
+        var dist: list[SplitPage] = [];
+        if (l.currentPage > 0) {
+            for (var i = 1; i <= l.currentPage; i = i + 1) { itvec = gistjoinvector(itvec, gistextractpage(l.pages[i])); }
+            dist = gistSplit(self.st, self.index.relname, itvec);
+        } else {
+            let u = gistunion(self.st, itvec);
+            dist = [SplitPage(itvec, u)];
+        }
+        l.currentPage = 0;
+        var flags = 0;
+        if (isleaf) { flags = F_LEAF; }
+        for (part in dist) {
+            var target = newPageData();
+            gistinitpage(edits: target, flags);
+            let tuples = part.tuples;
+            for (var i = 0; i < tuples.length(); i = i + 1) {
+                let t = tuples[i];
+                if (PageAddItemExtended(edits: target, t, 0, IndexTupleSize(t), i + FirstOffsetNumber, 0)
+                        == InvalidOffsetNumber) {
+                    throw gistError("failed to add item to index page in \"" + self.index.relname + "\"",
+                        "gistbuild.c", 562, "gist_indexsortbuild_levelstate_flush");
+                }
+            }
+            if (l.lastBlkno != 0) { GistPageSetRightlink(edits: target, l.lastBlkno); }
+            let blkno = self.writePage(target);
+            var union = part.downlink;
+            GistTupleSetBlock(edits: union, blkno);
+            l.lastBlkno = blkno;
+            match l.parent {
+                Some(p) => {
+                    let parent: LevelState = p;
+                    self.add(parent, union);
+                }
+                None => {
+                    let parent = LevelState(0);
+                    l.parent = Some(parent);
+                    self.add(parent, union);
+                }
+            }
+        }
+    }
+}
+
+## gist_indexsortbuild over the sorted leaf tuples.
+safe func gistIndexSortBuild(st: GistState, index: Relation, sortedTuples: list[PageData]): void {
+    # block 0 is the root, written at the end
+    let rootBufs = ExtendBufferedRelBy(index.br, 1);
+    let rootBuf = rootBufs[0];
+    var b = SortedBuild(st, index);
+    var ls = LevelState(F_LEAF);
+    for (t in sortedTuples) { b.add(ls, t); }
+    while (true) {
+        let hasParent = ls.parent != None;
+        if (not hasParent and ls.currentPage == 0) { break; }
+        b.flush(ls);
+        match ls.parent {
+            Some(p) => {
+                let up: LevelState = p;
+                ls = up;
+            }
+            None => { break; }
+        }
+    }
+    var root = BufferGetPage(rootBuf);
+    pageCopyInto(edits: root, ls.pages[0]);
+    MarkBufferDirty(rootBuf);
+    ReleaseBuffer(rootBuf);
+}
+
+## gistbuild.
+pub safe func gistbuild(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, heap: Relation,
+        index: Relation): IndexBuildResult {
+    if (index.br.nblocks != 0) {
+        throw gistError("index \"" + index.relname + "\" already contains data", "gistbuild.c", 194, "gistbuild");
+    }
+    let st = initGISTstate(cache, info, index, itupDesc);
+    var sorted = gistBufferingOption(cache, info.indexoid) != "on";
+    for (var i = 0; i < st.nkeyatts; i = i + 1) { if (not st.ops[i].hasSortSupport) { sorted = false; } }
+    let fillfactor = info.fillfactor;
+    let freespace = BLCKSZ * (100 - fillfactor) / 100;
+    let scan = heapam_index_build_range_scan(cache, heap, info);
+    let entries = scan.entries;
+    var indtuples = 0.0;
+    if (sorted) {
+        var tuples: list[PageData] = [];
+        var keys: list[GistKeys] = [];
+        var tids: list[int] = [];
+        for (e in entries) {
+            let v = e.values;
+            var itup = st.formTuple(v.vals, v.refs, v.nulls, true);
+            GistTupleSetTid(edits: itup, e.tid);
+            tuples.push(itup);
+            keys.push(gistKeysOf(st, itup, st.nkeyatts));
+            tids.push(e.tid);
+            indtuples = indtuples + 1.0;
+        }
+        let order = SortedBuildOrder(st, keys, tids);
+        let perm = order.sorted(tuples.length());
+        var sortedTuples: list[PageData] = [];
+        for (i in perm) { sortedTuples.push(tuples[i]); }
+        gistIndexSortBuild(st, index, sortedTuples);
+    } else {
+        gistbuildempty(index);
+        for (e in entries) {
+            let v = e.values;
+            var itup = st.formTuple(v.vals, v.refs, v.nulls, true);
+            GistTupleSetTid(edits: itup, e.tid);
+            gistdoinsert(index, itup, freespace, st, true);
+            indtuples = indtuples + 1.0;
+        }
+    }
+    var res = IndexBuildResult();
+    res.heapTuples = scan.reltuples;
+    res.indexTuples = indtuples;
+    return res;
+}
