@@ -97,6 +97,11 @@ The server runs for a long time, and these patterns make native code grow on eve
   node that became its own argument: varchar partition keys, wave 13e; refined in 14a;
   status/loup-asks/native-var-from-param-reassigned-some.md). Return the choice from a helper instead (partbounds
   `partKeyOperand`).
+- Natively, never read an element of a list field through a field your class INHERITS (`self.state.pli.refs[i]`,
+  or an untyped `let p = self.state.x; p.refs[i]`): loup-llvm then stops releasing the element that every in-place
+  write of that list replaces, program-wide (PL/pgSQL leaked 94 B a step, wave 14k;
+  status/loup-asks/native-paramlistinfo-refs-writes-not-released.md). Bind a typed `let` or read it in a free
+  function. `LOUP_LLVM_P2_DEBUG=fields tools/build.sh` names each rejected field and the function that rejected it.
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
