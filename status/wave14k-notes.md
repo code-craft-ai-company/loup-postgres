@@ -1,6 +1,6 @@
 # Wave 14k: SQL cursors and portals
 
-Branch `worktree-agent-a6143265675056b70`, from main 91d02d6, main merged up to 70e49f3 (14h and 14j included).
+Branch `worktree-agent-a6143265675056b70`, from main 91d02d6, main merged up to 5d83e4d (14h, 14j, 14i and 14l included).
 Scratch: `$LOUP_PG_SCRATCH/wave14-cursors/` ($S below).
 
 ## State
@@ -47,13 +47,16 @@ nodeAppend / nodeIndexonlyscan / execProcnode / execTypes / execAmi, heapam.loup
 heap_lock_tuple_test), planner / createplan / setrefs / allpaths / clausesel / subselect_finalize,
 inherit.loup, plannerenv.loup, inline_hooks.loup, datumimage.loup, parse_expr.loup, simple_query.loup,
 sqlfunc_session.loup, fmgrsession.loup, fmgrtab_record.loup + gen_fmgrtab.py (pg_cursor), pl_exec*.loup,
-plpgsql.loup. fmgr: 2106 of 3149 implemented (main's 2105 + pg_cursor).
+plpgsql.loup. fmgr: 2110 of 3149 implemented (main's 2109 + pg_cursor).
 
 ## Measurements
 
 regress_each (diff lines; `tests/harness/regress_each.sh`). Before = bin-0 (main 91d02d6). main+14i = the
 lead's int-14i binary (main 70e49f3 + wave 14i). After = bin-3 (this branch at f264d24, main 70e49f3 merged).
 Logs: `$S/regress-before/summary.txt`, `$S/regress-main14i.log`, `$S/regress-after3.log`.
+Final = bin-5 (546efa3: the leak fix 6c83ebf, main 5d83e4d merged), `$S/regress-bin5.log`: portals 18,
+portals_p2 0, plpgsql 25, transactions 64, tidscan 9, hash_index 0, prepare 0 (the same as After but
+hash_index, whose remaining lines were 14i's), peak RSS 435-683 MB.
 
 | Test | Before | main+14i | After |
 | --- | ---: | ---: | ---: |
@@ -83,33 +86,42 @@ lines of privileges (WITH HOLD in a security-restricted operation) are gone. Non
 with, rowsecurity, updatable_views, select_views or tablesample is about cursors.
 
 Wire corpora: all 42 `tests/compat/wire/*.cases` identical to reference 19.0 with bin-3, the new
-`cursors.cases` included (203 cases): `$S/wire-bin-3/summary.txt`.
+`cursors.cases` included (203 cases): `$S/wire-bin-3/summary.txt`. With bin-5 all 44 (main's two new ones
+included) are identical: `$S/wire-bin-5/summary.txt`.
 
-Native memory (`$S/fetchleak.sh <bin> <passes> 3000`, RSS growth per pass, 4 passes):
+Native memory (`$S/fetchleak.sh <bin> <passes> <n>`, RSS growth per pass). bin-5 and main+14i (the same
+int-14i binary, `$S/bin-main14i-fp`) run with their `postgres.loupbuild.fp` next to them. bin-3 and the first
+main+14i column ran without one. The FOR-loop rows are 3 passes x 100,000 iterations
+(`$S/forleak.sh`, `$S/forleak-summary.txt`). The others are 4 passes x 3000 (`$S/phaseleak.sh`,
+`$S/phaseleak-summary.txt`).
 
-| Phase | bin-3 | main+14i |
-| --- | ---: | ---: |
-| sql: 3000 FETCH / MOVE statements on open cursors | 22.7 MB (~7.6 KB a statement) | |
-| one: 3000 `SELECT n` | 114 MB (~38 KB a statement) | 113 MB |
-| hold: 50 WITH HOLD cursors declared, fetched, closed | 11.1 MB | |
-| pl: FOR over a cursor, 100,000 rows | 79.3 MB | |
-| plq: FOR over a query, 100,000 rows | 79.1 MB | 71.0 MB |
-| plint: `FOR i IN 1..5000 LOOP s := s + i`, 100,000 iterations | 9.4 MB | 1.4 MB |
+| Phase | bin-3 | bin-5 (final) | main+14i |
+| --- | ---: | ---: | ---: |
+| sql: 3000 FETCH / MOVE statements on open cursors | 22.7 MB (~7.6 KB a statement) | 23.4 MB | |
+| one: 3000 `SELECT n` | 114 MB (~38 KB a statement) | | 113 MB |
+| hold: 50 WITH HOLD cursors declared, fetched, closed | 11.1 MB | 11.1 MB | |
+| pl: FOR over a cursor, 100,000 rows | 79.3 MB | 71.2 MB | |
+| plq: FOR over a query, 100,000 rows | 79.1 MB | 71.0 MB | 71.0 MB |
+| lpa: `FOR i IN 1..n LOOP NULL` | 5.4 MB | 1.4 MB | 1.4 MB |
+| lpb: `s := 1` per step | 9.3 MB | 1.4 MB | 1.4 MB |
+| lpc: `s := s + 1` per step | 9.3 MB | 1.4 MB | 1.4 MB |
+| plint: `FOR i IN 1..5000 LOOP s := s + i`, 100,000 iterations | 9.4 MB | 1.4 MB | 1.4 MB |
 
-So a FETCH costs less than the pre-existing ~38 KB of every simple-protocol statement, and a FOR over a cursor
-costs what a FOR over a query does.
+So a FETCH costs less than the pre-existing ~38 KB of every simple-protocol statement. A FOR over a cursor
+costs what a FOR over a query does. A PL/pgSQL assignment or FOR step costs main's 14 bytes again.
 
-**Open regression (plint row).** Natively this branch leaks the replaced Datum (~40 bytes) on every in-place
-write of ParamListInfo.refs, so every PL/pgSQL assignment and every FOR-loop step does: lpa (`FOR ... LOOP
-NULL`) 54 bytes an iteration against main's 14, lpb (`s := 1`) and lpc (`s := s + 1`) 93. That is also the
-8 MB a pass between plq on bin-3 and on main. loup-llvm's IR shows why: main emits `__loup_p2_list_old` (release
-the old element) at 29 sites, this branch at 13, and the 16 missing are exactly the ParamListInfo.refs writes,
-in functions this wave did not change. What made loup-llvm stop proving those writes safe is not found.
-Rewriting the branch's two new element reads of that field (d131059 with typed locals, 0ca5f88 with pushes
-onto a local list) left the count at 13, so both are reverted (9647eda: the source is f264d24's again). Small
-repros of each read shape keep the call. Details, numbers and how to look:
-`status/loup-asks/native-paramlistinfo-refs-writes-not-released.md`. The EState change of ce0b729 is harmless
-but was not the cause.
+**The PL/pgSQL leak of bin-3 (fixed in 6c83ebf).** On bin-3 every in-place write of ParamListInfo.refs leaked
+the Datum it replaced natively: every PL/pgSQL assignment and FOR step, SQL-function arguments and trigger
+promises. In the IR, main has 29 `__loup_p2_list_old` calls and bin-3 had 13.
+`LOUP_LLVM_P2_DEBUG=fields` (set in the environment of `tools/build.sh`) named the cause:
+`field ParamListInfo.refs rejected in TidScanState.cursorParam: handle: handle use`. That method of a
+PlanState subclass read an element of the field through the inherited `self.state`
+(`let prm = self.state.es_param_list_info; match prm.refs[i] {...}`). loup-llvm then stops treating the
+field's elements as owned in the whole program. The read now lives in a free function
+`tidCursorParamValue(estate, paramId)`. The IR has 29 calls again and `ParamListInfo.refs:1` is back in
+`elem_fields`. A standalone repro and the shapes that are and are not accepted are in
+`status/loup-asks/native-paramlistinfo-refs-writes-not-released.md`. The earlier attempts (d131059,
+0ca5f88) were reverted in 9647eda.
 
 Unit tests: full suite on bf57ea2 (`$S/unit-full.log`): 173 passed, 0 failed, 80 timeouts at 300 s; the 80
 rerun with `--timeout 2400` (`$S/unit-rerun.log`): 78 passed, 2 failed, both fixed and rerun on the final
@@ -117,14 +129,15 @@ source: lockrows (a CTE's FOR UPDATE, f264d24; `$S/ut-lockrows.log`) and indexes
 on the merged source: the failure was the pre-merge source). cursors, plpgsql_cursor, sqlfunc, matview, fmgr
 pass after the last merge (`$S/ut-final.log`).
 
-`loup check` exit 0 on the merged source (`$S/check-full2.log`); error_locations lint exit 0; no import
-cycles; `tools/leakcheck/dupfuncs.py` lists the same 194 names as main.
+Final source (546efa3): fmgr, plpgsql, plpgsql_cursor, lockrows and cursors pass (`$S/ut-final.log`, and
+`$S/ut-final2.log` for the two that hit the 300 s timeout while two native builds ran). `loup check` exit 0
+(`$S/check-final.log`), error_locations lint exit 0, no import cycles.
+
+`loup check` exit 0 on the f264d24 merged source (`$S/check-full2.log`); `tools/leakcheck/dupfuncs.py` lists the
+same 194 names as main.
 
 ## Left
 
-- The native ParamListInfo.refs regression above: PL/pgSQL assignments leak ~40 bytes each natively. To find
-  the trigger, bisect by building IR only (`$S/irbuild.sh`, ~75 min) and counting `__loup_p2_list_old`, or ask
-  the Loup team with the two IRs.
 - portals: a VOLATILE SQL function called from a cursor's query does not see rows inserted after the cursor
   was opened (count_tt1_v 1 against 2): SQL functions take no new snapshot per statement (the same gap as
   transactions' lines near 787 / 797). The Index Only Scan on onek needs create_index's indexes.
