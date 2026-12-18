@@ -151,6 +151,13 @@
   inherited-field read `self.state.es_param_list_info.refs[i]` in TidScanState.cursorParam (fixed 6c83ebf, rule in
   CLAUDE.md); FOR loop back to 14 B/iteration. bin-5: 44/44 wire, portals 18, portals_p2 0, plpgsql 25, tidscan 9,
   transactions 64; peak RSS 435-683 MB with the .fp next to the binary.
+  Full per-test sweep of main 6949121 (14k's bin-5, same source) running: lead/sweep-6949121 (port 54390, 8G cap),
+  to pick the next waves from fresh numbers (the 2026-12-13 scoreboard is stale). DONE: 242/242 ok (no
+  OOM/DEAD/TIMEOUT), 66 at 0 diff lines, 54101 lines in all; tests/compat/regress-each-2026-12-18.txt. Biggest: join
+  3306, eager_aggregate 1902, stats 1875, aggregates 1802, privileges 1677 (14n), select_parallel 1478, psql 1189,
+  misc 1140, subselect 1080, join_hash 1043, rowtypes_alter 942, alter_table 934, select_views 903, copy2 902.
+  Wave 14o started from main: planner joins + eager aggregation + aggregate planning (join, eager_aggregate,
+  aggregates; 572xx, wave14-planner).
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
