@@ -107,15 +107,14 @@ that no module of the program imports by those names.
 `noScanFunction` is declared before `class ScanKey` (scankey.loup, with a comment pointing here). Rule: in a
 class body, take as a value only module functions declared above the class.
 
-## Second case (wave 14j): no forward function value anywhere
+## Second case (wave 14j): no forward function value; core.math symbols cross-wired both ways
 
 Branch worktree-agent-af6bcd0974c000ae1 at c6229c7 (main 9078e93, which has the ScanKey fix, plus wave 14j's
 statistics modules; main itself is not affected). Four unit tests fail under `loup test --strict`, all on the
-constructors of tsrank.loup's cover-density classes, which were declared in the middle of the module, after
-about thirty module functions:
+constructors of tsrank.loup's cover-density classes:
 
 ```
-error_sequence_test (and schema_types_test at run time: "internal error: _host_msqrt expects a numeric argument")
+error_sequence_test
 source/backend/utils/adt/tsrank.loup:489:15: error[E0001]: function '_host_mround' expects 1 argument(s), but 0 provided
                                                            (var doc = DocRep();)
 source/backend/utils/adt/tsrank.loup:504:13: error[E0001]: type 'float' has no method 'pos'
@@ -125,30 +124,45 @@ source/backend/utils/adt/tsrank.loup:566:23: error[E0001]: argument 1 of 'isInfi
 source/backend/utils/adt/tsrank.loup:572:33: error[E0001]: argument 3 of 'Cover': expected 'QueryRep', found 'bool'
 triggers_test
 source/backend/utils/adt/tsrank.loup:566:14: error[E0001]: function 'minInt' expects 2 argument(s), but 1 provided
+schema_types_test (at run time, inside a query)
+internal error: _host_msqrt expects a numeric argument
 ```
 
 `class DocRep` has an empty constructor and three list fields; `QueryRep(size)` extends an imported class;
 neither body names a function as a value. A scan of all of source/ (every class body, string literals stripped)
-finds no class body that names a module function declared below it, so the first case's trigger is absent. The
-callee differs per test (per module graph); `loup check` of error_sequence_test is clean; the native server
-(main.lphc) checks, builds and runs ts_rank_cd correctly.
+finds no class body that names a module function declared below it: the first case's trigger is absent. Every
+wrong callee, here and in the first case (`isNan`, `_host_mlog`), is a core.math / libOS math built-in.
+`loup check` of error_sequence_test is clean; the native server (main.lphc) checks, builds and runs correctly.
+
+Moving tsrank's three classes above its functions made those four tests pass, but then indexes_test (clean
+before) failed the other way round: a core.math call in port/libm_fp.loup was bound to a tsrank function.
+
+```
+source/port/libm_fp.loup:346:13: error[E0001]: function 'calc_rank_and' expects 3 argument(s), but 1 provided
+                                               (var r = cm_sqrt(x);   with  from core.math import (sqrt as cm_sqrt);)
+source/port/libm_fp.loup:359:13: error[E0001]: cannot assign 'float' to 'float32'
+```
+
+So the front end confuses symbols of a user module with core.math's in some module graphs, in both directions,
+and moving declarations only changes which module is hit.
 
 | Tree / change | Result |
 |---|---|
 | main 9078e93, `loup check` of error_sequence_test | clean |
 | wave 14j before the 14h merge, `loup test` | passed |
-| c6229c7, `loup test --strict` | 4 tests fail as above |
+| c6229c7, `loup test --strict` (full suite + reruns) | the 4 tests above fail; every other test passes |
 | c6229c7, `loup check` of error_sequence_test | clean (only the interpreter lane mis-binds here) |
 | renaming a method `sortRows` of a 14j class (tsrank has a top-level `sortRows`) | fails the same way |
 | the three classes made `pub` | fails the same way |
-| the test imports tsrank second | error_sequence_test and schema_types_test pass |
-| **the three classes moved above tsrank's functions** (nothing else changed) | **error_sequence_test, srf_test pass** |
+| the three classes moved above tsrank's functions | the 4 pass; indexes_test fails (libm_fp `cm_sqrt` -> `calc_rank_and`) |
+| the test imports tsrank second, source unchanged | error_sequence_test and schema_types_test pass (srf, triggers: see wave 14j notes) |
 
-Workaround in the tree: tsrank.loup declares DocRep, QueryRep and CoverExt right after its constants, with a
-comment pointing here. Logs: `$LOUP_PG_SCRATCH/wave14-stats/` rerun-final4.log, chk-errseq-{main,mine,exp1}.log,
-ut-errseq-exp1.log, ut-schematypes-exp1.log, ut-rename.log, ut-treeA2.log (moved), ut-treeB.log (pub).
+Workaround: the four tests import tsrank second (`from backend.utils.adt.tsrank import (calc_rank_cd);`, with a
+comment pointing here); source/ is unchanged, so no other test's module graph moves. Logs:
+`$LOUP_PG_SCRATCH/wave14-stats/` rerun-final4.log, chk-errseq-{main,mine,exp1}.log, ut-errseq-exp1.log,
+ut-schematypes-exp1.log, ut-rename.log, ut-treeA2.log (moved), ut-treeB.log (pub), ut-final8a.log (moved, in the
+tree: indexes_test), ut-final9*.log (final).
 
-So the forward function value is one trigger, not the cause: in both cases the fix was to put the class before the
-module's functions (ScanKey's later-declared function moved above it; here the classes moved above all the
-functions). A class constructor declared after module functions can be bound to a built-in in a large enough
-module graph. The asks above stand.
+The cd829c7 rule (functions used as values declared above the class) removes one trigger, not the cause. Ask:
+keep core.math's symbols apart from user modules' whatever the module graph's size and order; and fail with an
+internal error rather than type-check against a symbol of another module.

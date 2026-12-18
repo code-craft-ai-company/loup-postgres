@@ -79,6 +79,22 @@ numbers, so one `@@` EXPLAIN grew the server by about 848 KB. 255b903 parses a s
 by the texts): on b7 an `@@` EXPLAIN grows 116 KB, a `t < 'm'` EXPLAIN 102 KB and one with no qual 59 KB (the
 general per-EXPLAIN growth, not this wave's), and tsearch peaks at 1886 MB again.
 
+## Verification (final source: source/ identical to c6229c7, main 5f2b385 merged)
+
+- `loup check` rc 0 (`$S/check-merge14h.log`); error_locations `--check` and import_cycles rc 0; dupfuncs: no new
+  names (`$S/dup-merge14h.log`). fmgr tables unchanged by the merges (2105 implemented, `--check` clean).
+- Native build b7 (`$S/postgres-b7`, `$S/build7.log`) from c6229c7, whose source/ the final tree keeps unchanged.
+- Unit suite: `tools/test.sh` 183 passed, 0 failed, 72 timeouts (`$S/unit-final4.log`); the 72 rerun with
+  `loup test --strict --timeout 2400`: 65 passed (`$S/rerun-final4.log`); the other 7 pass on the final files
+  (`$S/ut-final9{a,b,c}.log`, timeout 4800): indexes_test (expectation corrected to 19.0), error_sequence,
+  schema_types, srf, triggers (front-end workaround), viewdef_session and hash_index (2400 s was too short under
+  load 17). 255 of 255 pass.
+- Wire corpora: 41 of 41 identical on b7 (`$S/wire-b7.log`; alter_table rerun alone, `$S/wire-b7-at.log`, after
+  its first run met a server still starting).
+- regress_each on b7: the table above (`$S/regress-b7/summary.txt`), every test at or below its before count.
+- Fix checks against the reference server: tssel, tssel3, newcases, tsdom, ndeq, lkc, union2, own identical
+  (`$S/sql/*.b7`).
+
 ## Left
 
 - stats_ext (35 lines, two causes; the matview hunks went with 14h): `\dX` under SET ROLE lists
@@ -97,11 +113,12 @@ general per-EXPLAIN growth, not this wave's), and tsearch peaks at 1886 MB again
 
 - `status/loup-asks/frontend-constructor-resolves-to-builtin.md`, second case: after the 14h merge four unit tests
   (error_sequence, schema_types, srf, triggers) failed under `loup test` because the interpreter lane bound
-  tsrank.loup's `DocRep()` / `QueryRep(n)` to unrelated built-ins (`_host_mround`, `isInfinite`, `minInt`,
+  tsrank.loup's `DocRep()` / `QueryRep(n)` to core.math built-ins (`_host_mround`, `isInfinite`, `minInt`,
   `_host_msqrt`). No class body anywhere names a later-declared function as a value, so CLAUDE.md's cd829c7 rule
-  does not cover it; moving tsrank's three classes above its functions fixed all four (measured; renaming a
-  clashing method or making the classes `pub` did not). Main alone is not affected; the server checks, builds
-  and runs correctly. A broader rule ("declare classes before the module's functions") may be worth it: for the lead.
+  does not cover it. Moving tsrank's classes above its functions fixed those four but broke indexes_test the
+  other way round (libm_fp's `cm_sqrt` bound to tsrank's `calc_rank_and`): declaration order only moves the
+  bug. Workaround: the four tests import tsrank second; source/ is unchanged. Main alone is not affected; the
+  server checks, builds and runs correctly. Any later change to the module graph can bring it back elsewhere.
 - No other new bug. A BEGIN ATOMIC body's UNION ALL failed natively A BEGIN ATOMIC body's UNION ALL failed natively ("unrecognized node type: 6"): the bug 14h reduced in
   `status/loup-asks/native-downcast-of-field-borrows.md` (added there as a second trigger). My copy-the-tree
   workaround was replaced in the merge by main's (a list keeps the tree alive).
@@ -116,5 +133,5 @@ relstats), commands/tablecmds_alter.loup (statistics rebuild, pinned-relation ch
 tcop/utility.loup, tcop/sqlfunc_session.loup, executor/nodeHash.loup (rescan on parameter change),
 optimizer/path/clausesel.loup, optimizer/path/costsize.loup, optimizer/util/plancat.loup, optimizer/util/plannerenv.loup (statNumbers cache),
 catalog/aclchk_check.loup (operator and statistics
-owners), utils/adt/selfuncs_*.loup, utils/adt/regproc.loup, utils/adt/lockfuncs.loup, utils/adt/tsrank.loup (classes moved up, no code change), fmgr tables (2105
+owners), utils/adt/selfuncs_*.loup, utils/adt/regproc.loup, utils/adt/lockfuncs.loup, fmgr tables (2105
 implemented after merging 14g).
