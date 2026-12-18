@@ -72,9 +72,9 @@ from backend.utils.errcodes import (ERRCODE_QUERY_CANCELED, ERRCODE_SYNTAX_ERROR
 from backend.nodes.nodes import (listLength);
 from backend.nodes.copyfuncs import (copyObject);
 from backend.nodes.generated.nodetags import (T_PrepareStmt, T_ExecuteStmt, T_DeallocateStmt, T_DiscardStmt,
-    T_VariableShowStmt);
+    T_VariableShowStmt, T_FetchStmt, T_ClosePortalStmt);
 from backend.nodes.generated.parsenodes import (PrepareStmt, ExecuteStmt, DeallocateStmt, DiscardStmt,
-    VariableShowStmt, TypeName);
+    VariableShowStmt, TypeName, DeclareCursorStmt, FetchStmt, ClosePortalStmt);
 from backend.nodes.generated.node_enums import (CMD_MERGE, DISCARD_ALL);
 from backend.parser.parse_node import (make_parsestate, ParseState);
 from backend.parser.parse_type import (typenameTypeId);
@@ -87,7 +87,11 @@ from backend.utils.cache.plancache import (PlanCacheHooks, CachedPlanSource, Cac
     GetCachedPlan, CachedPlanGetTargetList, UtilityPlannedStmt, PLAN_CACHE_MODE_AUTO,
     PLAN_CACHE_MODE_FORCE_GENERIC_PLAN, PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN);
 from backend.utils.mmgr.portalmem import (Portal, PortalTable, PORTAL_READY, PORTAL_ACTIVE, PORTAL_DONE,
-    PORTAL_DEFINED);
+    PORTAL_DEFINED, CURSOR_OPT_BINARY);
+from backend.executor.execCurrent import (PortalCurrentOf);
+from backend.executor.execnodes import (CurrentOfResolver, SetCurrentOfResolver);
+from backend.commands.portalcmds import (CursorEnv, PerformCursorOpen, PerformPortalFetch, PerformPortalClose,
+    FetchTargetPortal, PreCommitPortals, AtEndPortals, AtSubEndPortals, SetSessionPortals);
 from backend.tcop.pquery import (PORTAL_ONE_SELECT, PORTAL_ONE_RETURNING, PORTAL_ONE_MOD_WITH, PORTAL_UTIL_SELECT,
     PORTAL_MULTI_QUERY, ChoosePortalStrategyPlanned, PortalListGetPrimaryStmt, PlannedStmtTargetList);
 from backend.libpq.pqformat_getmsg import (MsgBuf, pq_getmsgbyte, pq_getmsgint, pq_getmsgint32, pq_getmsgbytes,
@@ -408,14 +412,18 @@ pub class SessionXactCallbacks : XactCallbacks {
             self.savedDeferrable = g.showOption("transaction_deferrable");
             g.atEOXact(isCommit, 1);
         }
-        var pt = self.portals;
-        if (pt.portals.length() > 0) {
-            var dropped: list[Portal] = [];
-            safe { dropped = pt.takeAtTransactionEnd(not isCommit); }
-            if (isCommit) {
-                for (p in dropped) { PortalCleanupExecutor(p); }
-            }
-        }
+        let pt = self.portals;
+        safe { AtEndPortals(pt, isCommit); }
+    }
+
+    override pub modifier func preCommit(): void {
+        let pt = self.portals;
+        safe { PreCommitPortals(pt); }
+    }
+
+    override pub modifier func subTransactionPortals(isCommit: bool, nestLevel: int): void {
+        let pt = self.portals;
+        safe { AtSubEndPortals(pt, isCommit, nestLevel); }
     }
 
     override pub modifier func startSubTransaction(): int {
@@ -546,6 +554,11 @@ pub class BackendSession {
         self.plannerEnv = PlannerEnv(catalog);
         var g = gucs;
         safe { g.catalog = Some(catalog); }
+        # WHERE CURRENT OF reads this session's cursors
+        let res: CurrentOfResolver = PortalCurrentOf(self.portals);
+        safe { SetCurrentOfResolver(res); }
+        let spt = self.portals;
+        safe { SetSessionPortals(spt); }
     }
 
     ## The session is backend `pid` of database `dbOid` (it joins the process array; its statements read and
@@ -640,7 +653,10 @@ pub class BackendSession {
             self.plannerEnv.settings = s;
             self.plannerGen = g;
         }
-        return self.plannerEnv;
+        let sp = self.activeSearchPath();
+        var pe = self.plannerEnv;
+        pe.searchPath = sp;
+        return pe;
     }
 
     ## The process-wide state functions read as upstream's globals: the date/time settings with this
@@ -1071,6 +1087,34 @@ pub class BackendSession {
                 return "PREPARE";
             }
             if (ut == T_ExecuteStmt) { return self.execExecuteStmt(env, u, sql, out); }
+            if (ut == T_DeclareCursorStmt) {
+                let dcs: DeclareCursorStmt = u! as DeclareCursorStmt;
+                let cx = self.cursorEnv(env, sql, params);
+                PerformCursorOpen(cx, dcs);
+                return "DECLARE CURSOR";
+            }
+            if (ut == T_FetchStmt) {
+                let fs: FetchStmt = u! as FetchStmt;
+                let cx = self.cursorEnv(env, sql, params);
+                var formats = out.formats;
+                if (not fs.ismove and not out.toStore and formats.length() == 0) {
+                    # exec_simple_query: a FETCH from a BINARY cursor sends binary rows
+                    match (self.portals.get(fs.portalname ?? "")) {
+                        Some(fp) => {
+                            if ((fp.cursorOptions & CURSOR_OPT_BINARY) != 0) { formats = [1]; }
+                        }
+                        None => {}
+                    }
+                }
+                var dest: DestReceiver = PrinttupReceiver(out.sink(), out.sendDescribe, formats);
+                return PerformPortalFetch(cx, fs, edits: dest);
+            }
+            if (ut == T_ClosePortalStmt) {
+                let cps: ClosePortalStmt = u! as ClosePortalStmt;
+                PerformPortalClose(self.portals, cps);
+                if (cps.portalname == None) { return "CLOSE CURSOR ALL"; }
+                return "CLOSE CURSOR";
+            }
             if (ut == T_DeallocateStmt) {
                 let d: DeallocateStmt = u! as DeallocateStmt;
                 match (d.name) {
@@ -1141,6 +1185,18 @@ pub class BackendSession {
         if (op == CMD_DELETE) { return "DELETE " + processed.to_string(); }
         if (op == CMD_MERGE) { return "MERGE " + processed.to_string(); }
         return rawTag + " " + processed.to_string();
+    }
+
+    ## The cursor statements' environment for a statement of the session.
+    safe modifier func cursorEnv(env: ParseEnv, sql: string, params: ParamListInfo?): CursorEnv {
+        let penv = self.plannerEnvNow();
+        var cx = CursorEnv(self.portals, env, penv, self.catalog);
+        cx.params = params;
+        cx.level = self.xact.stack.length();
+        cx.creationTime = self.xact.stmtStartTimestamp;
+        cx.sourceText = sql;
+        cx.isTopLevel = true;
+        return cx;
     }
 
     ## PortalRunMulti: a portal's statements in order (CommandCounterIncrement between them); the tag of the one
@@ -1300,7 +1356,25 @@ pub class BackendSession {
             let entry: PreparedStatement = self.prepared.fetch(name, true)!;
             return entry.plansource.resultDesc;
         }
+        if (t == T_FetchStmt) {
+            let f: FetchStmt = stmt! as FetchStmt;
+            if (f.ismove) { return None; }
+            match (self.portals.get(f.portalname ?? "")) {
+                Some(fp) => { return fp.tupDesc; }
+                None => { return None; }
+            }
+        }
         return None;
+    }
+
+    ## UtilityReturnsTuples of a FETCH: not a MOVE, and the cursor exists and returns rows.
+    pub func fetchReturnsTuples(stmt: Node?): bool {
+        let f: FetchStmt = stmt! as FetchStmt;
+        if (f.ismove) { return false; }
+        match (self.portals.get(f.portalname ?? "")) {
+            Some(fp) => { return fp.tupDesc != None; }
+            None => { return false; }
+        }
     }
 
     ## Drop the portal `name` if there is one (and it is not running).
@@ -1475,6 +1549,8 @@ pub class BackendSession {
         var warnings: list[ErrorData] = [];
         let prt = pt.create(portalName, portalName == "", portalName == "", edits: warnings,
             self.xact.stack.length());
+        var bp = prt;
+        bp.creationTime = self.xact.stmtStartTimestamp;
         var analyzeSnapshot = false;
         match (src.rawStmt) {
             Some(r) => { analyzeSnapshot = requiresSnapshot(r.stmt); }
@@ -1600,7 +1676,12 @@ pub class BackendSession {
         var p = prt;
         var utilTuples = false;
         if (p.stmts.length() == 1 and p.stmts[0].commandType == CMD_UTILITY) {
-            utilTuples = sessionUtilityReturnsTuples(p.stmts[0].utilityStmt);
+            let ust = p.stmts[0].utilityStmt;
+            if (nodeTag(ust) == T_FetchStmt) {
+                utilTuples = self.fetchReturnsTuples(ust);
+            } else {
+                utilTuples = sessionUtilityReturnsTuples(ust);
+            }
         }
         p.strategy = ChoosePortalStrategyPlanned(p.stmts, utilTuples);
         p.atStart = true;
@@ -2054,7 +2135,10 @@ class SessionPlanHooks : PlanCacheHooks {
         return p;
     }
 
-    override pub func utilityReturnsTuples(stmt: Node?): bool { return sessionUtilityReturnsTuples(stmt); }
+    override pub func utilityReturnsTuples(stmt: Node?): bool {
+        if (nodeTag(stmt) == T_FetchStmt) { return self.sess.fetchReturnsTuples(stmt); }
+        return sessionUtilityReturnsTuples(stmt);
+    }
 
     override pub func utilityTupleDescriptor(stmt: Node?): TupleDesc? {
         var s = self.sess;

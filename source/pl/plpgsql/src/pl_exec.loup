@@ -27,7 +27,8 @@ from backend.utils.errcodes import (ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_ST
     ERRCODE_TOO_MANY_ROWS, ERRCODE_CARDINALITY_VIOLATION, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_CANNOT_COERCE, ERRCODE_RAISE_EXCEPTION,
     ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_QUERY_CANCELED, ERRCODE_SYNTAX_ERROR, ERRCODE_DATATYPE_MISMATCH,
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_ERROR_IN_ASSIGNMENT);
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_ERROR_IN_ASSIGNMENT,
+    ERRCODE_INVALID_CURSOR_DEFINITION);
 from backend.utils.fmgr.datum import (Datum, noRef, compositeDatum, datumComposite, compositeRefs, CompositeType,
     DatumGetBool);
 from backend.utils.fmgr.fmgr import (fmgr_info, getTypeOutputInfo);
@@ -65,9 +66,15 @@ from backend.executor.execnodes import (QueryEnvBase, ParamListInfo, TupleDesc, 
 from backend.executor.execExpr import (ExecInitExpr, ExprBuildContext);
 from backend.executor.execExprInterp import (ExecEvalExpr);
 from backend.access.common.printtup import (DestReceiver);
-from backend.utils.mmgr.portalmem import (PortalTable, Portal);
-from backend.access.transam.xact import (CommandCounterIncrement, GetCurrentCommandId, currentXact, Xact);
-from backend.utils.time.snapmgr import (PushActiveSnapshot, PopActiveSnapshot, GetSnapshotData);
+from backend.utils.mmgr.portalmem import (PortalTable, Portal, CURSOR_OPT_SCROLL, CURSOR_OPT_NO_SCROLL);
+from backend.executor.execAmi import (ExecSupportsBackwardScan);
+from backend.executor.execTuplestore import (Tuplestore);
+from backend.tcop.pquery_fetch import (PortalStartCursor, PortalStartFromRows, PortalRunFetch);
+from backend.commands.portalcmds import (copyCursorParams);
+from backend.tcop.utility import (CreateCommandTag);
+from backend.access.transam.xact import (CommandCounterIncrement, GetCurrentCommandId, currentXact, haveCurrentXact, Xact);
+from backend.utils.time.snapmgr import (PushActiveSnapshot, PopActiveSnapshot, GetSnapshotData, GetActiveSnapshot,
+    CopySnapshot, Snapshot);
 from backend.optimizer.util.clauses import (contain_mutable_functions);
 from pl.plpgsql.src.plpgsql import (PLPGSQL_XCHECK_NONE, PLPGSQL_XCHECK_ALL, PLPGSQL_XCHECK_SHADOWVAR,
     PLPGSQL_XCHECK_TOOMANYROWS, PLPGSQL_XCHECK_STRICTMULTIASSIGNMENT);
@@ -1153,11 +1160,11 @@ pub class PLExecState {
 
     ## exec_prepare_plan: the expression's plan (made on first use, and again when a datum it references
     ## changed type).
-    pub safe modifier func preparePlan(expr0: PLExpr): PLPlan {
+    pub safe modifier func preparePlan(expr0: PLExpr, cursorOptions: int = 0): PLPlan {
         var expr = expr0;
         match (expr.plan) {
             Some(pl) => {
-                var same = true;
+                var same = pl.cursorOptions == cursorOptions;
                 for ((i, dno) in pl.paramnos.enumerate()) {
                     self.datumTypeInfo(dno);
                     if (self.infoType != pl.paramtypes[i]) { same = false; }
@@ -1171,7 +1178,7 @@ pub class PLExecState {
         frame.mode = expr.parseMode;
         pushCtxFrame(frame);
         try {
-            let plan = self.makePlan(expr);
+            let plan = self.makePlan(expr, cursorOptions);
             popCtxFrame();
             expr.plan = Some(plan);
             return plan;
@@ -1181,11 +1188,12 @@ pub class PLExecState {
         }
     }
 
-    safe modifier func makePlan(expr0: PLExpr): PLPlan {
+    safe modifier func makePlan(expr0: PLExpr, cursorOptions: int): PLPlan {
         var expr = expr0;
         expr.paramnos = [];
         var plan = PLPlan();
         plan.generation = catalogGeneration();
+        plan.cursorOptions = cursorOptions;
         let hooks = PLExprHooks(self, expr);
         for (c in listCells(raw_parser(expr.query, expr.parseMode))) {
             let raw: RawStmt = c! as RawStmt;
@@ -1201,7 +1209,7 @@ pub class PLExecState {
             }
             let rewritten = QueryRewrite(self.env, q);
             for (rq in rewritten) {
-                let pstmt = standard_planner(self.penv, rq, 0);
+                let pstmt = standard_planner(self.penv, rq, cursorOptions);
                 plan.stmts.push(pstmt);
                 if (rq.canSetTag) {
                     plan.commandType = rq.commandType;
@@ -1365,6 +1373,174 @@ pub class PLExecState {
             }
         }
         return out;
+    }
+
+    # ------------------------------------------------------------ cursors
+
+    ## SPI_cursor_open of the expression's plan (prepared with the cursor's options), with the variables' current
+    ## values: a portal named `curname` (a new name for "").
+    pub safe modifier func openCursor(expr: PLExpr, plan: PLPlan, curname: string, options: int): Portal {
+        self.refreshParams(plan.paramnos);
+        var frame = PLCtxFrame();
+        frame.query = expr.query;
+        frame.mode = expr.parseMode;
+        pushCtxFrame(frame);
+        try {
+            let p0 = self.params;
+            let p = self.openCursorWith(plan.stmts, expr.query, p0, curname, options);
+            popCtxFrame();
+            return p;
+        } catch (PgError as e) {
+            popCtxFrame();
+            throw spiErrorCallback(e, expr.query, expr.parseMode);
+        }
+    }
+
+    ## SPI_cursor_parse_open of a query string (OPEN ... FOR EXECUTE): its $n of `types` set from the values.
+    pub safe modifier func openDynamicCursor(querystr: string, types: list[int], words: list[int], refs: list[Datum],
+            nulls: list[bool], curname: string, options: int): Portal {
+        var frame = PLCtxFrame();
+        frame.query = querystr;
+        frame.mode = RAW_PARSE_DEFAULT;
+        pushCtxFrame(frame);
+        try {
+            var aenv = analysisEnv(self.cache, self.env.searchPath);
+            aenv.paramTypes = types;
+            aenv.dbname = self.env.dbname;
+            aenv.userid = self.env.userid;
+            aenv.dtsettings = self.env.dtsettings;
+            aenv.creationNamespace = self.env.creationNamespace;
+            aenv.queryEnv = self.env.queryEnv;
+            var params = ParamListInfo();
+            for (var i = 0; i < types.length(); i = i + 1) { params.add(types[i], words[i], refs[i], nulls[i]); }
+            var stmts: list[PlannedStmt] = [];
+            for (c in listCells(raw_parser(querystr))) {
+                let raw: RawStmt = c! as RawStmt;
+                let q = parse_analyze_fixedparams(raw, querystr, aenv);
+                if (q.commandType == CMD_UTILITY) {
+                    var ps = PlannedStmt();
+                    ps.commandType = CMD_UTILITY;
+                    ps.utilityStmt = q.utilityStmt;
+                    ps.canSetTag = true;
+                    stmts.push(ps);
+                    continue;
+                }
+                for (rq in QueryRewrite(aenv, q)) { stmts.push(standard_planner(self.penv, rq, options)); }
+            }
+            let p = self.openCursorWith(stmts, querystr, params, curname, options);
+            popCtxFrame();
+            return p;
+        } catch (PgError as e) {
+            popCtxFrame();
+            throw spiErrorCallback(e, querystr, RAW_PARSE_DEFAULT);
+        }
+    }
+
+    ## SPI_cursor_open_internal: a SELECT runs in the portal as FETCH asks for its rows; another statement that
+    ## returns rows runs to completion now and the portal reads its rows (PORTAL_ONE_RETURNING's hold store).
+    safe modifier func openCursorWith(stmts: list[PlannedStmt], query: string, params: ParamListInfo, curname: string,
+            options0: int): Portal {
+        if (stmts.length() != 1) {
+            throw PgError(makeError(ERRCODE_INVALID_CURSOR_DEFINITION, "cannot open multi-query plan as cursor",
+                "spi.c", 1620, "SPI_cursor_open_internal"));
+        }
+        let ps = stmts[0];
+        let isUtility = ps.commandType == CMD_UTILITY;
+        var returnsRows = ps.commandType == CMD_SELECT or ps.hasReturning;
+        if (isUtility) { returnsRows = nodeTag(ps.utilityStmt) == T_ExplainStmt; }
+        if (not returnsRows) {
+            var tag = "SELECT INTO";
+            if (ps.commandType == CMD_INSERT) { tag = "INSERT"; }
+            else if (ps.commandType == CMD_UPDATE) { tag = "UPDATE"; }
+            else if (ps.commandType == CMD_DELETE) { tag = "DELETE"; }
+            else if (isUtility) { tag = CreateCommandTag(ps.utilityStmt); }
+            throw PgError(makeError(ERRCODE_INVALID_CURSOR_DEFINITION, "cannot open " + tag + " query as cursor",
+                "spi.c", 1629, "SPI_cursor_open_internal"));
+        }
+        var options = options0;
+        if ((options & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL)) == 0) {
+            if (not isUtility and ps.rowMarks == None and ExecSupportsBackwardScan(self.cache, ps.planTree)) {
+                options = options | CURSOR_OPT_SCROLL;
+            } else {
+                options = options | CURSOR_OPT_NO_SCROLL;
+            }
+        }
+        if ((options & CURSOR_OPT_SCROLL) != 0 and not isUtility and ps.rowMarks != None) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                message = "DECLARE SCROLL CURSOR ... FOR UPDATE/SHARE is not supported",
+                detail = "Scrollable cursors must be READ ONLY.", file = "spi.c", line = 1736,
+                routine = "SPI_cursor_open_internal"));
+        }
+        var pt = self.host.portalTable();
+        let level = self.host.nestLevel();
+        var p = Portal("");
+        if (curname == "") {
+            p = pt.createNew(level);
+        } else {
+            var warns: list[ErrorData] = [];
+            p = pt.create(curname, false, false, edits: warns, level);
+        }
+        p.sourceText = query;
+        p.commandTag = "SELECT";
+        p.stmts = stmts;
+        p.cursorOptions = options;
+        p.visible = true;
+        if (haveCurrentXact()) { p.creationTime = currentXact().stmtStartTimestamp; }
+        if (ps.commandType == CMD_SELECT and not ps.hasModifyingCTE) {
+            var snap = Snapshot(0);
+            if (self.readonly_func) {
+                snap = CopySnapshot(GetActiveSnapshot());
+            } else {
+                CommandCounterIncrement();
+                snap = GetSnapshotData(GetCurrentCommandId(false));
+            }
+            var qe: Option[QueryEnvBase] = None;
+            match (self.env.queryEnv) {
+                Some(q) => {
+                    let b: QueryEnvBase = q;
+                    qe = Some(b);
+                }
+                None => {}
+            }
+            let pl: Option[ParamListInfo] = Some(params);
+            PortalStartCursor(p, ps, self.cache, copyCursorParams(pl), snap, qe);
+            return p;
+        }
+        # the rows of the statement now (PortalRunMulti into the hold store)
+        let rows = self.runStatementsWith(stmts, query, 0, params);
+        var desc = TupleDesc();
+        for (var i = 0; i < rows.ncols; i = i + 1) {
+            desc.addAttr(rows.names[i], rows.types[i], rows.typmods[i], get_typcollation(self.cache, rows.types[i]));
+        }
+        var store = Tuplestore(desc);
+        let nc = rows.ncols;
+        for (var r = 0; r < rows.nrows; r = r + 1) {
+            var ws: list[int] = [];
+            var rs: list[Datum] = [];
+            var ns: list[bool] = [];
+            for (var c = 0; c < nc; c = c + 1) {
+                ws.push(rows.values[r * nc + c]);
+                rs.push(rows.refs[r * nc + c]);
+                ns.push(rows.nulls[r * nc + c]);
+            }
+            store.putLanes(ws, rs, ns);
+        }
+        var strategy = 1;
+        if (ps.commandType == CMD_SELECT) { strategy = 2; }
+        if (isUtility) { strategy = 3; }
+        PortalStartFromRows(p, store, desc, strategy);
+        return p;
+    }
+
+    ## SPI_scroll_cursor_fetch / SPI_scroll_cursor_move: the rows FETCH returns (none for MOVE; `processed`
+    ## counts the rows either went over).
+    pub safe modifier func fetchCursor(p: Portal, direction: int, count: int, isMove: bool): PLRows {
+        var rows = PLRows();
+        var recv = PLRowsReceiver(rows, 0);
+        var dest: DestReceiver = recv;
+        let n = PortalRunFetch(p, direction, count, edits: dest, isMove);
+        rows.processed = n;
+        return rows;
     }
 
     ## exec_eval_simple_expr's evaluation of `plan`'s expression with state `st0`: valWord / valRef / valNull /
