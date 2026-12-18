@@ -86,3 +86,15 @@ safe func main(): void {
 
 Keep a real reference until the downcast value is no longer used: `let keep: list[Node?] = [parse.setOps];`
 before clearing the field (a list retains its elements), or do not clear the field while the let lives.
+
+## Second trigger (wave 14j)
+
+A `BEGIN ATOMIC` SQL function whose body is a top-level `UNION ALL` hit the same free: the body is read back
+with stringToNode, so `parse.setOperations` is again the tree's only owner.
+
+```sql
+CREATE FUNCTION u9() RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT 2 UNION ALL SELECT 1; END;
+SELECT * FROM u9();   -- before the workaround: ERROR:  unrecognized node type: 6
+```
+
+The same workaround in flatten_simple_union_all covers it.
