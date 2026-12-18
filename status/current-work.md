@@ -117,6 +117,18 @@
   49 -> 0); left: information_schema rows grow (Datum payloads never freed); status/wave14h-notes.md.
   Wave 14l started from main 9078e93 + lead-integrate-14i: temporal constraints (WITHOUT OVERLAPS PK/UNIQUE,
   PERIOD foreign keys, FOR PORTION OF; without_overlaps 2173; 568xx, wave14-temporal).
+- 2026-12-17: wave 14j MERGED (31ad905, tree = agent HEAD 79f9348 = main 5f2b385 + 14j): extended statistics
+  (CREATE/ALTER/DROP STATISTICS, ndistinct, dependencies, MCV, expressions, selectivity), statistics import
+  (pg_restore_*_stats / pg_clear_*_stats), array/tsvector typanalyze and selectivity, tsmatchsel's numbers cached
+  (tsearch peak back to 1886 MB). Agent-verified: check 0, build b7, 41/41 wire identical (new statistics.cases),
+  units 255/255. Regress: stats_ext 1747 -> 35, stats_import 2354 -> 15, subselect 1268 -> 1093, join 3402 -> 3306.
+  Left: \dX under SET ROLE (search_path keeps schemas without USAGE), eager aggregation, pg_column_size, ANALYZE of
+  tsvector grows ~2.3 MB/run (also on main); status/wave14j-notes.md. Second case of the front-end constructor bug
+  (tsrank's DocRep/QueryRep bound to core.math built-ins in 4 unit tests, no forward reference involved): those
+  tests import tsrank second; CLAUDE.md rule widened.
+  14i integration merged with main (5 conflicts: analyze.loup per-slot element type unified on 14j's statypid +
+  14i's range branch in computeColumnStats; range/multirange selectivity keeps 14i's histogram estimators, 14j's
+  rangeStatFractions (notYet on a histogram) dropped; fmgr 2109); re-verifying in verify-int14i.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
