@@ -19,12 +19,11 @@
 # Statistics values are stored as the array text of the column type (catalog store Datum.AnyArray), written
 # with the type's output function; float4 numbers as their shortest text.
 #
-# Not here yet: the type-specific typanalyze functions (array_typanalyze's MCELEM / DECHIST slots,
-# range_typanalyze, ts_typanalyze: those columns get the standard statistics), extended statistics, foreign tables, the per-column n_distinct options, the VERBOSE "finished analyzing"
+# Not here yet: range_typanalyze (range columns get the standard statistics), foreign tables, the per-column n_distinct options, the VERBOSE "finished analyzing"
 # report (timings and buffer usage), the cumulative statistics system, and the permission checks (the
 # session is a superuser).
 
-from backend.parser.parse_node import (ParseEnv, make_parsestate);
+from backend.parser.parse_node import (ParseEnv, ParseState, make_parsestate);
 from backend.parser.parse_oper import (lookupTypeCacheOperators);
 from backend.utils.error.elog import (ErrorData, PgError, makeError);
 from backend.utils.errcodes import (ERRCODE_WARNING, ERRCODE_SUCCESSFUL_COMPLETION, ERRCODE_UNDEFINED_COLUMN,
@@ -47,7 +46,11 @@ from backend.nodes.generated.nodetags import (T_RelabelType, T_Var);
 from backend.nodes.generated.primnodes import (RelabelType, Var);
 from backend.executor.execnodes import (EState);
 from backend.catalog.generated.pg_type_d import (Anum_pg_type_typoutput, Anum_pg_type_typlen,
-    Anum_pg_type_typbyval);
+    Anum_pg_type_typbyval, Anum_pg_type_typanalyze);
+from backend.utils.adt.array_typanalyze import (ArrayElemInfo, compute_array_stats);
+from backend.tsearch.ts_typanalyze import (compute_tsvector_stats);
+from backend.utils.fmgroids import (F_ARRAY_TYPANALYZE, F_TS_TYPANALYZE);
+from backend.utils.cache.lsyscache import (get_base_element_type);
 from backend.catalog.pg_inherits import (find_all_inheritors);
 from backend.catalog.generated.pg_statistic_d import (StatisticRelationId);
 from backend.catalog.generated.syscache_ids import (ATTNUM, TYPEOID, STATRELATTINH, INDEXRELID);
@@ -77,12 +80,29 @@ from backend.utils.misc.sampling import (BlockSampler, ReservoirState, sampler_r
 from common.pg_prng import (pg_global_prng_state);
 from common.f2s import (float_to_shortest_decimal);
 from port.libm import (floor, sqrt, rint, ceil);
+from backend.statistics.extended_stats import (StatExtEntry, fetch_statentries_for_relation,
+    statext_compute_stattarget, statext_store);
+from backend.statistics.extended_stats_build import (StatsDim, StatsBuildData, statext_ndistinct_build,
+    statext_dependencies_build, statext_mcv_build);
+from backend.statistics.extstats_data import (statext_ndistinct_serialize, statext_dependencies_serialize,
+    statext_mcv_serialize);
+from backend.statistics.stat_expr_codec import (statExprElement, statExprElementTyped, statExprNullElement);
+from backend.executor.execnodes import (ExprState, ExprContext);
+from backend.executor.execExpr import (ExecInitExpr, ExprBuildContext);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.utils.errcodes import (ERRCODE_INVALID_OBJECT_DEFINITION);
 
 pub const STATISTIC_NUM_SLOTS: int = 5;
 pub const STATISTIC_KIND_MCV: int = 1;
 pub const STATISTIC_KIND_HISTOGRAM: int = 2;
 pub const STATISTIC_KIND_CORRELATION: int = 3;
+pub const STATISTIC_KIND_MCELEM: int = 4;
+pub const STATISTIC_KIND_DECHIST: int = 5;
 const WIDTH_THRESHOLD: int = 1024;
+## TextEqualOperator, DEFAULT_COLLATION_OID and TEXTOID (ts_typanalyze's MCELEM slot)
+const TEXT_EQUAL_OPERATOR: int = 98;
+const DEFAULT_COLLATION_OID_ANL: int = 100;
+const TEXTOID_ANL: int = 25;
 
 const STATS_TRIVIAL: int = 0;
 const STATS_DISTINCT: int = 1;
@@ -126,6 +146,12 @@ pub class AnlColumn {
     pub var hasNumbers: list[bool] = [false, false, false, false, false];
     ## stavaluesN as array text, "" when the slot has none
     pub var stavalues: list[string] = ["", "", "", "", ""];
+    ## the element type of stavaluesN when it is not the column's type (MCELEM: the array's element type), else 0
+    pub var statypid: list[int] = [0, 0, 0, 0, 0];
+    ## array_typanalyze's element type data, when the column is an array analyzed for its elements
+    pub var arrayElem: ArrayElemInfo? = None;
+    ## the column's type's typanalyze is ts_typanalyze: compute_tsvector_stats replaces the standard statistics
+    pub var tsvectorStats: bool = false;
 
     pub func constructor(attnum: int, name: string, typid: int, typmod: int, collid: int, typlen: int,
             typbyval: bool) {
@@ -180,6 +206,15 @@ pub class AnlColumn {
         self.stavalues = vals;
     }
 
+    ## The element type of slot `idx`'s values.
+    pub modifier func setSlotType(idx: int, typid: int): void {
+        var ts: list[int] = [];
+        for (var i = 0; i < STATISTIC_NUM_SLOTS; i = i + 1) {
+            if (i == idx) { ts.push(typid); } else { ts.push(self.statypid[i]); }
+        }
+        self.statypid = ts;
+    }
+
     ## Forget the sample (the next pass of an inherited ANALYZE samples again).
     pub modifier func resetSample(): void {
         self.words = [];
@@ -194,6 +229,7 @@ pub class AnlColumn {
         self.stanumbers = [[], [], [], [], []];
         self.hasNumbers = [false, false, false, false, false];
         self.stavalues = ["", "", "", "", ""];
+        self.statypid = [0, 0, 0, 0, 0];
     }
 }
 
@@ -307,7 +343,107 @@ safe func std_typanalyze(env: ParseEnv, col: AnlColumn, attstattarget: int, stat
         c.kind = STATS_TRIVIAL;
     }
     c.minrows = 300 * target;
-    return c.minrows > 0;
+    if (c.minrows <= 0) { return false; }
+    array_typanalyze(env, pstate, col);
+    return true;
+}
+
+## ts_typanalyze / array_typanalyze after std_typanalyze. A column whose type's typanalyze is ts_typanalyze
+## (tsvector and its domains) gets compute_tsvector_stats instead of the standard statistics (same minrows).
+## A column whose type's typanalyze is array_typanalyze, of an element
+## type with equality, ordering and hashing, also gets the element statistics (compute_array_stats).
+safe func array_typanalyze(env: ParseEnv, pstate: ParseState, col: AnlColumn): void {
+    let cache = env.cache;
+    var typanalyze = 0;
+    match (SearchSysCache1(cache, TYPEOID, CatDatum.Int(col.typid))) {
+        Some(t) => { typanalyze = t.getOid(Anum_pg_type_typanalyze); }
+        None => { }
+    }
+    if (typanalyze == F_TS_TYPANALYZE) {
+        var c = col;
+        c.tsvectorStats = true;
+        return;
+    }
+    if (typanalyze != F_ARRAY_TYPANALYZE) { return; }
+    let elemtype = get_base_element_type(cache, col.typid);
+    if (elemtype == 0) {
+        throw PgError(makeError("XX000", "array_typanalyze was invoked for non-array type " + col.typid.to_string(),
+            "array_typanalyze.c", 117, "array_typanalyze"));
+    }
+    let ops = lookupTypeCacheOperators(pstate, elemtype);
+    if (ops.eq_opr == 0 or ops.cmp_proc == 0 or ops.hash_proc == 0) { return; }
+    var byval = false;
+    var typoutput = 0;
+    match (SearchSysCache1(cache, TYPEOID, CatDatum.Int(elemtype))) {
+        Some(t) => {
+            byval = t.getBool(Anum_pg_type_typbyval);
+            typoutput = t.getOid(Anum_pg_type_typoutput);
+        }
+        None => { return; }
+    }
+    var c = col;
+    c.arrayElem = Some(ArrayElemInfo(elemtype, ops.eq_opr, col.collid, byval, ops.cmp_proc, typoutput));
+}
+
+## The statistics of `col` over its sample: the standard ones by its kind (compute_scalar_stats,
+## compute_distinct_stats, compute_trivial_stats), then an array column's element statistics.
+safe func computeColumnStats(env: ParseEnv, col: AnlColumn, samplerows: int, totalrows: float): void {
+    if (col.tsvectorStats) {
+        computeTsvectorColumnStats(col, samplerows);
+        return;
+    }
+    if (col.kind == STATS_SCALAR) {
+        compute_scalar_stats(env, col, samplerows, totalrows);
+    } else if (col.kind == STATS_DISTINCT) {
+        compute_distinct_stats(env, col, samplerows, totalrows);
+    } else {
+        compute_trivial_stats(col, samplerows, totalrows);
+    }
+    match (col.arrayElem) {
+        Some(ae) => {
+            var used = 0;
+            while (used < STATISTIC_NUM_SLOTS and col.stakind[used] != 0) { used = used + 1; }
+            let refs = col.refs;
+            let nulls = col.nulls;
+            let raws = col.rawsizes;
+            let r = compute_array_stats(refs, nulls, raws, samplerows, col.attstattarget, used, ae);
+            var c = col;
+            var slot = used;
+            if (r.hasMcelem) {
+                let texts = r.mcelemTexts;
+                c.setSlot(slot, STATISTIC_KIND_MCELEM, ae.eqopr, ae.collid, r.mcelemFreqs, true, arrayOut(texts));
+                c.setSlotType(slot, ae.typid);
+                slot = slot + 1;
+            }
+            if (r.hasDechist) {
+                c.setSlot(slot, STATISTIC_KIND_DECHIST, ae.eqopr, ae.collid, r.dechist, true, "");
+                slot = slot + 1;
+            }
+        }
+        None => { }
+    }
+}
+
+## compute_tsvector_stats for `col`: its simple statistics and the MCELEM slot of its lexemes (text values,
+## texteq, the default collation).
+safe func computeTsvectorColumnStats(col: AnlColumn, samplerows: int): void {
+    let refs = col.refs;
+    let nulls = col.nulls;
+    let widths = col.widths;
+    let r = compute_tsvector_stats(refs, nulls, widths, samplerows, col.attstattarget);
+    var c = col;
+    if (not r.statsValid) { return; }
+    c.statsValid = true;
+    c.stanullfrac = r.stanullfrac;
+    c.stawidth = r.stawidth;
+    c.stadistinct = r.stadistinct;
+    if (r.hasMcelem) {
+        let texts = r.mcelemTexts;
+        let freqs = r.mcelemFreqs;
+        c.setSlot(0, STATISTIC_KIND_MCELEM, TEXT_EQUAL_OPERATOR, DEFAULT_COLLATION_OID_ANL, freqs, true,
+            arrayOut(texts));
+        c.setSlotType(0, TEXTOID_ANL);
+    }
 }
 
 ## examine_attribute for expression column `attnum` of index `info`, whose expression is `expr`: the statistics
@@ -1143,15 +1279,7 @@ safe func compute_index_stats(env: ParseEnv, rel: Relation, indexes: list[AnlInd
         a.tupleFract = (numindexrows as float) / (numrows as float);
         let totalindexrows = ceil(a.tupleFract * totalrows);
         if (numindexrows > 0) {
-            for (c in cols) {
-                if (c.kind == STATS_SCALAR) {
-                    compute_scalar_stats(env, c, numindexrows, totalindexrows);
-                } else if (c.kind == STATS_DISTINCT) {
-                    compute_distinct_stats(env, c, numindexrows, totalindexrows);
-                } else {
-                    compute_trivial_stats(c, numindexrows, totalindexrows);
-                }
-            }
+            for (c in cols) { computeColumnStats(env, c, numindexrows, totalindexrows); }
         }
     }
 }
@@ -1174,7 +1302,9 @@ safe func update_attstats(cache: SysCache, relid: int, inh: bool, cols: list[Anl
         }
         for (var k = 0; k < STATISTIC_NUM_SLOTS; k = k + 1) {
             let v = col.stavalues[k];
-            if (v != "") { vals.push(CatDatum.AnyArray(col.typid, v)); } else { vals.push(CatDatum.Null); }
+            var vt = col.typid;
+            if (col.statypid[k] != 0) { vt = col.statypid[k]; }
+            if (v != "") { vals.push(CatDatum.AnyArray(vt, v)); } else { vals.push(CatDatum.Null); }
         }
         match (SearchSysCache3(cache, STATRELATTINH, CatDatum.Int(relid), CatDatum.Int(col.attnum), CatDatum.Bool(inh))) {
             Some(old) => { CatalogTupleUpdate(cache, pid, old, vals); }
@@ -1197,6 +1327,311 @@ func columnMap(rel: Relation, cols: list[AnlColumn]): list[int] {
         out.push(an);
     }
     return out;
+}
+
+# ---------------------------------------------------------------- extended statistics
+
+## lookup_var_attr_stats for the columns of `e`: the analyzed columns, in attnum order (shorter than
+## e.columns when one of them is not analyzed).
+func statExtColumns(e: StatExtEntry, cols: list[AnlColumn]): list[AnlColumn] {
+    var out: list[AnlColumn] = [];
+    for (a in e.columns) {
+        for (c in cols) {
+            if (c.attnum == a) {
+                out.push(c);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+## The statistics target of `e` (statext_compute_stattarget over its analyzed columns).
+func statExtTarget(e: StatExtEntry, ecols: list[AnlColumn], statsTarget: int): int {
+    var targets: list[int] = [];
+    for (c in ecols) { targets.push(c.attstattarget); }
+    return statext_compute_stattarget(e.stattarget, targets, statsTarget);
+}
+
+## ComputeExtStatisticsRows: the sample size the statistics objects of `rel` need (0 when none).
+safe func ComputeExtStatisticsRows(env: ParseEnv, rel: Relation, cols: list[AnlColumn], statsTarget: int): int {
+    if (cols.length() == 0) { return 0; }
+    var result = 0;
+    for (e in fetch_statentries_for_relation(env.cache, rel.relid)) {
+        let ecols = statExtColumns(e, cols);
+        if (ecols.length() != e.columns.length()) { continue; }
+        let t = statExtTarget(e, ecols, statsTarget);
+        if (t > result) { result = t; }
+    }
+    return 300 * result;
+}
+
+## examine_expression: the analysis set-up of expression `idx` of a statistics object (attnum -(idx + 1)).
+safe func examineStatExpression(env: ParseEnv, expr: Node?, idx: int, stattarget: int, statsTarget: int): AnlColumn? {
+    let typid = exprType(expr);
+    var typlen = 0;
+    var typbyval = false;
+    var typoutput = 0;
+    match (SearchSysCache1(env.cache, TYPEOID, CatDatum.Int(typid))) {
+        Some(t) => {
+            typlen = t.getInt(Anum_pg_type_typlen);
+            typbyval = t.getBool(Anum_pg_type_typbyval);
+            typoutput = t.getOid(Anum_pg_type_typoutput);
+        }
+        None => {
+            throw PgError(makeError("XX000", "cache lookup failed for type " + typid.to_string(), "extended_stats.c",
+                700, "examine_expression"));
+        }
+    }
+    var col = AnlColumn(0 - (idx + 1), "", typid, exprTypmod(expr), exprCollation(expr), typlen, typbyval);
+    col.typoutput = typoutput;
+    if (not std_typanalyze(env, col, stattarget, statsTarget)) { return None; }
+    return Some(col);
+}
+
+## The values of the statistics object's expressions on the sampled rows (make_build_data /
+## compute_expr_stats), appended to the lanes of `exprCols`. Each row is formed in the row type of `rel` (an
+## inherited child's columns are matched by name), as upstream converts the sampled child rows.
+safe func evalStatExprs(env: ParseEnv, rel: Relation, rels: list[Relation], s: Sample, exprs: list[Node?],
+        exprCols: list[AnlColumn]): void {
+    let cache = env.cache;
+    var estate = EState(cache);
+    let ctx = ExprBuildContext(estate, false);
+    var states: list[ExprState] = [];
+    for (e in exprs) { states.push(ExecInitExpr(e, ctx)); }
+    var econtext = ExprContext(estate);
+    var vslot = TupleTableSlot(RelationGetDescr(cache, rel.relid));
+    let pdesc = rel.desc;
+    var slots: list[TupleTableSlot] = [];
+    var deformers: list[HeapSlotDeformer] = [];
+    var maps: list[list[int]] = [];
+    for (r in rels) {
+        var slot = TupleTableSlot(RelationGetDescr(cache, r.relid));
+        let d = HeapSlotDeformer(r.desc, r.relid);
+        slot.setDeformer(d);
+        slots.push(slot);
+        deformers.push(d);
+        let cdesc = r.desc;
+        var m: list[int] = [];
+        for (var i = 0; i < pdesc.natts; i = i + 1) {
+            var an = 0;
+            if (not pdesc.attisdropped[i]) {
+                for (var j = 0; j < cdesc.natts; j = j + 1) {
+                    if (not cdesc.attisdropped[j] and cdesc.attname[j] == pdesc.attname[i]) { an = j + 1; }
+                }
+            }
+            m.push(an);
+        }
+        maps.push(m);
+    }
+    for (var row = 0; row < s.tids.length(); row = row + 1) {
+        let ri = s.relIdx[row];
+        let r = rels[ri];
+        let tid = s.tids[row];
+        let blk = tid / 65536;
+        let pos = tid % 65536;
+        let buf = ReadBuffer(r.br, blk);
+        let page = BufferGetPage(buf);
+        var d = deformers[ri];
+        d.setTuple(page, ItemIdGetOffset(page, pos), blk, pos);
+        var slot = slots[ri];
+        slot.storeDeformable();
+        slot_getallattrs(edits: slot);
+        let m = maps[ri];
+        for (var i = 0; i < pdesc.natts; i = i + 1) {
+            let an = m[i];
+            if (an <= 0 or slot.isnull[an - 1]) {
+                vslot.setValue(i, 0, noRef(), true);
+            } else {
+                vslot.setValue(i, slot.values[an - 1], slot.refs[an - 1], false);
+            }
+        }
+        vslot.storeVirtual();
+        econtext.ecxt_scantuple = vslot;
+        for (var k = 0; k < states.length(); k = k + 1) {
+            var es = states[k];
+            var col = exprCols[k];
+            let w = ExecEvalExpr(edits: es, edits: econtext);
+            if (es.regnull[0]) {
+                col.words.push(0);
+                col.refs.push(noRef());
+                col.nulls.push(true);
+                col.widths.push(0);
+                col.rawsizes.push(0);
+                continue;
+            }
+            col.nulls.push(false);
+            if (col.typbyval) {
+                col.words.push(w);
+                col.refs.push(noRef());
+                col.widths.push(col.typlen);
+                col.rawsizes.push(col.typlen);
+            } else {
+                let ref = es.regref[0];
+                col.words.push(0);
+                col.refs.push(ref);
+                if (col.typlen < 0) {
+                    let sz = computedSizes(col, ref);
+                    col.widths.push(sz[0]);
+                    col.rawsizes.push(sz[1]);
+                } else {
+                    col.widths.push(col.typlen);
+                    col.rawsizes.push(col.typlen);
+                }
+            }
+        }
+        ReleaseBuffer(buf);
+    }
+}
+
+## A dimension of the build data over the sample lanes of `c` (build_mss: the type's "<" sort support).
+safe func statsDimOf(c: AnlColumn): StatsDim {
+    if (c.ltopr == 0 or c.cmpproc == 0) {
+        throw PgError(makeError("XX000", "cache lookup failed for ordering operator for type " + c.typid.to_string(),
+            "mcv.c", 361, "build_mss"));
+    }
+    var d = StatsDim(c.attnum, c.typid, c.typlen, c.typbyval, c.cmpproc, c.collid, c.typoutput);
+    let w = c.words;
+    let r = c.refs;
+    let n = c.nulls;
+    let z = c.rawsizes;
+    d.words = w;
+    d.refs = r;
+    d.nulls = n;
+    d.rawsizes = z;
+    return d;
+}
+
+## float4 text as pg_statistic keeps it.
+func f4text(v: float): string {
+    let f: float32 = v as float32;
+    return float_to_shortest_decimal(f);
+}
+
+## serialize_expr_stats: the stored pg_statistic[] of the expressions' statistics.
+func serializeExprStats(exprCols: list[AnlColumn]): string {
+    var out = "";
+    var i = 0;
+    for (c in exprCols) {
+        if (i > 0) { out = out + "\n"; }
+        i = i + 1;
+        if (not c.statsValid) {
+            out = out + statExprNullElement();
+            continue;
+        }
+        var numbers: list[string] = [];
+        for (var k = 0; k < STATISTIC_NUM_SLOTS; k = k + 1) {
+            if (not c.hasNumbers[k]) {
+                numbers.push("");
+                continue;
+            }
+            var t = "{";
+            var j = 0;
+            for (x in c.stanumbers[k]) {
+                if (j > 0) { t = t + ","; }
+                t = t + x;
+                j = j + 1;
+            }
+            numbers.push(t + "}");
+        }
+        var typed = false;
+        for (t in c.statypid) { if (t != 0) { typed = true; } }
+        if (typed) {
+            # slots of different element types (an array expression's MCELEM)
+            var elemtypes: list[int] = [];
+            for (var k = 0; k < STATISTIC_NUM_SLOTS; k = k + 1) {
+                if (c.stavalues[k] == "") {
+                    elemtypes.push(0);
+                } else if (c.statypid[k] != 0) {
+                    elemtypes.push(c.statypid[k]);
+                } else {
+                    elemtypes.push(c.typid);
+                }
+            }
+            out = out + statExprElementTyped(f4text(c.stanullfrac), c.stawidth, f4text(c.stadistinct), c.stakind,
+                c.staop, c.stacoll, numbers, c.stavalues, elemtypes);
+        } else {
+            out = out + statExprElement(f4text(c.stanullfrac), c.stawidth, f4text(c.stadistinct), c.stakind,
+                c.staop, c.stacoll, numbers, c.stavalues, c.typid);
+        }
+    }
+    return out;
+}
+
+## report_ext_stats_not_computed.
+func extStatsNotComputed(e: StatExtEntry, nspname: string, relname: string): ErrorData {
+    return ErrorData(severity = "WARNING", sqlstate = ERRCODE_INVALID_OBJECT_DEFINITION,
+        message = "statistics object \"" + e.schema + "." + e.name + "\" could not be computed for relation \"" +
+            nspname + "." + relname + "\"", file = "extended_stats.c", line = 107,
+        routine = "report_ext_stats_not_computed", schema_name = nspname, table_name = relname);
+}
+
+## BuildRelationExtStatistics: build and store the statistics objects of `rel` from the sample.
+safe func BuildRelationExtStatistics(env: ParseEnv, rel: Relation, inh: bool, totalrows: float, numrows: int,
+        cols: list[AnlColumn], rels: list[Relation], s: Sample, statsTarget: int, notices: NoticeSink): void {
+    if (cols.length() == 0) { return; }
+    let cache = env.cache;
+    var ns = notices;
+    let nspname = anlStr(get_namespace_name(cache, rel.relnamespace));
+    for (e in fetch_statentries_for_relation(cache, rel.relid)) {
+        let ecols = statExtColumns(e, cols);
+        if (ecols.length() != e.columns.length()) {
+            ns.emit(extStatsNotComputed(e, nspname, rel.relname));
+            continue;
+        }
+        let stattarget = statExtTarget(e, ecols, statsTarget);
+        if (stattarget == 0) { continue; }
+        # make_build_data
+        let exprs = e.exprs;
+        var exprCols: list[AnlColumn] = [];
+        var ok = true;
+        for (var i = 0; i < exprs.length(); i = i + 1) {
+            match (examineStatExpression(env, exprs[i], i, stattarget, statsTarget)) {
+                Some(c) => { exprCols.push(c); }
+                None => { ok = false; }
+            }
+        }
+        if (not ok) {
+            ns.emit(extStatsNotComputed(e, nspname, rel.relname));
+            continue;
+        }
+        if (exprCols.length() > 0) { evalStatExprs(env, rel, rels, s, exprs, exprCols); }
+        var data = StatsBuildData(numrows);
+        # the sort support of the dimensions is looked up by the kinds that sort (an object of expression
+        # statistics only, such as one on a single virtual generated column of a type without "<", needs none)
+        var sorts = false;
+        for (t in e.types) { if (t != "e") { sorts = true; } }
+        var dims: list[StatsDim] = [];
+        if (sorts) {
+            for (c in ecols) { dims.push(statsDimOf(c)); }
+            for (c in exprCols) { dims.push(statsDimOf(c)); }
+        }
+        data.dims = dims;
+        var nd: string? = None;
+        var deps: string? = None;
+        var mcv: string? = None;
+        var exprStats: string? = None;
+        for (t in e.types) {
+            if (t == "d") {
+                let built = statext_ndistinct_build(totalrows, data);
+                nd = Some(statext_ndistinct_serialize(built));
+            } else if (t == "f") {
+                match (statext_dependencies_build(data)) {
+                    Some(d) => { deps = Some(statext_dependencies_serialize(d)); }
+                    None => { }
+                }
+            } else if (t == "m") {
+                match (statext_mcv_build(data, totalrows, stattarget)) {
+                    Some(m) => { mcv = Some(statext_mcv_serialize(m)); }
+                    None => { }
+                }
+            } else if (t == "e") {
+                for (c in exprCols) { computeColumnStats(env, c, numrows, numrows as float); }
+                exprStats = Some(serializeExprStats(exprCols));
+            }
+        }
+        statext_store(cache, e.statOid, inh, nd, deps, mcv, exprStats);
+    }
 }
 
 # ---------------------------------------------------------------- analyze_rel / do_analyze_rel
@@ -1296,7 +1731,9 @@ safe func do_analyze_rel(env: ParseEnv, rel: Relation, vaCols: list[string], rel
             }
         }
     }
-    let hasindex = (not inh) and hasIndexes(cache, rel.relid);
+    # a partitioned table: whether it has indexes (not processed); a recursive pass: the parent's are not touched
+    let isPartitioned = rel.relkind == "p";
+    let hasindex = (isPartitioned or not inh) and hasIndexes(cache, rel.relid);
     # vac_open_indexes (the ready indexes) and the expression columns to analyze (not for a column list)
     var indexOids: list[int] = [];
     var indexes: list[AnlIndex] = [];
@@ -1344,6 +1781,8 @@ safe func do_analyze_rel(env: ParseEnv, rel: Relation, vaCols: list[string], rel
         let acs = ai.cols;
         for (c in acs) { if (targrows < c.minrows) { targrows = c.minrows; } }
     }
+    let extMinrows = ComputeExtStatisticsRows(env, rel, cols, statsTarget);
+    if (targrows < extMinrows) { targrows = extMinrows; }
     # acquire the sample
     var s = Sample();
     var rels: list[Relation] = [];
@@ -1406,15 +1845,7 @@ safe func do_analyze_rel(env: ParseEnv, rel: Relation, vaCols: list[string], rel
     }
     if (numrows > 0) {
         fetchSample(env, rels, maps, cols, s);
-        for (c in cols) {
-            if (c.kind == STATS_SCALAR) {
-                compute_scalar_stats(env, c, numrows, totalrows);
-            } else if (c.kind == STATS_DISTINCT) {
-                compute_distinct_stats(env, c, numrows, totalrows);
-            } else {
-                compute_trivial_stats(c, numrows, totalrows);
-            }
-        }
+        for (c in cols) { computeColumnStats(env, c, numrows, totalrows); }
         if (indexes.length() > 0) { compute_index_stats(env, rel, indexes, s, numrows, totalrows); }
         update_attstats(cache, rel.relid, inh, cols);
         for (ai in indexes) {
@@ -1422,6 +1853,7 @@ safe func do_analyze_rel(env: ParseEnv, rel: Relation, vaCols: list[string], rel
             let acs = ai.cols;
             update_attstats(cache, info.indexoid, false, acs);
         }
+        BuildRelationExtStatistics(env, rel, inh, totalrows, numrows, cols, rels, s, statsTarget, notices);
     }
     if (not inh) {
         let vm = visibilitymap_count(rel.br);
@@ -1437,5 +1869,9 @@ safe func do_analyze_rel(env: ParseEnv, rel: Relation, vaCols: list[string], rel
             let ix = RelationIdGetRelation(cache, oid);
             vac_update_relstats(cache, oid, ix.br.nblocks, ceil(fract * totalrows), 0, 0, false, 0, 0, inOuterXact);
         }
+    } else if (isPartitioned) {
+        # Partitioned tables don't have storage: only reltuples and relhasindex are set (relpages -1)
+        CommandCounterIncrement();
+        vac_update_relstats(cache, rel.relid, -1, totalrows, 0, 0, hasindex, 0, 0, inOuterXact);
     }
 }
