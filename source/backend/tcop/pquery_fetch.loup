@@ -1,0 +1,497 @@
+@mode(host.dual)
+
+# Running a cursor: FETCH and MOVE in every direction (PortalRunFetch), the start of a cursor's executor
+# (PortalStart for a PORTAL_ONE_SELECT cursor), its rows kept over a commit (PersistHoldablePortal) and its
+# executor shut down when it is dropped (PortalCleanup). SQL's DECLARE / FETCH / MOVE / CLOSE
+# (backend.commands.portalcmds) and PL/pgSQL's cursors (pl.plpgsql.src.pl_exec_stmts) both run here.
+# Upstream: src/backend/tcop/pquery.c (PortalStart, PortalRunSelect, RunFromStore, PortalRunFetch,
+# DoPortalRunFetch, DoPortalRewind), src/backend/commands/portalcmds.c (PortalCleanup, PersistHoldablePortal).
+#
+# The executor here only runs forwards. A scrollable cursor keeps the rows its executor made (Portal.store, as a
+# Material node on top of its plan would) and reads backwards, and forwards again up to where the executor
+# stopped, from there; past that the executor goes on. The difference is not visible but for volatile functions
+# in a plan that upstream runs backwards (they are not evaluated again), and a scrollable WITH HOLD cursor's
+# remaining rows are added at commit instead of its query being run again from the start.
+
+from backend.nodes.nodes import (NodeList);
+from backend.nodes.generated.plannodes import (PlannedStmt);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot, ParamListInfo, QueryEnvBase);
+from backend.executor.execMain import (QueryDesc, ExecutorStart, ExecutorRun, ExecutorEnd, ExecutorAbortTeardown);
+from backend.executor.execTuplestore import (Tuplestore);
+from backend.executor.execCurrent import (currentOfIdent);
+from backend.access.common.printtup import (DestReceiver);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.time.snapmgr import (Snapshot, PushActiveSnapshot, PopActiveSnapshot);
+from backend.utils.mmgr.portalmem import (Portal, PortalTable, MarkPortalActive, MarkPortalFailed, PORTAL_READY,
+    PORTAL_FAILED, CURSOR_OPT_SCROLL, CURSOR_OPT_NO_SCROLL);
+from backend.tcop.pquery import (PORTAL_ONE_SELECT);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_INTERNAL_ERROR);
+
+## FetchDirection.
+pub const FETCH_FORWARD: int = 0;
+pub const FETCH_BACKWARD: int = 1;
+pub const FETCH_ABSOLUTE: int = 2;
+pub const FETCH_RELATIVE: int = 3;
+## FETCH_ALL (LONG_MAX).
+pub const FETCH_ALL: int = 9223372036854775807;
+
+func scrollError(line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        message = "cursor can only scan forward", hint = "Declare it with SCROLL option to enable backward scan.",
+        file = "pquery.c", line = line, routine = routine));
+}
+
+# ---------------------------------------------------------------- starting and ending a cursor's executor
+
+## PortalStart of a cursor (PORTAL_ONE_SELECT): the executor of `stmt` starts with `params` under `snapshot`
+## (which the cursor keeps); a scrollable cursor keeps the rows it reads. The portal is then ready.
+pub safe func PortalStartCursor(p0: Portal, stmt: PlannedStmt, catalog: SysCache, params: ParamListInfo?,
+        snapshot: Snapshot, queryEnv: Option[QueryEnvBase]): void {
+    var p = p0;
+    p.strategy = PORTAL_ONE_SELECT;
+    p.snapshot = snapshot;
+    p.hasSnapshot = true;
+    p.portalParams = params;
+    let qd = startExecutorUnder(snapshot, stmt, catalog, params, queryEnv);
+    p.queryDesc = Some(qd);
+    # the cursor's own copy of the row type: it outlives the executor (CreateTupleDescCopy in
+    # PersistHoldablePortal)
+    let qdesc: TupleDesc = qd.tupDesc;
+    let desc = cursorTupleDescCopy(qdesc);
+    p.tupDesc = Some(desc);
+    p.targetList = qd.targetList();
+    p.atStart = true;
+    p.atEnd = false;
+    p.portalPos = 0;
+    if ((p.cursorOptions & CURSOR_OPT_SCROLL) != 0) {
+        p.hasStore = true;
+        p.keepStore = true;
+        p.store = Tuplestore(desc);
+        p.storeCur = 0;
+        p.storeEof = false;
+        let ident = currentOfIdent(qd);
+        p.identWidth = ident.length();
+    }
+    p.status = PORTAL_READY;
+}
+
+## CreateTupleDescCopy.
+safe func cursorTupleDescCopy(d: TupleDesc): TupleDesc {
+    var c = TupleDesc();
+    c.natts = d.natts;
+    c.attname = d.attname;
+    c.atttypid = d.atttypid;
+    c.atttypmod = d.atttypmod;
+    c.attcollation = d.attcollation;
+    c.attlen = d.attlen;
+    c.attbyval = d.attbyval;
+    c.tdtypeid = d.tdtypeid;
+    c.tdtypmod = d.tdtypmod;
+    c.attvirtual = d.attvirtual;
+    c.attstored = d.attstored;
+    return c;
+}
+
+## A portal whose rows are all known (PL/pgSQL's cursor over a statement that is not a plain SELECT, which runs
+## to completion when the cursor opens): it reads them from its store. `scroll`: it may move backwards.
+pub safe func PortalStartFromRows(p0: Portal, store: Tuplestore, desc: TupleDesc, strategy: int): void {
+    var p = p0;
+    p.strategy = strategy;
+    p.tupDesc = Some(desc);
+    p.targetList = None;
+    p.hasStore = true;
+    p.keepStore = false;
+    p.store = store;
+    p.storeCur = 0;
+    p.storeEof = false;
+    p.identWidth = 0;
+    p.atStart = true;
+    p.atEnd = false;
+    p.portalPos = 0;
+    p.status = PORTAL_READY;
+}
+
+## ExecutorStart with `snapshot` active.
+safe func startExecutorUnder(snapshot: Snapshot, stmt: PlannedStmt, catalog: SysCache, params: ParamListInfo?,
+        queryEnv: Option[QueryEnvBase]): QueryDesc {
+    PushActiveSnapshot(snapshot);
+    try {
+        let qd = ExecutorStart(stmt, catalog, params, 0, false, queryEnv);
+        PopActiveSnapshot();
+        return qd;
+    } catch (PgError as e) {
+        PopActiveSnapshot();
+        throw e;
+    }
+}
+
+## The cursor's row type (an empty one before it starts).
+func portalDesc(p: Portal): TupleDesc {
+    match (p.tupDesc) {
+        Some(d) => { return d; }
+        None => { return TupleDesc(); }
+    }
+}
+
+## PortalCleanup: the executor of a cursor that is still running is shut down (a failed one only torn down).
+pub safe func PortalCleanupCursor(p0: Portal): void {
+    var p = p0;
+    # a local holds the executor while the field is cleared (a value matched out of a field only borrows it)
+    let held: QueryDesc? = p.queryDesc;
+    match (held) {
+        Some(q) => {
+            p.queryDesc = None;
+            var qd: QueryDesc = q;
+            if (p.status == PORTAL_FAILED) {
+                ExecutorAbortTeardown(qd);
+                return;
+            }
+            var dest = DestReceiver();
+            try {
+                ExecutorEnd(edits: qd, edits: dest);
+            } catch (PgError as e) {
+                ExecutorAbortTeardown(qd);
+                throw e;
+            }
+        }
+        None => {}
+    }
+}
+
+# ---------------------------------------------------------------- reading rows
+
+## The rows a cursor's executor makes when it keeps them: each goes into the store, with what the scan nodes and
+## row marks are on (WHERE CURRENT OF), and on to `dest` when `send`. `advance`: the cursor reads them (its store
+## position follows), else they are only stored (PersistHoldablePortal).
+class CursorStoreReceiver : DestReceiver {
+    let owner: Portal;
+    let qd: QueryDesc;
+    var dest: DestReceiver;
+    let send: bool;
+    let advance: bool;
+
+    pub func constructor(owner: Portal, qd: QueryDesc, dest: DestReceiver, send: bool, advance: bool) {
+        super();
+        self.owner = owner;
+        self.qd = qd;
+        self.dest = dest;
+        self.send = send;
+        self.advance = advance;
+    }
+
+    override pub safe modifier func receiveSlot(edits slot: TupleTableSlot): bool {
+        var p = self.owner;
+        var st = p.store;
+        st.putSlot(edits: slot);
+        if (p.identWidth > 0) {
+            let ident = currentOfIdent(self.qd);
+            for (t in ident) { p.storeIdents.push(t); }
+        }
+        if (self.advance) { p.storeCur = st.nrows; }
+        if (self.send) {
+            var d = self.dest;
+            return d.receiveSlot(edits: slot);
+        }
+        return true;
+    }
+}
+
+## Up to `count` rows (0: all) from the cursor's executor; true in `ended` once the executor reached its end.
+safe func runExecutorForward(p0: Portal, count: int, edits dest: DestReceiver, send: bool, advance: bool): int {
+    var p = p0;
+    var q: QueryDesc? = p.queryDesc;
+    if (q == None) { return 0; }
+    var qd: QueryDesc = q!;
+    if (qd.done) { return 0; }
+    var n = 0;
+    PushActiveSnapshot(p.snapshot);
+    try {
+        if (p.keepStore or not advance) {
+            var recv = CursorStoreReceiver(p, qd, dest, send, advance);
+            var r: DestReceiver = recv;
+            n = ExecutorRun(edits: qd, edits: r, count, false);
+        } else if (send) {
+            n = ExecutorRun(edits: qd, edits: dest, count, false);
+        } else {
+            var none = DestReceiver();
+            n = ExecutorRun(edits: qd, edits: none, count, false);
+        }
+    } catch (PgError as e) {
+        PopActiveSnapshot();
+        throw e;
+    }
+    PopActiveSnapshot();
+    return n;
+}
+
+## Row `row` of the store to `dest`.
+safe func sendStoredRow(p: Portal, row: int, edits slot: TupleTableSlot, edits dest: DestReceiver, send: bool): void {
+    if (not send) { return; }
+    p.store.storeRow(row, edits: slot);
+    dest.receiveSlot(edits: slot);
+}
+
+## Forward: up to `count` rows (0: all), from the store first, then from the executor.
+safe func runForward(p0: Portal, count: int, edits dest: DestReceiver, send: bool): int {
+    var p = p0;
+    var n = 0;
+    if (p.hasStore) {
+        var slot = TupleTableSlot(portalDesc(p));
+        while ((count == 0 or n < count) and not p.storeEof and p.storeCur < p.store.nrows) {
+            sendStoredRow(p, p.storeCur, edits: slot, edits: dest, send);
+            p.storeCur = p.storeCur + 1;
+            n = n + 1;
+        }
+    }
+    if ((count == 0 or n < count) and not p.storeEof) {
+        var live = false;
+        match (p.queryDesc) {
+            Some(q) => { live = not q.done; }
+            None => {}
+        }
+        if (live) {
+            var want = 0;
+            if (count > 0) { want = count - n; }
+            let m = runExecutorForward(p, want, edits: dest, send, true);
+            n = n + m;
+            if (want == 0 or m < want) { p.storeEof = true; }
+        } else {
+            p.storeEof = true;
+        }
+    }
+    return n;
+}
+
+## Backward: up to `count` rows (0: all) from the store (tuplestore_gettupleslot backward: the row before the
+## one last returned).
+safe func runBackward(p0: Portal, count: int, edits dest: DestReceiver, send: bool): int {
+    var p = p0;
+    var n = 0;
+    if (not p.hasStore) { return 0; }
+    var slot = TupleTableSlot(portalDesc(p));
+    while (count == 0 or n < count) {
+        if (p.storeEof) {
+            p.storeCur = p.store.nrows;
+            p.storeEof = false;
+        } else {
+            if (p.storeCur <= 0) { break; }
+            p.storeCur = p.storeCur - 1;
+        }
+        if (p.storeCur <= 0) { break; }
+        sendStoredRow(p, p.storeCur - 1, edits: slot, edits: dest, send);
+        n = n + 1;
+    }
+    return n;
+}
+
+## PortalRunSelect: up to `count` rows (0 or FETCH_ALL: all) forward or backward, to `dest` when `send`;
+## returns how many, and moves the cursor's position.
+pub safe func PortalRunSelect(p0: Portal, forward: bool, count0: int, edits dest: DestReceiver, send: bool): int {
+    var p = p0;
+    var count = count0;
+    var moving = true;
+    var n = 0;
+    if (forward) {
+        if (p.atEnd or count <= 0) {
+            moving = false;
+            count = 0;
+        }
+        if (count == FETCH_ALL) { count = 0; }
+        if (moving) {
+            n = runForward(p, count, edits: dest, send);
+            if (n > 0) { p.atStart = false; }
+            if (count == 0 or n < count) { p.atEnd = true; }
+            p.portalPos = p.portalPos + n;
+        }
+    } else {
+        if ((p.cursorOptions & CURSOR_OPT_NO_SCROLL) != 0) { throw scrollError(938, "PortalRunSelect"); }
+        if (p.atStart or count <= 0) {
+            moving = false;
+            count = 0;
+        }
+        if (count == FETCH_ALL) { count = 0; }
+        if (moving) {
+            n = runBackward(p, count, edits: dest, send);
+            if (n > 0 and p.atEnd) {
+                p.atEnd = false;
+                p.portalPos = p.portalPos + 1;
+            }
+            if (count == 0 or n < count) {
+                p.atStart = true;
+                p.portalPos = 0;
+            } else {
+                p.portalPos = p.portalPos - n;
+            }
+        }
+    }
+    return n;
+}
+
+## DoPortalRewind.
+pub safe func DoPortalRewind(p0: Portal): void {
+    var p = p0;
+    if (p.atStart and not p.atEnd) { return; }
+    if ((p.cursorOptions & CURSOR_OPT_NO_SCROLL) != 0) { throw scrollError(1683, "DoPortalRewind"); }
+    if (p.hasStore) {
+        p.storeCur = 0;
+        p.storeEof = false;
+    }
+    p.atStart = true;
+    p.atEnd = false;
+    p.portalPos = 0;
+}
+
+## DoPortalRunFetch: `count` rows in direction `fdirection`; `isMove` for MOVE (no rows sent: DestNone).
+pub safe func DoPortalRunFetch(p0: Portal, fdirection0: int, count0: int, edits dest: DestReceiver,
+        isMove: bool): int {
+    var p = p0;
+    var fdirection = fdirection0;
+    var count = count0;
+    let send = not isMove;
+    var none = DestReceiver();
+    if (fdirection == FETCH_FORWARD) {
+        if (count < 0) {
+            fdirection = FETCH_BACKWARD;
+            count = -count;
+        }
+    } else if (fdirection == FETCH_BACKWARD) {
+        if (count < 0) {
+            fdirection = FETCH_FORWARD;
+            count = -count;
+        }
+    } else if (fdirection == FETCH_ABSOLUTE) {
+        if (count > 0) {
+            if (count - 1 <= p.portalPos / 2 or p.portalPos >= FETCH_ALL) {
+                DoPortalRewind(p);
+                if (count > 1) { PortalRunSelect(p, true, count - 1, edits: none, false); }
+            } else {
+                var pos = p.portalPos;
+                if (p.atEnd) { pos = pos + 1; }
+                if (count <= pos) {
+                    PortalRunSelect(p, false, pos - count + 1, edits: none, false);
+                } else if (count > pos + 1) {
+                    PortalRunSelect(p, true, count - pos - 1, edits: none, false);
+                }
+            }
+            return PortalRunSelect(p, true, 1, edits: dest, send);
+        } else if (count < 0) {
+            PortalRunSelect(p, true, FETCH_ALL, edits: none, false);
+            if (count < -1) { PortalRunSelect(p, false, -count - 1, edits: none, false); }
+            return PortalRunSelect(p, false, 1, edits: dest, send);
+        }
+        DoPortalRewind(p);
+        return PortalRunSelect(p, true, 0, edits: dest, send);
+    } else if (fdirection == FETCH_RELATIVE) {
+        if (count > 0) {
+            if (count > 1) { PortalRunSelect(p, true, count - 1, edits: none, false); }
+            return PortalRunSelect(p, true, 1, edits: dest, send);
+        } else if (count < 0) {
+            if (count < -1) { PortalRunSelect(p, false, -count - 1, edits: none, false); }
+            return PortalRunSelect(p, false, 1, edits: dest, send);
+        }
+        fdirection = FETCH_FORWARD;
+    } else {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "bogus direction", "pquery.c", 1606, "DoPortalRunFetch"));
+    }
+    var forward = fdirection == FETCH_FORWARD;
+    if (count == 0) {
+        let onRow = not p.atStart and not p.atEnd;
+        if (isMove) {
+            if (onRow) { return 1; }
+            return 0;
+        }
+        if (onRow) {
+            PortalRunSelect(p, false, 1, edits: none, false);
+            count = 1;
+            forward = true;
+        }
+    }
+    if (not forward and count == FETCH_ALL and isMove) {
+        var result = p.portalPos;
+        if (result > 0 and not p.atEnd) { result = result - 1; }
+        DoPortalRewind(p);
+        return result;
+    }
+    return PortalRunSelect(p, forward, count, edits: dest, send);
+}
+
+## PortalRunFetch: FETCH (rows to `dest`, which starts with the cursor's row type) or MOVE (`isMove`); returns
+## the number of rows. A failure leaves the portal failed ("cannot be run").
+pub safe func PortalRunFetch(p0: Portal, fdirection: int, count: int, edits dest: DestReceiver, isMove: bool): int {
+    var p = p0;
+    MarkPortalActive(p);
+    if (not p.hasStore and p.queryDesc == None) {
+        p.status = PORTAL_READY;
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "unsupported portal strategy", "pquery.c", 1435,
+            "PortalRunFetch"));
+    }
+    var n = 0;
+    try {
+        if (not isMove) {
+            match (p.tupDesc) {
+                Some(d) => {
+                    let tl = p.targetList;
+                    dest.startup(d, tl);
+                }
+                None => {}
+            }
+        }
+        n = DoPortalRunFetch(p, fdirection, count, edits: dest, isMove);
+        if (not isMove) { dest.shutdown(); }
+    } catch (PgError as e) {
+        MarkPortalFailed(p);
+        PortalCleanupCursor(p);
+        throw e;
+    } catch (Exception as x) {
+        MarkPortalFailed(p);
+        PortalCleanupCursor(p);
+        throw x;
+    }
+    p.status = PORTAL_READY;
+    return n;
+}
+
+# ---------------------------------------------------------------- holding a cursor over a commit
+
+## PersistHoldablePortal: the rows a WITH HOLD cursor has yet to return go into its store (all of them for a
+## scrollable one, which keeps those it read), the executor ends, and from now on the cursor reads its store.
+pub safe func PersistHoldablePortal(p0: Portal): void {
+    var p = p0;
+    MarkPortalActive(p);
+    try {
+        let held: QueryDesc? = p.queryDesc;
+        match (held) {
+            Some(q) => {
+                var qd: QueryDesc = q;
+                var none = DestReceiver();
+                if (not p.hasStore) {
+                    p.hasStore = true;
+                    let desc: TupleDesc = qd.tupDesc;
+                    p.store = Tuplestore(desc);
+                    p.storeCur = 0;
+                    p.storeEof = false;
+                    p.identWidth = 0;
+                    if (not p.atEnd) { runExecutorForward(p, 0, edits: none, false, false); }
+                } else {
+                    runExecutorForward(p, 0, edits: none, false, false);
+                }
+                p.keepStore = false;
+                p.identWidth = 0;
+                p.storeIdents = [];
+                p.queryDesc = None;
+                ExecutorEnd(edits: qd, edits: none);
+                if (p.atEnd) {
+                    p.storeCur = p.store.nrows;
+                    p.storeEof = true;
+                }
+            }
+            None => {}
+        }
+    } catch (PgError as e) {
+        MarkPortalFailed(p);
+        PortalCleanupCursor(p);
+        throw e;
+    }
+    p.status = PORTAL_READY;
+}
