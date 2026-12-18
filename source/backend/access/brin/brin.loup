@@ -1,0 +1,593 @@
+@mode(host.dual)
+
+# The BRIN access method: building, insertion, bitmap scans, summarization and vacuum.
+# Upstream: src/backend/access/brin/brin.c (brininsert, bringetbitmap, brinbuildCallback, brinbuild,
+# brinvacuumcleanup, brin_summarize_new_values, brin_summarize_range, brin_desummarize_range, brin_build_desc,
+# initialize_brin_buildstate, summarize_range, brinsummarize, form_and_insert_tuple, union_tuples,
+# brin_vacuum_scan, add_values_to_range, check_null_keys, brin_build_empty_tuple, brin_fill_empty_ranges).
+#
+# Not here: parallel builds, the autovacuum work item autosummarize requests (the request is not recorded: no
+# autovacuum worker would pick it up), WAL. The operator classes are Loup objects (brin_private.BrinOpclass)
+# chosen by the prosrc of their opcinfo support function.
+
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, MarkBufferDirty,
+    ExtendBufferedRelBy, InvalidBuffer, FreeSpaceMapVacuum);
+from backend.storage.page.bufpage import (ItemIdGetLength);
+from backend.access.nbtree.nbtsort import (IndexBuildResult);
+from backend.access.nbtree.nbtree import (IndexBulkDeleteResult);
+from backend.access.heap.heapam_handler import (heapam_index_build_block_scan);
+from backend.access.common.scankey import (ScanKey, SK_ISNULL, SK_SEARCHNULL, SK_SEARCHNOTNULL);
+from backend.access.index.genam import (IndexScanDesc, TIDBitmap);
+from backend.access.brin.brin_private import (BrinDesc, BrinMemTuple, BrinValues, BrinOpclass, BrinStrategyCache,
+    brin_new_memtuple, brin_metapage_init, brinProcSrc, brinColumnOptions, BrinGetPagesPerRange, brinError,
+    BRIN_CURRENT_VERSION, BRIN_ALL_BLOCKRANGES, MaxBlockNumberBrin, InvalidBlockNumberBrin);
+from backend.access.brin.brin_tuple import (BrinTup, brin_form_tuple, brin_form_placeholder_tuple,
+    brin_deform_tuple);
+from backend.access.brin.brin_revmap import (BrinRevmap, brinRevmapInitialize, brin_doinsert, brin_doupdate,
+    brin_can_do_samepage_update, brinRevmapDesummarizeRange, brin_page_cleanup);
+from backend.access.brin.brin_minmax import (MinmaxOpclass, InclusionOpclass);
+from backend.access.brin.brin_bloom import (BloomOpclass);
+from backend.access.brin.brin_minmax_multi import (MinmaxMultiOpclass, minmaxMultiDistanceKind);
+from backend.executor.execCompare import (get_opfamily_proc);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexInfo);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.lsyscache import (get_typbyval, get_typlen);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.syscache_ids import (RELOID, INDEXRELID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relkind, Anum_pg_class_relam, Anum_pg_class_relname);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indrelid);
+from backend.catalog.aclchk_check import (object_ownercheck, aclcheck_error, ACLCHECK_NOT_OWNER);
+from backend.nodes.generated.node_enums import (OBJECT_INDEX);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from backend.access.heap.heapam import (HeapSlotDeformer);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+
+pub const BRIN_AM_OID_BRIN: int = 3580;
+const RelationRelationIdBrin: int = 1259;
+
+# ---------------------------------------------------------------- the descriptor
+
+## The Loup operator class of index column `attno` (1-based): brin_build_desc's opcinfo call.
+safe func brinOpclassFor(cache: SysCache, info: IndexRelInfo, index: Relation, attno: int, pagesPerRange: int)
+        : BrinOpclass {
+    let i = attno - 1;
+    let fam = info.opfamily[i];
+    let opcintype = info.opcintype[i];
+    let atttype = index.desc.typid[i];
+    let collation = info.collation[i];
+    let byval = get_typbyval(cache, atttype);
+    let src = brinProcSrc(cache, get_opfamily_proc(cache, fam, opcintype, opcintype, 1));
+    if (src == "brin_minmax_opcinfo") { return MinmaxOpclass(cache, fam, atttype, collation, byval); }
+    if (src == "brin_inclusion_opcinfo") {
+        return InclusionOpclass(cache, fam, opcintype, atttype, collation, byval);
+    }
+    let opts = brinColumnOptions(cache, info.indexoid, attno);
+    if (src == "brin_bloom_opcinfo") {
+        let hashProc = get_opfamily_proc(cache, fam, opcintype, opcintype, 11);
+        return BloomOpclass(hashProc, collation, get_typbyval(cache, opcintype), pagesPerRange, opts);
+    }
+    if (src == "brin_minmax_multi_opcinfo") {
+        let distSrc = brinProcSrc(cache, get_opfamily_proc(cache, fam, opcintype, opcintype, 11));
+        let sc = BrinStrategyCache(cache, fam, atttype, collation, byval);
+        return MinmaxMultiOpclass(sc, atttype, byval, get_typlen(cache, atttype), minmaxMultiDistanceKind(distSrc),
+            pagesPerRange, opts);
+    }
+    throw brinError("BRIN operator class with opcinfo function " + src + " is not supported yet", "brin.c", 0,
+        "brin_build_desc");
+}
+
+## brin_build_desc.
+pub safe func brin_build_desc(cache: SysCache, info: IndexRelInfo, index: Relation, pagesPerRange: int): BrinDesc {
+    var opcs: list[BrinOpclass] = [];
+    for (var a = 1; a <= info.nkeyatts; a = a + 1) {
+        let o = brinOpclassFor(cache, info, index, a, pagesPerRange);
+        opcs.push(o);
+    }
+    return BrinDesc(index, info, opcs);
+}
+
+# ---------------------------------------------------------------- shared steps
+
+## add_values_to_range: add a row's values to the summary; whether it changed.
+safe func add_values_to_range(bdesc: BrinDesc, dtup: BrinMemTuple, vals: list[int], refs: list[Datum],
+        nulls: list[bool]): bool {
+    var t = dtup;
+    var modified = dtup.emptyRange;
+    for (var keyno = 0; keyno < bdesc.natts; keyno = keyno + 1) {
+        var bval = t.cols[keyno];
+        let opc = bdesc.opcs[keyno];
+        let hasNulls = (not t.emptyRange) and (bval.hasnulls or bval.allnulls);
+        if (opc.regularNulls and nulls[keyno]) {
+            if (not bval.hasnulls) {
+                bval.hasnulls = true;
+                modified = true;
+            }
+            continue;
+        }
+        if (opc.addValue(edits: bval, vals[keyno], refs[keyno], nulls[keyno])) { modified = true; }
+        if (hasNulls and not (bval.hasnulls or bval.allnulls)) { bval.hasnulls = true; }
+    }
+    t.emptyRange = false;
+    return modified;
+}
+
+## union_tuples: `a` absorbs the summary of tuple `b`.
+safe func union_tuples(bdesc: BrinDesc, a: BrinMemTuple, b: BrinTup): void {
+    var ta = a;
+    let db = brin_deform_tuple(bdesc, b);
+    if (db.emptyRange) { return; }
+    if (ta.emptyRange) {
+        for (var keyno = 0; keyno < bdesc.natts; keyno = keyno + 1) {
+            var colA = ta.cols[keyno];
+            let colB = db.cols[keyno];
+            colA.allnulls = colB.allnulls;
+            colA.hasnulls = colB.hasnulls;
+            if (colB.allnulls) { continue; }
+            safe { colA.clearMem(); }
+            colA.words = colB.words;
+            colA.refs = colB.refs;
+        }
+        ta.emptyRange = false;
+        return;
+    }
+    for (var keyno = 0; keyno < bdesc.natts; keyno = keyno + 1) {
+        var colA = ta.cols[keyno];
+        let colB = db.cols[keyno];
+        let opc = bdesc.opcs[keyno];
+        if (opc.regularNulls) {
+            let bHasNulls = colB.hasnulls or colB.allnulls;
+            if (not colA.allnulls and bHasNulls) { colA.hasnulls = true; }
+            if (colB.allnulls) { continue; }
+            if (colA.allnulls) {
+                colA.allnulls = false;
+                colA.hasnulls = true;
+                safe { colA.clearMem(); }
+                colA.words = colB.words;
+                colA.refs = colB.refs;
+                continue;
+            }
+        }
+        opc.union(edits: colA, colB);
+    }
+}
+
+## The relation name and whether it is an index / a BRIN index.
+safe func relKindAm(cache: SysCache, relid: int): list[string] {
+    match SearchSysCache1(cache, RELOID, CatDatum.Int(relid)) {
+        Some(t) => {
+            return [t.getText(Anum_pg_class_relname), t.getText(Anum_pg_class_relkind),
+                t.getOid(Anum_pg_class_relam).to_string()];
+        }
+        None => { return ["", "", "0"]; }
+    }
+}
+
+## IndexGetRelation(indexoid, missing_ok = true): the index's table, 0 when there is none.
+safe func brinIndexGetRelation(cache: SysCache, indexoid: int): int {
+    match SearchSysCache1(cache, INDEXRELID, CatDatum.Int(indexoid)) {
+        Some(t) => { return t.getOid(Anum_pg_index_indrelid); }
+        None => { return 0; }
+    }
+}
+
+# ---------------------------------------------------------------- build
+
+## BrinBuildState.
+class BrinBuildState {
+    pub let index: Relation;
+    pub let pagesPerRange: int;
+    pub let rm: BrinRevmap;
+    pub let bdesc: BrinDesc;
+    pub var dtuple: BrinMemTuple;
+    pub var currRangeStart: int = 0;
+    pub var maxRangeStart: int = 0;
+    pub var numtuples: float = 0.0;
+    pub var insertBuf: list[int] = [0];
+
+    pub func constructor(index: Relation, pagesPerRange: int, rm: BrinRevmap, bdesc: BrinDesc, tablePages: int) {
+        self.index = index;
+        self.pagesPerRange = pagesPerRange;
+        self.rm = rm;
+        self.bdesc = bdesc;
+        self.dtuple = brin_new_memtuple(bdesc);
+        var lastRange = 0;
+        if (tablePages > 0) { lastRange = ((tablePages - 1) / pagesPerRange) * pagesPerRange; }
+        self.maxRangeStart = lastRange + pagesPerRange;
+    }
+}
+
+## form_and_insert_tuple.
+safe func form_and_insert_tuple(st: BrinBuildState): void {
+    var s = st;
+    let tup = brin_form_tuple(st.bdesc, st.currRangeStart, st.dtuple);
+    var h = st.insertBuf;
+    brin_doinsert(st.index, st.pagesPerRange, st.rm, edits: h, st.currRangeStart, tup);
+    s.insertBuf = h;
+    s.numtuples = s.numtuples + 1.0;
+}
+
+## brinbuildCallback.
+safe func brinbuildCallback(st: BrinBuildState, tid: int, vals: list[int], refs: list[Datum], nulls: list[bool])
+        : void {
+    var s = st;
+    let thisblock = tid / 65536;
+    while (thisblock > s.currRangeStart + s.pagesPerRange - 1) {
+        form_and_insert_tuple(s);
+        s.currRangeStart = s.currRangeStart + s.pagesPerRange;
+        s.dtuple = brin_new_memtuple(s.bdesc);
+    }
+    add_values_to_range(s.bdesc, s.dtuple, vals, refs, nulls);
+}
+
+## brin_fill_empty_ranges: an empty-range tuple for every range in [prevRange + pagesPerRange, nextRange).
+safe func brin_fill_empty_ranges(st: BrinBuildState, prevRange: int, nextRange: int): void {
+    var s = st;
+    var blkno = 0;
+    if (prevRange != InvalidBlockNumberBrin) { blkno = prevRange + s.pagesPerRange; }
+    let empty = brin_new_memtuple(s.bdesc);
+    while (blkno < nextRange) {
+        let tup = brin_form_tuple(s.bdesc, blkno, empty);
+        var h = s.insertBuf;
+        brin_doinsert(s.index, s.pagesPerRange, s.rm, edits: h, blkno, tup);
+        s.insertBuf = h;
+        blkno = blkno + s.pagesPerRange;
+    }
+}
+
+safe func terminate_brin_buildstate(st: BrinBuildState): void {
+    if (st.insertBuf[0] != InvalidBuffer) { ReleaseBuffer(st.insertBuf[0]); }
+    var rm = st.rm;
+    safe { rm.terminate(); }
+}
+
+## brinbuild.
+pub safe func brinbuild(cache: SysCache, info: IndexRelInfo, heap: Relation, index: Relation): IndexBuildResult {
+    if (index.br.nblocks != 0) {
+        throw brinError("index \"" + index.relname + "\" already contains data", "brin.c", 1124, "brinbuild");
+    }
+    let ppr = BrinGetPagesPerRange(cache, info.indexoid);
+    let bufs = ExtendBufferedRelBy(index.br, 1);
+    var meta = BufferGetPage(bufs[0]);
+    brin_metapage_init(edits: meta, ppr, BRIN_CURRENT_VERSION);
+    MarkBufferDirty(bufs[0]);
+    ReleaseBuffer(bufs[0]);
+    let rm = brinRevmapInitialize(index);
+    let bdesc = brin_build_desc(cache, info, index, ppr);
+    let st = BrinBuildState(index, ppr, rm, bdesc, heap.br.nblocks);
+    let scan = heapam_index_build_block_scan(cache, heap, info, 0, heap.br.nblocks);
+    for (e in scan.entries) {
+        let v = e.values;
+        brinbuildCallback(st, e.tid, v.vals, v.refs, v.nulls);
+    }
+    form_and_insert_tuple(st);
+    brin_fill_empty_ranges(st, st.currRangeStart, st.maxRangeStart);
+    terminate_brin_buildstate(st);
+    var res = IndexBuildResult();
+    res.heapTuples = scan.reltuples;
+    res.indexTuples = st.numtuples;
+    return res;
+}
+
+# ---------------------------------------------------------------- insertion
+
+## What brininsert keeps for a statement (BrinInsertState): the descriptor.
+pub class BrinInsertState {
+    pub let bdesc: BrinDesc;
+
+    pub func constructor(bdesc: BrinDesc) { self.bdesc = bdesc; }
+}
+
+## initialize_brin_insertstate.
+pub safe func brinInsertState(cache: SysCache, info: IndexRelInfo, index: Relation): BrinInsertState {
+    var ppr = BrinGetPagesPerRange(cache, info.indexoid);
+    if (index.br.nblocks > 0) {
+        let rm = brinRevmapInitialize(index);
+        ppr = rm.pagesPerRange;
+        var r = rm;
+        safe { r.terminate(); }
+    }
+    return BrinInsertState(brin_build_desc(cache, info, index, ppr));
+}
+
+## brininsert: widen the summary of the row's range, when the range is summarized.
+pub safe func brininsert(bis: BrinInsertState, index: Relation, vals: list[int], refs: list[Datum],
+        nulls: list[bool], tid: int): void {
+    let bdesc = bis.bdesc;
+    var rm = brinRevmapInitialize(index);
+    let ppr = rm.pagesPerRange;
+    let heapBlk = ((tid / 65536) / ppr) * ppr;
+    var found = false;
+    safe { found = rm.getTuple(heapBlk); }
+    if (found) {
+        let brtup = rm.foundTuple();
+        let dtup = brin_deform_tuple(bdesc, brtup);
+        if (add_values_to_range(bdesc, dtup, vals, refs, nulls)) {
+            let newtup = brin_form_tuple(bdesc, heapBlk, dtup);
+            let samepage = brin_can_do_samepage_update(rm.tupBuf, brtup.size, newtup.size);
+            brin_doupdate(index, ppr, rm, heapBlk, rm.tupBuf, rm.tupOff, brtup, newtup, samepage);
+        }
+    }
+    safe { rm.terminate(); }
+}
+
+# ---------------------------------------------------------------- scans
+
+## check_null_keys.
+func check_null_keys(bval: BrinValues, nullkeys: list[ScanKey]): bool {
+    for (key in nullkeys) {
+        if ((key.flags & SK_ISNULL) == 0) { continue; }
+        if ((key.flags & SK_SEARCHNULL) != 0) {
+            if (not bval.allnulls and not bval.hasnulls) { return false; }
+        } else if ((key.flags & SK_SEARCHNOTNULL) != 0) {
+            if (bval.allnulls) { return false; }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+## A bitmap scan of a BRIN index (BrinOpaque).
+pub class BrinScanDesc : IndexScanDesc {
+    let cache: SysCache;
+    let index: Relation;
+    let heap: Relation;
+    var hasDesc: bool = false;
+    var bdesc: BrinDesc;
+    ## The pages the last getBitmap added (bringetbitmap's totalpages).
+    pub var totalPages: int = 0;
+
+    pub func constructor(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, index: Relation, heap: Relation,
+            bdesc: BrinDesc) {
+        super(info, itupDesc);
+        self.cache = cache;
+        self.index = index;
+        self.heap = heap;
+        self.bdesc = bdesc;
+    }
+
+    ## bringetbitmap: every page of every range that may hold matching rows, as lossy pages.
+    override pub safe modifier func getBitmap(edits tbm: TIDBitmap): bool {
+        let bdesc = self.bdesc;
+        let natts = bdesc.natts;
+        var keys: list[list[ScanKey]] = [];
+        var nullkeys: list[list[ScanKey]] = [];
+        for (var i = 0; i < natts; i = i + 1) {
+            let none: list[ScanKey] = [];
+            keys.push(none);
+            let none2: list[ScanKey] = [];
+            nullkeys.push(none2);
+        }
+        for (k in self.keys) {
+            let a = k.attno - 1;
+            if ((k.flags & SK_ISNULL) != 0) {
+                var l = nullkeys[a];
+                l.push(k);
+                nullkeys[a] = l;
+            } else {
+                var l = keys[a];
+                l.push(k);
+                keys[a] = l;
+            }
+        }
+        let nblocks = self.heap.br.nblocks;
+        var totalpages = 0;
+        if (self.index.br.nblocks == 0) {
+            self.totalPages = 0;
+            return true;
+        }
+        var rm = brinRevmapInitialize(self.index);
+        let ppr = rm.pagesPerRange;
+        var heapBlk = 0;
+        while (heapBlk < nblocks) {
+            var addrange = true;
+            var gottuple = false;
+            safe { gottuple = rm.getTuple(heapBlk); }
+            if (gottuple) {
+                let btup = rm.foundTuple();
+                let dtup = brin_deform_tuple(bdesc, btup);
+                if (not dtup.placeholder) {
+                    addrange = rangeMatches(bdesc, dtup, keys, nullkeys);
+                }
+            }
+            if (addrange) {
+                var last = heapBlk + ppr;
+                if (last > nblocks) { last = nblocks; }
+                for (var pageno = heapBlk; pageno < last; pageno = pageno + 1) {
+                    tbm.add(pageno * 65536);
+                    totalpages = totalpages + 1;
+                }
+            }
+            heapBlk = heapBlk + ppr;
+        }
+        safe { rm.terminate(); }
+        self.totalPages = totalpages;
+        return true;
+    }
+}
+
+## Whether a summarized range may hold rows matching the keys (bringetbitmap's per-range test).
+safe func rangeMatches(bdesc: BrinDesc, dtup: BrinMemTuple, keys: list[list[ScanKey]],
+        nullkeys: list[list[ScanKey]]): bool {
+    for (var a = 0; a < bdesc.natts; a = a + 1) {
+        let ks = keys[a];
+        let nks = nullkeys[a];
+        if (ks.length() == 0 and nks.length() == 0) { continue; }
+        let bval = dtup.cols[a];
+        if (dtup.emptyRange) { return false; }
+        let opc = bdesc.opcs[a];
+        if (opc.regularNulls and not check_null_keys(bval, nks)) { return false; }
+        if (ks.length() == 0) { continue; }
+        if (bval.allnulls) { return false; }
+        if (opc.multiKey) {
+            if (not opc.consistentKeys(bval, ks)) { return false; }
+        } else {
+            for (k in ks) {
+                if (not opc.consistentKey(bval, k)) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+## brinbeginscan.
+pub safe func brinbeginscan(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, heap: Relation,
+        index: Relation, edits slot: TupleTableSlot): IndexScanDesc {
+    let d = HeapSlotDeformer(heap.desc, heap.relid);
+    slot.setDeformer(d);
+    var ppr = BrinGetPagesPerRange(cache, info.indexoid);
+    if (index.br.nblocks > 0) {
+        let rm = brinRevmapInitialize(index);
+        ppr = rm.pagesPerRange;
+        var r = rm;
+        safe { r.terminate(); }
+    }
+    return BrinScanDesc(cache, info, itupDesc, index, heap, brin_build_desc(cache, info, index, ppr));
+}
+
+# ---------------------------------------------------------------- summarization
+
+## summarize_range: summarize range `heapBlk` (a placeholder tuple first, then the scan of its pages).
+safe func summarize_range(cache: SysCache, info: IndexRelInfo, st: BrinBuildState, heap: Relation, heapBlk: int,
+        heapNumBlks: int): void {
+    var s = st;
+    let phtup = brin_form_placeholder_tuple(s.bdesc, heapBlk);
+    var phbuf: list[int] = [InvalidBuffer];
+    let offset = brin_doinsert(s.index, s.pagesPerRange, s.rm, edits: phbuf, heapBlk, phtup);
+    var scanNumBlks = s.pagesPerRange;
+    if (heapBlk + s.pagesPerRange > heapNumBlks) {
+        scanNumBlks = heap.br.nblocks - heapBlk;
+        if (s.pagesPerRange < scanNumBlks) { scanNumBlks = s.pagesPerRange; }
+    }
+    s.currRangeStart = heapBlk;
+    let scan = heapam_index_build_block_scan(cache, heap, info, heapBlk, scanNumBlks);
+    for (e in scan.entries) {
+        let v = e.values;
+        brinbuildCallback(s, e.tid, v.vals, v.refs, v.nulls);
+    }
+    let newtup = brin_form_tuple(s.bdesc, heapBlk, s.dtuple);
+    let samepage = brin_can_do_samepage_update(phbuf[0], phtup.size, newtup.size);
+    if (not brin_doupdate(s.index, s.pagesPerRange, s.rm, heapBlk, phbuf[0], offset, phtup, newtup, samepage)) {
+        throw brinError("missing placeholder tuple", "brin.c", 1866, "summarize_range");
+    }
+    ReleaseBuffer(phbuf[0]);
+}
+
+## brinsummarize: summarize the ranges not summarized yet (all, or the one holding `pageRange`); [number
+## summarized, number already summarized].
+safe func brinsummarize(cache: SysCache, info: IndexRelInfo, index: Relation, heap: Relation, pageRange: int,
+        includePartial: bool): list[int] {
+    let rm = brinRevmapInitialize(index);
+    let ppr = rm.pagesPerRange;
+    var heapNumBlocks = heap.br.nblocks;
+    var startBlk = 0;
+    if (pageRange != BRIN_ALL_BLOCKRANGES) {
+        startBlk = (pageRange / ppr) * ppr;
+        if (startBlk + ppr < heapNumBlocks) { heapNumBlocks = startBlk + ppr; }
+    }
+    var summarized = 0;
+    var existing = 0;
+    if (startBlk > heapNumBlocks) {
+        var r = rm;
+        safe { r.terminate(); }
+        return [0, 0];
+    }
+    var hasState = false;
+    var st = BrinBuildState(index, ppr, rm, brin_build_desc(cache, info, index, ppr), 0);
+    var r = rm;
+    while (startBlk < heapNumBlocks) {
+        if (not includePartial and startBlk + ppr > heapNumBlocks) { break; }
+        var found = false;
+        safe { found = r.getTuple(startBlk); }
+        if (not found) {
+            summarize_range(cache, info, st, heap, startBlk, heapNumBlocks);
+            st.dtuple = brin_new_memtuple(st.bdesc);
+            summarized = summarized + 1;
+        } else {
+            existing = existing + 1;
+        }
+        startBlk = startBlk + ppr;
+    }
+    safe { r.terminate(); }
+    return [summarized, existing];
+}
+
+## brin_summarize_range(index, block): the number of ranges summarized; BRIN_ALL_BLOCKRANGES summarizes all
+## (brin_summarize_new_values).
+pub safe func brinSummarizeRangeOf(cache: SysCache, indexoid: int, heapBlk64: int): int {
+    if (heapBlk64 > BRIN_ALL_BLOCKRANGES or heapBlk64 < 0) {
+        throw PgError(makeError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "block number out of range: " +
+            heapBlk64.to_string(), "brin.c", 1406, "brin_summarize_range"));
+    }
+    let heapoid = brinIndexGetRelation(cache, indexoid);
+    checkBrinIndex(cache, indexoid, heapoid, 1450, 1466, "brin_summarize_range");
+    let info = RelationGetIndexInfo(cache, indexoid);
+    if (not info.valid) { return 0; }
+    let index = RelationIdGetRelation(cache, indexoid);
+    let heap = RelationIdGetRelation(cache, heapoid);
+    let res = brinsummarize(cache, info, index, heap, heapBlk64, true);
+    return res[0];
+}
+
+## The checks brin_summarize_range and brin_desummarize_range make on their index argument.
+safe func checkBrinIndex(cache: SysCache, indexoid: int, heapoid: int, lineNotBrin: int, lineParent: int,
+        routine: string): void {
+    let k = relKindAm(cache, indexoid);
+    if (k[1] != "i" and k[1] != "I") {
+        throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + k[0] + "\" is not an index", "indexam.c", 202,
+            "validate_relation_as_index"));
+    }
+    if (k[1] != "i" or k[2] != BRIN_AM_OID_BRIN.to_string()) {
+        throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + k[0] + "\" is not a BRIN index", "brin.c",
+            lineNotBrin, routine));
+    }
+    if (not object_ownercheck(cache, RelationRelationIdBrin, indexoid, GetUserId())) {
+        aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_INDEX, k[0]);
+    }
+    if (heapoid == 0) {
+        throw PgError(makeError(ERRCODE_UNDEFINED_TABLE, "could not open parent table of index \"" + k[0] + "\"",
+            "brin.c", lineParent, routine));
+    }
+}
+
+## brin_desummarize_range(index, block).
+pub safe func brinDesummarizeRangeOf(cache: SysCache, indexoid: int, heapBlk64: int): void {
+    if (heapBlk64 > MaxBlockNumberBrin or heapBlk64 < 0) {
+        throw PgError(makeError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "block number out of range: " +
+            heapBlk64.to_string(), "brin.c", 1513, "brin_desummarize_range"));
+    }
+    let heapoid = brinIndexGetRelation(cache, indexoid);
+    checkBrinIndex(cache, indexoid, heapoid, 1539, 1555, "brin_desummarize_range");
+    let info = RelationGetIndexInfo(cache, indexoid);
+    if (not info.valid) { return; }
+    let index = RelationIdGetRelation(cache, indexoid);
+    while (not brinRevmapDesummarizeRange(index, heapBlk64)) { }
+}
+
+# ---------------------------------------------------------------- vacuum
+
+## brinbulkdelete: nothing to remove (the summaries stay valid).
+pub func brinbulkdelete(): IndexBulkDeleteResult { return IndexBulkDeleteResult(); }
+
+## brinvacuumcleanup: brin_vacuum_scan, then summarize every complete range not summarized yet; num_pages is
+## the index size before, num_index_tuples the number of ranges.
+pub safe func brinvacuumcleanup(cache: SysCache, info: IndexRelInfo, index: Relation, heap: Relation)
+        : IndexBulkDeleteResult {
+    var stats = IndexBulkDeleteResult();
+    stats.numPages = index.br.nblocks;
+    if (index.br.nblocks == 0) { return stats; }
+    for (var blk = 0; blk < index.br.nblocks; blk = blk + 1) {
+        let buf = ReadBuffer(index.br, blk);
+        brin_page_cleanup(index, buf);
+        ReleaseBuffer(buf);
+    }
+    FreeSpaceMapVacuum(index.br);
+    let res = brinsummarize(cache, info, index, heap, BRIN_ALL_BLOCKRANGES, false);
+    stats.numIndexTuples = (res[0] + res[1]) as float;
+    return stats;
+}

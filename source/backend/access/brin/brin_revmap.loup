@@ -1,0 +1,475 @@
+@mode(host.dual)
+
+# The BRIN range map and the page operations on regular pages.
+# Upstream: src/backend/access/brin/brin_revmap.c (brinRevmapInitialize, brinRevmapTerminate, brinRevmapExtend,
+# brinLockRevmapPageForUpdate, brinSetHeapBlockItemptr, brinGetTupleForHeapBlock, brinRevmapDesummarizeRange,
+# revmap_get_blkno, revmap_extend_and_get_blkno, revmap_physical_extend) and brin_pageops.c (brin_doupdate,
+# brin_can_do_samepage_update, brin_doinsert, brin_start_evacuating_page, brin_evacuate_page,
+# brin_page_cleanup, brin_getinsertbuffer, brin_initialize_empty_new_buffer); bufpage.c
+# (PageIndexTupleDeleteNoCompact). One module: extending the range map evacuates a regular page with
+# brin_doupdate, which extends the range map.
+#
+# Block 0 is the metapage; blocks 1..lastRevmapPage hold the range map: per block range (heapBlk /
+# pagesPerRange) the 6-byte item pointer (block hi, block lo, offset) of its summary tuple on a regular page.
+# The server runs one backend at a time on an index's pages here, so upstream's buffer locks and the retries
+# they need are not reproduced; there is no WAL.
+
+from backend.storage.page.bufpage import (PageData, PageIsNew, PageGetMaxOffsetNumber, PageAddItemExtended,
+    PageIndexTupleOverwrite, PageGetExactFreeSpace, ItemIdIsUsed, ItemIdIsNormal, ItemIdGetOffset, ItemIdGetLength,
+    ItemIdHasStorage, ItemIdSetUnused, ItemIdSetNormal, ItemIdRaw, itemIdPos, PageGetUpper, PageGetLower,
+    PageSetUpper, PageSetLower, PageGetSpecial, moveBytes, getU16, setU16, getU32, setU32, MAXALIGN,
+    InvalidOffsetNumber, FirstOffsetNumber, SizeOfItemIdData);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty, ExtendBufferedRelBy, InvalidBuffer, InvalidBlockNumber, GetPageWithFreeSpace,
+    RecordAndGetPageWithFreeSpace, RecordPageWithFreeSpace, FreeSpaceMapVacuum);
+from backend.utils.cache.relcache import (Relation, RelationGetTargetBlock, RelationSetTargetBlock);
+from backend.access.brin.brin_private import (BRIN_PAGETYPE_REVMAP, BRIN_PAGETYPE_REGULAR, BRIN_EVACUATE_PAGE,
+    BRIN_METAPAGE_BLKNO, BRIN_CONTENTS, REVMAP_PAGE_MAXITEMS, BrinMaxItemSize, BRIN_IS_REGULAR_PAGE,
+    BRIN_IS_META_PAGE, BRIN_IS_REVMAP_PAGE, BrinPageType, BrinPageFlags, BrinPageSetFlags, brin_page_init,
+    brinMetaPagesPerRange, brinMetaLastRevmapPage, brinMetaSetLastRevmapPage, br_page_get_freespace);
+from backend.access.brin.brin_tuple import (BrinTup, brin_copy_tuple_from, brin_tuples_equal, brinTupBlkno);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INDEX_CORRUPTED, ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_DATA_CORRUPTED,
+    ERRCODE_INTERNAL_ERROR);
+
+## BrinRevmap: access to an index's range map, with the summary tuple last found (brinGetTupleForHeapBlock's
+## buffer, offset and size).
+pub class BrinRevmap {
+    pub let index: Relation;
+    pub let pagesPerRange: int;
+    pub var lastRevmapPage: int;
+    pub var metaBuf: int;
+    pub var currBuf: int = 0;
+    ## The regular page holding the tuple brinGetTupleForHeapBlock found (pinned), its offset and size.
+    pub var tupBuf: int = 0;
+    pub var tupOff: int = 0;
+    pub var tupSize: int = 0;
+
+    pub func constructor(index: Relation, pagesPerRange: int, lastRevmapPage: int, metaBuf: int) {
+        self.index = index;
+        self.pagesPerRange = pagesPerRange;
+        self.lastRevmapPage = lastRevmapPage;
+        self.metaBuf = metaBuf;
+    }
+
+    ## brinGetTupleForHeapBlock: whether the range of `heapBlk0` has a summary tuple; when it has, tupBuf (pinned),
+    ## tupOff and tupSize locate it.
+    pub safe modifier func getTuple(heapBlk0: int): bool {
+        let heapBlk = (heapBlk0 / self.pagesPerRange) * self.pagesPerRange;
+        let mapBlk = self.getBlkno(heapBlk);
+        if (mapBlk == InvalidBlockNumber) { return false; }
+        self.readMapPage(mapBlk);
+        let mp = BufferGetPage(self.currBuf);
+        let ipos = BRIN_CONTENTS + 6 * ((heapBlk / self.pagesPerRange) % REVMAP_PAGE_MAXITEMS);
+        let posid = getU16(mp, ipos + 4);
+        if (posid == 0) { return false; }
+        let blk = (getU16(mp, ipos) << 16) | getU16(mp, ipos + 2);
+        if (self.tupBuf == InvalidBuffer or BufferGetBlockNumber(self.tupBuf) != blk) {
+            if (self.tupBuf != InvalidBuffer) { ReleaseBuffer(self.tupBuf); }
+            self.tupBuf = ReadBuffer(self.index.br, blk);
+        }
+        let page = BufferGetPage(self.tupBuf);
+        if (not BRIN_IS_REGULAR_PAGE(page)) { return false; }
+        if (posid > PageGetMaxOffsetNumber(page)) { return false; }
+        if (not ItemIdIsUsed(page, posid)) { return false; }
+        let o = ItemIdGetOffset(page, posid);
+        if (getU32(page, o) != heapBlk) { return false; }
+        self.tupOff = posid;
+        self.tupSize = ItemIdGetLength(page, posid);
+        return true;
+    }
+
+    ## The tuple getTuple found, copied out.
+    pub safe func foundTuple(): BrinTup {
+        let page = BufferGetPage(self.tupBuf);
+        return brin_copy_tuple_from(page, ItemIdGetOffset(page, self.tupOff), self.tupSize);
+    }
+
+    ## revmap_get_blkno.
+    pub func getBlkno(heapBlk: int): int {
+        let target = (heapBlk / self.pagesPerRange) / REVMAP_PAGE_MAXITEMS + 1;
+        if (target <= self.lastRevmapPage) { return target; }
+        return InvalidBlockNumber;
+    }
+
+    ## Pin range map page `mapBlk` as currBuf (revmap_get_buffer).
+    pub safe modifier func readMapPage(mapBlk: int): void {
+        if (self.currBuf == InvalidBuffer or BufferGetBlockNumber(self.currBuf) != mapBlk) {
+            if (self.currBuf != InvalidBuffer) { ReleaseBuffer(self.currBuf); }
+            self.currBuf = ReadBuffer(self.index.br, mapBlk);
+        }
+    }
+
+    ## brinRevmapTerminate.
+    pub safe modifier func terminate(): void {
+        if (self.metaBuf != InvalidBuffer) { ReleaseBuffer(self.metaBuf); }
+        if (self.currBuf != InvalidBuffer) { ReleaseBuffer(self.currBuf); }
+        if (self.tupBuf != InvalidBuffer) { ReleaseBuffer(self.tupBuf); }
+        self.metaBuf = InvalidBuffer;
+        self.currBuf = InvalidBuffer;
+        self.tupBuf = InvalidBuffer;
+    }
+
+    pub modifier func setLastRevmapPage(blk: int): void { self.lastRevmapPage = blk; }
+}
+
+## brinRevmapInitialize.
+pub safe func brinRevmapInitialize(index: Relation): BrinRevmap {
+    let meta = ReadBuffer(index.br, BRIN_METAPAGE_BLKNO);
+    let p = BufferGetPage(meta);
+    return BrinRevmap(index, brinMetaPagesPerRange(p), brinMetaLastRevmapPage(p), meta);
+}
+
+## brinRevmapExtend: make sure the range map covers `heapBlk`.
+pub safe func brinRevmapExtend(rm: BrinRevmap, heapBlk: int): void {
+    let target = (heapBlk / rm.pagesPerRange) / REVMAP_PAGE_MAXITEMS + 1;
+    while (target > rm.lastRevmapPage) { revmap_physical_extend(rm); }
+}
+
+## brinLockRevmapPageForUpdate: the range map page covering `heapBlk` (currBuf).
+pub safe func brinLockRevmapPageForUpdate(rm: BrinRevmap, heapBlk: int): int {
+    let target = (heapBlk / rm.pagesPerRange) / REVMAP_PAGE_MAXITEMS + 1;
+    var r = rm;
+    safe { r.readMapPage(target); }
+    return rm.currBuf;
+}
+
+## brinSetHeapBlockItemptr: range `heapBlk`'s entry on range map page `buf` points at (blk, off).
+pub safe func brinSetHeapBlockItemptr(buf: int, pagesPerRange: int, heapBlk: int, blk: int, off: int): void {
+    var p = BufferGetPage(buf);
+    let ipos = BRIN_CONTENTS + 6 * ((heapBlk / pagesPerRange) % REVMAP_PAGE_MAXITEMS);
+    if (off == InvalidOffsetNumber) {
+        setU16(edits: p, ipos, 65535);
+        setU16(edits: p, ipos + 2, 65535);
+        setU16(edits: p, ipos + 4, 0);
+    } else {
+        setU16(edits: p, ipos, (blk >> 16) & 65535);
+        setU16(edits: p, ipos + 2, blk & 65535);
+        setU16(edits: p, ipos + 4, off);
+    }
+    MarkBufferDirty(buf);
+}
+
+## revmap_physical_extend: add the next range map page, evacuating the regular page in its place first.
+safe func revmap_physical_extend(rm: BrinRevmap): void {
+    var meta = BufferGetPage(rm.metaBuf);
+    let mapBlk = brinMetaLastRevmapPage(meta) + 1;
+    let irel = rm.index;
+    var buf = InvalidBuffer;
+    if (mapBlk < irel.br.nblocks) {
+        buf = ReadBuffer(irel.br, mapBlk);
+    } else {
+        let bufs = ExtendBufferedRelBy(irel.br, 1);
+        buf = bufs[0];
+    }
+    var page = BufferGetPage(buf);
+    if (not PageIsNew(page) and not BRIN_IS_REGULAR_PAGE(page)) {
+        throw PgError(makeError(ERRCODE_INDEX_CORRUPTED, "unexpected page type 0x" + hex4(BrinPageType(page)) +
+            " in BRIN index \"" + irel.relname + "\" block " + mapBlk.to_string(), "brin_revmap.c", 581,
+            "revmap_physical_extend"));
+    }
+    if (brin_start_evacuating_page(buf)) {
+        brin_evacuate_page(irel, rm.pagesPerRange, rm, buf);
+        return;
+    }
+    brin_page_init(edits: page, BRIN_PAGETYPE_REVMAP);
+    MarkBufferDirty(buf);
+    brinMetaSetLastRevmapPage(edits: meta, mapBlk);
+    setU16(edits: meta, 12, BRIN_CONTENTS + 16);
+    MarkBufferDirty(rm.metaBuf);
+    var r = rm;
+    safe { r.setLastRevmapPage(mapBlk); }
+    ReleaseBuffer(buf);
+}
+
+func hex4(v: int): string {
+    let digits = "0123456789ABCDEF";
+    var s = "";
+    var x = v;
+    for (var i = 0; i < 4; i = i + 1) {
+        s = digits.substring(x & 15, (x & 15) + 1) + s;
+        x = x >> 4;
+    }
+    return s;
+}
+
+## brinRevmapDesummarizeRange: forget range `heapBlk`'s summary; false when its tuple's page changed meanwhile.
+pub safe func brinRevmapDesummarizeRange(index: Relation, heapBlk: int): bool {
+    var rm = brinRevmapInitialize(index);
+    let revmapBlk = rm.getBlkno(heapBlk);
+    if (revmapBlk == InvalidBlockNumber) {
+        safe { rm.terminate(); }
+        return true;
+    }
+    let revmapBuf = brinLockRevmapPageForUpdate(rm, heapBlk);
+    let mp = BufferGetPage(revmapBuf);
+    let ipos = BRIN_CONTENTS + 6 * ((heapBlk / rm.pagesPerRange) % REVMAP_PAGE_MAXITEMS);
+    let posid = getU16(mp, ipos + 4);
+    if (posid == 0) {
+        safe { rm.terminate(); }
+        return true;
+    }
+    let blk = (getU16(mp, ipos) << 16) | getU16(mp, ipos + 2);
+    let regBuf = ReadBuffer(index.br, blk);
+    var regPg = BufferGetPage(regBuf);
+    if (not BRIN_IS_REGULAR_PAGE(regPg)) {
+        ReleaseBuffer(regBuf);
+        safe { rm.terminate(); }
+        return false;
+    }
+    if (posid > PageGetMaxOffsetNumber(regPg)) {
+        throw PgError(makeError(ERRCODE_INDEX_CORRUPTED, "corrupted BRIN index: inconsistent range map",
+            "brin_revmap.c", 381, "brinRevmapDesummarizeRange"));
+    }
+    if (not ItemIdIsUsed(regPg, posid)) {
+        throw PgError(makeError(ERRCODE_INDEX_CORRUPTED, "corrupted BRIN index: inconsistent range map",
+            "brin_revmap.c", 387, "brinRevmapDesummarizeRange"));
+    }
+    brinSetHeapBlockItemptr(revmapBuf, rm.pagesPerRange, heapBlk, InvalidBlockNumber, InvalidOffsetNumber);
+    PageIndexTupleDeleteNoCompact(edits: regPg, posid);
+    MarkBufferDirty(regBuf);
+    ReleaseBuffer(regBuf);
+    safe { rm.terminate(); }
+    return true;
+}
+
+# ---------------------------------------------------------------- page operations (brin_pageops.c)
+
+## PageIndexTupleDeleteNoCompact: remove item `offnum`'s data; its line pointer becomes unused (or goes, when
+## it is the last), so the other items keep their offset numbers.
+pub func PageIndexTupleDeleteNoCompact(edits p: PageData, offnum: int): void {
+    var nline = PageGetMaxOffsetNumber(p);
+    let size = MAXALIGN(ItemIdGetLength(p, offnum));
+    let offset = ItemIdGetOffset(p, offnum);
+    if (offnum < nline) {
+        ItemIdSetUnused(edits: p, offnum);
+    } else {
+        PageSetLower(edits: p, PageGetLower(p) - SizeOfItemIdData);
+        nline = nline - 1;
+    }
+    let upper = PageGetUpper(p);
+    if (offset > upper) { moveBytes(edits: p, upper + size, upper, offset - upper); }
+    PageSetUpper(edits: p, upper + size);
+    for (var i = 1; i <= nline; i = i + 1) {
+        if (ItemIdHasStorage(p, i)) {
+            let o = ItemIdGetOffset(p, i);
+            if (o <= offset) {
+                let raw = ItemIdRaw(p, i);
+                setU32(edits: p, itemIdPos(i), (raw & (-1 - 32767)) | (o + size));
+            }
+        }
+    }
+}
+
+## brin_can_do_samepage_update.
+pub safe func brin_can_do_samepage_update(buf: int, origsz: int, newsz: int): bool {
+    return newsz <= origsz or PageGetExactFreeSpace(BufferGetPage(buf)) >= newsz - origsz;
+}
+
+func rowTooBig(itemsz: int, max: int, index: Relation, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "index row size " + itemsz.to_string() +
+        " exceeds maximum " + max.to_string() + " for index \"" + index.relname + "\"", "brin_pageops.c", line,
+        routine));
+}
+
+## brin_doupdate: replace range `heapBlk`'s tuple `origtup` (at oldoff of oldbuf) with `newtup`, on the same page
+## when `samepage` and it fits, else on another page; false when the old tuple changed meanwhile.
+pub safe func brin_doupdate(index: Relation, pagesPerRange: int, rm: BrinRevmap, heapBlk: int, oldbuf: int,
+        oldoff: int, origtup: BrinTup, newtup: BrinTup, samepage: bool): bool {
+    let newsz = newtup.size;
+    if (newsz > BrinMaxItemSize) { throw rowTooBig(newsz, BrinMaxItemSize, index, 73, "brin_doupdate"); }
+    brinRevmapExtend(rm, heapBlk);
+    var newbuf = InvalidBuffer;
+    var extended = false;
+    if (not samepage) {
+        let r = brin_getinsertbuffer(index, oldbuf, newsz);
+        newbuf = r[0];
+        extended = r[1] != 0;
+        if (newbuf == oldbuf) { newbuf = InvalidBuffer; }
+    }
+    var oldpage = BufferGetPage(oldbuf);
+    if (not BRIN_IS_REGULAR_PAGE(oldpage) or oldoff > PageGetMaxOffsetNumber(oldpage)
+            or not ItemIdIsNormal(oldpage, oldoff)) {
+        releaseUnusedNewBuffer(index, newbuf, extended);
+        return false;
+    }
+    let oldtup = brin_copy_tuple_from(oldpage, ItemIdGetOffset(oldpage, oldoff), ItemIdGetLength(oldpage, oldoff));
+    if (not brin_tuples_equal(oldtup, origtup)) {
+        releaseUnusedNewBuffer(index, newbuf, extended);
+        return false;
+    }
+    if ((BrinPageFlags(oldpage) & BRIN_EVACUATE_PAGE) == 0
+            and brin_can_do_samepage_update(oldbuf, origtup.size, newsz)) {
+        if (not PageIndexTupleOverwrite(edits: oldpage, oldoff, newtup.buf, 0, newsz)) {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "failed to replace BRIN tuple", "brin_pageops.c", 180,
+                "brin_doupdate"));
+        }
+        MarkBufferDirty(oldbuf);
+        releaseUnusedNewBuffer(index, newbuf, extended);
+        return true;
+    }
+    if (newbuf == InvalidBuffer) { return false; }
+    var newpage = BufferGetPage(newbuf);
+    let newblk = BufferGetBlockNumber(newbuf);
+    let revmapbuf = brinLockRevmapPageForUpdate(rm, heapBlk);
+    if (extended) { brin_page_init(edits: newpage, BRIN_PAGETYPE_REGULAR); }
+    PageIndexTupleDeleteNoCompact(edits: oldpage, oldoff);
+    let newoff = PageAddItemExtended(edits: newpage, newtup.buf, 0, newsz, InvalidOffsetNumber, 0);
+    if (newoff == InvalidOffsetNumber) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "failed to add BRIN tuple to new page", "brin_pageops.c",
+            255, "brin_doupdate"));
+    }
+    MarkBufferDirty(oldbuf);
+    MarkBufferDirty(newbuf);
+    var freespace = 0;
+    if (extended) { freespace = br_page_get_freespace(newpage); }
+    brinSetHeapBlockItemptr(revmapbuf, pagesPerRange, heapBlk, newblk, newoff);
+    ReleaseBuffer(newbuf);
+    if (extended) {
+        RecordPageWithFreeSpace(index.br, newblk, freespace);
+        FreeSpaceMapVacuum(index.br);
+    }
+    return true;
+}
+
+## The new buffer brin_getinsertbuffer gave that brin_doupdate does not use: an extension page becomes an empty
+## regular page.
+safe func releaseUnusedNewBuffer(index: Relation, newbuf: int, extended: bool): void {
+    if (newbuf == InvalidBuffer) { return; }
+    if (extended) { brin_initialize_empty_new_buffer(index, newbuf); }
+    ReleaseBuffer(newbuf);
+    if (extended) { FreeSpaceMapVacuum(index.br); }
+}
+
+## brin_doinsert: add `tup` for range `heapBlk` to the page in `bufHolder[0]` when it has room, else to one with
+## room (pinned into bufHolder[0]); its offset number.
+pub safe func brin_doinsert(index: Relation, pagesPerRange: int, rm: BrinRevmap, edits bufHolder: list[int],
+        heapBlk: int, tup: BrinTup): int {
+    let itemsz = tup.size;
+    if (itemsz > BrinMaxItemSize) { throw rowTooBig(itemsz, BrinMaxItemSize, index, 358, "brin_doinsert"); }
+    brinRevmapExtend(rm, heapBlk);
+    var buffer = bufHolder[0];
+    if (buffer != InvalidBuffer) {
+        if (br_page_get_freespace(BufferGetPage(buffer)) < itemsz) {
+            ReleaseBuffer(buffer);
+            buffer = InvalidBuffer;
+        }
+    }
+    var extended = false;
+    if (buffer == InvalidBuffer) {
+        let r = brin_getinsertbuffer(index, InvalidBuffer, itemsz);
+        buffer = r[0];
+        extended = r[1] != 0;
+    }
+    bufHolder[0] = buffer;
+    let revmapbuf = brinLockRevmapPageForUpdate(rm, heapBlk);
+    var page = BufferGetPage(buffer);
+    let blk = BufferGetBlockNumber(buffer);
+    if (extended) { brin_page_init(edits: page, BRIN_PAGETYPE_REGULAR); }
+    let off = PageAddItemExtended(edits: page, tup.buf, 0, itemsz, InvalidOffsetNumber, 0);
+    if (off == InvalidOffsetNumber) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "failed to add BRIN tuple to new page", "brin_pageops.c",
+            412, "brin_doinsert"));
+    }
+    MarkBufferDirty(buffer);
+    var freespace = 0;
+    if (extended) { freespace = br_page_get_freespace(page); }
+    brinSetHeapBlockItemptr(revmapbuf, pagesPerRange, heapBlk, blk, off);
+    if (extended) {
+        RecordPageWithFreeSpace(index.br, blk, freespace);
+        FreeSpaceMapVacuum(index.br);
+    }
+    return off;
+}
+
+## brin_start_evacuating_page: whether the page has tuples (it is then flagged BRIN_EVACUATE_PAGE).
+safe func brin_start_evacuating_page(buf: int): bool {
+    var page = BufferGetPage(buf);
+    if (PageIsNew(page)) { return false; }
+    let maxoff = PageGetMaxOffsetNumber(page);
+    for (var off = FirstOffsetNumber; off <= maxoff; off = off + 1) {
+        if (ItemIdIsUsed(page, off)) {
+            BrinPageSetFlags(edits: page, BrinPageFlags(page) | BRIN_EVACUATE_PAGE);
+            MarkBufferDirty(buf);
+            return true;
+        }
+    }
+    return false;
+}
+
+## brin_evacuate_page: move every tuple of the page elsewhere.
+safe func brin_evacuate_page(index: Relation, pagesPerRange: int, rm: BrinRevmap, buf: int): void {
+    let page = BufferGetPage(buf);
+    var maxoff = PageGetMaxOffsetNumber(page);
+    var off = FirstOffsetNumber;
+    while (off <= maxoff) {
+        if (ItemIdIsUsed(page, off)) {
+            let tup = brin_copy_tuple_from(page, ItemIdGetOffset(page, off), ItemIdGetLength(page, off));
+            if (not brin_doupdate(index, pagesPerRange, rm, brinTupBlkno(tup), buf, off, tup, tup, false)) {
+                continue;
+            }
+            if (not BRIN_IS_REGULAR_PAGE(page)) { break; }
+        }
+        off = off + 1;
+        maxoff = PageGetMaxOffsetNumber(page);
+    }
+    ReleaseBuffer(buf);
+}
+
+## brin_page_cleanup: a new page becomes an empty regular page; a regular page's free space goes to the FSM.
+pub safe func brin_page_cleanup(index: Relation, buf: int): void {
+    let page = BufferGetPage(buf);
+    if (PageIsNew(page)) {
+        brin_initialize_empty_new_buffer(index, buf);
+        return;
+    }
+    if (BRIN_IS_META_PAGE(page) or BRIN_IS_REVMAP_PAGE(page)) { return; }
+    RecordPageWithFreeSpace(index.br, BufferGetBlockNumber(buf), br_page_get_freespace(page));
+}
+
+## brin_getinsertbuffer: [buffer, extended] of a page with room for `itemsz` bytes (`oldbuf` when it has it).
+safe func brin_getinsertbuffer(index: Relation, oldbuf: int, itemsz: int): list[int] {
+    var oldblk = InvalidBlockNumber;
+    if (oldbuf != InvalidBuffer) { oldblk = BufferGetBlockNumber(oldbuf); }
+    var newblk = RelationGetTargetBlock(index);
+    if (newblk != InvalidBlockNumber and newblk >= index.br.nblocks) { newblk = InvalidBlockNumber; }
+    if (newblk == InvalidBlockNumber) { newblk = GetPageWithFreeSpace(index.br, itemsz); }
+    while (true) {
+        var buf = InvalidBuffer;
+        var extended = false;
+        if (newblk == InvalidBlockNumber or newblk >= index.br.nblocks) {
+            let bufs = ExtendBufferedRelBy(index.br, 1);
+            buf = bufs[0];
+            newblk = BufferGetBlockNumber(buf);
+            extended = true;
+        } else if (newblk == oldblk) {
+            buf = oldbuf;
+        } else {
+            buf = ReadBuffer(index.br, newblk);
+        }
+        let page = BufferGetPage(buf);
+        var freespace = 0;
+        if (extended) { freespace = BrinMaxItemSize; } else { freespace = br_page_get_freespace(page); }
+        if (freespace >= itemsz) {
+            RelationSetTargetBlock(index, newblk);
+            var ext = 0;
+            if (extended) { ext = 1; }
+            return [buf, ext];
+        }
+        if (extended) {
+            brin_initialize_empty_new_buffer(index, buf);
+            throw rowTooBig(itemsz, freespace, index, 847, "brin_getinsertbuffer");
+        }
+        if (newblk != oldblk) { ReleaseBuffer(buf); }
+        newblk = RecordAndGetPageWithFreeSpace(index.br, newblk, freespace, itemsz);
+    }
+    return [InvalidBuffer, 0];
+}
+
+## brin_initialize_empty_new_buffer: an extension page not used makes an empty regular page in the FSM.
+safe func brin_initialize_empty_new_buffer(index: Relation, buf: int): void {
+    var page = BufferGetPage(buf);
+    brin_page_init(edits: page, BRIN_PAGETYPE_REGULAR);
+    MarkBufferDirty(buf);
+    RecordPageWithFreeSpace(index.br, BufferGetBlockNumber(buf), br_page_get_freespace(page));
+}
