@@ -129,6 +129,13 @@
   14i integration merged with main (5 conflicts: analyze.loup per-slot element type unified on 14j's statypid +
   14i's range branch in computeColumnStats; range/multirange selectivity keeps 14i's histogram estimators, 14j's
   rangeStatFractions (notYet on a histogram) dropped; fmgr 2109); re-verifying in verify-int14i.
+- 2026-12-18: wave 14k finished (agent HEAD 662fdde, with main 70e49f3): SQL cursors (DECLARE/FETCH/MOVE/CLOSE,
+  SCROLL, WITH HOLD, WHERE CURRENT OF, pg_cursors, PL/pgSQL cursors/refcursor). Regress: portals 1769 -> 18,
+  portals_p2 156 -> 0, plpgsql 155 -> 25, tidscan 254 -> 9, transactions 234 -> 64, rowsecurity 435 -> 314; 42/42
+  wire identical (new cursors.cases). NOT merged: natively every PL/pgSQL assignment / FOR step now leaks ~94 B
+  (main 14): the compiler frees the replaced ParamListInfo.refs element at 13 write sites instead of 29, all in
+  functions 14k did not change (status/loup-asks/native-paramlistinfo-refs-writes-not-released.md in its branch).
+  Sent back to bisect the trigger by IR and fix it.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
