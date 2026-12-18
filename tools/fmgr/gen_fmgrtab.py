@@ -84,6 +84,10 @@ FAMILIES = [
     # full text search (tsvector.c, tsquery*.c, tsvector_op.c, tsrank.c, src/backend/tsearch)
     ("tsearch", ["tsvector", "tsquery", "tsvector_op", "tsquery_op", "tsrank", "tsquery_rewrite",
         "backend.tsearch.to_tsany", "backend.tsearch.wparser", "backend.tsearch.ts_stat"]),
+    # extended statistics: pg_ndistinct, pg_dependencies, pg_mcv_list (pg_ndistinct.c, pg_dependencies.c, mcv.c);
+    # statistics import (relation_stats.c, attribute_stats.c, extended_stats_funcs.c)
+    ("statistics", ["pg_ndistinct", "pg_dependencies", "backend.statistics.mcv",
+        "backend.statistics.stat_import_fmgr"]),
 ]
 
 # families whose `bytes` arguments are bound with an inline `match` on the argument's Datum instead of
@@ -138,7 +142,9 @@ RET = {
 # SQL types a string / int-array / text-array Loup value stands for
 STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json", "pg_node_tree",
                 # aclitem: its function-manager form (source/backend/utils/adt/aclitem_codec.loup)
-                "aclitem"}
+                "aclitem",
+                # the extended statistics kinds: their stored text (backend/statistics/extstats_data.loup)
+                "pg_ndistinct", "pg_dependencies", "pg_mcv_list"}
 # (a plain list stands for an array only where NULL elements and dimensions cannot occur)
 # SQL types a `bytes` Loup value stands for: bytea; bit and varbit (upstream's VarBit without the varlena header:
 # the int32 bit length, little-endian, then the bits); uuid (its 16 bytes); tid (its 6 bytes);
