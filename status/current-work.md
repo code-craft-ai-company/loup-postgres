@@ -136,6 +136,15 @@
   (main 14): the compiler frees the replaced ParamListInfo.refs element at 13 write sites instead of 29, all in
   functions 14k did not change (status/loup-asks/native-paramlistinfo-refs-writes-not-released.md in its branch).
   Sent back to bisect the trigger by IR and fix it.
+- 2026-12-18: wave 14i MERGED (84ba340, = lead-integrate-14i 37be847) and wave 14l MERGED (ef7d6dc, tree = agent
+  HEAD 6c41b68 = main 70e49f3 + 37be847 + 14l). Lead verify of 37be847 (verify-int14i): check 0, build, 42/42 wire,
+  regress clean (spgist/gist/gin/tsearch/... 0, create_index 85, stats_ext 35); its unit rerun was stopped because
+  14l's verification ran the full suite on 37be847 + 14l (263/263, 43/43 wire). 14l: without_overlaps 2151 -> 0,
+  foreign_key 585 -> 401 (left: RI takes no FOR KEY SHARE locks, no EXECUTE check on the operator/cast function).
+  MEMORY FINDING: a copied test binary without its .loupbuild.fp hashes the whole executable at every start, and
+  `contentDigest(runtime.fs().read(exe))` leaked it natively: idle server 1.25-1.8 GB vs 257 MB with the .fp. So
+  every regress_each peak-MB figure taken with a copied binary is inflated by ~1-1.5 GB (the +540 MB jump seen on
+  14i+14j was this, not a regression). Fixed in main.lphc (read bound first); copy the .fp next to test binaries.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
