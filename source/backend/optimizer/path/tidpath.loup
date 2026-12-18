@@ -1,0 +1,292 @@
+@mode(host.dual)
+
+# TID scan paths: a relation read by the TIDs its restriction clauses name, `ctid = pseudoconstant`,
+# `ctid = ANY (pseudoconstant array)`, an OR of those, or WHERE CURRENT OF (which only a TID scan runs).
+# Upstream: src/backend/optimizer/path/tidpath.c, create_tidscan_path (pathnode.c), cost_tidscan (costsize.c).
+#
+# Not yet: TID range scans (ctid < / <= / > / >= pseudoconstant, create_tidrangescan_path).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.bitmapset import (bms_is_member);
+from backend.nodes.generated.nodetags import (T_OpExpr, T_ScalarArrayOpExpr, T_Var, T_CurrentOfExpr, T_TidScan);
+from backend.nodes.generated.primnodes import (Var, OpExpr, ScalarArrayOpExpr, BoolExpr, CurrentOfExpr);
+from backend.nodes.generated.pathnodes import (RelOptInfo, Path, TidPath, RestrictInfo, EquivalenceClass,
+    EquivalenceMember, ParamPathInfo);
+from backend.catalog.generated.pg_operator_d import (TIDEqualOperator);
+from backend.catalog.generated.pg_type_d import (TIDOID);
+from backend.optimizer.util.optnodes import (planError, nodeList, bms_union, bms_del_member);
+from backend.optimizer.util.plancore import (PRoot, pathTarget, PGS_TIDSCAN, PGS_CONSIDER_NONPARTIAL);
+from backend.optimizer.util.vars import (pull_varnos);
+from backend.optimizer.util.clauses import (contain_volatile_functions, estimate_array_length);
+from backend.optimizer.util.restrictinfo import (restriction_is_or_clause, restriction_is_securely_promotable,
+    join_clause_is_movable_to);
+from backend.optimizer.util.pathnode import (add_path);
+from backend.optimizer.util.pathnode_index import (get_baserel_parampathinfo);
+from backend.optimizer.path.costsize import (cost_qual_eval, get_restriction_qual_cost);
+from backend.optimizer.path.equivclass import (generate_implied_equalities_for_column, EcMatcher);
+from backend.optimizer.prep.prepqual import (is_andclause);
+
+## SelfItemPointerAttributeNumber.
+const SelfItemPointerAttributeNumber: int = -1;
+
+## IsCTIDVar.
+func IsCTIDVar(n: Node?, rel: RelOptInfo): bool {
+    if (n == None) { return false; }
+    let nn = n!;
+    if (nn.tag != T_Var) { return false; }
+    let v = nn as Var;
+    return v.varattno == SelfItemPointerAttributeNumber and v.vartype == TIDOID and v.varno == rel.relid
+        and v.varnullingrels == None and v.varlevelsup == 0;
+}
+
+## IsBinaryTidClause.
+safe func IsBinaryTidClause(root: PRoot, rinfo: RestrictInfo, rel: RelOptInfo): bool {
+    let c = rinfo.clause;
+    if (c == None) { return false; }
+    let cn = c!;
+    if (cn.tag != T_OpExpr) { return false; }
+    let node = cn as OpExpr;
+    let args = listCells(node.args);
+    if (args.length() != 2) { return false; }
+    let arg1 = args[0];
+    let arg2 = args[1];
+    var other: Node? = None;
+    var other_relids: Bitmapset? = None;
+    var found = false;
+    if (IsCTIDVar(arg1, rel)) {
+        other = arg2;
+        other_relids = rinfo.right_relids;
+        found = true;
+    }
+    if (not found and IsCTIDVar(arg2, rel)) {
+        other = arg1;
+        other_relids = rinfo.left_relids;
+        found = true;
+    }
+    if (not found) { return false; }
+    if (bms_is_member(rel.relid, other_relids) or contain_volatile_functions(root.env, other)) { return false; }
+    return true;
+}
+
+## IsTidEqualClause.
+safe func IsTidEqualClause(root: PRoot, rinfo: RestrictInfo, rel: RelOptInfo): bool {
+    if (not IsBinaryTidClause(root, rinfo, rel)) { return false; }
+    let cn = rinfo.clause!;
+    let op = cn as OpExpr;
+    return op.opno == TIDEqualOperator;
+}
+
+## IsTidEqualAnyClause.
+safe func IsTidEqualAnyClause(root: PRoot, rinfo: RestrictInfo, rel: RelOptInfo): bool {
+    let c = rinfo.clause;
+    if (c == None) { return false; }
+    let cn = c!;
+    if (cn.tag != T_ScalarArrayOpExpr) { return false; }
+    let node = cn as ScalarArrayOpExpr;
+    if (node.opno != TIDEqualOperator or not node.useOr) { return false; }
+    let args = listCells(node.args);
+    if (args.length() != 2) { return false; }
+    if (IsCTIDVar(args[0], rel)) {
+        if (bms_is_member(rel.relid, pull_varnos(Some(root), args[1]))
+            or contain_volatile_functions(root.env, args[1])) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+## IsCurrentOfClause.
+func IsCurrentOfClause(rinfo: RestrictInfo, rel: RelOptInfo): bool {
+    let c = rinfo.clause;
+    if (c == None) { return false; }
+    let cn = c!;
+    if (cn.tag != T_CurrentOfExpr) { return false; }
+    let node = cn as CurrentOfExpr;
+    return node.cvarno == rel.relid;
+}
+
+## RestrictInfoIsTidQual.
+safe func RestrictInfoIsTidQual(root: PRoot, rinfo: RestrictInfo, rel: RelOptInfo): bool {
+    if (rinfo.pseudoconstant) { return false; }
+    if (not restriction_is_securely_promotable(rinfo, rel)) { return false; }
+    return IsTidEqualClause(root, rinfo, rel) or IsTidEqualAnyClause(root, rinfo, rel) or IsCurrentOfClause(rinfo, rel);
+}
+
+## TidQualFromRestrictInfoList's result: the TID quals (implicitly ORed) and whether it is a CURRENT OF.
+class TidQuals {
+    pub var quals: list[RestrictInfo] = [];
+    pub var isCurrentOf: bool = false;
+    pub func constructor() { }
+}
+
+## TidQualFromRestrictInfoList.
+safe func TidQualFromRestrictInfoList(root: PRoot, rlist: list[Node?], rel: RelOptInfo): TidQuals {
+    var out = TidQuals();
+    var tidclause: RestrictInfo? = None;
+    var orlist: list[RestrictInfo] = [];
+    var haveOr = false;
+    for (e in rlist) {
+        let rinfo: RestrictInfo = e! as RestrictInfo;
+        if (restriction_is_or_clause(rinfo)) {
+            var rlst: list[RestrictInfo] = [];
+            let oc = rinfo.orclause;
+            let orc: BoolExpr = oc! as BoolExpr;
+            for (orarg in listCells(orc.args)) {
+                var sublist: list[RestrictInfo] = [];
+                if (is_andclause(orarg)) {
+                    let andc: BoolExpr = orarg! as BoolExpr;
+                    let andargs = listCells(andc.args);
+                    let sub = TidQualFromRestrictInfoList(root, andargs, rel);
+                    if (sub.isCurrentOf) {
+                        throw planError("IS CURRENT OF within OR clause", "tidpath.c", 318,
+                            "TidQualFromRestrictInfoList");
+                    }
+                    sublist = sub.quals;
+                } else {
+                    let ri: RestrictInfo = orarg! as RestrictInfo;
+                    if (RestrictInfoIsTidQual(root, ri, rel)) { sublist = [ri]; }
+                }
+                if (sublist.length() == 0) {
+                    rlst = [];
+                    break;
+                }
+                for (x in sublist) { rlst.push(x); }
+            }
+            if (rlst.length() > 0) {
+                if (not haveOr or rlst.length() < orlist.length()) {
+                    orlist = rlst;
+                    haveOr = true;
+                }
+            }
+        } else {
+            if (RestrictInfoIsTidQual(root, rinfo, rel)) {
+                if (IsCurrentOfClause(rinfo, rel)) {
+                    out.quals = [rinfo];
+                    out.isCurrentOf = true;
+                    return out;
+                }
+                if (tidclause == None) { tidclause = Some(rinfo); }
+            }
+        }
+    }
+    match (tidclause) {
+        Some(t) => { out.quals = [t]; }
+        None => { out.quals = orlist; }
+    }
+    return out;
+}
+
+## cost_tidscan.
+pub safe func cost_tidscan(path: Path, root: PRoot, baserel: RelOptInfo, tidquals: list[RestrictInfo],
+        param_info: Node?): void {
+    var p = path;
+    let s = root.env.settings;
+    var startup_cost = 0.0;
+    var run_cost = 0.0;
+    match (param_info) {
+        Some(pn) => {
+            let ppi: ParamPathInfo = pn as ParamPathInfo;
+            p.rows = ppi.ppi_rows;
+        }
+        None => { p.rows = baserel.rows; }
+    }
+    var ntuples = 0.0;
+    var quals: list[Node?] = [];
+    for (rinfo in tidquals) {
+        let qual = rinfo.clause;
+        quals.push(Some(rinfo));
+        let qn = qual!;
+        if (qn.tag == T_ScalarArrayOpExpr) {
+            let saop = qn as ScalarArrayOpExpr;
+            let args = listCells(saop.args);
+            ntuples = ntuples + estimate_array_length(root.env, Some(root), args[1]);
+        } else {
+            ntuples = ntuples + 1.0;
+        }
+    }
+    let tid_qual_cost = cost_qual_eval(root.env, Some(root), nodeList(quals));
+    let spc_random_page_cost = s.random_page_cost;
+    run_cost = run_cost + spc_random_page_cost * ntuples;
+    let qpqual_cost = get_restriction_qual_cost(root, baserel, param_info);
+    startup_cost = startup_cost + qpqual_cost.startup + tid_qual_cost.per_tuple;
+    let cpu_per_tuple = s.cpu_tuple_cost + qpqual_cost.per_tuple - tid_qual_cost.per_tuple;
+    run_cost = run_cost + cpu_per_tuple * ntuples;
+    let tgt = pathTarget(p);
+    startup_cost = startup_cost + tgt.cost.startup;
+    run_cost = run_cost + tgt.cost.per_tuple * p.rows;
+    var enable_mask = 0;
+    if (p.parallel_workers == 0) { enable_mask = enable_mask | PGS_CONSIDER_NONPARTIAL; }
+    if ((baserel.pgs_mask & enable_mask) != enable_mask) { p.disabled_nodes = 1; } else { p.disabled_nodes = 0; }
+    p.startup_cost = startup_cost;
+    p.total_cost = startup_cost + run_cost;
+}
+
+## create_tidscan_path(root, rel, tidquals, required_outer).
+pub safe func create_tidscan_path(root: PRoot, rel: RelOptInfo, tidquals: list[RestrictInfo],
+        required_outer: Bitmapset?): TidPath {
+    var p = TidPath();
+    p.pathtype = T_TidScan;
+    p.parent = Some(rel);
+    p.pathtarget = rel.reltarget;
+    p.param_info = get_baserel_parampathinfo(root, rel, required_outer);
+    p.parallel_aware = false;
+    p.parallel_safe = rel.consider_parallel;
+    p.parallel_workers = 0;
+    p.pathkeys = None;
+    var qs: list[Node?] = [];
+    for (r in tidquals) { qs.push(Some(r)); }
+    p.tidquals = nodeList(qs);
+    cost_tidscan(p, root, rel, tidquals, p.param_info);
+    return p;
+}
+
+## BuildParameterizedTidPaths.
+safe func BuildParameterizedTidPaths(root: PRoot, rel: RelOptInfo, clauses: list[RestrictInfo]): void {
+    for (rinfo in clauses) {
+        if (rinfo.pseudoconstant or not restriction_is_securely_promotable(rinfo, rel)
+            or not IsTidEqualClause(root, rinfo, rel)) {
+            continue;
+        }
+        if (not join_clause_is_movable_to(rinfo, rel)) { continue; }
+        let tq: list[RestrictInfo] = [rinfo];
+        var required_outer = bms_union(rinfo.required_relids, rel.lateral_relids);
+        required_outer = bms_del_member(required_outer, rel.relid);
+        let tp = create_tidscan_path(root, rel, tq, required_outer);
+        add_path(rel, tp);
+    }
+}
+
+## ec_member_matches_ctid.
+class CtidMatcher : EcMatcher {
+    pub func constructor() { super(); }
+    override pub func matches(root: PRoot, rel: RelOptInfo, ec: EquivalenceClass, em: EquivalenceMember): bool {
+        return IsCTIDVar(em.em_expr, rel);
+    }
+}
+
+## create_tidscan_paths: true when a TID scan is the only possible path (WHERE CURRENT OF).
+pub safe func create_tidscan_paths(root: PRoot, rel: RelOptInfo): bool {
+    let enabled = (rel.pgs_mask & PGS_TIDSCAN) != 0;
+    let tq = TidQualFromRestrictInfoList(root, listCells(rel.baserestrictinfo), rel);
+    if (tq.quals.length() > 0 and (enabled or tq.isCurrentOf)) {
+        let required_outer = rel.lateral_relids;
+        let tp = create_tidscan_path(root, rel, tq.quals, required_outer);
+        add_path(rel, tp);
+        if (tq.isCurrentOf) { return true; }
+    }
+    if (not enabled) { return false; }
+    if (rel.has_eclass_joins) {
+        let m = CtidMatcher();
+        let clauses = generate_implied_equalities_for_column(root, rel, m, rel.lateral_referencers);
+        BuildParameterizedTidPaths(root, rel, clauses);
+    }
+    var joins: list[RestrictInfo] = [];
+    for (e in listCells(rel.joininfo)) {
+        let ri: RestrictInfo = e! as RestrictInfo;
+        joins.push(ri);
+    }
+    BuildParameterizedTidPaths(root, rel, joins);
+    return false;
+}
