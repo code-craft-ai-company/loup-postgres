@@ -6,8 +6,11 @@
 # ExecIndexMarkPos, ExecIndexRestrPos, ExecEndIndexScan).
 #
 # The scan keys' comparison values are evaluated when the scan starts and each time it is rescanned (upstream
-# evaluates only its run-time keys then; a constant evaluates to itself). Ordering operators (indexorderby)
-# exist for no supported access method, so they are not here.
+# evaluates only its run-time keys then; a constant evaluates to itself). With ordering operators
+# (indexorderby, `ORDER BY col <-> value`) the rows come through a reorder queue (IndexNextWithReorder): an index
+# whose distances are lossy returns rows whose exact distance, computed here, can be larger, and such a row
+# waits in the queue until the index has nothing closer. The queue keeps heap TIDs and fetches a row again
+# when it leaves the queue (same snapshot, same row version).
 
 from backend.nodes.nodes import (Node);
 from backend.nodes.generated.plannodes import (IndexScan);
@@ -18,7 +21,13 @@ from backend.access.index.indexam import (index_beginscan);
 from backend.executor.execnodes import (PlanState, EState, ExprState, TupleDesc, TupleTableSlot);
 from backend.executor.execExpr import (ExecInitQual);
 from backend.executor.execExprInterp import (ExecQual);
-from backend.executor.execIndexKeys import (IndexScanKeys, ExecIndexBuildScanKeys);
+from backend.executor.execIndexKeys import (IndexScanKeys, ExecIndexBuildScanKeys, ExecIndexBuildOrderByKeys);
+from backend.executor.execExpr import (ExecInitExpr);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.executor.execnodes import (execError);
+from backend.nodes.list import (listCells);
+from backend.utils.fmgr.datum import (DatumGetFloat8);
+from backend.utils.adt.float import (float8_cmp_internal);
 from backend.executor.execScan import (ScanState, buildContext);
 from backend.executor.nodeSeqscan import (scanRelid);
 
@@ -36,6 +45,12 @@ pub class IndexScanState : ScanState {
     ## indexqualorig, for the heap tuples whose index entries need a recheck (xs_recheck: hash indexes).
     var recheckQual: ExprState;
     var hasRecheckQual: bool = false;
+    ## The ORDER BY operators' keys and their expressions over the heap row (indexorderbyorig).
+    var orderKeys: IndexScanKeys;
+    var numOrderBys: int = 0;
+    var orderByExprs: list[ExprState] = [];
+    var reorder: ReorderQueue;
+    var reachedEnd: bool = false;
 
     pub func constructor(plan: Node?, estate: EState, relid: int, info: IndexRelInfo, forward: bool) {
         super(plan, estate);
@@ -45,9 +60,17 @@ pub class IndexScanState : ScanState {
         self.keys = IndexScanKeys();
         self.scan = IndexScanDesc(info, TupleDesc());
         self.recheckQual = ExprState();
+        self.orderKeys = IndexScanKeys();
+        self.reorder = ReorderQueue(0);
     }
 
     pub modifier func setKeys(k: IndexScanKeys): void { self.keys = k; }
+
+    pub modifier func setOrderBy(k: IndexScanKeys, exprs: list[ExprState]): void {
+        self.orderKeys = k;
+        self.numOrderBys = k.keys.length();
+        self.orderByExprs = exprs;
+    }
 
     pub modifier func setRecheckQual(q: ExprState): void {
         self.recheckQual = q;
@@ -64,9 +87,17 @@ pub class IndexScanState : ScanState {
                 self.hasScan = true;
             }
             var s = self.scan;
+            if (self.numOrderBys > 0) {
+                var ok = self.orderKeys;
+                ok.evaluate(edits: self.ps_ExprContext);
+                s.setOrderBys(ok.keys);
+                self.reorder = ReorderQueue(self.numOrderBys);
+                self.reachedEnd = false;
+            }
             s.rescan(k.keys, self.forward);
             self.started = true;
         }
+        if (self.numOrderBys > 0) { return self.nextWithReorder(); }
         var s = self.scan;
         while (s.getNextTid()) {
             if (s.fetchHeap(edits: self.ss_ScanTupleSlot)) {
@@ -82,6 +113,80 @@ pub class IndexScanState : ScanState {
             }
         }
         self.ss_ScanTupleSlot.clear();
+        return self.ss_ScanTupleSlot;
+    }
+
+    ## The next row from the index that passes the recheck of the index quals; false at the end.
+    safe modifier func nextIndexRow(): bool {
+        var s = self.scan;
+        while (s.getNextTid()) {
+            if (not s.fetchHeap(edits: self.ss_ScanTupleSlot)) { continue; }
+            if (s.recheck and self.hasRecheckQual) {
+                self.ps_ExprContext.ecxt_scantuple = self.ss_ScanTupleSlot;
+                if (not ExecQual(edits: self.recheckQual, edits: self.ps_ExprContext)) {
+                    self.countFiltered2();
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    ## EvalOrderByExpressions: the ORDER BY values of the current row, as [values] and [nulls].
+    safe modifier func evalOrderBy(edits vals: list[float], edits nulls: list[bool]): void {
+        self.ps_ExprContext.ecxt_scantuple = self.ss_ScanTupleSlot;
+        for (var i = 0; i < self.numOrderBys; i = i + 1) {
+            var st = self.orderByExprs[i];
+            let w = ExecEvalExpr(edits: st, edits: self.ps_ExprContext);
+            let isnull = st.regnull[0];
+            nulls.push(isnull);
+            if (isnull) { vals.push(0.0); } else { vals.push(DatumGetFloat8(w)); }
+        }
+    }
+
+    ## IndexNextWithReorder.
+    safe modifier func nextWithReorder(): TupleTableSlot {
+        var s = self.scan;
+        var q = self.reorder;
+        while (true) {
+            let hasTop = q.root != -1;
+            if (hasTop) {
+                if (self.reachedEnd or q.cmpTop(s.orderByVals, s.orderByNulls) <= 0) {
+                    let item = q.removeFirst();
+                    s.tid = q.tids[item];
+                    if (s.fetchHeap(edits: self.ss_ScanTupleSlot)) { return self.ss_ScanTupleSlot; }
+                    continue;
+                }
+            } else if (self.reachedEnd) {
+                self.ss_ScanTupleSlot.clear();
+                return self.ss_ScanTupleSlot;
+            }
+            if (not self.nextIndexRow()) {
+                self.reachedEnd = true;
+                continue;
+            }
+            var lastVals: list[float] = [];
+            var lastNulls: list[bool] = [];
+            var wasExact = true;
+            if (s.recheckOrderBy) {
+                self.evalOrderBy(edits: lastVals, edits: lastNulls);
+                let c = cmpOrderByVals(lastVals, lastNulls, s.orderByVals, s.orderByNulls);
+                if (c < 0) {
+                    throw execError("index returned tuples in wrong order", "nodeIndexscan.c", 317,
+                        "IndexNextWithReorder");
+                }
+                wasExact = c == 0;
+            } else {
+                lastVals = s.orderByVals;
+                lastNulls = s.orderByNulls;
+            }
+            if (not wasExact or (hasTop and q.cmpTop(lastVals, lastNulls) < 0)) {
+                q.push(s.tid, lastVals, lastNulls);
+                continue;
+            }
+            return self.ss_ScanTupleSlot;
+        }
         return self.ss_ScanTupleSlot;
     }
 
@@ -119,6 +224,132 @@ pub safe func ExecInitIndexScan(node: Node, estate: EState, eflags: int): PlanSt
     st.setScanType(RelationGetDescr(cache, relid));
     st.initScanCommon(s.scanrelid);
     st.setKeys(ExecIndexBuildScanKeys(st, cache, info, s.indexqual));
-    if (info.relam == 405) { st.setRecheckQual(ExecInitQual(s.indexqualorig, buildContext(st))); }
+    if (info.relam != 403) { st.setRecheckQual(ExecInitQual(s.indexqualorig, buildContext(st))); }
+    if (s.indexorderby != None) {
+        let ok = ExecIndexBuildOrderByKeys(st, cache, info, s.indexorderby);
+        var exprs: list[ExprState] = [];
+        for (e in listCells(s.indexorderbyorig)) { exprs.push(ExecInitExpr(e, buildContext(st))); }
+        st.setOrderBy(ok, exprs);
+    }
     return st;
+}
+
+## cmp_orderbyvals for float8 ORDER BY values: NULLs last.
+func cmpOrderByVals(a: list[float], an: list[bool], b: list[float], bn: list[bool]): int {
+    for (var i = 0; i < a.length(); i = i + 1) {
+        if (an[i]) {
+            if (not bn[i]) { return 1; }
+        } else if (bn[i]) {
+            return -1;
+        } else {
+            let c = float8_cmp_internal(a[i], b[i]);
+            if (c != 0) { return c; }
+        }
+    }
+    return 0;
+}
+
+## The reorder queue of IndexNextWithReorder: a pairing heap (lib/pairingheap.c, kept as an arena of item
+## numbers) of heap TIDs by ORDER BY values, smallest first (reorderqueue_cmp).
+class ReorderQueue {
+    let n: int;
+    pub var tids: list[int] = [];
+    var vals: list[float] = [];
+    var nulls: list[bool] = [];
+    var firstChild: list[int] = [];
+    var nextSibling: list[int] = [];
+    pub var root: int = -1;
+
+    func constructor(n: int) { self.n = n; }
+
+    ## reorderqueue_cmp: > 0 when item `a` comes first.
+    func cmpItems(a: int, b: int): int {
+        for (var i = 0; i < self.n; i = i + 1) {
+            let na = self.nulls[a * self.n + i];
+            let nb = self.nulls[b * self.n + i];
+            if (na) {
+                if (not nb) { return -1; }
+            } else if (nb) {
+                return 1;
+            } else {
+                let c = float8_cmp_internal(self.vals[a * self.n + i], self.vals[b * self.n + i]);
+                if (c != 0) { return 0 - c; }
+            }
+        }
+        return 0;
+    }
+
+    ## cmp_orderbyvals(the top item's values, `v`).
+    func cmpTop(v: list[float], vn: list[bool]): int {
+        var tv: list[float] = [];
+        var tn: list[bool] = [];
+        for (var i = 0; i < self.n; i = i + 1) {
+            tv.push(self.vals[self.root * self.n + i]);
+            tn.push(self.nulls[self.root * self.n + i]);
+        }
+        return cmpOrderByVals(tv, tn, v, vn);
+    }
+
+    modifier func merge(a0: int, b0: int): int {
+        var a = a0;
+        var b = b0;
+        if (a == -1) { return b; }
+        if (b == -1) { return a; }
+        if (self.cmpItems(a, b) < 0) {
+            let t = a;
+            a = b;
+            b = t;
+        }
+        self.nextSibling[b] = self.firstChild[a];
+        self.firstChild[a] = b;
+        return a;
+    }
+
+    modifier func push(tid: int, v: list[float], vn: list[bool]): void {
+        let id = self.tids.length();
+        self.tids.push(tid);
+        for (var i = 0; i < self.n; i = i + 1) {
+            self.vals.push(v[i]);
+            self.nulls.push(vn[i]);
+        }
+        self.firstChild.push(-1);
+        self.nextSibling.push(-1);
+        self.root = self.merge(self.root, id);
+        self.nextSibling[self.root] = -1;
+    }
+
+    modifier func mergeChildren(children: int): int {
+        if (children == -1 or self.nextSibling[children] == -1) { return children; }
+        var next = children;
+        var pairs = -1;
+        while (true) {
+            var curr = next;
+            if (curr == -1) { break; }
+            if (self.nextSibling[curr] == -1) {
+                self.nextSibling[curr] = pairs;
+                pairs = curr;
+                break;
+            }
+            let sib = self.nextSibling[curr];
+            next = self.nextSibling[sib];
+            curr = self.merge(curr, sib);
+            self.nextSibling[curr] = pairs;
+            pairs = curr;
+        }
+        var newroot = pairs;
+        next = self.nextSibling[pairs];
+        while (next != -1) {
+            let curr = next;
+            next = self.nextSibling[curr];
+            newroot = self.merge(newroot, curr);
+        }
+        return newroot;
+    }
+
+    modifier func removeFirst(): int {
+        let result = self.root;
+        self.root = self.mergeChildren(self.firstChild[result]);
+        if (self.root != -1) { self.nextSibling[self.root] = -1; }
+        return result;
+    }
 }

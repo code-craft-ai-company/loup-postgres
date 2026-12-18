@@ -63,7 +63,7 @@ FAMILIES = [
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
-             "backend.catalog.objectaddress"]),
+             "backend.catalog.objectaddress", "amutils"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),

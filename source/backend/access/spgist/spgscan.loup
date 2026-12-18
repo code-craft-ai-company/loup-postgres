@@ -1,0 +1,616 @@
+@mode(host.dual)
+
+# Scans of an SP-GiST index: a search driven by a pairing heap of inner tuples and heap items, ordered by the
+# ORDER BY distances (NULLs and the NULL tree last); a plain scan reports a leaf chain's matches at a time.
+# Upstream: src/backend/access/spgist/spgscan.c (pairingheap_SpGistSearchItem_cmp, spgAddStartItem,
+# resetSpGistScanOpaque, spgPrepareScanKeys, spgbeginscan, spgrescan, spgNewHeapItem, spgLeafTest,
+# spgInnerTest, spgTestLeafTuple, spgWalk, storeBitmap, spggetbitmap, storeGettuple, spggettuple).
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdGetOffset, InvalidOffsetNumber,
+    FirstOffsetNumber);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage);
+from backend.access.spgist.spgist_private import (SpGistState, LeafValues, SpgInnerIn, SpgInnerOut, SpgLeafIn,
+    SpgLeafOut, spgError, SpGistPageIsLeaf, SpGistPageStoresNulls, SpGistBlockIsRoot, sgTupstate,
+    SGLT_GET_NEXTOFFSET, sgltHeapPtr, sgdtPointer, sgitAllTheSame, sgitNNodes, sgitPrefixSize, sgitNodeOffsets,
+    sgntTid, ItemPointerIsValidTid, SPGIST_ROOT_BLKNO, SPGIST_NULL_BLKNO, SPGIST_LIVE, SPGIST_REDIRECT,
+    SPGIST_DEAD);
+from backend.access.spgist.spgutils import (initSpGistState);
+from backend.access.common.scankey import (ScanKey, SK_ISNULL, SK_SEARCHNULL, SK_SEARCHNOTNULL);
+from backend.access.index.genam import (IndexScanDesc, TIDBitmap);
+from backend.access.heap.heapam import (HeapSlotDeformer, heap_hot_fetch);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.time.snapmgr import (Snapshot);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from port.libm import (isnan, get_float8_infinity);
+
+## A scan of an SP-GiST index of a heap relation.
+pub class SpGistScanDesc : IndexScanDesc {
+    let st: SpGistState;
+    let index: Relation;
+    let heap: Relation;
+    let snapshot: Snapshot;
+    let heapDeformer: HeapSlotDeformer;
+    # spgPrepareScanKeys's results
+    var searchNulls: bool = false;
+    var searchNonNulls: bool = false;
+    var qualKeys: list[ScanKey] = [];
+    var nonNullOrderBys: list[ScanKey] = [];
+    var nonNullOrderByOffsets: list[int] = [];
+    var firstCall: bool = true;
+    var wantBitmap: bool = false;
+    # the search items (SpGistSearchItem): heap TID or (block, offset) of an inner/leaf tuple, NULL tree, heap
+    # item, level, reconstructed/leaf value, traversal value, rechecks, the distances (one per non-NULL ORDER BY)
+    # and the INCLUDE values of a heap item (an index into `itemVals`, -1: none)
+    var qPtr: list[int] = [];
+    var qIsNull: list[bool] = [];
+    var qIsLeaf: list[bool] = [];
+    var qLevel: list[int] = [];
+    var qValue: list[Option[Datum]] = [];
+    var qTraversal: list[Option[Datum]] = [];
+    var qRecheck: list[bool] = [];
+    var qRecheckDist: list[bool] = [];
+    var qDist: list[float] = [];
+    var qVals: list[int] = [];
+    var itemVals: list[LeafValues] = [];
+    # the pairing heap over item numbers (-1: none)
+    var phFirstChild: list[int] = [];
+    var phNextSibling: list[int] = [];
+    var phRoot: int = -1;
+    # the results of the last walk (storeGettuple)
+    var rTid: list[int] = [];
+    var rRecheck: list[bool] = [];
+    var rRecheckDist: list[bool] = [];
+    var rDist: list[list[float]] = [];
+    var rDistNull: list[list[bool]] = [];
+    var rVals: list[LeafValues] = [];
+    var iPtr: int = 0;
+    var reportedSome: bool = false;
+    var bitmapLossy: bool = false;
+
+    pub func constructor(info: IndexRelInfo, itupDesc: TupleDesc, st: SpGistState, index: Relation, heap: Relation,
+            snapshot: Snapshot, heapDeformer: HeapSlotDeformer) {
+        super(info, itupDesc);
+        self.st = st;
+        self.index = index;
+        self.heap = heap;
+        self.snapshot = snapshot;
+        self.heapDeformer = heapDeformer;
+    }
+
+    ## spgrescan.
+    override pub safe modifier func rescan(keys: list[ScanKey], forward: bool): void {
+        self.keys = keys;
+        self.forward = forward;
+        self.tid = -1;
+        self.prepareScanKeys();
+        self.resetScan();
+    }
+
+    ## spgPrepareScanKeys.
+    safe modifier func prepareScanKeys(): void {
+        var nn: list[ScanKey] = [];
+        var offs: list[int] = [];
+        for (k in self.orderBys) {
+            if ((k.flags & SK_ISNULL) != 0) {
+                offs.push(-1);
+            } else {
+                offs.push(nn.length());
+                nn.push(k);
+            }
+        }
+        self.nonNullOrderBys = nn;
+        self.nonNullOrderByOffsets = offs;
+        var qk: list[ScanKey] = [];
+        if (self.keys.length() == 0) {
+            self.searchNulls = true;
+            self.searchNonNulls = true;
+            self.qualKeys = qk;
+            return;
+        }
+        var qualOk = true;
+        var haveIsNull = false;
+        var haveNotNull = false;
+        for (k in self.keys) {
+            if ((k.flags & SK_SEARCHNULL) != 0) {
+                haveIsNull = true;
+            } else if ((k.flags & SK_SEARCHNOTNULL) != 0) {
+                haveNotNull = true;
+            } else if ((k.flags & SK_ISNULL) != 0) {
+                qualOk = false;
+                break;
+            } else {
+                qk.push(k);
+                haveNotNull = true;
+            }
+        }
+        if (haveIsNull and haveNotNull) { qualOk = false; }
+        if (qualOk) {
+            self.searchNulls = haveIsNull;
+            self.searchNonNulls = haveNotNull;
+            self.qualKeys = qk;
+        } else {
+            self.searchNulls = false;
+            self.searchNonNulls = false;
+            let none: list[ScanKey] = [];
+            self.qualKeys = none;
+        }
+    }
+
+    ## resetSpGistScanOpaque.
+    safe modifier func resetScan(): void {
+        self.qPtr = [];
+        self.qIsNull = [];
+        self.qIsLeaf = [];
+        self.qLevel = [];
+        self.qValue = [];
+        self.qTraversal = [];
+        self.qRecheck = [];
+        self.qRecheckDist = [];
+        self.qDist = [];
+        self.qVals = [];
+        self.itemVals = [];
+        self.phFirstChild = [];
+        self.phNextSibling = [];
+        self.phRoot = -1;
+        self.rTid = [];
+        self.rRecheck = [];
+        self.rRecheckDist = [];
+        self.rDist = [];
+        self.rDistNull = [];
+        self.rVals = [];
+        self.iPtr = 0;
+        var zero: list[float] = [];
+        for (var i = 0; i < self.nonNullOrderBys.length(); i = i + 1) { zero.push(0.0); }
+        if (self.searchNulls) { self.addStartItem(true, zero); }
+        if (self.searchNonNulls) { self.addStartItem(false, zero); }
+    }
+
+    safe modifier func addStartItem(isnull: bool, zero: list[float]): void {
+        var blk = SPGIST_ROOT_BLKNO;
+        if (isnull) { blk = SPGIST_NULL_BLKNO; }
+        let id = self.newItem(blk * 65536 + FirstOffsetNumber, isnull, false, 0, None, None, false, false, zero, -1);
+        self.phAdd(id);
+    }
+
+    ## spgAllocSearchItem and the fields every caller sets.
+    modifier func newItem(ptr: int, isnull: bool, isLeaf: bool, level: int, value: Option[Datum],
+            traversal: Option[Datum], recheck: bool, recheckDist: bool, distances: list[float], vals: int): int {
+        let id = self.qPtr.length();
+        self.qPtr.push(ptr);
+        self.qIsNull.push(isnull);
+        self.qIsLeaf.push(isLeaf);
+        self.qLevel.push(level);
+        self.qValue.push(value);
+        self.qTraversal.push(traversal);
+        self.qRecheck.push(recheck);
+        self.qRecheckDist.push(recheckDist);
+        let n = self.nonNullOrderBys.length();
+        for (var i = 0; i < n; i = i + 1) {
+            if (i < distances.length()) { self.qDist.push(distances[i]); } else { self.qDist.push(0.0); }
+        }
+        self.qVals.push(vals);
+        self.phFirstChild.push(-1);
+        self.phNextSibling.push(-1);
+        return id;
+    }
+
+    # ------------------------------------------------------------ the pairing heap
+
+    ## pairingheap_SpGistSearchItem_cmp: > 0 when `a` comes first.
+    func itemCmp(a: int, b: int): int {
+        if (self.qIsNull[a]) {
+            if (not self.qIsNull[b]) { return -1; }
+        } else if (self.qIsNull[b]) {
+            return 1;
+        } else {
+            let n = self.nonNullOrderBys.length();
+            for (var i = 0; i < n; i = i + 1) {
+                let da = self.qDist[a * n + i];
+                let db = self.qDist[b * n + i];
+                if (isnan(da) and isnan(db)) { continue; }
+                if (isnan(da)) { return -1; }
+                if (isnan(db)) { return 1; }
+                if (da != db) {
+                    if (da < db) { return 1; }
+                    return -1;
+                }
+            }
+        }
+        if (self.qIsLeaf[a] and not self.qIsLeaf[b]) { return 1; }
+        if (not self.qIsLeaf[a] and self.qIsLeaf[b]) { return -1; }
+        return 0;
+    }
+
+    modifier func phMerge(a0: int, b0: int): int {
+        var a = a0;
+        var b = b0;
+        if (a == -1) { return b; }
+        if (b == -1) { return a; }
+        if (self.itemCmp(a, b) < 0) {
+            let t = a;
+            a = b;
+            b = t;
+        }
+        self.phNextSibling[b] = self.phFirstChild[a];
+        self.phFirstChild[a] = b;
+        return a;
+    }
+
+    modifier func phAdd(node: int): void {
+        self.phFirstChild[node] = -1;
+        self.phRoot = self.phMerge(self.phRoot, node);
+        self.phNextSibling[self.phRoot] = -1;
+    }
+
+    modifier func phMergeChildren(children: int): int {
+        if (children == -1 or self.phNextSibling[children] == -1) { return children; }
+        var next = children;
+        var pairs = -1;
+        while (true) {
+            var curr = next;
+            if (curr == -1) { break; }
+            if (self.phNextSibling[curr] == -1) {
+                self.phNextSibling[curr] = pairs;
+                pairs = curr;
+                break;
+            }
+            let sib = self.phNextSibling[curr];
+            next = self.phNextSibling[sib];
+            curr = self.phMerge(curr, sib);
+            self.phNextSibling[curr] = pairs;
+            pairs = curr;
+        }
+        var newroot = pairs;
+        next = self.phNextSibling[pairs];
+        while (next != -1) {
+            let curr = next;
+            next = self.phNextSibling[curr];
+            newroot = self.phMerge(newroot, curr);
+        }
+        return newroot;
+    }
+
+    modifier func phRemoveFirst(): int {
+        let result = self.phRoot;
+        let children = self.phFirstChild[result];
+        self.phRoot = self.phMergeChildren(children);
+        if (self.phRoot != -1) { self.phNextSibling[self.phRoot] = -1; }
+        return result;
+    }
+
+    func itemDistances(item: int): list[float] {
+        let n = self.nonNullOrderBys.length();
+        var out: list[float] = [];
+        for (var i = 0; i < n; i = i + 1) { out.push(self.qDist[item * n + i]); }
+        return out;
+    }
+
+    # ------------------------------------------------------------ the search
+
+    ## storeGettuple / storeBitmap.
+    safe modifier func storeRes(heapPtr: int, leafValue: Option[Datum], isnull: bool, vals: Option[LeafValues],
+            recheck: bool, recheckDist: bool, distances: list[float]): void {
+        if (self.wantBitmap) {
+            self.rTid.push(heapPtr);
+            if (recheck) { self.bitmapLossy = true; }
+            return;
+        }
+        self.rTid.push(heapPtr);
+        self.rRecheck.push(recheck);
+        self.rRecheckDist.push(recheckDist);
+        let norderbys = self.orderBys.length();
+        var d: list[float] = [];
+        var dn: list[bool] = [];
+        if (norderbys > 0) {
+            for (var i = 0; i < norderbys; i = i + 1) {
+                let off = self.nonNullOrderByOffsets[i];
+                if (isnull or self.nonNullOrderBys.length() == 0 or off < 0) {
+                    d.push(0.0);
+                    dn.push(true);
+                } else {
+                    d.push(distances[off]);
+                    dn.push(false);
+                }
+            }
+        }
+        self.rDist.push(d);
+        self.rDistNull.push(dn);
+        if (self.wantItup) {
+            var lv = LeafValues();
+            let st = self.st;
+            for (var i = 0; i < st.natts; i = i + 1) {
+                if (i == 0) {
+                    if (isnull) {
+                        lv.words.push(0);
+                        lv.refs.push(noRef());
+                        lv.nulls.push(true);
+                    } else {
+                        var value = noRef();
+                        match leafValue {
+                            Some(v) => { value = v; }
+                            None => { }
+                        }
+                        if (st.attType.attbyval) {
+                            lv.words.push(st.opclass.outputWord(value));
+                            lv.refs.push(noRef());
+                        } else {
+                            lv.words.push(0);
+                            lv.refs.push(st.opclass.outputRef(value));
+                        }
+                        lv.nulls.push(false);
+                    }
+                } else {
+                    match vals {
+                        Some(v) => {
+                            lv.words.push(v.words[i]);
+                            lv.refs.push(v.refs[i]);
+                            lv.nulls.push(v.nulls[i]);
+                        }
+                        None => {
+                            lv.words.push(0);
+                            lv.refs.push(noRef());
+                            lv.nulls.push(true);
+                        }
+                    }
+                }
+            }
+            self.rVals.push(lv);
+        }
+    }
+
+    ## spgLeafTest.
+    safe modifier func leafTest(item: int, page: PageData, o: int, isnull: bool): bool {
+        var leafValue: Option[Datum] = None;
+        var distances: list[float] = [];
+        var result = true;
+        var recheck = false;
+        var recheckDist = false;
+        let st = self.st;
+        if (not isnull) {
+            var cin = SpgLeafIn();
+            cin.keys = self.qualKeys;
+            cin.orderbys = self.nonNullOrderBys;
+            cin.reconstructedValue = self.qValue[item];
+            cin.traversalValue = self.qTraversal[item];
+            cin.level = self.qLevel[item];
+            cin.returnData = self.wantItup;
+            cin.leafDatum = st.leafDatum(page, o);
+            cin.collation = st.info.collation[0];
+            var out = SpgLeafOut();
+            result = st.opclass.leafConsistent(cin, edits: out);
+            recheck = out.recheck;
+            recheckDist = out.recheckDistances;
+            leafValue = out.leafValue;
+            distances = out.distances;
+        }
+        if (result) {
+            var vals: Option[LeafValues] = None;
+            if (self.wantItup and st.natts > 1) {
+                let lv = st.deformLeaf(page, o, st.natts, isnull);
+                vals = Some(lv);
+            }
+            if (self.nonNullOrderBys.length() > 0) {
+                var vi = -1;
+                match vals {
+                    Some(v) => {
+                        self.itemVals.push(v);
+                        vi = self.itemVals.length() - 1;
+                    }
+                    None => { }
+                }
+                var lvOut: Option[Datum] = None;
+                if (self.wantItup and not isnull) { lvOut = leafValue; }
+                let id = self.newItem(sgltHeapPtr(page, o), isnull, true, self.qLevel[item], lvOut, None, recheck,
+                    recheckDist, distances, vi);
+                self.phAdd(id);
+            } else {
+                self.storeRes(sgltHeapPtr(page, o), leafValue, isnull, vals, recheck, false, distances);
+                self.reportedSome = true;
+            }
+        }
+        return result;
+    }
+
+    ## spgInnerTest.
+    safe modifier func innerTest(item: int, page: PageData, o: int, isnull: bool): void {
+        let st = self.st;
+        let nNodes = sgitNNodes(page, o);
+        var out = SpgInnerOut();
+        if (not isnull) {
+            var cin = SpgInnerIn();
+            cin.keys = self.qualKeys;
+            cin.orderbys = self.nonNullOrderBys;
+            cin.reconstructedValue = self.qValue[item];
+            cin.traversalValue = self.qTraversal[item];
+            cin.level = self.qLevel[item];
+            cin.returnData = self.wantItup;
+            cin.allTheSame = sgitAllTheSame(page, o);
+            cin.hasPrefix = sgitPrefixSize(page, o) > 0;
+            cin.prefixDatum = st.innerPrefix(page, o);
+            cin.nNodes = nNodes;
+            cin.nodeLabels = st.extractNodeLabels(page, o);
+            cin.collation = st.info.collation[0];
+            st.opclass.innerConsistent(cin, edits: out);
+        } else {
+            out.nNodes = nNodes;
+            var nn: list[int] = [];
+            for (var i = 0; i < nNodes; i = i + 1) { nn.push(i); }
+            out.nodeNumbers = nn;
+        }
+        if (sgitAllTheSame(page, o) and out.nNodes != 0 and out.nNodes != nNodes) {
+            throw spgError("inconsistent inner_consistent results for allTheSame inner tuple", "spgscan.c", 695,
+                "spgInnerTest");
+        }
+        if (out.nNodes == 0) { return; }
+        let nodes = sgitNodeOffsets(page, o);
+        var inf: list[float] = [];
+        for (var i = 0; i < self.nonNullOrderBys.length(); i = i + 1) { inf.push(get_float8_infinity()); }
+        for (var i = 0; i < out.nNodes; i = i + 1) {
+            let nodeN = out.nodeNumbers[i];
+            let tid = sgntTid(page, nodes[nodeN]);
+            if (not ItemPointerIsValidTid(tid)) { continue; }
+            var distances = inf;
+            if (out.distances.length() > 0) { distances = out.distances[i]; }
+            var level = self.qLevel[item];
+            if (out.levelAdds.length() > 0) { level = level + out.levelAdds[i]; }
+            var value: Option[Datum] = None;
+            if (out.reconstructedValues.length() > 0) { value = Some(out.reconstructedValues[i]); }
+            var trav: Option[Datum] = None;
+            if (out.traversalValues.length() > 0) { trav = Some(out.traversalValues[i]); }
+            let id = self.newItem(tid, isnull, false, level, value, trav, false, false, distances, -1);
+            self.phAdd(id);
+        }
+    }
+
+    ## spgWalk.
+    safe modifier func walk(scanWholeIndex: bool): void {
+        self.reportedSome = false;
+        while (scanWholeIndex or not self.reportedSome) {
+            if (self.phRoot == -1) { break; }
+            let item = self.phRemoveFirst();
+            var redirect = true;
+            while (redirect) {
+                redirect = false;
+                if (self.qIsLeaf[item]) {
+                    var vals: Option[LeafValues] = None;
+                    if (self.qVals[item] >= 0) {
+                        let lv = self.itemVals[self.qVals[item]];
+                        vals = Some(lv);
+                    }
+                    self.storeRes(self.qPtr[item], self.qValue[item], self.qIsNull[item], vals, self.qRecheck[item],
+                        self.qRecheckDist[item], self.itemDistances(item));
+                    self.reportedSome = true;
+                    continue;
+                }
+                let blkno = self.qPtr[item] / 65536;
+                var offset = self.qPtr[item] % 65536;
+                let buffer = ReadBuffer(self.index.br, blkno);
+                let page = BufferGetPage(buffer);
+                let isnull = SpGistPageStoresNulls(page);
+                if (SpGistPageIsLeaf(page)) {
+                    let max = PageGetMaxOffsetNumber(page);
+                    if (SpGistBlockIsRoot(blkno)) {
+                        for (var off = FirstOffsetNumber; off <= max; off = off + 1) {
+                            self.testLeafTuple(item, page, off, isnull, true);
+                        }
+                    } else {
+                        while (offset != InvalidOffsetNumber) {
+                            let r = self.testLeafTuple(item, page, offset, isnull, false);
+                            if (r == -1) {
+                                redirect = true;
+                                break;
+                            }
+                            offset = r;
+                        }
+                    }
+                } else {
+                    let o = ItemIdGetOffset(page, offset);
+                    let state = sgTupstate(page, o);
+                    if (state != SPGIST_LIVE) {
+                        if (state == SPGIST_REDIRECT) {
+                            self.qPtr[item] = sgdtPointer(page, o);
+                            redirect = true;
+                        } else {
+                            ReleaseBuffer(buffer);
+                            throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgscan.c", 905,
+                                "spgWalk");
+                        }
+                    } else {
+                        self.innerTest(item, page, o, isnull);
+                    }
+                }
+                ReleaseBuffer(buffer);
+            }
+        }
+    }
+
+    ## spgTestLeafTuple: the next offset of the chain (InvalidOffsetNumber at its end), or -1 when the item
+    ## was redirected (its pointer updated).
+    safe modifier func testLeafTuple(item: int, page: PageData, offset: int, isnull: bool, isroot: bool): int {
+        let o = ItemIdGetOffset(page, offset);
+        let state = sgTupstate(page, o);
+        if (state != SPGIST_LIVE) {
+            if (not isroot) {
+                if (state == SPGIST_REDIRECT) {
+                    self.qPtr[item] = sgdtPointer(page, o);
+                    return -1;
+                }
+                if (state == SPGIST_DEAD) { return InvalidOffsetNumber; }
+            }
+            throw spgError("unexpected SPGiST tuple state: " + state.to_string(), "spgscan.c", 793,
+                "spgTestLeafTuple");
+        }
+        self.leafTest(item, page, o, isnull);
+        return SGLT_GET_NEXTOFFSET(page, o);
+    }
+
+    ## The result `i` of the last walk into the scan's output fields.
+    safe modifier func emit(i: int): void {
+        self.tid = self.rTid[i];
+        self.recheck = self.rRecheck[i];
+        if (self.orderBys.length() > 0) {
+            self.orderByVals = self.rDist[i];
+            self.orderByNulls = self.rDistNull[i];
+            self.recheckOrderBy = self.rRecheckDist[i];
+        }
+        if (self.wantItup) {
+            let lv = self.rVals[i];
+            var it = self.itup;
+            it.clear();
+            for (var k = 0; k < self.st.natts; k = k + 1) { it.setValue(k, lv.words[k], lv.refs[k], lv.nulls[k]); }
+            it.storeVirtual();
+        }
+    }
+
+    ## spggettuple.
+    override pub safe modifier func getNextTid(): bool {
+        self.wantBitmap = false;
+        while (true) {
+            if (self.iPtr < self.rTid.length()) {
+                self.emit(self.iPtr);
+                self.iPtr = self.iPtr + 1;
+                return true;
+            }
+            self.rTid = [];
+            self.rRecheck = [];
+            self.rRecheckDist = [];
+            self.rDist = [];
+            self.rDistNull = [];
+            self.rVals = [];
+            self.iPtr = 0;
+            self.walk(false);
+            if (self.rTid.length() == 0) { break; }
+        }
+        self.tid = -1;
+        return false;
+    }
+
+    ## spggetbitmap.
+    override pub safe modifier func getBitmap(edits tbm: TIDBitmap): bool {
+        self.wantBitmap = true;
+        self.wantItup = false;
+        self.bitmapLossy = false;
+        self.rTid = [];
+        self.walk(true);
+        for (t in self.rTid) { tbm.add(t); }
+        self.rTid = [];
+        return self.bitmapLossy;
+    }
+
+    override pub safe modifier func fetchHeap(edits slot: TupleTableSlot): bool {
+        return heap_hot_fetch(self.heap, self.tid / 65536, self.tid % 65536, self.snapshot, self.heapDeformer,
+            edits: slot) != 0;
+    }
+}
+
+## spgbeginscan: a scan of `index` whose heap tuples go into `slot`.
+pub safe func spgbeginscan(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, heap: Relation,
+        index: Relation, snapshot: Snapshot, edits slot: TupleTableSlot): IndexScanDesc {
+    let st = initSpGistState(cache, info, index, false);
+    let d = HeapSlotDeformer(heap.desc, heap.relid);
+    slot.setDeformer(d);
+    return SpGistScanDesc(info, itupDesc, st, index, heap, snapshot, d);
+}

@@ -1,0 +1,872 @@
+@mode(host.dual)
+
+# The GIN access method's pages, entry tuples, posting lists and per-index state (GinState), with the operator
+# class interface.
+# Upstream: src/include/access/gin_private.h, src/include/access/ginblock.h, src/backend/access/gin/ginutil.c
+# (initGinState, gintuple_get_attrnum, gintuple_get_key, GinNewBuffer, GinInitPage, GinInitMetabuffer,
+# ginCompareEntries, ginCompareAttEntries, ginExtractEntries, ginGetStats, ginUpdateStats),
+# ginentrypage.c (GinFormTuple, ginReadTuple) and ginpostinglist.c (ginCompressPostingList,
+# ginPostingListDecode).
+#
+# The on-disk format is ours (specs/storage.md), modelled on upstream's so that the page counts the planner
+# reads (the metapage statistics, relpages) and the pending list's page count come out alike:
+# - block 0 is the metapage (the pending list's head and tail, the statistics, and a list of free pages that
+#   stands in for the free space map), block 1 the root of the entry tree;
+# - every page has upstream's 8-byte GinPageOpaqueData (rightlink, maxoff, flags) as its special space;
+# - entry pages hold upstream's entry tuples (index_form_tuple of [attnum,] key, the NULL category byte, the
+#   posting list in upstream's compressed segment form after the key, its offset and count in t_tid); an
+#   internal entry page's tuples carry the key of their child's first tuple and the child's block in t_tid;
+# - a posting list too large for its entry tuple goes to a "posting chain" of data pages (upstream: a posting
+#   tree), each holding a varbyte-coded run of ascending TIDs, linked by rightlink;
+# - pending list pages hold upstream's pending tuples (ginfast.c).
+# One backend at a time writes an index: there are no buffer locks, and WAL is not written.
+#
+# The support functions of an operator class are not called through the function manager (their arguments are
+# pointers to arrays): GinOpclass is their Loup interface, implemented for the built-in operator classes in
+# ginarrayproc.loup and tsginidx.loup, chosen by the prosrc of the extractValue function. The compare function
+# (support 1) is called through the function manager, except the C-collation text comparisons of tsvector_ops
+# and jsonb_ops, which are done here.
+
+from backend.storage.page.bufpage import (PageData, PageInit, PageGetMaxOffsetNumber, ItemIdGetOffset, getU8,
+    getU16, getU32, setU8, setU16, setU32, getI64, setI64, copyBytes, MAXALIGN, BLCKSZ);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty, ExtendBufferedRelBy);
+from backend.access.common.heaptuple import (HeapDesc, fetchByval, refFromBytes, varSizeAny, varHdrSize);
+from backend.access.nbtree.nbtpage import (index_form_tuple, itDataOff, itSize, itSetSize);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache, SearchSysCache1);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.syscache_ids import (PROCOID, AMPROCNUM, RELOID);
+from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_prosrc);
+from backend.catalog.generated.pg_amproc_d import (Anum_pg_amproc_amproc);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_reloptions);
+from backend.executor.execCompare import (comparatorInfo, isWordComparator);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_FEATURE_NOT_SUPPORTED);
+
+pub const GIN_METAPAGE_BLKNO: int = 0;
+pub const GIN_ROOT_BLKNO: int = 1;
+pub const InvalidBlockNumber: int = 4294967295;
+pub const GIN_CURRENT_VERSION: int = 2;
+
+# GinPageOpaqueData flags
+pub const GIN_DATA: int = 1;
+pub const GIN_LEAF: int = 2;
+pub const GIN_DELETED: int = 4;
+pub const GIN_META: int = 8;
+pub const GIN_LIST: int = 16;
+pub const GIN_LIST_FULLROW: int = 32;
+pub const GIN_COMPRESSED: int = 128;
+
+# GinNullCategory
+pub const GIN_CAT_NORM_KEY: int = 0;
+pub const GIN_CAT_NULL_KEY: int = 1;
+pub const GIN_CAT_EMPTY_ITEM: int = 2;
+pub const GIN_CAT_NULL_ITEM: int = 3;
+pub const GIN_CAT_EMPTY_QUERY: int = -1;
+
+# search modes
+pub const GIN_SEARCH_MODE_DEFAULT: int = 0;
+pub const GIN_SEARCH_MODE_INCLUDE_EMPTY: int = 1;
+pub const GIN_SEARCH_MODE_ALL: int = 2;
+pub const GIN_SEARCH_MODE_EVERYTHING: int = 3;
+
+# support function numbers
+pub const GIN_COMPARE_PROC: int = 1;
+pub const GIN_EXTRACTVALUE_PROC: int = 2;
+pub const GIN_COMPARE_PARTIAL_PROC: int = 5;
+
+## GinMaxItemSize: MAXALIGN_DOWN((BLCKSZ - MAXALIGN(SizeOfPageHeaderData + 3 * sizeof(ItemIdData)) -
+## MAXALIGN(sizeof(GinPageOpaqueData))) / 3).
+pub const GinMaxItemSize: int = 2712;
+## GinListPageSize and GIN_PAGE_FREESIZE: BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - MAXALIGN(opaque).
+pub const GinListPageSize: int = 8160;
+pub const GIN_PAGE_FREESIZE: int = 8160;
+## GIN_TREE_POSTING: the t_tid offset of an entry tuple whose posting list is a posting chain.
+pub const GIN_TREE_POSTING: int = 65535;
+## GIN_ITUP_COMPRESSED: the flag bit of an entry tuple's posting offset.
+const GIN_ITUP_COMPRESSED: int = 2147483648;
+
+# ---------------------------------------------------------------- the page special space
+
+const OPAQUE: int = 8184;
+
+pub func GinPageGetRightlink(p: PageData): int { return getU32(p, OPAQUE); }
+pub func GinPageSetRightlink(edits p: PageData, v: int): void { setU32(edits: p, OPAQUE, v); }
+pub func GinPageGetMaxoff(p: PageData): int { return getU16(p, OPAQUE + 4); }
+pub func GinPageSetMaxoff(edits p: PageData, v: int): void { setU16(edits: p, OPAQUE + 4, v); }
+pub func GinPageGetFlags(p: PageData): int { return getU16(p, OPAQUE + 6); }
+pub func GinPageSetFlags(edits p: PageData, v: int): void { setU16(edits: p, OPAQUE + 6, v); }
+pub func GinPageIsLeaf(p: PageData): bool { return (GinPageGetFlags(p) & GIN_LEAF) != 0; }
+pub func GinPageIsData(p: PageData): bool { return (GinPageGetFlags(p) & GIN_DATA) != 0; }
+pub func GinPageIsList(p: PageData): bool { return (GinPageGetFlags(p) & GIN_LIST) != 0; }
+pub func GinPageIsDeleted(p: PageData): bool { return (GinPageGetFlags(p) & GIN_DELETED) != 0; }
+pub func GinPageHasFullRow(p: PageData): bool { return (GinPageGetFlags(p) & GIN_LIST_FULLROW) != 0; }
+
+## GinInitPage.
+pub func GinInitPage(edits p: PageData, flags: int): void {
+    PageInit(edits: p, 8);
+    GinPageSetFlags(edits: p, flags);
+    GinPageSetRightlink(edits: p, InvalidBlockNumber);
+    GinPageSetMaxoff(edits: p, 0);
+}
+
+# ---------------------------------------------------------------- the metapage
+
+const META_HEAD: int = 24;
+const META_TAIL: int = 28;
+const META_TAILFREE: int = 32;
+const META_NPENDPAGES: int = 36;
+const META_NPENDHEAP: int = 40;
+const META_NTOTAL: int = 48;
+const META_NENTRYPAGES: int = 52;
+const META_NDATAPAGES: int = 56;
+const META_NENTRIES: int = 64;
+const META_VERSION: int = 72;
+const META_NFREE: int = 80;
+const META_FREE: int = 84;
+const META_MAXFREE: int = 2000;
+
+## GinMetaPageData.
+pub class GinMeta {
+    pub var head: int = InvalidBlockNumber;
+    pub var tail: int = InvalidBlockNumber;
+    pub var tailFreeSize: int = 0;
+    pub var nPendingPages: int = 0;
+    pub var nPendingHeapTuples: int = 0;
+    pub var nTotalPages: int = 0;
+    pub var nEntryPages: int = 0;
+    pub var nDataPages: int = 0;
+    pub var nEntries: int = 0;
+    pub var ginVersion: int = GIN_CURRENT_VERSION;
+
+    pub func constructor() { }
+}
+
+## The metapage of `index`.
+pub safe func ginReadMeta(index: Relation): GinMeta {
+    let buf = ReadBuffer(index.br, GIN_METAPAGE_BLKNO);
+    let p = BufferGetPage(buf);
+    var m = GinMeta();
+    m.head = getU32(p, META_HEAD);
+    m.tail = getU32(p, META_TAIL);
+    m.tailFreeSize = getU32(p, META_TAILFREE);
+    m.nPendingPages = getU32(p, META_NPENDPAGES);
+    m.nPendingHeapTuples = getI64(p, META_NPENDHEAP);
+    m.nTotalPages = getU32(p, META_NTOTAL);
+    m.nEntryPages = getU32(p, META_NENTRYPAGES);
+    m.nDataPages = getU32(p, META_NDATAPAGES);
+    m.nEntries = getI64(p, META_NENTRIES);
+    m.ginVersion = getU32(p, META_VERSION);
+    ReleaseBuffer(buf);
+    return m;
+}
+
+## Store `m` into the metapage of `index`.
+pub safe func ginWriteMeta(index: Relation, m: GinMeta): void {
+    let buf = ReadBuffer(index.br, GIN_METAPAGE_BLKNO);
+    var p = BufferGetPage(buf);
+    setU32(edits: p, META_HEAD, m.head);
+    setU32(edits: p, META_TAIL, m.tail);
+    setU32(edits: p, META_TAILFREE, m.tailFreeSize);
+    setU32(edits: p, META_NPENDPAGES, m.nPendingPages);
+    setI64(edits: p, META_NPENDHEAP, m.nPendingHeapTuples);
+    setU32(edits: p, META_NTOTAL, m.nTotalPages);
+    setU32(edits: p, META_NENTRYPAGES, m.nEntryPages);
+    setU32(edits: p, META_NDATAPAGES, m.nDataPages);
+    setI64(edits: p, META_NENTRIES, m.nEntries);
+    setU32(edits: p, META_VERSION, m.ginVersion);
+    MarkBufferDirty(buf);
+    ReleaseBuffer(buf);
+}
+
+## GinInitMetabuffer: an empty metapage in block 0.
+pub safe func ginInitMetapage(index: Relation): void {
+    let bufs = ExtendBufferedRelBy(index.br, 1);
+    let buf = bufs[0];
+    var p = BufferGetPage(buf);
+    GinInitPage(edits: p, GIN_META);
+    setU32(edits: p, META_NFREE, 0);
+    # pd_lower past the metadata (and the free page list), as upstream's GinInitMetabuffer
+    setU16(edits: p, 12, META_FREE + 4 * META_MAXFREE);
+    MarkBufferDirty(buf);
+    ReleaseBuffer(buf);
+    var m = GinMeta();
+    ginWriteMeta(index, m);
+}
+
+## RecordFreeIndexPage: page `blkno` can be reused.
+pub safe func ginRecordFreePage(index: Relation, blkno: int): void {
+    let buf = ReadBuffer(index.br, GIN_METAPAGE_BLKNO);
+    var p = BufferGetPage(buf);
+    let n = getU32(p, META_NFREE);
+    if (n < META_MAXFREE) {
+        setU32(edits: p, META_FREE + 4 * n, blkno);
+        setU32(edits: p, META_NFREE, n + 1);
+        MarkBufferDirty(buf);
+    }
+    ReleaseBuffer(buf);
+}
+
+## GinNewBuffer: a free page (the lowest-numbered one recorded) or a new one at the end of the index.
+pub safe func GinNewBuffer(index: Relation): int {
+    let mbuf = ReadBuffer(index.br, GIN_METAPAGE_BLKNO);
+    var mp = BufferGetPage(mbuf);
+    let n = getU32(mp, META_NFREE);
+    if (n > 0) {
+        var best = 0;
+        for (var i = 1; i < n; i = i + 1) {
+            if (getU32(mp, META_FREE + 4 * i) < getU32(mp, META_FREE + 4 * best)) { best = i; }
+        }
+        let blkno = getU32(mp, META_FREE + 4 * best);
+        setU32(edits: mp, META_FREE + 4 * best, getU32(mp, META_FREE + 4 * (n - 1)));
+        setU32(edits: mp, META_NFREE, n - 1);
+        MarkBufferDirty(mbuf);
+        ReleaseBuffer(mbuf);
+        return ReadBuffer(index.br, blkno);
+    }
+    ReleaseBuffer(mbuf);
+    let bufs = ExtendBufferedRelBy(index.br, 1);
+    return bufs[0];
+}
+
+# ---------------------------------------------------------------- posting lists
+
+## itemptr_to_uint64 / uint64_to_itemptr (MaxHeapTuplesPerPageBits 11) for our TID ints (block * 65536 + offset).
+pub func ginTidToU64(tid: int): int { return ((tid / 65536) << 11) | (tid % 65536); }
+pub func ginU64ToTid(v: int): int { return (v >> 11) * 65536 + (v & 2047); }
+
+func varbyteLen(v0: int): int {
+    var v = v0;
+    var n = 1;
+    while (v > 127) {
+        v = v >> 7;
+        n = n + 1;
+    }
+    return n;
+}
+
+## A compressed posting list segment (GinPostingList) and how many of the TIDs it holds.
+pub class GinEncoded {
+    pub var bytes: list[int] = [];
+    pub var nwritten: int = 0;
+
+    pub func constructor() { }
+}
+
+## ginCompressPostingList: TIDs tids[from..] as one segment of at most `maxsize` bytes (header included): the
+## first TID raw (6 bytes), the byte count (2), the varbyte deltas, padded to an even size.
+pub safe func ginCompressPostingList(tids: list[int], start: int, maxsize: int): GinEncoded {
+    var out = GinEncoded();
+    let n = tids.length();
+    if (start >= n) { return out; }
+    var b: list[int] = [];
+    let first = tids[start];
+    let blk = first / 65536;
+    b.push((blk >> 16) & 255);
+    b.push((blk >> 24) & 255);
+    b.push(blk & 255);
+    b.push((blk >> 8) & 255);
+    b.push((first % 65536) & 255);
+    b.push(((first % 65536) >> 8) & 255);
+    b.push(0);
+    b.push(0);
+    var prev = ginTidToU64(first);
+    var nbytes = 0;
+    var i = start + 1;
+    let room = maxsize - 8;
+    while (i < n) {
+        let v = ginTidToU64(tids[i]);
+        var d = v - prev;
+        let len = varbyteLen(d);
+        if (nbytes + len > room) { break; }
+        while (d > 127) {
+            b.push((d & 127) | 128);
+            d = d >> 7;
+        }
+        b.push(d);
+        nbytes = nbytes + len;
+        prev = v;
+        i = i + 1;
+    }
+    b[6] = nbytes & 255;
+    b[7] = (nbytes >> 8) & 255;
+    if ((nbytes & 1) == 1) { b.push(0); }
+    out.bytes = b;
+    out.nwritten = i - start;
+    return out;
+}
+
+## ginPostingListDecode of the segment at `off` of `p`.
+pub safe func ginPostingListDecode(p: PageData, off: int): list[int] {
+    var out: list[int] = [];
+    let blk = (getU16(p, off) << 16) | getU16(p, off + 2);
+    let first = blk * 65536 + getU16(p, off + 4);
+    out.push(first);
+    let nbytes = getU16(p, off + 6);
+    var prev = ginTidToU64(first);
+    var pos = off + 8;
+    let end = off + 8 + nbytes;
+    while (pos < end) {
+        var v = 0;
+        var shift = 0;
+        while (true) {
+            let c = getU8(p, pos);
+            pos = pos + 1;
+            v = v | ((c & 127) << shift);
+            shift = shift + 7;
+            if (c < 128) { break; }
+        }
+        prev = prev + v;
+        out.push(ginU64ToTid(prev));
+    }
+    return out;
+}
+
+## The size of the segment at `off` (SizeOfGinPostingList).
+pub func ginSegmentSize(p: PageData, off: int): int {
+    let nbytes = getU16(p, off + 6);
+    return 8 + ((nbytes + 1) & (0 - 2));
+}
+
+## ginMergeItemPointers: the union of two ascending TID lists.
+pub func ginMergeTids(a: list[int], b: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    var j = 0;
+    let na = a.length();
+    let nb = b.length();
+    while (i < na or j < nb) {
+        if (j >= nb) {
+            out.push(a[i]);
+            i = i + 1;
+        } else if (i >= na) {
+            out.push(b[j]);
+            j = j + 1;
+        } else if (a[i] < b[j]) {
+            out.push(a[i]);
+            i = i + 1;
+        } else if (a[i] > b[j]) {
+            out.push(b[j]);
+            j = j + 1;
+        } else {
+            out.push(a[i]);
+            i = i + 1;
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------- the operator class interface
+
+## What extractValue / extractQuery return: the entries (in the executor's lanes) with their NULL flags, and
+## for a query the partial-match flags, a search mode and per-entry extra data (an opclass's own numbers).
+pub class GinEntries {
+    pub var words: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var nulls: list[bool] = [];
+    pub var partial: list[bool] = [];
+    pub var extra: list[int] = [];
+    pub var searchMode: int = 0;
+    ## The query as the opclass reads it again in consistent / comparePartial.
+    pub var query: Datum;
+
+    pub func constructor() { self.query = noRef(); }
+
+    pub modifier func add(word: int, ref: Datum, isnull: bool): void {
+        self.words.push(word);
+        self.refs.push(ref);
+        self.nulls.push(isnull);
+    }
+}
+
+## A GIN operator class's support functions (extractValue 2, extractQuery 3, consistent 4, comparePartial 5).
+pub class GinOpclass {
+    pub var canPartialMatch: bool = false;
+    ## Whether the compare function (support 1) is a C-collation comparison of text keys
+    ## (gin_cmp_tslexeme, gin_compare_jsonb), done without the function manager.
+    pub var textKeys: bool = false;
+
+    pub func constructor() { }
+
+    pub safe func extractValue(word: int, ref: Datum): GinEntries { return GinEntries(); }
+    pub safe func extractQuery(word: int, ref: Datum, strategy: int): GinEntries { return GinEntries(); }
+    ## consistent: `check` is the presence of each of the query's entries (nuserentries of them). The result's
+    ## bit 1 is the match, bit 2 the recheck flag.
+    pub safe func consistent(q: GinEntries, strategy: int, check: list[bool]): int { return 0; }
+    pub safe func comparePartial(q: GinEntries, i: int, strategy: int, keyWord: int, keyRef: Datum): int { return 1; }
+}
+
+# ---------------------------------------------------------------- GinState
+
+## A key of an index entry: its column (1-based), NULL category and value.
+pub class GinKey {
+    pub var attnum: int = 1;
+    pub var category: int = 0;
+    pub var word: int = 0;
+    pub var ref: Datum;
+
+    pub func constructor() { self.ref = noRef(); }
+}
+
+pub safe func makeGinKey(attnum: int, category: int, word: int, ref: Datum): GinKey {
+    var k = GinKey();
+    k.attnum = attnum;
+    k.category = category;
+    k.word = word;
+    k.ref = ref;
+    return k;
+}
+
+## GinState: what initGinState sets up for an index.
+pub class GinState {
+    pub let index: Relation;
+    pub let info: IndexRelInfo;
+    pub let natts: int;
+    pub let oneCol: bool;
+    ## The entry tuple descriptor of each column: (key) for a one-column index, (int2 attnum, key) otherwise.
+    pub let descs: list[HeapDesc];
+    pub let opclasses: list[GinOpclass];
+    ## How column i's keys are compared: 0 through cmpFcs[cmpIdx[i]], 1 as signed words, 2 as C-collation text.
+    pub let cmpKind: list[int];
+    pub let cmpIdx: list[int];
+    pub let cmpFcs: list[FunctionCallInfo];
+    pub let fastupdate: bool;
+    ## gin_pending_list_limit of the index (kB), -1: the GUC's.
+    pub let pendingListLimit: int;
+
+    pub func constructor(index: Relation, info: IndexRelInfo, natts: int, descs: list[HeapDesc],
+            opclasses: list[GinOpclass], cmpKind: list[int], cmpIdx: list[int], cmpFcs: list[FunctionCallInfo],
+            fastupdate: bool, pendingListLimit: int) {
+        self.index = index;
+        self.info = info;
+        self.natts = natts;
+        self.oneCol = natts == 1;
+        self.descs = descs;
+        self.opclasses = opclasses;
+        self.cmpKind = cmpKind;
+        self.cmpIdx = cmpIdx;
+        self.cmpFcs = cmpFcs;
+        self.fastupdate = fastupdate;
+        self.pendingListLimit = pendingListLimit;
+    }
+
+    ## The compare function of column `attnum` on two non-NULL keys.
+    pub safe func compareKeys(attnum: int, aw: int, ar: Datum, bw: int, br: Datum): int {
+        let kind = self.cmpKind[attnum - 1];
+        if (kind == 1) {
+            if (aw < bw) { return -1; }
+            if (aw > bw) { return 1; }
+            return 0;
+        }
+        if (kind == 2) { return ginTextCmp(ar, br); }
+        var fc = self.cmpFcs[self.cmpIdx[attnum - 1]];
+        let byval = self.descs[attnum - 1].attbyval[self.keyIndex()];
+        if (byval) {
+            setArg(edits: fc, 0, aw);
+            setArg(edits: fc, 1, bw);
+        } else {
+            setArgRef(edits: fc, 0, ar);
+            setArgRef(edits: fc, 1, br);
+        }
+        let r = FunctionCallInvoke(edits: fc) & 4294967295;
+        if (r >= 2147483648) { return -1; }
+        if (r > 0) { return 1; }
+        return 0;
+    }
+
+    ## The position of the key in an entry tuple's descriptor.
+    pub func keyIndex(): int {
+        if (self.oneCol) { return 0; }
+        return 1;
+    }
+
+    ## ginCompareEntries (same column).
+    pub safe func compareEntries(attnum: int, acat: int, aw: int, ar: Datum, bcat: int, bw: int, br: Datum): int {
+        if (acat != bcat) {
+            if (acat < bcat) { return -1; }
+            return 1;
+        }
+        if (acat != GIN_CAT_NORM_KEY) { return 0; }
+        return self.compareKeys(attnum, aw, ar, bw, br);
+    }
+
+    ## ginCompareAttEntries.
+    pub safe func compareAttEntries(a: GinKey, b: GinKey): int {
+        if (a.attnum != b.attnum) {
+            if (a.attnum < b.attnum) { return -1; }
+            return 1;
+        }
+        return self.compareEntries(a.attnum, a.category, a.word, a.ref, b.category, b.word, b.ref);
+    }
+}
+
+## C-collation comparison of two text keys (varstr_cmp with C_COLLATION_OID, tsCompareString).
+pub safe func ginTextCmp(a: Datum, b: Datum): int {
+    var sa = "";
+    var sb = "";
+    match a {
+        Datum.Text(v) => { sa = v; }
+        _ => { }
+    }
+    match b {
+        Datum.Text(v) => { sb = v; }
+        _ => { }
+    }
+    let la = sa.byteLength();
+    let lb = sb.byteLength();
+    var n = la;
+    if (lb < n) { n = lb; }
+    for (var i = 0; i < n; i = i + 1) {
+        let ca = sa.byteAt(i);
+        let cb = sb.byteAt(i);
+        if (ca != cb) {
+            if (ca < cb) { return -1; }
+            return 1;
+        }
+    }
+    if (la < lb) { return -1; }
+    if (la > lb) { return 1; }
+    return 0;
+}
+
+## The support function `procnum` of column `col` (0-based) of the index (0 when there is none).
+pub safe func ginSupportProc(cache: SysCache, info: IndexRelInfo, col: int, procnum: int): int {
+    let typ = info.opcintype[col];
+    match SearchSysCache(cache, AMPROCNUM, [CatDatum.Int(info.opfamily[col]), CatDatum.Int(typ), CatDatum.Int(typ),
+            CatDatum.Int(procnum)]) {
+        Some(t) => { return t.getOid(Anum_pg_amproc_amproc); }
+        None => { return 0; }
+    }
+}
+
+pub safe func ginProcSrc(cache: SysCache, procoid: int): string {
+    if (procoid == 0) { return ""; }
+    match SearchSysCache1(cache, PROCOID, CatDatum.Int(procoid)) {
+        Some(t) => { return t.getText(Anum_pg_proc_prosrc); }
+        None => { return ""; }
+    }
+}
+
+func ginRelOption(cache: SysCache, relid: int, name: string): string {
+    match SearchSysCache1(cache, RELOID, CatDatum.Int(relid)) {
+        Some(t) => {
+            match t.get(Anum_pg_class_reloptions) {
+                CatDatum.TextArray(opts) => {
+                    for (o in opts) {
+                        if (o.startsWith(name + "=")) { return o.substring(name.byteLength() + 1, o.byteLength()); }
+                    }
+                }
+                _ => { }
+            }
+        }
+        None => { }
+    }
+    return "";
+}
+
+## GinGetUseFastUpdate.
+pub safe func ginUseFastUpdate(cache: SysCache, relid: int): bool {
+    let v = ginRelOption(cache, relid, "fastupdate");
+    if (v == "") { return true; }
+    return v == "true" or v == "on" or v == "1" or v == "yes" or v == "t" or v == "y" or v == "TRUE" or v == "ON";
+}
+
+## The gin_pending_list_limit reloption (-1 when not set).
+pub safe func ginPendingListLimitOption(cache: SysCache, relid: int): int {
+    let v = ginRelOption(cache, relid, "gin_pending_list_limit");
+    if (v == "") { return -1; }
+    return v.toInt();
+}
+
+# ---------------------------------------------------------------- settings (GUCs)
+
+pub var gin_pending_list_limit: int = 4096;
+pub var gin_fuzzy_search_limit: int = 0;
+pub var gin_work_mem: int = 4096;
+pub var gin_maintenance_work_mem: int = 65536;
+
+pub func set_gin_settings(pendingListLimit: int, fuzzyLimit: int, workMem: int, maintenanceWorkMem: int): void {
+    gin_pending_list_limit = pendingListLimit;
+    gin_fuzzy_search_limit = fuzzyLimit;
+    gin_work_mem = workMem;
+    gin_maintenance_work_mem = maintenanceWorkMem;
+}
+
+## GinGetPendingListCleanupSize.
+pub func ginPendingListCleanupSize(st: GinState): int {
+    if (st.pendingListLimit >= 0) { return st.pendingListLimit; }
+    return gin_pending_list_limit;
+}
+
+pub func ginError(msg: string, file: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, msg, file, line, routine));
+}
+
+# ---------------------------------------------------------------- entry tuples
+
+## An entry tuple (or a pending tuple) built by GinFormTuple; `size` is -1 when it would exceed GinMaxItemSize.
+pub class GinTuple {
+    pub var buf: PageData;
+    pub var size: int = 0;
+
+    pub func constructor(buf: PageData, size: int) {
+        self.buf = buf;
+        self.size = size;
+    }
+}
+
+## GinFormTuple: the entry tuple of key (attnum, category, word, ref) with the posting data `data` (a compressed
+## segment, or none) of `nipd` TIDs.
+pub safe func GinFormTuple(st: GinState, attnum: int, category: int, word: int, ref: Datum, data: list[int],
+        nipd: int, errorTooBig: bool): GinTuple {
+    var words: list[int] = [];
+    var refs: list[Datum] = [];
+    var nulls: list[bool] = [];
+    if (not st.oneCol) {
+        words.push(attnum);
+        refs.push(noRef());
+        nulls.push(false);
+    }
+    let isnull = category != GIN_CAT_NORM_KEY;
+    if (isnull) {
+        words.push(0);
+        refs.push(noRef());
+    } else {
+        words.push(word);
+        refs.push(ref);
+    }
+    nulls.push(isnull);
+    let desc = st.descs[attnum - 1];
+    let t = index_form_tuple(desc, desc.natts, words, refs, nulls, 0);
+    var newsize = itSize(t, 0);
+    let catOff = ginCategoryOffset(st, t, 0);
+    if (isnull) {
+        if (catOff + 1 > newsize) { newsize = catOff + 1; }
+    }
+    newsize = (newsize + 1) & (0 - 2);
+    let postingOff = newsize;
+    newsize = MAXALIGN(newsize + data.length());
+    if (newsize > GinMaxItemSize) {
+        if (errorTooBig) {
+            throw PgError(makeError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "index row size " + newsize.to_string() +
+                " exceeds maximum " + GinMaxItemSize.to_string() + " for index \"" + st.index.relname + "\"",
+                "ginentrypage.c", 107, "GinFormTuple"));
+        }
+        return GinTuple(t, -1);
+    }
+    var out = PageData((newsize + 7) / 8);
+    copyBytes(edits: out, 0, t, 0, itSize(t, 0));
+    itSetSize(edits: out, 0, newsize);
+    # GinSetPostingOffset / GinSetNPosting in t_tid
+    let po = postingOff | GIN_ITUP_COMPRESSED;
+    setU16(edits: out, 0, (po >> 16) & 65535);
+    setU16(edits: out, 2, po & 65535);
+    setU16(edits: out, 4, nipd);
+    for (var i = 0; i < data.length(); i = i + 1) { setU8(edits: out, postingOff + i, data[i]); }
+    if (isnull) { setU8(edits: out, catOff, category); }
+    return GinTuple(out, newsize);
+}
+
+## GinCategoryOffset: where an entry tuple's NULL category byte is.
+func ginCategoryOffset(st: GinState, p: PageData, o: int): int {
+    var off = itDataOff(p, o);
+    if (not st.oneCol) { off = off + 2; }
+    return off;
+}
+
+## GinGetPostingOffset.
+pub func ginPostingOffset(p: PageData, o: int): int {
+    return ((getU16(p, o) << 16) | getU16(p, o + 2)) & (GIN_ITUP_COMPRESSED - 1);
+}
+
+## GinGetNPosting.
+pub func ginNPosting(p: PageData, o: int): int { return getU16(p, o + 4); }
+
+## GinIsPostingTree.
+pub func ginIsPostingTree(p: PageData, o: int): bool { return getU16(p, o + 4) == GIN_TREE_POSTING; }
+
+## GinGetPostingTree / GinGetDownlink: the block in t_tid.
+pub func ginTupleBlock(p: PageData, o: int): int { return (getU16(p, o) << 16) | getU16(p, o + 2); }
+
+## GinSetPostingTree / GinSetDownlink.
+pub func ginSetTupleBlock(edits p: PageData, o: int, blkno: int, posid: int): void {
+    setU16(edits: p, o, (blkno >> 16) & 65535);
+    setU16(edits: p, o + 2, blkno & 65535);
+    setU16(edits: p, o + 4, posid);
+}
+
+## gintuple_get_attrnum.
+pub safe func gintuple_get_attrnum(st: GinState, p: PageData, o: int): int {
+    if (st.oneCol) { return 1; }
+    return fetchByval(p, o + itDataOff(p, o), 2, st.descs[0].kind[0]);
+}
+
+## gintuple_get_key: the key of the entry tuple at `o` of `p` into `k`.
+pub safe func gintuple_get_key(st: GinState, p: PageData, o: int, edits k: GinKey): void {
+    let attnum = gintuple_get_attrnum(st, p, o);
+    k.attnum = attnum;
+    let hasNulls = (getU16(p, o + 6) & 32768) != 0;
+    let ki = st.keyIndex();
+    if (hasNulls and (getU8(p, o + 8) & (1 << ki)) == 0) {
+        k.category = getU8(p, o + ginCategoryOffset(st, p, o));
+        k.word = 0;
+        k.ref = noRef();
+        return;
+    }
+    k.category = GIN_CAT_NORM_KEY;
+    let desc = st.descs[attnum - 1];
+    let tp = o + itDataOff(p, o);
+    var off = 0;
+    if (not st.oneCol) { off = 2; }
+    let attlen = desc.attlen[ki];
+    if (desc.attbyval[ki]) {
+        off = alignUpGin(desc.alignby[ki], off);
+        k.word = fetchByval(p, tp + off, attlen, desc.kind[ki]);
+        k.ref = noRef();
+    } else if (attlen == -1) {
+        if (getU8(p, tp + off) == 0) { off = alignUpGin(desc.alignby[ki], off); }
+        let sz = varSizeAny(p, tp + off);
+        let hdr = varHdrSize(p, tp + off);
+        k.word = 0;
+        k.ref = refFromBytes(p, tp + off, sz, hdr, desc.kind[ki], desc.typid[ki], -1, desc.typmod[ki]);
+    } else if (attlen == -2) {
+        var sz = 0;
+        while (getU8(p, tp + off + sz) != 0) { sz = sz + 1; }
+        k.word = 0;
+        k.ref = refFromBytes(p, tp + off, sz + 1, 0, desc.kind[ki], desc.typid[ki], -2, desc.typmod[ki]);
+    } else {
+        off = alignUpGin(desc.alignby[ki], off);
+        k.word = 0;
+        k.ref = refFromBytes(p, tp + off, attlen, 0, desc.kind[ki], desc.typid[ki], attlen, desc.typmod[ki]);
+    }
+}
+
+func alignUpGin(a: int, off: int): int {
+    if (a <= 1) { return off; }
+    return (off + a - 1) / a * a;
+}
+
+## ginReadTuple: the TIDs of an entry tuple's inline posting list.
+pub safe func ginReadTuple(p: PageData, o: int): list[int] {
+    let n = ginNPosting(p, o);
+    if (n == 0) {
+        let none: list[int] = [];
+        return none;
+    }
+    let tids = ginPostingListDecode(p, o + ginPostingOffset(p, o));
+    if (tids.length() != n) {
+        throw ginError("number of items mismatch in GIN entry tuple, " + n.to_string() + " in tuple header, " +
+            tids.length().to_string() + " decoded", "ginentrypage.c", 176, "ginReadTuple");
+    }
+    return tids;
+}
+
+# ---------------------------------------------------------------- ginExtractEntries
+
+## ginExtractEntries: the sorted, distinct keys of value (word, ref, isNull) of column `attnum`, with their
+## categories in `cats`.
+pub class GinExtracted {
+    pub var words: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var cats: list[int] = [];
+
+    pub func constructor() { }
+}
+
+pub safe func ginExtractEntries(st: GinState, attnum: int, word: int, ref: Datum, isNull: bool): GinExtracted {
+    var out = GinExtracted();
+    if (isNull) {
+        out.words.push(0);
+        out.refs.push(noRef());
+        out.cats.push(GIN_CAT_NULL_ITEM);
+        return out;
+    }
+    let e = st.opclasses[attnum - 1].extractValue(word, ref);
+    let n = e.words.length();
+    if (n == 0) {
+        out.words.push(0);
+        out.refs.push(noRef());
+        out.cats.push(GIN_CAT_EMPTY_ITEM);
+        return out;
+    }
+    var hasNull = false;
+    var ws: list[int] = [];
+    var rs: list[Datum] = [];
+    for (var i = 0; i < n; i = i + 1) {
+        if (e.nulls[i]) {
+            hasNull = true;
+        } else {
+            ws.push(e.words[i]);
+            rs.push(e.refs[i]);
+        }
+    }
+    let order = ginSortKeys(st, attnum, ws, rs);
+    var lastW = 0;
+    var lastR = noRef();
+    var have = false;
+    for (i in order) {
+        let w = ws[i];
+        let r = rs[i];
+        if (have and st.compareKeys(attnum, lastW, lastR, w, r) == 0) { continue; }
+        out.words.push(w);
+        out.refs.push(r);
+        out.cats.push(GIN_CAT_NORM_KEY);
+        lastW = w;
+        lastR = r;
+        have = true;
+    }
+    if (hasNull) {
+        out.words.push(0);
+        out.refs.push(noRef());
+        out.cats.push(GIN_CAT_NULL_KEY);
+    }
+    return out;
+}
+
+## The positions of keys (ws, rs) of column `attnum` in ascending order (a stable merge sort, no closure).
+pub safe func ginSortKeys(st: GinState, attnum: int, ws: list[int], rs: list[Datum]): list[int] {
+    let n = ws.length();
+    var a: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { a.push(i); }
+    if (n < 2) { return a; }
+    var b = a;
+    var width = 1;
+    while (width < n) {
+        var out: list[int] = [];
+        var lo = 0;
+        while (lo < n) {
+            var mid = lo + width;
+            if (mid > n) { mid = n; }
+            var hi = lo + 2 * width;
+            if (hi > n) { hi = n; }
+            var i = lo;
+            var j = mid;
+            while (i < mid or j < hi) {
+                if (j >= hi) {
+                    out.push(a[i]);
+                    i = i + 1;
+                } else if (i >= mid) {
+                    out.push(a[j]);
+                    j = j + 1;
+                } else if (st.compareKeys(attnum, ws[a[j]], rs[a[j]], ws[a[i]], rs[a[i]]) < 0) {
+                    out.push(a[j]);
+                    j = j + 1;
+                } else {
+                    out.push(a[i]);
+                    i = i + 1;
+                }
+            }
+            lo = hi;
+        }
+        a = out;
+        width = width * 2;
+    }
+    b = a;
+    return b;
+}

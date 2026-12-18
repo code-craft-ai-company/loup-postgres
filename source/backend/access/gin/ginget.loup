@@ -1,0 +1,425 @@
+@mode(host.dual)
+
+# Bitmap scans of a GIN index.
+# Upstream: src/backend/access/gin/ginscan.c (ginbeginscan, ginFillScanEntry, ginScanKeyAddHiddenEntry,
+# ginFillScanKey, ginNewScanKey), ginget.c (collectMatchBitmap, startScan, keyGetItem, scanGetItem,
+# scanPendingInsert, collectMatchesForHeapRow, matchPartialInPendingList, gingetbitmap) and ginlogic.c.
+#
+# Upstream walks the entries' posting lists in step and asks the consistent functions about each item; the set
+# that comes out is computed here directly. For the entry tree: a key's candidates are the TIDs of any of its
+# entries (hidden ones included), kept when its consistent function says so on the entries that hold them;
+# the keys that are not exclude-only are intersected, and the exclude-only ones then filter what is left. For
+# the pending list (scanPendingInsert): a row matches when every key that is not exclude-only has one of its
+# entries in the row and every key's consistent function accepts the row. The TIDs come out exact (no lossy
+# pages); the executor rechecks every row a GIN bitmap returns.
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdGetOffset, FirstOffsetNumber);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage);
+from backend.access.nbtree.nbtpage import (readTid);
+from backend.access.gin.gin_private import (GinState, GinKey, GinEntries, GinMeta, ginReadMeta, gintuple_get_key,
+    makeGinKey, GinPageGetRightlink, GinPageHasFullRow, ginMergeTids, ginError, GIN_CAT_NORM_KEY,
+    GIN_CAT_NULL_KEY, GIN_CAT_EMPTY_ITEM, GIN_CAT_NULL_ITEM, GIN_CAT_EMPTY_QUERY, GIN_SEARCH_MODE_DEFAULT,
+    GIN_SEARCH_MODE_INCLUDE_EMPTY, GIN_SEARCH_MODE_ALL, GIN_SEARCH_MODE_EVERYTHING, InvalidBlockNumber);
+from backend.access.gin.ginutil import (initGinState);
+from backend.access.gin.ginbtree import (GinSearchKey, LeafPos, ginFindLeafPath, ginLocateLeafEntry, ginEntryTids);
+from backend.access.common.scankey import (ScanKey, SK_ISNULL);
+from backend.access.index.genam import (IndexScanDesc, TIDBitmap);
+from backend.access.heap.heapam import (HeapSlotDeformer, heap_hot_fetch);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.time.snapmgr import (Snapshot);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+
+## GinScanEntryData: one key value to look up.
+pub class GinScanEntry {
+    pub var attnum: int = 1;
+    pub var category: int = 0;
+    pub var word: int = 0;
+    pub var ref: Datum;
+    pub var isPartial: bool = false;
+    pub var hasExtra: bool = false;
+    pub var strategy: int = 0;
+    pub var searchMode: int = 0;
+    ## For comparePartial: the query this entry came from and its position in it.
+    pub var query: GinEntries;
+    pub var queryIndex: int = 0;
+    ## Its TIDs in the entry tree (ascending).
+    pub var tids: list[int] = [];
+
+    pub func constructor(query: GinEntries) {
+        self.ref = noRef();
+        self.query = query;
+    }
+}
+
+## GinScanKeyData: one scan key's entries (positions in the scan's entry list, the user entries first).
+pub class GinScanKeyState {
+    pub var attnum: int = 1;
+    pub var strategy: int = 0;
+    pub var searchMode: int = 0;
+    pub var excludeOnly: bool = false;
+    pub var entries: list[int] = [];
+    pub var nuserentries: int = 0;
+    pub var query: GinEntries;
+
+    pub func constructor(query: GinEntries) { self.query = query; }
+}
+
+## A scan of a GIN index (bitmap only).
+pub class GinScanDesc : IndexScanDesc {
+    let st: GinState;
+    let index: Relation;
+    let heap: Relation;
+    let snapshot: Snapshot;
+    let heapDeformer: HeapSlotDeformer;
+    var gkeys: list[GinScanKeyState] = [];
+    var entries: list[GinScanEntry] = [];
+    var isVoidRes: bool = false;
+
+    pub func constructor(info: IndexRelInfo, itupDesc: TupleDesc, st: GinState, index: Relation, heap: Relation,
+            snapshot: Snapshot, heapDeformer: HeapSlotDeformer) {
+        super(info, itupDesc);
+        self.st = st;
+        self.index = index;
+        self.heap = heap;
+        self.snapshot = snapshot;
+        self.heapDeformer = heapDeformer;
+    }
+
+    ## ginFillScanEntry: the entry for this key value, an identical earlier one when there is one.
+    safe modifier func fillScanEntry(attnum: int, strategy: int, searchMode: int, q: GinEntries, i: int,
+            category: int, isPartial: bool): int {
+        let hasExtra = i >= 0 and q.extra.length() > 0;
+        var word = 0;
+        var ref = noRef();
+        if (i >= 0 and category == GIN_CAT_NORM_KEY) {
+            word = q.words[i];
+            ref = q.refs[i];
+        }
+        let n = self.entries.length();
+        if (not hasExtra and n < 100) {
+            for (var j = 0; j < n; j = j + 1) {
+                let prev = self.entries[j];
+                if (not prev.hasExtra and prev.isPartial == isPartial and prev.strategy == strategy
+                        and prev.searchMode == searchMode and prev.attnum == attnum
+                        and self.st.compareEntries(attnum, prev.category, prev.word, prev.ref, category, word, ref) == 0) {
+                    return j;
+                }
+            }
+        }
+        var e = GinScanEntry(q);
+        e.attnum = attnum;
+        e.category = category;
+        e.word = word;
+        e.ref = ref;
+        e.isPartial = isPartial;
+        e.hasExtra = hasExtra;
+        e.strategy = strategy;
+        e.searchMode = searchMode;
+        e.queryIndex = i;
+        self.entries.push(e);
+        return n;
+    }
+
+    ## ginFillScanKey.
+    safe modifier func fillScanKey(attnum: int, strategy: int, searchMode: int, q: GinEntries, nvalues: int,
+            cats: list[int]): void {
+        var k = GinScanKeyState(q);
+        k.attnum = attnum;
+        k.strategy = strategy;
+        k.searchMode = searchMode;
+        k.excludeOnly = searchMode == GIN_SEARCH_MODE_ALL;
+        k.nuserentries = nvalues;
+        let canPartial = self.st.opclasses[attnum - 1].canPartialMatch;
+        var es: list[int] = [];
+        for (var i = 0; i < nvalues; i = i + 1) {
+            var partial = false;
+            if (canPartial and i < q.partial.length()) { partial = q.partial[i]; }
+            es.push(self.fillScanEntry(attnum, strategy, searchMode, q, i, cats[i], partial));
+        }
+        if (searchMode == GIN_SEARCH_MODE_INCLUDE_EMPTY) {
+            es.push(self.fillScanEntry(attnum, 0, searchMode, q, -1, GIN_CAT_EMPTY_ITEM, false));
+        } else if (searchMode == GIN_SEARCH_MODE_EVERYTHING) {
+            es.push(self.fillScanEntry(attnum, 0, searchMode, q, -1, GIN_CAT_EMPTY_QUERY, false));
+        }
+        k.entries = es;
+        self.gkeys.push(k);
+    }
+
+    ## ginNewScanKey.
+    safe modifier func newScanKey(): void {
+        self.gkeys = [];
+        self.entries = [];
+        self.isVoidRes = false;
+        var attrHasNormalScan: list[bool] = [];
+        for (var i = 0; i < self.st.natts; i = i + 1) { attrHasNormalScan.push(false); }
+        for (sk in self.keys) {
+            if ((sk.flags & SK_ISNULL) != 0) {
+                self.isVoidRes = true;
+                break;
+            }
+            let attnum = sk.attno;
+            var word = 0;
+            var ref = noRef();
+            if (sk.argByval) { word = sk.argWord; } else { ref = sk.argRef; }
+            var q = self.st.opclasses[attnum - 1].extractQuery(word, ref, sk.strategy);
+            var searchMode = q.searchMode;
+            if (searchMode < GIN_SEARCH_MODE_DEFAULT or searchMode > GIN_SEARCH_MODE_ALL) {
+                searchMode = GIN_SEARCH_MODE_ALL;
+            }
+            var nvalues = q.words.length();
+            if (nvalues <= 0) {
+                if (searchMode == GIN_SEARCH_MODE_DEFAULT) {
+                    self.isVoidRes = true;
+                    break;
+                }
+                nvalues = 0;
+            }
+            var cats: list[int] = [];
+            for (var j = 0; j < nvalues; j = j + 1) {
+                if (j < q.nulls.length() and q.nulls[j]) { cats.push(GIN_CAT_NULL_KEY); } else { cats.push(0); }
+            }
+            self.fillScanKey(attnum, sk.strategy, searchMode, q, nvalues, cats);
+            if (searchMode != GIN_SEARCH_MODE_ALL) { attrHasNormalScan[attnum - 1] = true; }
+        }
+        if (self.isVoidRes) { return; }
+        # a MODE_ALL key on a column with no other key scans all of the column (EMPTY_QUERY); the others only
+        # exclude, and go last
+        var normal: list[GinScanKeyState] = [];
+        var excl: list[GinScanKeyState] = [];
+        for (k0 in self.gkeys) {
+            var k = k0;
+            if (k.searchMode == GIN_SEARCH_MODE_ALL) {
+                if (not attrHasNormalScan[k.attnum - 1]) {
+                    k.excludeOnly = false;
+                    let q = k.query;
+                    var es = k.entries;
+                    es.push(self.fillScanEntry(k.attnum, 0, k.searchMode, q, -1, GIN_CAT_EMPTY_QUERY, false));
+                    k.entries = es;
+                    attrHasNormalScan[k.attnum - 1] = true;
+                }
+            }
+            if (k.excludeOnly) { excl.push(k); } else { normal.push(k); }
+        }
+        for (k in excl) { normal.push(k); }
+        self.gkeys = normal;
+        if (self.gkeys.length() == 0) {
+            let none: list[int] = [];
+            self.fillScanKey(1, 0, GIN_SEARCH_MODE_EVERYTHING, GinEntries(), 0, none);
+        }
+    }
+
+    ## collectMatchBitmap / startScanEntry: the TIDs of entry `e` in the entry tree.
+    safe func entryTids(e: GinScanEntry): list[int] {
+        let st = self.st;
+        var out: list[int] = [];
+        let attMin = e.category == GIN_CAT_EMPTY_QUERY or e.isPartial;
+        var k = makeGinKey(e.attnum, e.category, e.word, e.ref);
+        if (e.category == GIN_CAT_EMPTY_QUERY) { k.category = GIN_CAT_NORM_KEY; }
+        var sk = GinSearchKey(k);
+        sk.attMin = e.category == GIN_CAT_EMPTY_QUERY;
+        let path = ginFindLeafPath(st, sk);
+        var blkno = path[path.length() - 1];
+        var buf = ReadBuffer(st.index.br, blkno);
+        var p = BufferGetPage(buf);
+        let pos = ginLocateLeafEntry(st, sk, p);
+        if (not attMin) {
+            if (pos.found) { out = ginEntryTids(st, p, ItemIdGetOffset(p, pos.off)); }
+            ReleaseBuffer(buf);
+            return out;
+        }
+        # a range of the leaf level: every key of the column (EMPTY_QUERY) or the partial matches
+        var off = pos.off;
+        var cur = GinKey();
+        while (true) {
+            if (off > PageGetMaxOffsetNumber(p)) {
+                let next = GinPageGetRightlink(p);
+                ReleaseBuffer(buf);
+                if (next == InvalidBlockNumber) { return out; }
+                blkno = next;
+                buf = ReadBuffer(st.index.br, blkno);
+                p = BufferGetPage(buf);
+                off = FirstOffsetNumber;
+                continue;
+            }
+            let o = ItemIdGetOffset(p, off);
+            gintuple_get_key(st, p, o, edits: cur);
+            if (cur.attnum != e.attnum) { break; }
+            if (e.isPartial) {
+                if (cur.category != GIN_CAT_NORM_KEY) { break; }
+                let c = st.opclasses[e.attnum - 1].comparePartial(e.query, e.queryIndex, e.strategy, cur.word, cur.ref);
+                if (c > 0) { break; }
+                if (c < 0) {
+                    off = off + 1;
+                    continue;
+                }
+            } else if (e.searchMode == GIN_SEARCH_MODE_ALL and cur.category == GIN_CAT_NULL_ITEM) {
+                break;
+            }
+            out = ginMergeTids(out, ginEntryTids(st, p, o));
+            off = off + 1;
+        }
+        ReleaseBuffer(buf);
+        return out;
+    }
+
+    ## The matches of key `k` among the TIDs of its entries (all of them when `cands` is None, else those of
+    ## `cands`).
+    safe func keyMatches(k: GinScanKeyState, cands: list[int], restrict: bool): list[int] {
+        let ne = k.entries.length();
+        var lists: list[list[int]] = [];
+        for (i in k.entries) { lists.push(self.entries[i].tids); }
+        var pos: list[int] = [];
+        for (var i = 0; i < ne; i = i + 1) { pos.push(0); }
+        var candidates = cands;
+        if (not restrict) {
+            candidates = [];
+            for (l in lists) { candidates = ginMergeTids(candidates, l); }
+        }
+        let opc = self.st.opclasses[k.attnum - 1];
+        var out: list[int] = [];
+        var check: list[bool] = [];
+        for (var i = 0; i < k.nuserentries; i = i + 1) { check.push(false); }
+        for (t in candidates) {
+            var any = false;
+            for (var i = 0; i < ne; i = i + 1) {
+                let l = lists[i];
+                var p = pos[i];
+                while (p < l.length() and l[p] < t) { p = p + 1; }
+                pos[i] = p;
+                let present = p < l.length() and l[p] == t;
+                if (present) { any = true; }
+                if (i < k.nuserentries) { check[i] = present; }
+            }
+            # keyGetItem: a key that is not exclude-only only returns the items of its entries
+            if (not any and not k.excludeOnly) { continue; }
+            var r = 1;
+            if (k.searchMode != GIN_SEARCH_MODE_EVERYTHING) { r = opc.consistent(k.query, k.strategy, check); }
+            if ((r & 1) != 0) { out.push(t); }
+        }
+        return out;
+    }
+
+    ## scanPendingInsert: the matching rows of the pending list.
+    safe func scanPending(): list[int] {
+        let st = self.st;
+        var out: list[int] = [];
+        let meta = ginReadMeta(st.index);
+        var blkno = meta.head;
+        var rowTid = -1;
+        var rowKeys: list[GinKey] = [];
+        while (blkno != InvalidBlockNumber) {
+            let buf = ReadBuffer(st.index.br, blkno);
+            let p = BufferGetPage(buf);
+            let maxoff = PageGetMaxOffsetNumber(p);
+            for (var i = FirstOffsetNumber; i <= maxoff; i = i + 1) {
+                let o = ItemIdGetOffset(p, i);
+                let tid = readTid(p, o);
+                if (tid != rowTid) {
+                    if (rowTid >= 0 and self.pendingRowMatches(rowKeys)) { out.push(rowTid); }
+                    rowTid = tid;
+                    rowKeys = [];
+                }
+                var k = GinKey();
+                gintuple_get_key(st, p, o, edits: k);
+                rowKeys.push(k);
+            }
+            blkno = GinPageGetRightlink(p);
+            ReleaseBuffer(buf);
+        }
+        if (rowTid >= 0 and self.pendingRowMatches(rowKeys)) { out.push(rowTid); }
+        return out;
+    }
+
+    ## collectMatchesForHeapRow and the consistent checks of scanPendingInsert for one row's keys.
+    safe func pendingRowMatches(row: list[GinKey]): bool {
+        let st = self.st;
+        for (k in self.gkeys) {
+            var check: list[bool] = [];
+            var hasMatch = false;
+            var j = 0;
+            for (ei in k.entries) {
+                let e = self.entries[ei];
+                var res = false;
+                for (t in row) {
+                    if (t.attnum != e.attnum) { continue; }
+                    if (e.category == GIN_CAT_EMPTY_QUERY) {
+                        if (e.searchMode != GIN_SEARCH_MODE_ALL or t.category != GIN_CAT_NULL_ITEM) {
+                            res = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (e.isPartial) {
+                        if (t.category != GIN_CAT_NORM_KEY) { continue; }
+                        if (st.opclasses[e.attnum - 1].comparePartial(e.query, e.queryIndex, e.strategy, t.word,
+                                t.ref) == 0) {
+                            res = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (st.compareEntries(e.attnum, e.category, e.word, e.ref, t.category, t.word, t.ref) == 0) {
+                        res = true;
+                        break;
+                    }
+                }
+                if (res) { hasMatch = true; }
+                if (j < k.nuserentries) { check.push(res); }
+                j = j + 1;
+            }
+            if (not hasMatch and not k.excludeOnly) { return false; }
+            if (k.searchMode != GIN_SEARCH_MODE_EVERYTHING) {
+                let opc = st.opclasses[k.attnum - 1];
+                if ((opc.consistent(k.query, k.strategy, check) & 1) == 0) { return false; }
+            }
+        }
+        return true;
+    }
+
+    ## gingetbitmap.
+    override pub safe modifier func getBitmap(edits tbm: TIDBitmap): bool {
+        self.newScanKey();
+        if (self.isVoidRes) { return false; }
+        let pending = self.scanPending();
+        for (t in pending) { tbm.add(t); }
+        var es = self.entries;
+        for (e0 in es) {
+            var e = e0;
+            e.tids = self.entryTids(e);
+        }
+        var result: list[int] = [];
+        var first = true;
+        for (k in self.gkeys) {
+            if (k.excludeOnly) { continue; }
+            if (first) {
+                let none: list[int] = [];
+                result = self.keyMatches(k, none, false);
+                first = false;
+            } else {
+                result = self.keyMatches(k, result, true);
+            }
+        }
+        for (k in self.gkeys) {
+            if (k.excludeOnly) { result = self.keyMatches(k, result, true); }
+        }
+        for (t in result) { tbm.add(t); }
+        return true;
+    }
+
+    override pub safe modifier func fetchHeap(edits slot: TupleTableSlot): bool {
+        return heap_hot_fetch(self.heap, self.tid / 65536, self.tid % 65536, self.snapshot, self.heapDeformer,
+            edits: slot) != 0;
+    }
+}
+
+## ginbeginscan.
+pub safe func ginbeginscan(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, heap: Relation,
+        index: Relation, snapshot: Snapshot, edits slot: TupleTableSlot): IndexScanDesc {
+    let st = initGinState(cache, info, index);
+    let d = HeapSlotDeformer(heap.desc, heap.relid);
+    slot.setDeformer(d);
+    return GinScanDesc(info, itupDesc, st, index, heap, snapshot, d);
+}
