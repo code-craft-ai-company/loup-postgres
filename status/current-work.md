@@ -145,6 +145,8 @@
   `contentDigest(runtime.fs().read(exe))` leaked it natively: idle server 1.25-1.8 GB vs 257 MB with the .fp. So
   every regress_each peak-MB figure taken with a copied binary is inflated by ~1-1.5 GB (the +540 MB jump seen on
   14i+14j was this, not a regression). Fixed in main.lphc (read bound first); copy the .fp next to test binaries.
+  Wave 14m started from c2e0628: BRIN (brin, brin_bloom, brin_multi, amutils' rest; 569xx, wave14-brin). Wave 14n
+  started from c2e0628: privileges (privileges ~1685, RI EXECUTE checks from 14l; 554xx, wave14-privileges).
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
