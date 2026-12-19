@@ -1,0 +1,474 @@
+@mode(host.dual)
+
+# The large object functions callable from SQL (and through the fastpath protocol, as libpq's lo_* calls them):
+# lo_open, lo_close, loread, lowrite, lo_lseek[64], lo_creat, lo_create, lo_tell[64], lo_unlink, lo_truncate[64],
+# lo_import, lo_export, lo_get, lo_put, lo_from_bytea, and the session's open descriptors ("cookies"), closed
+# at the end of the transaction.
+# Upstream: src/backend/libpq/be-fsstubs.c.
+#
+# The session keeps its descriptors in a LoSessionState it installs per statement (setRunningLoState), as it
+# does its sequence caches.
+
+from backend.storage.large_object.inv_api import (LargeObjectDesc, inv_create, inv_open, inv_drop, inv_seek, inv_tell,
+    inv_read, inv_write, inv_truncate, INV_READ, INV_WRITE, IFS_RDLOCK, IFS_WRLOCK);
+from backend.catalog.pg_largeobject import (LargeObjectExists, largeObjectOwnercheck, loCompatPrivileges);
+from backend.access.transam.xact import (GetCurrentTransactionNestLevel);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.fmgr.fmgrsession import (FmgrSession);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, fcSession);
+from backend.utils.fmgr.datum import (Datum, datumText, datumBytes);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_UNDEFINED_OBJECT, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_READ_ONLY_SQL_TRANSACTION,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_UNDEFINED_FILE, ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+
+const BUFSIZE: int = 8192;
+const INT32_MAX: int = 2147483647;
+const INT32_MIN: int = -2147483648;
+
+# ---------------------------------------------------------------- the session's descriptors
+
+## A session's open large objects: descriptor i is cookies[i] (None: a free slot).
+pub class LoSessionState {
+    pub var cookies: list[LargeObjectDesc?] = [];
+
+    pub func constructor() { }
+}
+
+var RUNNING_LO: list[LoSessionState] = [];
+
+## Install `s` as the running session's large object state.
+pub safe func setRunningLoState(s: LoSessionState): void {
+    let l: list[LoSessionState] = [s];
+    RUNNING_LO = l;
+}
+
+safe func loState(): LoSessionState {
+    if (RUNNING_LO.length() == 0) { RUNNING_LO.push(LoSessionState()); }
+    return RUNNING_LO[0];
+}
+
+## The slots of `cookies` with slot `fd` set to `d` (a new list: elements are not replaced in place).
+func withCookie(cookies: list[LargeObjectDesc?], fd: int, d: LargeObjectDesc?): list[LargeObjectDesc?] {
+    var out: list[LargeObjectDesc?] = [];
+    for ((i, c) in cookies.enumerate()) {
+        if (i == fd) { out.push(d); } else { out.push(c); }
+    }
+    while (out.length() <= fd) {
+        if (out.length() == fd) { out.push(d); } else { out.push(None); }
+    }
+    return out;
+}
+
+## newLOfd: the first free descriptor number.
+safe func newLOfd(st: LoSessionState): int {
+    for ((i, c) in st.cookies.enumerate()) {
+        if (c == None) { return i; }
+    }
+    return st.cookies.length();
+}
+
+## closeLOfd.
+safe func closeLOfd(st: LoSessionState, fd: int): void {
+    var s = st;
+    let none: LargeObjectDesc? = None;
+    s.cookies = withCookie(st.cookies, fd, none);
+}
+
+func fsError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "be-fsstubs.c", line, routine));
+}
+
+## The descriptor `fd` names, or the "invalid large-object descriptor" error.
+safe func cookieOf(fd: int, line: int, routine: string): LargeObjectDesc {
+    let st = loState();
+    if (fd >= 0 and fd < st.cookies.length()) {
+        match st.cookies[fd] {
+            Some(d) => { return d; }
+            None => {}
+        }
+    }
+    throw fsError(ERRCODE_UNDEFINED_OBJECT, "invalid large-object descriptor: " + fd.to_string(), line, routine);
+}
+
+## AtEOXact_LargeObject: every descriptor is closed at the end of the transaction.
+pub safe func AtEOXact_LargeObject(st: LoSessionState): void {
+    if (st.cookies.length() == 0) { return; }
+    var s = st;
+    let none: list[LargeObjectDesc?] = [];
+    s.cookies = none;
+}
+
+## AtEOSubXact_LargeObject: the descriptors opened in a subtransaction belong to its parent when it commits and
+## are closed when it aborts (`level`: the subtransaction's nesting level).
+pub safe func AtEOSubXact_LargeObject(st: LoSessionState, isCommit: bool, level: int): void {
+    if (st.cookies.length() == 0) { return; }
+    var out: list[LargeObjectDesc?] = [];
+    for (c in st.cookies) {
+        match c {
+            Some(d) => {
+                if (d.subid >= level) {
+                    if (isCommit) {
+                        var dd = d;
+                        dd.subid = level - 1;
+                        out.push(c);
+                    } else {
+                        out.push(None);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            None => { out.push(None); }
+        }
+    }
+    var s = st;
+    s.cookies = out;
+}
+
+## PreventCommandIfReadOnly (utility.c).
+func loPreventIfReadOnly(sess: FmgrSession, cmdname: string): void {
+    if (sess.isReadOnly()) {
+        throw PgError(makeError(ERRCODE_READ_ONLY_SQL_TRANSACTION, "cannot execute " + cmdname +
+            " in a read-only transaction", "utility.c", 409, "PreventCommandIfReadOnly"));
+    }
+}
+
+func listOfBytes(b: bytes): list[int] {
+    var out: list[int] = [];
+    let n = b.length();
+    for (var i = 0; i < n; i = i + 1) { out.push(b[i] as int); }
+    return out;
+}
+
+# ---------------------------------------------------------------- open, close, read, write, seek
+
+## lo_open(oid, int4): a new descriptor of the large object, for INV_READ and/or INV_WRITE.
+pub func be_lo_open(sess: FmgrSession, lobjId: int, mode: int): int {
+    if ((mode & INV_WRITE) != 0) { loPreventIfReadOnly(sess, "lo_open(INV_WRITE)"); }
+    let cache = sess.cache;
+    let compat = loCompatPrivileges();
+    var fd = 0;
+    safe {
+        let st = loState();
+        fd = newLOfd(st);
+        let d = inv_open(cache, lobjId, mode, compat);
+        var dd = d;
+        dd.subid = GetCurrentTransactionNestLevel();
+        let some: LargeObjectDesc? = Some(d);
+        var s = st;
+        s.cookies = withCookie(st.cookies, fd, some);
+    }
+    return fd;
+}
+
+## lo_close(int4).
+pub func be_lo_close(fd: int): int {
+    safe {
+        cookieOf(fd, 131, "be_lo_close");
+        closeLOfd(loState(), fd);
+    }
+    return 0;
+}
+
+## lo_read: the bytes read from descriptor `fd`, which must be open for reading.
+safe func lo_read(cache: SysCache, fd: int, len: int): list[int] {
+    let lobj = cookieOf(fd, 160, "lo_read");
+    if ((lobj.flags & IFS_RDLOCK) == 0) {
+        throw fsError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "large object descriptor " + fd.to_string() +
+            " was not opened for reading", 171, "lo_read");
+    }
+    return inv_read(cache, lobj, len);
+}
+
+## lo_write: the bytes written to descriptor `fd`, which must be open for writing.
+safe func lo_write(cache: SysCache, fd: int, data: list[int]): int {
+    let lobj = cookieOf(fd, 188, "lo_write");
+    if ((lobj.flags & IFS_WRLOCK) == 0) {
+        throw fsError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "large object descriptor " + fd.to_string() +
+            " was not opened for writing", 195, "lo_write");
+    }
+    return inv_write(cache, lobj, data);
+}
+
+## lo_lseek(int4, int4, int4).
+pub func be_lo_lseek(sess: FmgrSession, fd: int, offset: int, whence: int): int {
+    let cache = sess.cache;
+    var status = 0;
+    safe {
+        let lobj = cookieOf(fd, 214, "be_lo_lseek");
+        status = inv_seek(cache, lobj, offset, whence);
+    }
+    if (status > INT32_MAX) {
+        throw fsError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "lo_lseek result out of range for large-object descriptor " +
+            fd.to_string(), 222, "be_lo_lseek");
+    }
+    return status;
+}
+
+## lo_lseek64(int4, int8, int4).
+pub func be_lo_lseek64(sess: FmgrSession, fd: int, offset: int, whence: int): int {
+    let cache = sess.cache;
+    var status = 0;
+    safe {
+        let lobj = cookieOf(fd, 239, "be_lo_lseek64");
+        status = inv_seek(cache, lobj, offset, whence);
+    }
+    return status;
+}
+
+## lo_creat(int4): a new large object with a new OID (the mode is ignored).
+pub func be_lo_creat(sess: FmgrSession, mode: int): int {
+    loPreventIfReadOnly(sess, "lo_creat()");
+    let cache = sess.cache;
+    var oid = 0;
+    safe { oid = inv_create(cache, 0); }
+    return oid;
+}
+
+## lo_create(oid): a new large object with that OID (a new one for 0).
+pub func be_lo_create(sess: FmgrSession, lobjId: int): int {
+    loPreventIfReadOnly(sess, "lo_create()");
+    let cache = sess.cache;
+    var oid = 0;
+    safe { oid = inv_create(cache, lobjId); }
+    return oid;
+}
+
+## lo_tell(int4).
+pub func be_lo_tell(fd: int): int {
+    var offset = 0;
+    safe {
+        let lobj = cookieOf(fd, 281, "be_lo_tell");
+        offset = inv_tell(lobj);
+    }
+    if (offset > INT32_MAX) {
+        throw fsError(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "lo_tell result out of range for large-object descriptor " +
+            fd.to_string(), 289, "be_lo_tell");
+    }
+    return offset;
+}
+
+## lo_tell64(int4).
+pub func be_lo_tell64(fd: int): int {
+    var offset = 0;
+    safe {
+        let lobj = cookieOf(fd, 304, "be_lo_tell64");
+        offset = inv_tell(lobj);
+    }
+    return offset;
+}
+
+## lo_unlink(oid): the large object deleted (its owner only, unless lo_compat_privileges), and the session's
+## descriptors of it closed.
+pub func be_lo_unlink(sess: FmgrSession, lobjId: int): int {
+    loPreventIfReadOnly(sess, "lo_unlink()");
+    let cache = sess.cache;
+    let compat = loCompatPrivileges();
+    var r = 0;
+    safe {
+        if (not LargeObjectExists(cache, lobjId)) {
+            throw fsError(ERRCODE_UNDEFINED_OBJECT, "large object " + lobjId.to_string() + " does not exist", 321,
+                "be_lo_unlink");
+        }
+        if (not compat and not largeObjectOwnercheck(cache, lobjId, GetUserId())) {
+            throw fsError(ERRCODE_INSUFFICIENT_PRIVILEGE, "must be owner of large object " + lobjId.to_string(), 332,
+                "be_lo_unlink");
+        }
+        let st = loState();
+        var out: list[LargeObjectDesc?] = [];
+        for (c in st.cookies) {
+            match c {
+                Some(d) => { if (d.id == lobjId) { out.push(None); } else { out.push(c); } }
+                None => { out.push(None); }
+            }
+        }
+        var s = st;
+        s.cookies = out;
+        r = inv_drop(cache, lobjId);
+    }
+    return r;
+}
+
+## loread(int4, int4).
+pub func be_loread(sess: FmgrSession, fd: int, len: int): bytes {
+    let cache = sess.cache;
+    var n = len;
+    if (n < 0) { n = 0; }
+    var data: list[int] = [];
+    safe { data = lo_read(cache, fd, n); }
+    return bytesFromInts(data);
+}
+
+## lowrite(int4, bytea).
+pub func be_lowrite(sess: FmgrSession, fd: int, wbuf: bytes): int {
+    loPreventIfReadOnly(sess, "lowrite()");
+    let cache = sess.cache;
+    let data = listOfBytes(wbuf);
+    var n = 0;
+    safe { n = lo_write(cache, fd, data); }
+    return n;
+}
+
+# ---------------------------------------------------------------- import and export
+
+## lo_import_internal: a new large object holding the server file's bytes.
+safe func lo_import_internal(sess: FmgrSession, filename: string, lobjOid: int): int {
+    loPreventIfReadOnly(sess, "lo_import()");
+    let cache = sess.cache;
+    var data: bytes = bytesFromInts([]);
+    var ok = true;
+    try {
+        data = runtime.fs().read(filename);
+    } catch (Exception as e) {
+        ok = false;
+    }
+    if (not ok) {
+        throw PgError(makeError(ERRCODE_UNDEFINED_FILE, "could not open server file \"" + filename +
+            "\": No such file or directory", "be-fsstubs.c", 442, "lo_import_internal"));
+    }
+    let oid = inv_create(cache, lobjOid);
+    let lobj = inv_open(cache, oid, INV_WRITE, true);
+    let all = listOfBytes(data);
+    inv_write(cache, lobj, all);
+    return oid;
+}
+
+## lo_import(text).
+pub func be_lo_import(sess: FmgrSession, filename: string): int {
+    var oid = 0;
+    safe { oid = lo_import_internal(sess, filename, 0); }
+    return oid;
+}
+
+## lo_import(text, oid).
+pub func be_lo_import_with_oid(sess: FmgrSession, filename: string, oid: int): int {
+    var r = 0;
+    safe { r = lo_import_internal(sess, filename, oid); }
+    return r;
+}
+
+## lo_export(oid, text): the large object's bytes written to a server file.
+pub func be_lo_export(sess: FmgrSession, lobjId: int, filename: string): int {
+    let cache = sess.cache;
+    let compat = loCompatPrivileges();
+    var data: list[int] = [];
+    safe {
+        let lobj = inv_open(cache, lobjId, INV_READ, compat);
+        while (true) {
+            let chunk = inv_read(cache, lobj, BUFSIZE);
+            if (chunk.length() == 0) { break; }
+            for (b in chunk) { data.push(b); }
+        }
+    }
+    var ok = true;
+    try {
+        runtime.fs().write(filename, bytesFromInts(data));
+    } catch (Exception as e) {
+        ok = false;
+    }
+    if (not ok) {
+        throw PgError(makeError(ERRCODE_UNDEFINED_FILE, "could not create server file \"" + filename +
+            "\": No such file or directory", "be-fsstubs.c", 524, "be_lo_export"));
+    }
+    return 1;
+}
+
+# ---------------------------------------------------------------- truncate
+
+safe func lo_truncate_internal(cache: SysCache, fd: int, len: int): void {
+    let lobj = cookieOf(fd, 563, "lo_truncate_internal");
+    if ((lobj.flags & IFS_WRLOCK) == 0) {
+        throw fsError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "large object descriptor " + fd.to_string() +
+            " was not opened for writing", 570, "lo_truncate_internal");
+    }
+    inv_truncate(cache, lobj, len);
+}
+
+## lo_truncate(int4, int4).
+pub func be_lo_truncate(sess: FmgrSession, fd: int, len: int): int {
+    loPreventIfReadOnly(sess, "lo_truncate()");
+    let cache = sess.cache;
+    safe { lo_truncate_internal(cache, fd, len); }
+    return 0;
+}
+
+## lo_truncate64(int4, int8).
+pub func be_lo_truncate64(sess: FmgrSession, fd: int, len: int): int {
+    loPreventIfReadOnly(sess, "lo_truncate64()");
+    let cache = sess.cache;
+    safe { lo_truncate_internal(cache, fd, len); }
+    return 0;
+}
+
+# ---------------------------------------------------------------- the SQL-oriented wrappers
+
+## lo_get_fragment_internal: [offset, offset + nbytes) of the large object (to its end for nbytes -1).
+safe func lo_get_fragment_internal(sess: FmgrSession, loOid: int, offset: int, nbytes: int): list[int] {
+    let cache = sess.cache;
+    let lobj = inv_open(cache, loOid, INV_READ, loCompatPrivileges());
+    let loSize = inv_seek(cache, lobj, 0, 2);
+    var resultLength = 0;
+    if (loSize > offset) {
+        if (nbytes >= 0 and nbytes <= loSize - offset) {
+            resultLength = nbytes;
+        } else {
+            resultLength = loSize - offset;
+        }
+    }
+    if (resultLength > 1073741823 - 4) {
+        throw fsError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "large object read request is too large", 777,
+            "lo_get_fragment_internal");
+    }
+    inv_seek(cache, lobj, offset, 0);
+    return inv_read(cache, lobj, resultLength);
+}
+
+## lo_get(oid): the whole large object.
+pub func be_lo_get(sess: FmgrSession, loOid: int): bytes {
+    var data: list[int] = [];
+    safe { data = lo_get_fragment_internal(sess, loOid, 0, -1); }
+    return bytesFromInts(data);
+}
+
+## lo_get(oid, int8, int4).
+pub func be_lo_get_fragment(sess: FmgrSession, loOid: int, offset: int, nbytes: int): bytes {
+    if (nbytes < 0) {
+        throw fsError(ERRCODE_INVALID_PARAMETER_VALUE, "requested length cannot be negative", 819,
+            "be_lo_get_fragment");
+    }
+    var data: list[int] = [];
+    safe { data = lo_get_fragment_internal(sess, loOid, offset, nbytes); }
+    return bytesFromInts(data);
+}
+
+## lo_from_bytea(oid, bytea): a new large object holding the bytes.
+pub func be_lo_from_bytea(sess: FmgrSession, loOid: int, str: bytes): int {
+    loPreventIfReadOnly(sess, "lo_from_bytea()");
+    let cache = sess.cache;
+    let data = listOfBytes(str);
+    var oid = 0;
+    safe {
+        oid = inv_create(cache, loOid);
+        let lobj = inv_open(cache, oid, INV_WRITE, loCompatPrivileges());
+        inv_write(cache, lobj, data);
+    }
+    return oid;
+}
+
+## lo_put(oid, int8, bytea): the bytes written at the offset (returns void).
+pub func be_lo_put(edits fc: FunctionCallInfo): int {
+    let sess = fcSession(fc);
+    loPreventIfReadOnly(sess, "lo_put()");
+    let cache = sess.cache;
+    let loOid = fc.args[0];
+    let offset = fc.args[1];
+    let data = listOfBytes(datumBytes(fc.argref[2]));
+    safe {
+        let lobj = inv_open(cache, loOid, INV_WRITE, loCompatPrivileges());
+        inv_seek(cache, lobj, offset, 0);
+        inv_write(cache, lobj, data);
+    }
+    return 0;
+}
