@@ -35,30 +35,30 @@ Branch `worktree-agent-af561633c92083c43`. Scratch: `$LOUP_PG_SCRATCH/wave14-bri
 
 ## Measurements
 
-Regress diff lines (`tests/harness/regress_each.sh`), main c2e0628 binary against the final build (8bd076f,
-`$LOUP_PG_SCRATCH/wave14-brin/bin-3`; logs regress-before*.log, regress-3.log):
+Regress diff lines (`tests/harness/regress_each.sh`). Before: wave 14n's final binary (dac8689, the code of main
+6cd08a2; `$LOUP_PG_SCRATCH/wave14-privileges/bin-2`). After: this branch's final build (0a3603f, main 6cd08a2
+merged; `$LOUP_PG_SCRATCH/wave14-brin/bin-4`). Logs: `wave14-brin/regress-main14n.log`, `regress-4.log`.
 
 | test | before | after |
 |---|---|---|
-| brin | 257 | 0 |
+| brin | 438 | 0 |
 | brin_bloom | 187 | 0 |
-| brin_multi | 385 | 2 (TOAST) |
+| brin_multi | 488 | 2 (TOAST) |
 | amutils | 33 | 0 |
 | create_index | 85 | 85 |
-| gist / gin / spgist / btree_index | 0 | 0 |
-| hash_index | 10 | 0 |
-| alter_table | 956 | 934 |
-| vacuum | 373 | 371 |
+| gist / gin / spgist / btree_index / hash_index | 0 | 0 |
+| alter_table | 934 | 934 |
+| vacuum | 283 | 281 |
 | opr_sanity | 37 | 37 |
 | psql | 1189 | 1189 |
 | stats | 1875 | 1839 |
 | indexing | 82 | 63 |
 
-Wire corpora: all 45 identical with the final build (new `brin.cases`, 28 cases).
+Wire corpora: all 46 identical with the final build (`wire-all-4.log`; new `brin.cases`, 28 cases).
 
 Native memory, one session, 500 queries per pass on a 20000-row table (`brinleak2.sh`), RSS growth per pass:
-BRIN bitmap 98.6 MB, btree bitmap 91.4 MB, seq scan 81.0 MB; main's binary: btree bitmap 91.4 MB, seq scan
-81 MB. Every query grows on main already; BRIN's extra is the per-range cost below.
+BRIN bitmap 98.8 MB, btree bitmap 91.6 MB (bin-4, `brinleak3-4.log`); seq scan 81.0 MB (bin-3); main c2e0628's
+binary: btree bitmap 91.4 MB, seq scan 81 MB. Every query grows on main already; BRIN's extra is the per-range cost below.
 
 ## What is left
 
@@ -79,6 +79,16 @@ BRIN bitmap 98.6 MB, btree bitmap 91.4 MB, seq scan 81.0 MB; main's binary: btre
   is not isolated; it is likely the program-wide Datum payload rule (CLAUDE.md) applied to the per-range
   Datums.
 
+## One statement per line (user rule, 2026-12-19)
+
+The user asked that every Loup statement have its own line (a debugger's address for it, and what a stack
+trace names). This wave's code follows it: commit 18011ee split 352 lines (the BRIN modules, the unit tests and
+the lines this wave adds to shared files; whitespace only, checked per line). `tools/lint/one_statement_per_line.py`
+does the split (`--check` to list). The rest of the tree is not touched here: it holds 31301 such lines in
+1006 files (source/ and tests/unit, generated fmgr tables excluded), and rewriting them in a wave branch would
+conflict with every wave in flight; the lead can run the tool over the tree at a quiet merge point, teach
+tools/fmgr/gen_fmgrtab.py the same, and add the rule to CLAUDE.md.
+
 ## Shared files touched
 
 Outside `source/backend/access/brin/` (all small, additive):
@@ -91,4 +101,5 @@ Outside `source/backend/access/brin/` (all small, additive):
 - optimizer/util: datumimage, plannerenv (plannerSettingNames moved here from simple_query).
 - tcop: simple_query, utility (SET inside a function refreshes the planner settings).
 - utils/adt: amutils, pg_lsn, selfuncs_index (brincostestimate); utils/fmgr: fmgrsession and the generated
-  fmgrtab_array/int/reg; tests/unit/fmgr/fmgr_test.lpscr (implemented count 2117).
+  fmgrtab_array/int/reg; tests/unit/fmgr/fmgr_test.lpscr (implemented count 2173 after merging 6cd08a2),
+  tests/unit/adt/adt_api_test.lpscr (int adapters 239: pg_lsn_hash, pg_lsn_hash_extended).
