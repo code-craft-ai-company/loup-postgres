@@ -164,6 +164,8 @@
   gistproc second). Lead probe: non-superuser denied lo_import/lo_export/pg_read_file/pg_ls_dir. Left: "within
   security-restricted operation" errors, GRANT ON PARAMETER / has_parameter_privilege, LO read-only snapshot, RI FOR
   KEY SHARE (status/wave14n-notes.md).
+  Wave 14p started from 6cd08a2: COPY completeness (CSV, BINARY, ON_ERROR/LOG_VERBOSITY/REJECT_LIMIT, COPY TO with
+  RLS; copy, copy2, copyselect, copydml, copyencoding, misc; 575xx, wave14-copy).
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
