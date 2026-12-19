@@ -1,0 +1,267 @@
+@mode(host.dual)
+
+# DROP OWNED and REASSIGN OWNED: the objects that depend on a role (catalog/pg_shdepend.loup derives them from the
+# owner and ACL columns) dropped, its privileges revoked and its role grants removed; or the objects it owns given
+# to another role.
+# Upstream: src/backend/catalog/pg_shdepend.c (shdepDropOwned, shdepReassignOwned, shdepReassignOwned_Owner),
+# src/backend/commands/user.c (DropOwnedObjects, ReassignOwnedObjects), src/backend/commands/policy.c
+# (RemoveRoleFromObjectPolicy).
+
+from backend.catalog.catstore import (CatTuple, Datum);
+from backend.catalog.catxact import (CatalogTupleUpdate);
+from backend.catalog.heap import (catalogTuples);
+from backend.catalog.pg_shdepend import (ShDependObject, roleDependents, roleIsPinned, SHARED_DEPENDENCY_OWNER,
+    SHARED_DEPENDENCY_ACL, SHARED_DEPENDENCY_POLICY);
+from backend.catalog.aclchk import (RemoveRoleFromObjectACL);
+from backend.catalog.aclchk_check import (object_ownercheck);
+from backend.catalog.dependency_delete import (ObjectAddr, performMultipleDeletions);
+from backend.catalog.pg_largeobject import (AlterLargeObjectOwner);
+from backend.commands.alter import (AlterObjectOwner_internal, AlterTypeOwnerInternal);
+from backend.commands.tablecmds_alter import (ATQueue, ATExecChangeOwner);
+from backend.commands.schemacmds import (AlterSchemaOwner);
+from backend.commands.foreigncmds import (AlterForeignDataWrapperOwner, AlterForeignServerOwner);
+from backend.commands.publicationcmds import (AlterPublicationOwner);
+from backend.commands.subscriptioncmds import (AlterSubscriptionOwner);
+from backend.parser.parse_node import (ParseEnv);
+from backend.utils.adt.acl_roles import (has_privs_of_role, GetUserNameFromId, check_can_set_role,
+    have_createdb_privilege);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.time.snapmgr import (MyProc);
+from backend.access.transam.xact import (CommandCounterIncrement);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.errcodes import (ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INTERNAL_ERROR);
+from backend.catalog.generated.syscache_ids import (AUTHOID, TYPEOID, NAMESPACEOID, FOREIGNDATAWRAPPEROID,
+    FOREIGNSERVEROID, RELOID);
+
+const AuthMemRelationId: int = 1261;
+const PolicyRelationId: int = 3256;
+const DefaultAclRelationId: int = 826;
+const UserMappingRelationId: int = 1418;
+const RelationRelationId: int = 1259;
+const TypeRelationId: int = 1247;
+const NamespaceRelationId: int = 2615;
+const DatabaseRelationId: int = 1262;
+const LargeObjectRelationId: int = 2613;
+
+func shdepRoleNameOf(cache: SysCache, roleid: int): string {
+    match SearchSysCache1(cache, AUTHOID, Datum.Int(roleid)) {
+        Some(t) => { return t.getText(2); }
+        None => { return ""; }
+    }
+}
+
+## The name (column 2) of object oid in the catalog behind syscache cacheId.
+safe func objectNameByOid(cache: SysCache, cacheId: int, oid: int): string {
+    match SearchSysCache1(cache, cacheId, Datum.Int(oid)) {
+        Some(t) => { return t.getText(2); }
+        None => { return ""; }
+    }
+}
+
+## RemoveRoleFromObjectPolicy: role roleid removed from the policy's roles; false when that would leave it with
+## none (the policy is then to be dropped).
+safe func removeRoleFromObjectPolicy(cache: SysCache, roleid: int, policyId: int, notices: NoticeSink): bool {
+    for (t in catalogTuples(cache, PolicyRelationId)) {
+        if (t.getOid(1) != policyId) { continue; }
+        # the table's owner only: anyone else is warned and the policy kept
+        let relid = t.getOid(3);
+        if (not object_ownercheck(cache, 1259, relid, GetUserId())) {
+            var ns = notices;
+            ns.emit(ErrorData(severity = "WARNING", sqlstate = "01006", message = "role \"" +
+                shdepRoleNameOf(cache, roleid) + "\" could not be removed from policy \"" + t.getText(2) +
+                "\" for table \"" + objectNameByOid(cache, RELOID, relid) + "\"", file = "policy.c", line = 465,
+                routine = "RemoveRoleFromObjectPolicy"));
+            return true;
+        }
+        if (t.isNull(6)) { return true; }
+        var roles: list[int] = [];
+        for (r in t.getIntArray(6)) { if (r != roleid) { roles.push(r); } }
+        if (roles.length() == 0) { return false; }
+        var vals: list[Datum] = [];
+        var a = 1;
+        for (v in t.values) {
+            if (a == 6) { vals.push(Datum.IntArray(roles)); } else { vals.push(v); }
+            a = a + 1;
+        }
+        CatalogTupleUpdate(cache, MyProc().pid, t, vals);
+        CommandCounterIncrement();
+        return true;
+    }
+    return true;
+}
+
+## The addresses sorted for deletion (sort_object_addresses: OID descending, then catalog, then sub-ID).
+func sortForDeletion(xs: list[ObjectAddr]): list[ObjectAddr] {
+    var out: list[ObjectAddr] = [];
+    for (x in xs) {
+        var pos = out.length();
+        while (pos > 0 and addrBefore(x, out[pos - 1])) { pos = pos - 1; }
+        var next: list[ObjectAddr] = [];
+        for (var i = 0; i < pos; i = i + 1) { next.push(out[i]); }
+        next.push(x);
+        for (var i = pos; i < out.length(); i = i + 1) { next.push(out[i]); }
+        out = next;
+    }
+    return out;
+}
+
+func addrBefore(a: ObjectAddr, b: ObjectAddr): bool {
+    if (a.objectId != b.objectId) { return a.objectId > b.objectId; }
+    if (a.classId != b.classId) { return a.classId < b.classId; }
+    return a.objectSubId < b.objectSubId;
+}
+
+func containsAddr(xs: list[ObjectAddr], a: ObjectAddr): bool {
+    for (x in xs) {
+        if (x.classId == a.classId and x.objectId == a.objectId and x.objectSubId == a.objectSubId) { return true; }
+    }
+    return false;
+}
+
+## shdepDropOwned.
+safe func shdepDropOwned(env: ParseEnv, roleids: list[int], cascade: bool, notices: NoticeSink): void {
+    let cache = env.cache;
+    var deleteobjs: list[ObjectAddr] = [];
+    for (roleid in roleids) {
+        if (roleIsPinned(roleid)) {
+            throw PgError(makeError(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop objects owned by role " +
+                shdepRoleNameOf(cache, roleid) + " because they are required by the database system", "pg_shdepend.c",
+                1378, "shdepDropOwned"));
+        }
+        for (d in roleDependents(cache, roleid)) {
+            var toDelete = false;
+            if (d.deptype == SHARED_DEPENDENCY_POLICY) {
+                if (not removeRoleFromObjectPolicy(cache, roleid, d.objid, notices)) { toDelete = true; }
+            } else if (d.deptype == SHARED_DEPENDENCY_ACL and d.classid != AuthMemRelationId) {
+                RemoveRoleFromObjectACL(env, roleid, d.classid, d.objid, notices);
+            } else if (d.deptype == SHARED_DEPENDENCY_ACL or d.deptype == SHARED_DEPENDENCY_OWNER) {
+                # a local object or a role grant (not a database or tablespace)
+                let sharedObject = d.classid == DatabaseRelationId or d.classid == 1213 or d.classid == 6100;
+                if (not sharedObject) { toDelete = true; }
+            }
+            if (toDelete) {
+                let a = ObjectAddr(d.classid, d.objid, d.objsubid);
+                if (not containsAddr(deleteobjs, a)) { deleteobjs.push(a); }
+            }
+        }
+    }
+    let sorted = sortForDeletion(deleteobjs);
+    performMultipleDeletions(cache, sorted, cascade, notices);
+}
+
+## DropOwnedObjects: DROP OWNED BY roles [CASCADE].
+pub safe func DropOwnedObjects(env: ParseEnv, roleids: list[int], cascade: bool, notices: NoticeSink): void {
+    let cache = env.cache;
+    for (roleid in roleids) {
+        if (not has_privs_of_role(cache, GetUserId(), roleid)) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INSUFFICIENT_PRIVILEGE,
+                message = "permission denied to drop objects",
+                detail = "Only roles with privileges of role \"" + GetUserNameFromId(cache, roleid) +
+                    "\" may drop objects owned by it.", file = "user.c", line = 1607, routine = "DropOwnedObjects"));
+        }
+    }
+    shdepDropOwned(env, roleids, cascade, notices);
+}
+
+## shdepReassignOwned_Owner.
+safe func reassignOwner(env: ParseEnv, d: ShDependObject, oldrole: int, newrole: int, notices: NoticeSink): void {
+    let cache = env.cache;
+    let c = d.classid;
+    if (c == DatabaseRelationId and oldrole != newrole and not have_createdb_privilege(cache)) {
+        throw PgError(makeError(ERRCODE_INSUFFICIENT_PRIVILEGE, "permission denied to change owner of database",
+            "pg_shdepend.c", 1703, "shdepReassignOwned_Owner"));
+    }
+    if (c == TypeRelationId) {
+        # AlterTypeOwner_oid: a composite type through its relation
+        match SearchSysCache1(cache, TYPEOID, Datum.Int(d.objid)) {
+            Some(t) => {
+                if (t.getText(7) == "c") {
+                    let q = ATQueue(env, "", notices);
+                    ATExecChangeOwner(q, t.getOid(12), newrole, true);
+                } else {
+                    AlterTypeOwnerInternal(cache, d.objid, newrole);
+                }
+            }
+            None => {}
+        }
+        return;
+    }
+    if (c == NamespaceRelationId) {
+        AlterSchemaOwner(env, objectNameByOid(cache, NAMESPACEOID, d.objid), newrole);
+        return;
+    }
+    if (c == RelationRelationId) {
+        let q = ATQueue(env, "", notices);
+        ATExecChangeOwner(q, d.objid, newrole, true);
+        return;
+    }
+    if (c == DefaultAclRelationId or c == UserMappingRelationId) { return; }
+    if (c == 1417) {
+        AlterForeignServerOwner(env, objectNameByOid(cache, FOREIGNSERVEROID, d.objid), newrole);
+        return;
+    }
+    if (c == 2328) {
+        AlterForeignDataWrapperOwner(env, objectNameByOid(cache, FOREIGNDATAWRAPPEROID, d.objid), newrole);
+        return;
+    }
+    if (c == 6104) {
+        for (t in catalogTuples(cache, 6104)) {
+            if (t.getOid(1) == d.objid) { AlterPublicationOwner(env, t.getText(2), newrole); }
+        }
+        return;
+    }
+    if (c == 6100) {
+        for (t in catalogTuples(cache, 6100)) {
+            if (t.getOid(1) == d.objid) { AlterSubscriptionOwner(env, t.getText(3), newrole, notices); }
+        }
+        return;
+    }
+    if (c == LargeObjectRelationId) {
+        AlterLargeObjectOwner(cache, d.objid, newrole);
+        return;
+    }
+    if (c == 3456 or c == 2607 or c == 2617 or c == 1255 or c == 2612 or c == 2753 or c == 2616 or c == 3381 or
+            c == 1213 or c == DatabaseRelationId or c == 3602 or c == 3600) {
+        AlterObjectOwner_internal(cache, c, d.objid, newrole);
+        return;
+    }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "unexpected classid " + c.to_string(), "pg_shdepend.c", 1781,
+        "shdepReassignOwned_Owner"));
+}
+
+## shdepReassignOwned.
+safe func shdepReassignOwned(env: ParseEnv, roleids: list[int], newrole: int, notices: NoticeSink): void {
+    let cache = env.cache;
+    for (roleid in roleids) {
+        if (roleIsPinned(roleid)) {
+            throw PgError(makeError(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot reassign ownership of objects owned by role " + shdepRoleNameOf(cache, roleid) +
+                " because they are required by the database system", "pg_shdepend.c", 1595, "shdepReassignOwned"));
+        }
+        for (d in roleDependents(cache, roleid)) {
+            if (d.deptype == SHARED_DEPENDENCY_OWNER) {
+                reassignOwner(env, d, roleid, newrole, notices);
+                CommandCounterIncrement();
+            }
+        }
+    }
+}
+
+## ReassignOwnedObjects: REASSIGN OWNED BY roles TO newrole.
+pub safe func ReassignOwnedObjects(env: ParseEnv, roleids: list[int], newrole: int, notices: NoticeSink): void {
+    let cache = env.cache;
+    for (roleid in roleids) {
+        if (not has_privs_of_role(cache, GetUserId(), roleid)) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INSUFFICIENT_PRIVILEGE,
+                message = "permission denied to reassign objects",
+                detail = "Only roles with privileges of role \"" + GetUserNameFromId(cache, roleid) +
+                    "\" may reassign objects owned by it.", file = "user.c", line = 1636,
+                routine = "ReassignOwnedObjects"));
+        }
+    }
+    check_can_set_role(cache, GetUserId(), newrole);
+    shdepReassignOwned(env, roleids, newrole, notices);
+}

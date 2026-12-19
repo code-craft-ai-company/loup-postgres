@@ -158,6 +158,12 @@
   misc 1140, subselect 1080, join_hash 1043, rowtypes_alter 942, alter_table 934, select_views 903, copy2 902.
   Wave 14o started from main: planner joins + eager aggregation + aggregate planning (join, eager_aggregate,
   aggregates; 572xx, wave14-planner).
+- 2026-12-19: wave 14n MERGED (4a131f8, tree = agent HEAD aeb044d = main bd2c60e + 14n). privileges 1677 -> 506,
+  largeobject 577 -> 0, dependency 90 -> 0, create_role 11 -> 0, foreign_data 25 -> 0, matview 6 -> 0, rowsecurity
+  314 -> 271, vacuum 373 -> 283; 45/45 wire; units pass (front-end constructor bug again: lockrows/inherits import
+  gistproc second). Lead probe: non-superuser denied lo_import/lo_export/pg_read_file/pg_ls_dir. Left: "within
+  security-restricted operation" errors, GRANT ON PARAMETER / has_parameter_privilege, LO read-only snapshot, RI FOR
+  KEY SHARE (status/wave14n-notes.md).
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
