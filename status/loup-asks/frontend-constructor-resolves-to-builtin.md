@@ -166,3 +166,11 @@ tree: indexes_test), ut-final9*.log (final).
 The cd829c7 rule (functions used as values declared above the class) removes one trigger, not the cause. Ask:
 keep core.math's symbols apart from user modules' whatever the module graph's size and order; and fail with an
 internal error rather than type-check against a symbol of another module.
+
+## Another case (wave 14n, 2026-12-19)
+
+On wave 14n's branch (main 6949121 + the privileges wave: constfold.loup now imports aclchk_check, among other
+new edges) tests/unit/executor/lockrows_test.lpscr and tests/unit/tcop/inherits_test.lpscr fail to compile under
+`loup test`: every `GBox(...)` constructor call in source/backend/access/gist/gistproc.loup is bound to
+`_host_matan2` (lockrows) or `acos` (inherits). Deterministic over two runs. Importing
+`backend.access.gist.gistproc` (GBox) second in both tests makes them pass.
