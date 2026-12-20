@@ -183,6 +183,12 @@
   index scans, in code no wave touched; P2 field decisions identical; build 7 (merged tree, all commits) clean.
   A native build can break untouched code depending on the program's makeup: after merging two waves whose combined
   tree no agent built, the lead builds main natively and runs all wire corpora + the full regress sweep.
+  Unit memory (14o measured, /usr/bin/time -v): a test that only imports the module graph peaks at 4.15 GB on main
+  (~10.9 kB per source line, ~25 min on a loaded machine); catalog bootstrap adds nothing. Main's catalog tests ran
+  at 99.5% of the old 4 GiB cap, so +5.5k lines killed 54 files: hence the 8 GiB cap (c26872f); 14o's +77 MB is
+  code size, not per-query growth. A full unit run (jobs 2) now takes many hours; with three agents running suites
+  at once it took 14q 17 h of wall clock. Draft ask (not filed): status/loup-asks/interp-frontend-load-cost.md.
+  Agents piled up log watchers (14q: 85 copies of one waiter, polling every 15 s); told each to keep one.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
