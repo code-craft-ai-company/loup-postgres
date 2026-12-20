@@ -166,6 +166,15 @@
   KEY SHARE (status/wave14n-notes.md).
   Wave 14p started from 6cd08a2: COPY completeness (CSV, BINARY, ON_ERROR/LOG_VERBOSITY/REJECT_LIMIT, COPY TO with
   RLS; copy, copy2, copyselect, copydml, copyencoding, misc; 575xx, wave14-copy).
+- 2026-12-19: wave 14m MERGED (9d07955, tree = agent HEAD a0989f9 + main status): brin 438 -> 0, brin_bloom 187 -> 0,
+  brin_multi 488 -> 2 (TOAST), amutils 33 -> 0, indexing 82 -> 63; 46/46 wire, units 270/270. TIDBitmap keeps lossy
+  pages apart (offset-0 TIDs clashed with catalog row numbers). 14m split its own lines to one statement each
+  (18011ee, whitespace-only, lead-checked) and added tools/lint/one_statement_per_line.py (not wired into tests);
+  it called that "the lead's rule" but the lead never gave it: NOT a project rule unless the user says so; no
+  tree-wide rewrite. 14m measured every query growing the server on main (seq scan ~8 B/row, 81 MB per 500 queries
+  on 20k rows): the known per-row Datum/Result payload leak, filed, waits for Loup 1.36.2.
+  Wave 14q started from 9d07955: cumulative statistics (pgstat, pg_stat_* functions; stats 1839) and psql's
+  catalog-info functions (*_is_visible, pg_get_functiondef ...; psql 1189); 578xx, wave14-pgstat.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
