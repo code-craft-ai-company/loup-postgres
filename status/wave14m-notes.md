@@ -56,6 +56,12 @@ merged; `$LOUP_PG_SCRATCH/wave14-brin/bin-4`). Logs: `wave14-brin/regress-main14
 
 Wire corpora: all 46 identical with the final build (`wire-all-4.log`; new `brin.cases`, 28 cases).
 
+The one-statement-per-line split (18011ee) was rebuilt natively (`bin-5`, 18011ee): every regress count above
+is the same (`regress-5.log`), the 46 wire corpora are identical (`wire-all-5.log`), BRIN bitmap growth 98.6 MB
+per pass (`brinleak3-5.log`). Unit suite: 270 of 270 files pass (`loup test --strict --jobs 2 --timeout 2400
+tests/unit` on 0a3603f, `unit-full-4.log`); the BRIN and TIDBitmap tests again on 18011ee (`ut-fmt.log`).
+`loup check` exit 0 on 18011ee (`lc-5.txt`); `tools/leakcheck/dupfuncs.py` lists the same 258 names as main.
+
 Native memory, one session, 500 queries per pass on a 20000-row table (`brinleak2.sh`), RSS growth per pass:
 BRIN bitmap 98.8 MB, btree bitmap 91.6 MB (bin-4, `brinleak3-4.log`); seq scan 81.0 MB (bin-3); main c2e0628's
 binary: btree bitmap 91.4 MB, seq scan 81 MB. Every query grows on main already; BRIN's extra is the per-range cost below.
