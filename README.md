@@ -3,9 +3,11 @@
 
 A complete PostgreSQL replacement written in Loup (Code Craft AI's language, `code-craft-ai-company/loup`).
 
-**Goal:** 100% compatible with PostgreSQL **19.0**: the same SQL, the same wire protocol, the same
+**Goals:**
+- 100% compatible with PostgreSQL **19.0**: the same SQL, the same wire protocol, the same
 catalogs, errors and output. Compatibility is measured by the upstream PostgreSQL 19.0 test
 suites, which are vendored in this repository unchanged and must pass.
+- Stress the language syntax and semantics and show it capabilities and help form the foundations of the Loup language.
 
 ## Layout
 
