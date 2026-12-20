@@ -1,4 +1,5 @@
 # loup-postgresql
+*Work-In-Progress*
 
 A complete PostgreSQL replacement written in Loup (Code Craft AI's language, `code-craft-ai-company/loup`).
 
