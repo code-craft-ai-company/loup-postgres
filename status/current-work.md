@@ -175,6 +175,14 @@
   on 20k rows): the known per-row Datum/Result payload leak, filed, waits for Loup 1.36.2.
   Wave 14q started from 9d07955: cumulative statistics (pgstat, pg_stat_* functions; stats 1839) and psql's
   catalog-info functions (*_is_visible, pg_get_functiondef ...; psql 1189); 578xx, wave14-pgstat.
+- 2026-12-20: 5d83e4d did NOT fix the copied-binary memory (main's binary without .fp: idle 1.8 GB). Cause:
+  runtime.fs().read builds bytes as a list of 8-byte ints (hosted_tool_prims.c loup_tp_bytes), so reading the
+  67 MB executable peaks ~1.5 GB, kept by the allocator. tests/harness/loup_server.sh now writes
+  <bin>.loupbuild.fp (harness-sha256:..., rewritten when the binary is newer) when missing: idle 257 MB, key 0 ms.
+  14p (COPY): its build 3 broke tsquery, its build 6 (one commit reverted) crashed nested loops over parameterized
+  index scans, in code no wave touched; P2 field decisions identical; build 7 (merged tree, all commits) clean.
+  A native build can break untouched code depending on the program's makeup: after merging two waves whose combined
+  tree no agent built, the lead builds main natively and runs all wire corpora + the full regress sweep.
 - 2026-12-15: wave 14i started from 79455b9: index access methods/opclasses/index planning (create_index,
   create_index_spgist, gist, gin, tsearch's GIN/GiST, amutils...; 565xx, wave14-index-am). Wave 14j started: extended
   statistics + statistics import (stats_ext 5911, stats_import 2530; 566xx, wave14-stats).
