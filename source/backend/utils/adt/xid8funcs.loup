@@ -1,0 +1,272 @@
+@mode(host.dual)
+
+# Transaction ID and snapshot functions: the pg_snapshot (txid_snapshot) type, pg_current_xact_id,
+# pg_current_snapshot, pg_xact_status, and xid_age / mxid_age of xid.c, which need the transaction state too.
+# Upstream: src/backend/utils/adt/xid8funcs.c. Function names are upstream's (pg_proc.prosrc).
+#
+# Representation: a pg_snapshot value is upstream's struct without the varlena header, little-endian: uint32 nxip,
+# uint64 xmin, uint64 xmax, uint64 xip[nxip]. An xid8 is the Loup `int` with its 64 bits.
+
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_INVALID_BINARY_REPRESENTATION);
+from backend.utils.adt.numutils import (strtou64_10, pg_ulltoa);
+from backend.utils.adt.xid import (xid8lt, xid8toxid);
+from backend.utils.fmgr.datum import (datumBytes);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, SRF_IS_FIRSTCALL, SRF_FIRSTCALL_INIT, SRF_PERCALL_SETUP,
+    SRF_RETURN_NEXT, SRF_RETURN_DONE);
+from backend.libpq.pqformat_getmsg import (MsgBuf, pq_getmsgint, pq_getmsgint64, pq_sendint);
+from backend.access.transam.transam import (TransactionIdIsValid, TransactionIdIsNormal, TransactionIdDidCommit,
+    ReadNextFullTransactionId, ReadNextTransactionId, fullXidOf, FIRST_SERVER_XID);
+from backend.access.transam.xact import (GetTopTransactionId, currentXact, haveCurrentXact);
+from backend.utils.time.snapmgr import (GetActiveSnapshot, TransactionIdIsInProgress);
+
+func pushWordLE(edits out: list[int], v: int, width: int): void {
+    for (var i = 0; i < width; i = i + 1) { out.push((v >> (8 * i)) & 255); }
+}
+
+## buf_init / buf_add_txid / buf_finalize: the snapshot's bytes.
+func buildSnapshot(xmin: int, xmax: int, xip: list[int]): bytes {
+    var out: list[int] = [];
+    pushWordLE(edits: out, xip.length(), 4);
+    pushWordLE(edits: out, xmin, 8);
+    pushWordLE(edits: out, xmax, 8);
+    for (x in xip) { pushWordLE(edits: out, x, 8); }
+    return bytesFromInts(out);
+}
+
+func snapWord(b: bytes, off: int): int {
+    var hi = b[off + 7] as int;
+    if (hi >= 128) { hi = hi - 256; }
+    var v = hi;
+    for (var i = 6; i >= 0; i = i - 1) { v = (v << 8) | (b[off + i] as int); }
+    return v;
+}
+
+func snapNxip(b: bytes): int {
+    return (b[0] as int) | ((b[1] as int) << 8) | ((b[2] as int) << 16) | ((b[3] as int) << 24);
+}
+
+func snapXip(b: bytes, i: int): int { return snapWord(b, 20 + 8 * i); }
+
+func badSnapshot(s: string): ErrorData {
+    return makeError(ERRCODE_INVALID_TEXT_REPRESENTATION, "invalid input syntax for type pg_snapshot: \"" + s + "\"",
+        "xid8funcs.c", 322, "parse_snapshot");
+}
+
+## pg_snapshot_in (parse_snapshot): "xmin:xmax:xip,xip,...".
+pub func pg_snapshot_in(s: string): Result[bytes, ErrorData] {
+    let n = s.byteLength();
+    let a = strtou64_10(s, 0);
+    if (a.end >= n or s.byteAt(a.end) != 58) { return Err(badSnapshot(s)); }
+    let b = strtou64_10(s, a.end + 1);
+    if (b.end >= n or s.byteAt(b.end) != 58) { return Err(badSnapshot(s)); }
+    let xmin = a.value;
+    let xmax = b.value;
+    # it should look sane
+    if (xmin == 0 or xmax == 0 or xid8lt(xmax, xmin)) { return Err(badSnapshot(s)); }
+    var xip: list[int] = [];
+    var last = 0;
+    var p = b.end + 1;
+    while (p < n) {
+        let v = strtou64_10(s, p);
+        p = v.end;
+        # require the input to be in order
+        if (xid8lt(v.value, xmin) or not xid8lt(v.value, xmax) or xid8lt(v.value, last)) {
+            return Err(badSnapshot(s));
+        }
+        # skip duplicates
+        if (v.value != last) { xip.push(v.value); }
+        last = v.value;
+        if (p < n) {
+            if (s.byteAt(p) != 44) { return Err(badSnapshot(s)); }
+            p = p + 1;
+        }
+    }
+    return Ok(buildSnapshot(xmin, xmax, xip));
+}
+
+## pg_snapshot_out.
+pub func pg_snapshot_out(snap: bytes): string {
+    var out = pg_ulltoa(snapWord(snap, 4)) + ":" + pg_ulltoa(snapWord(snap, 12)) + ":";
+    let n = snapNxip(snap);
+    for (var i = 0; i < n; i = i + 1) {
+        if (i > 0) { out = out + ","; }
+        out = out + pg_ulltoa(snapXip(snap, i));
+    }
+    return out;
+}
+
+func badExternalSnapshot(): ErrorData {
+    return makeError(ERRCODE_INVALID_BINARY_REPRESENTATION, "invalid external pg_snapshot data", "xid8funcs.c", 521,
+        "pg_snapshot_recv");
+}
+
+## pg_snapshot_recv: int4 nxip, int8 xmin, int8 xmax, int8 xip[].
+pub func pg_snapshot_recv(buf: bytes): Result[bytes, ErrorData] {
+    var m = MsgBuf(buf);
+    let nxip = pq_getmsgint(edits: m, 4);
+    # PG_SNAPSHOT_MAX_NXIP: what fits in MaxAllocSize
+    if (nxip > 134217724) { return Err(badExternalSnapshot()); }
+    let xmin = pq_getmsgint64(edits: m);
+    let xmax = pq_getmsgint64(edits: m);
+    if (xmin == 0 or xmax == 0 or xid8lt(xmax, xmin)) { return Err(badExternalSnapshot()); }
+    var xip: list[int] = [];
+    var last = 0;
+    for (var i = 0; i < nxip; i = i + 1) {
+        let cur = pq_getmsgint64(edits: m);
+        if (xid8lt(cur, last) or xid8lt(cur, xmin) or xid8lt(xmax, cur)) { return Err(badExternalSnapshot()); }
+        # skip duplicate xips
+        if (cur != last) { xip.push(cur); }
+        last = cur;
+    }
+    return Ok(buildSnapshot(xmin, xmax, xip));
+}
+
+## pg_snapshot_send.
+pub func pg_snapshot_send(snap: bytes): bytes {
+    var out: list[int] = [];
+    let n = snapNxip(snap);
+    pq_sendint(edits: out, n, 4);
+    pq_sendint(edits: out, snapWord(snap, 4), 8);
+    pq_sendint(edits: out, snapWord(snap, 12), 8);
+    for (var i = 0; i < n; i = i + 1) { pq_sendint(edits: out, snapXip(snap, i), 8); }
+    return bytesFromInts(out);
+}
+
+## pg_snapshot_xmin.
+pub func pg_snapshot_xmin(snap: bytes): int { return snapWord(snap, 4); }
+
+## pg_snapshot_xmax.
+pub func pg_snapshot_xmax(snap: bytes): int { return snapWord(snap, 12); }
+
+## pg_snapshot_xip: the in-progress transaction IDs, one per row.
+pub func pg_snapshot_xip(edits fc: FunctionCallInfo): int {
+    if (SRF_IS_FIRSTCALL(fc)) {
+        let snap = datumBytes(fc.argref[0]);
+        # the next row, then the transaction IDs
+        var st: list[int] = [1];
+        let n = snapNxip(snap);
+        for (var i = 0; i < n; i = i + 1) { st.push(snapXip(snap, i)); }
+        var first = SRF_FIRSTCALL_INIT(edits: fc);
+        safe { first.setState(st); }
+    }
+    var funcctx = SRF_PERCALL_SETUP(fc);
+    let next = funcctx.state[0];
+    if (next < funcctx.state.length()) {
+        let v = funcctx.state[next];
+        funcctx.state[0] = next + 1;
+        return SRF_RETURN_NEXT(edits: fc, edits: funcctx, v);
+    }
+    return SRF_RETURN_DONE(edits: fc, funcctx);
+}
+
+## pg_visible_in_snapshot (is_visible_fxid).
+pub func pg_visible_in_snapshot(value: int, snap: bytes): bool {
+    if (xid8lt(value, snapWord(snap, 4))) { return true; }
+    if (not xid8lt(value, snapWord(snap, 12))) { return false; }
+    let n = snapNxip(snap);
+    for (var i = 0; i < n; i = i + 1) {
+        if (snapXip(snap, i) == value) { return false; }
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- the current transaction
+
+## pg_current_xact_id: the top-level transaction's ID, assigned now if it has none.
+pub func pg_current_xact_id(): int {
+    var xid = 0;
+    safe { xid = GetTopTransactionId(); }
+    return fullXidOf(xid);
+}
+
+## pg_current_xact_id_if_assigned.
+pub func pg_current_xact_id_if_assigned(): Option[int] {
+    var xid = 0;
+    safe {
+        if (haveCurrentXact()) {
+            let x = currentXact();
+            xid = x.GetTopTransactionIdIfAny();
+        }
+    }
+    if (not TransactionIdIsValid(xid)) { return None; }
+    return Some(fullXidOf(xid));
+}
+
+## pg_current_snapshot: the active snapshot; only top-level transaction IDs are in it.
+pub func pg_current_snapshot(): bytes {
+    var xmin = 0;
+    var xmax = 0;
+    var xip: list[int] = [];
+    safe {
+        let cur = GetActiveSnapshot();
+        xmin = fullXidOf(cur.xmin);
+        xmax = fullXidOf(cur.xmax);
+        # sort_snapshot: ascending, without duplicates
+        for (x in cur.xip) { xip = insertSorted(xip, fullXidOf(x)); }
+    }
+    return buildSnapshot(xmin, xmax, xip);
+}
+
+func insertSorted(xs: list[int], v: int): list[int] {
+    var out: list[int] = [];
+    var placed = false;
+    for (x in xs) {
+        if (not placed and v <= x) {
+            placed = true;
+            if (v != x) { out.push(v); }
+        }
+        out.push(x);
+    }
+    if (not placed) { out.push(v); }
+    return out;
+}
+
+## pg_xact_status: "in progress", "committed" or "aborted"; NULL when the ID is too old to tell. (The commit log
+## starts at the server's first transaction ID.)
+pub func pg_xact_status(fxid: int): Result[Option[string], ErrorData] {
+    # TransactionIdInRecentPast
+    let xid = xid8toxid(fxid);
+    if (not TransactionIdIsValid(xid)) { return Ok(None); }
+    if (TransactionIdIsNormal(xid)) {
+        if (not xid8lt(fxid, ReadNextFullTransactionId())) {
+            return Err(makeError(ERRCODE_INVALID_PARAMETER_VALUE,
+                "transaction ID " + pg_ulltoa(fxid) + " is in the future", "xid8funcs.c", 119,
+                "TransactionIdInRecentPast"));
+        }
+        if (fxid < FIRST_SERVER_XID) { return Ok(None); }
+    }
+    var running = false;
+    safe { running = TransactionIdIsInProgress(xid); }
+    if (running) { return Ok(Some("in progress")); }
+    if (TransactionIdDidCommit(xid)) { return Ok(Some("committed")); }
+    return Ok(Some("aborted"));
+}
+
+func ageOf(now: int, xid: int): int {
+    var d = (now - xid) & 4294967295;
+    if (d >= 2147483648) { d = d - 4294967296; }
+    return d;
+}
+
+## xid_age: the age of an XID relative to the latest stable XID (GetStableLatestTransactionId: this transaction's
+## ID, or the next one to be assigned).
+pub func xid_age(xid: int): int {
+    if (not TransactionIdIsNormal(xid)) { return 2147483647; }
+    var now = 0;
+    safe {
+        if (haveCurrentXact()) {
+            let x = currentXact();
+            now = x.GetTopTransactionIdIfAny();
+        }
+    }
+    if (not TransactionIdIsValid(now)) { now = ReadNextTransactionId(); }
+    return ageOf(now, xid);
+}
+
+## mxid_age: the age of a multixact ID relative to the next one (this server assigns none: the next is 1).
+pub func mxid_age(xid: int): int {
+    if (xid == 0) { return 2147483647; }
+    return ageOf(1, xid);
+}

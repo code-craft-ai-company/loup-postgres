@@ -53,7 +53,7 @@ FMGR = os.path.join(UTILS, "fmgr")
 
 # family -> the ADT modules whose functions its adapter module wraps (first module wins on a duplicate name)
 FAMILIES = [
-    ("int", ["bool", "int", "int8", "oid", "xid", "pg_lsn"]),
+    ("int", ["bool", "int", "int8", "oid", "oid8", "xid", "pg_lsn"]),
     ("float", ["float", "pseudorandomfuncs"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
               "backend.utils.mb.mbutils_sql", "pseudotypes"]),
@@ -63,7 +63,8 @@ FAMILIES = [
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
-             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "backend.libpq.be_fsstubs"]),
+             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "backend.libpq.be_fsstubs",
+             "dbsize", "xid8funcs"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
@@ -156,7 +157,9 @@ STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json
 # ts_type.loup)
 BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath",
                "point", "lseg", "path", "box", "polygon", "line", "circle", "inet", "cidr", "macaddr", "macaddr8",
-               "tsvector", "tsquery", "gtsvector"}
+               "tsvector", "tsquery", "gtsvector",
+               # upstream's pg_snapshot struct without the varlena header (source/backend/utils/adt/xid8funcs.loup)
+               "pg_snapshot", "txid_snapshot"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text", "_name"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
