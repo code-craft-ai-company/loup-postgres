@@ -27,7 +27,7 @@ from backend.utils.adt.format_type import (format_type_with_typemod, format_type
 from backend.nodes.generated.node_enums import (CMD_SELECT, CMD_INSERT, CMD_UPDATE, CMD_DELETE, CMD_MERGE,
     CMD_UTILITY);
 from backend.parser.gram import (RAW_PARSE_DEFAULT);
-from backend.access.transam.xact import (currentXact, Xact);
+from backend.access.transam.xact import (currentXact, Xact, EndAndRestartTransaction);
 from pl.plpgsql.src.plpgsql import (PLFunction, PLStmt, PLExpr, PLPlan, PLDatum, PLType, PLCondition, PLCondArm,
     PLExceptionBlock, PLExceptionArm, PLRaiseOption, PLDiagItem,
     PLPGSQL_STMT_BLOCK, PLPGSQL_STMT_ASSIGN, PLPGSQL_STMT_IF, PLPGSQL_STMT_CASE, PLPGSQL_STMT_LOOP,
@@ -50,7 +50,17 @@ from pl.plpgsql.src.plpgsql import (PLFunction, PLStmt, PLExpr, PLPlan, PLDatum,
 from pl.plpgsql.src.pl_comp import (plpgsql_recognize_err_condition);
 from pl.plpgsql.src.pl_exec import (plQuotedParam);
 from pl.plpgsql.src.plpgsql import (PLPGSQL_XCHECK_TOOMANYROWS);
-from backend.utils.errcodes import (ERRCODE_ERROR_IN_ASSIGNMENT);
+from backend.utils.errcodes import (ERRCODE_ERROR_IN_ASSIGNMENT, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_TRANSACTION_TERMINATION);
+from backend.nodes.nodes import (nodeTag);
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.nodetags import (T_CallStmt, T_Param);
+from backend.nodes.generated.parsenodes import (CallStmt);
+from backend.nodes.generated.primnodes import (FuncExpr, Param);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.syscache_ids import (PROCOID);
+from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_proargmodes, Anum_pg_proc_proargnames);
+from backend.utils.cache.syscache import (SearchSysCache1);
 from pl.plpgsql.src.pl_exec import (PLExecState, PLRows, PLRec, standalone, plContextStack,
     pushEstateFrame, popEstateFrame);
 
@@ -126,6 +136,9 @@ safe func exec_stmt_dispatch(es: PLExecState, stmt: PLStmt): int {
     if (t == PLPGSQL_STMT_DYNEXECUTE) { return exec_stmt_dynexecute(es, stmt); }
     if (t == PLPGSQL_STMT_DYNFORS) { return exec_stmt_dynfors(es, stmt); }
     if (t == PLPGSQL_STMT_GETDIAG) { return exec_stmt_getdiag(es, stmt); }
+    if (t == PLPGSQL_STMT_CALL) { return exec_stmt_call(es, stmt); }
+    if (t == PLPGSQL_STMT_COMMIT) { return exec_stmt_endxact(es, stmt, true); }
+    if (t == PLPGSQL_STMT_ROLLBACK) { return exec_stmt_endxact(es, stmt, false); }
     throw plStmtError(ERRCODE_FEATURE_NOT_SUPPORTED, "PL/pgSQL statement " + stmtName(stmt) +
         " is not supported by the Loup PostgreSQL server yet", 0, "exec_stmts");
 }
@@ -137,9 +150,6 @@ func stmtName(stmt: PLStmt): string {
     if (t == PLPGSQL_STMT_OPEN) { return "OPEN"; }
     if (t == PLPGSQL_STMT_FETCH) { return "FETCH"; }
     if (t == PLPGSQL_STMT_CLOSE) { return "CLOSE"; }
-    if (t == PLPGSQL_STMT_CALL) { return "CALL"; }
-    if (t == PLPGSQL_STMT_COMMIT) { return "COMMIT"; }
-    if (t == PLPGSQL_STMT_ROLLBACK) { return "ROLLBACK"; }
     return t.to_string();
 }
 
@@ -283,6 +293,118 @@ safe func exec_stmt_perform(es: PLExecState, stmt: PLStmt): int {
     e.setFound(rows.processed != 0);
     e.eval_processed = rows.processed;
     return RC_OK;
+}
+
+## exec_stmt_call: CALL, whose output arguments are assigned back to the variables given for them, or DO.
+safe func exec_stmt_call(es: PLExecState, stmt: PLStmt): int {
+    var e = es;
+    let expr: PLExpr = stmt.expr!;
+    let plan = e.preparePlan(expr);
+    var targets: list[int] = [];
+    if (stmt.flag) { targets = callTargets(es, plan); }
+    var rows = PLRows();
+    e.allowNonAtomic = true;
+    try {
+        rows = e.runPlan(expr, plan, 0);
+    } catch (PgError as err) {
+        e.allowNonAtomic = false;
+        throw err;
+    }
+    e.allowNonAtomic = false;
+    if (rows.nrows == 1) {
+        if (not stmt.flag) { throw plStmtError(ERRCODE_INTERNAL_ERROR, "DO statement returned a row", 2309, "exec_stmt_call"); }
+        for ((i, dno) in targets.enumerate()) {
+            e.assignValue(dno, rows.values[i], rows.refs[i], rows.nulls[i], rows.types[i], rows.typmods[i]);
+        }
+    }
+    return RC_OK;
+}
+
+## exec_stmt_commit / exec_stmt_rollback (SPI_commit, SPI_rollback): end the transaction and start the next one.
+safe func exec_stmt_endxact(es: PLExecState, stmt: PLStmt, isCommit: bool): int {
+    var line = 344;
+    var subLine = 350;
+    var routine = "_SPI_rollback";
+    var verb = "roll back";
+    if (isCommit) {
+        line = 244;
+        subLine = 259;
+        routine = "_SPI_commit";
+        verb = "commit";
+    }
+    if (es.isAtomic) {
+        throw PgError(makeError(ERRCODE_INVALID_TRANSACTION_TERMINATION, "invalid transaction termination", "spi.c", line,
+            routine));
+    }
+    let x = currentXact();
+    if (x.IsSubTransaction()) {
+        throw PgError(makeError(ERRCODE_INVALID_TRANSACTION_TERMINATION, "cannot " + verb +
+            " while a subtransaction is active", "spi.c", subLine, routine));
+    }
+    # AND CHAIN keeps the isolation level; otherwise the next transaction has the default one
+    var iso = es.host.gucValue("default_transaction_isolation");
+    if (stmt.flag) { iso = es.host.gucValue("transaction_isolation"); }
+    EndAndRestartTransaction(isCommit, stmt.flag, iso == "repeatable read" or iso == "serializable");
+    return RC_OK;
+}
+
+## make_callstmt_target: the variables (dnos) the procedure's output arguments are assigned to: each output argument
+## must be a plain, assignable variable.
+safe func callTargets(es: PLExecState, plan: PLPlan): list[int] {
+    var dnos: list[int] = [];
+    if (plan.stmts.length() != 1 or nodeTag(plan.stmts[0].utilityStmt) != T_CallStmt) {
+        throw plStmtError(ERRCODE_INTERNAL_ERROR, "query for CALL statement is not a CallStmt", 2358,
+            "make_callstmt_target");
+    }
+    let c: CallStmt = plan.stmts[0].utilityStmt! as CallStmt;
+    if (c.outargs == None) { return dnos; }
+    let fexpr: FuncExpr = c.funcexpr! as FuncExpr;
+    var argnames: list[string] = [];
+    var argmodes: list[string] = [];
+    match (SearchSysCache1(es.cache, PROCOID, CatDatum.Int(fexpr.funcid))) {
+        Some(t) => {
+            argmodes = t.getTextArray(Anum_pg_proc_proargmodes);
+            if (not t.isNull(Anum_pg_proc_proargnames)) { argnames = t.getTextArray(Anum_pg_proc_proargnames); }
+        }
+        None => {
+            throw plStmtError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for function " + fexpr.funcid.to_string(),
+                2365, "make_callstmt_target");
+        }
+    }
+    let outargs = listCells(c.outargs);
+    for ((i, m) in argmodes.enumerate()) {
+        if (m != "b" and m != "o") { continue; }
+        let n = outargs[dnos.length()];
+        if (nodeTag(n) == T_Param) {
+            # paramid is offset by 1 (make_datum_param)
+            let p: Param = n! as Param;
+            let dno = p.paramid - 1;
+            checkAssignable(es, dno);
+            dnos.push(dno);
+        } else {
+            let tail = " is an output parameter but corresponding argument is not writable";
+            if (i < argnames.length() and argnames[i] != "") {
+                throw plStmtError(ERRCODE_SYNTAX_ERROR, "procedure parameter \"" + argnames[i] + "\"" + tail, 2419,
+                    "make_callstmt_target");
+            }
+            throw plStmtError(ERRCODE_SYNTAX_ERROR, "procedure parameter " + (i + 1).to_string() + tail, 2424,
+                "make_callstmt_target");
+        }
+    }
+    return dnos;
+}
+
+## exec_check_assignable: a constant may not be assigned to (a record's field: its record).
+func checkAssignable(es: PLExecState, dno: int): void {
+    let d = es.function.datums[dno];
+    if (d.dtype == PLPGSQL_DTYPE_RECFIELD) {
+        checkAssignable(es, d.recparentno);
+        return;
+    }
+    if (d.dtype != PLPGSQL_DTYPE_ROW and d.isconst) {
+        throw plStmtError(ERRCODE_ERROR_IN_ASSIGNMENT, "variable \"" + d.refname + "\" is declared CONSTANT", 8794,
+            "exec_check_assignable");
+    }
 }
 
 safe func exec_stmt_if(es: PLExecState, stmt: PLStmt): int {

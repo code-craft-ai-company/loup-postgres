@@ -1,0 +1,35 @@
+# Wave 14r: CREATE AGGREGATE, base types, object ALTER / RENAME / OWNER / DROP commands, CALL
+
+Branch `claude/upbeat-fermat-kkbd4s`, from main 48eb078. Written in a cloud session, without 14o / 14p / 14q (their
+work was not on origin): expect small merge conflicts in functioncmds, utility and the fmgr tables (regenerate those with
+`tools/fmgr/gen_fmgrtab.py`).
+
+## Written
+
+- **CREATE [OR REPLACE] AGGREGATE** (aggregatecmds.loup, pg_aggregate.loup) in all three syntaxes; user aggregates run
+  in Agg and WindowAgg. Their support functions are called with the call site's types (fmgr_info_call), so polymorphic
+  ones resolve.
+- **CREATE TYPE** for base types and shell types, ALTER TYPE SET, ALTER TYPE ADD VALUE / RENAME VALUE, CREATE CAST,
+  CREATE CONVERSION, ALTER OPERATOR, CREATE / ALTER OPERATOR FAMILY and CLASS, ALTER FUNCTION / PROCEDURE / ROUTINE /
+  AGGREGATE, and RENAME / OWNER TO / SET SCHEMA / DROP of these objects.
+- **Values of user base types**: a type made with CREATE TYPE is represented as the built-in type whose input function
+  its input function is (`FmgrTypeRow.typrepr`, typcache `typcacheReprType`); a fixed-length type with a C input function
+  (regress.so's widget, int44) is its bytes.
+- **CALL** (commands/callcmds.loup: ExecuteCallStmt, CallStmtResultDesc; analyze.loup transformCallStmt): named, default,
+  VARIADIC and output arguments, from the client (simple and extended protocol), SQL functions and PL/pgSQL (output
+  arguments assigned back to the variables). **COMMIT / ROLLBACK [AND CHAIN]** in PL/pgSQL procedures and DO blocks
+  outside a transaction block (xact.loup EndAndRestartTransaction). The atomic flag travels through
+  `FmgrSession.nonAtomicCall`, set for exactly one call.
+- **pg_identify_object, pg_identify_object_as_address, pg_get_object_address** (catalog/objectaddress_identity.loup,
+  objectaddress_sql.loup), pg_encoding_to_char / pg_char_to_encoding / pg_encoding_max_length, pg_basetype, the cstring
+  I/O functions.
+- **Schema USAGE** is now checked on every explicit schema name (LookupExplicitNamespace), as upstream does.
+- **Constant folding**: GREATEST / LEAST; an immutable SQL function whose body is not one simple expression is executed.
+
+## Left
+
+- DROP TYPE ... CASCADE lists dependents in another order than upstream (create_type).
+- CREATE COLLATION, CREATE TRANSFORM, regress.so's test_enc_conversion and the encoding conversion functions.
+- COMMIT inside a loop over a non-read-only cursor is not refused (HoldPinnedPortals); FOR loops over queries read
+  their rows first, so they are not affected.
+- domain: assignment to a nested subscripted element of a domain.

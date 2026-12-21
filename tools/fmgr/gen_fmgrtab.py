@@ -56,14 +56,14 @@ FAMILIES = [
     ("int", ["bool", "int", "int8", "oid", "xid", "pg_lsn"]),
     ("float", ["float", "pseudorandomfuncs"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
-              "backend.utils.mb.mbutils_sql"]),
+              "backend.utils.mb.mbutils_sql", "pseudotypes"]),
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
-             "backend.catalog.objectaddress", "amutils", "backend.libpq.be_fsstubs"]),
+             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "backend.libpq.be_fsstubs"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
@@ -677,6 +677,9 @@ def emit_fmgrtypes(types):
     w("    pub let typsend: int = 0;")
     w("    ## typbasetype: a domain's base type (0 for every bootstrap type: none is a domain)")
     w("    pub let typbasetype: int = 0;")
+    w("    ## for a base type made by CREATE TYPE: the built-in type whose input function its input function is (its values")
+    w("    ## are represented as that type's), 0 when there is none")
+    w("    pub let typrepr: int = 0;")
     w("}")
     w("")
     w("pub func fmgrTypeRows(): list[FmgrTypeRow] {")
