@@ -25,6 +25,13 @@ work was not on origin): expect small merge conflicts in functioncmds, utility a
   I/O functions.
 - **Schema USAGE** is now checked on every explicit schema name (LookupExplicitNamespace), as upstream does.
 - **Constant folding**: GREATEST / LEAST; an immutable SQL function whose body is not one simple expression is executed.
+- **Assignment to nested fields and elements** (`SET d[1].r = ..`, `o.c.r`, domains over them): FieldStore in the
+  executor, the old element passed to a nested assignment, constant folding of subscripted assignments.
+- **Uses of a type that prevent its ALTER** (commands/typedependencies.loup): all of
+  find_composite_type_dependencies. ALTER TYPE ... ALTER ATTRIBUTE TYPE, and ADD / DROP / ALTER ATTRIBUTE ... CASCADE
+  on typed tables.
+- current_schema, current_schemas, CURRENT_SCHEMA; the whole row of a function that returns a domain over a composite
+  type.
 
 ## Left
 
@@ -32,4 +39,3 @@ work was not on origin): expect small merge conflicts in functioncmds, utility a
 - CREATE COLLATION, CREATE TRANSFORM, regress.so's test_enc_conversion and the encoding conversion functions.
 - COMMIT inside a loop over a non-read-only cursor is not refused (HoldPinnedPortals); FOR loops over queries read
   their rows first, so they are not affected.
-- domain: assignment to a nested subscripted element of a domain.

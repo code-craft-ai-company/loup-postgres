@@ -158,7 +158,7 @@ BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath",
                "point", "lseg", "path", "box", "polygon", "line", "circle", "inet", "cidr", "macaddr", "macaddr8",
                "tsvector", "tsquery", "gtsvector"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
-TEXTARRAY_TYPES = {"_cstring", "_text"}
+TEXTARRAY_TYPES = {"_cstring", "_text", "_name"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
 
 
