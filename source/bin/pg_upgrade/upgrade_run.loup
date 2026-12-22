@@ -1,0 +1,370 @@
+@mode(host.native)
+
+# The run of pg_upgrade: its messages, the programs it starts, its servers and their connections. Upstream:
+# src/bin/pg_upgrade/util.c, exec.c (exec_prog), server.c and parallel.c.
+
+from bin.pg_upgrade.upgrade_state import (Cluster, TRANSFER_COPY);
+from common.escaped_text import (unescapedBytes);
+from common.logging import (ToolLog);
+from fe_utils.byte_buf import (ByteBuf);
+from fe_utils.data_dirs import (checkDirectoryState, removeTree);
+from fe_utils.query_utils import (putText);
+from fe_utils.string_utils import (appendConnStrVal, appendShellStringNoError);
+from interfaces.libpq.fe_connect import (PQconnectdb, PQerrorMessage, PQfinish, PQstatus);
+from interfaces.libpq.fe_exec import (PQexec);
+from interfaces.libpq.fe_result import (PQfnumber, PQgetvalue, PQresultStatus);
+from interfaces.libpq.libpq_int import (CONNECTION_OK, PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGconn, PGresult);
+from interfaces.libpq.libpq_sys import (SysSockets);
+from port.filestore import (errnoText);
+from port.process_sys import (closeFd, forkProcess, leaveProcess, openToWrite, systemCommand, waitAnyChild, writeFdAll);
+
+pub const UTILITY_LOG_FILE: string = "pg_upgrade_utility.log";
+pub const SERVER_LOG_FILE: string = "pg_upgrade_server.log";
+pub const INTERNAL_LOG_FILE: string = "pg_upgrade_internal.log";
+pub const GLOBALS_DUMP_FILE: string = "pg_upgrade_dump_globals.sql";
+
+pub const ALWAYS_SECURE_SEARCH_PATH: string = "SELECT pg_catalog.set_config('search_path', '', false);";
+
+const MESSAGE_WIDTH: int = 62;
+const MAXCMDLEN: int = 2048;
+
+## The text with blanks up to the width of a message.
+func messagePadded(m: string, width: int): string {
+    var out = m;
+    let missing = width - m.byteLength();
+    if (missing > 0) { out = out + " ".repeat(missing); }
+    return out;
+}
+
+## quote_identifier: always in quotes.
+pub func quoted(name: string): string { return "\"" + name.replace("\"", "\"\"") + "\""; }
+
+## appendShellString.
+pub safe func shellWord(u: Upgrade, s: string): string {
+    let b = ByteBuf();
+    if (not appendShellStringNoError(b, s)) {
+        printErr("shell command argument contains a newline or carriage return: \"" + s + "\"");
+        exit(1);
+    }
+    return b.text();
+}
+
+## A value of a result, by the name of its column.
+pub safe func field(res: PGresult, row: int, name: string): string {
+    return PQgetvalue(res, row, PQfnumber(res, name));
+}
+
+pub class Upgrade {
+    pub let progname: string = "pg_upgrade";
+    ## For what shared code has to say.
+    pub let tool: ToolLog;
+    pub let old: Cluster = Cluster(false);
+    pub let new_: Cluster = Cluster(true);
+    pub var user: string = "";
+    pub var userSpecified: bool = false;
+    # The options
+    pub var verbose: bool = false;
+    pub var retain: bool = false;
+    pub var tty: bool = false;
+    pub var checkOnly: bool = false;
+    ## The old server runs, and only checks are wanted.
+    pub var live: bool = false;
+    pub var sync: bool = true;
+    pub var syncMethod: string = "fsync";
+    pub var transfer: int = TRANSFER_COPY;
+    pub var jobs: int = 0;
+    pub var socketDir: string = "";
+    pub var statistics: bool = true;
+    ## "signed", "unsigned", or "" when not given.
+    pub var charSignedness: string = "";
+    # The directories for output, and the modes of new files and directories
+    pub var rootDir: string = "";
+    pub var baseDir: string = "";
+    pub var dumpDir: string = "";
+    pub var logDir: string = "";
+    pub var fileMode: int = 384;
+    pub var dirMode: int = 448;
+    pub var internal: int = -1;
+    ## The cluster whose server this program started.
+    pub var running: Cluster? = None;
+    pub var children: int = 0;
+
+    pub func constructor(tool: ToolLog) { self.tool = tool; }
+
+    # ------------------------------------------------------------ Messages
+
+    safe func note(text: string): void { if (self.internal >= 0) { writeFdAll(self.internal, unescapedBytes(text)); } }
+
+    ## PG_VERBOSE.
+    pub safe func detail(m: string): void {
+        if (not self.verbose) { return; }
+        self.note(m + "\n");
+        putText(m + "\n");
+    }
+
+    ## PG_STATUS: what is being worked on, which the next message replaces on a terminal.
+    pub safe func status(m: string): void {
+        if (self.verbose) { self.note("  " + m + "\n"); }
+        if (self.tty) {
+            let n = m.length();
+            if (n <= MESSAGE_WIDTH - 2) {
+                putText("  " + messagePadded(m, MESSAGE_WIDTH - 2) + "\r");
+            } else {
+                let rest = m.substring(n - MESSAGE_WIDTH + 5, n);
+                putText("  ..." + messagePadded(rest, MESSAGE_WIDTH - 2) + "\r");
+            }
+        } else if (self.verbose) {
+            putText("  " + m + "\n");
+        }
+    }
+
+    safe func partOfLine(m: string): void {
+        self.note(m);
+        putText(m);
+    }
+
+    ## PG_REPORT and PG_WARNING.
+    pub safe func say(m: string): void { self.partOfLine(m + "\n"); }
+
+    ## The start of a line that ok() ends.
+    pub safe func step(m: string): void { self.partOfLine(messagePadded(m, MESSAGE_WIDTH)); }
+
+    ## The same for a step that shows what it works on.
+    pub safe func stepWithProgress(m: string): void {
+        self.step(m);
+        if (self.tty or self.verbose) { self.partOfLine("\n"); }
+    }
+
+    pub safe func endProgress(): void {
+        if (self.tty) { putText("\r"); }
+        if (self.tty or self.verbose) { self.step(""); }
+    }
+
+    pub safe func ok(): void { self.say("ok"); }
+
+    ## exit(1), with the server that runs stopped first.
+    pub safe func giveUp(): void {
+        putText("Failure, exiting\n");
+        self.stopServer(true);
+        exit(1);
+    }
+
+    ## pg_fatal.
+    pub safe func fatal(m: string): void {
+        self.note(m + "\n");
+        putText("\n" + m + "\n");
+        self.giveUp();
+    }
+
+    ## cleanup_output_dirs.
+    pub safe func removeOutputDirs(): void {
+        var me = self;
+        closeFd(self.internal);
+        me.internal = -1;
+        if (self.retain) { return; }
+        # The first try may meet files that a server is just closing
+        if (not removeTree(self.tool, self.baseDir, true)) { removeTree(self.tool, self.baseDir, true); }
+        let state = checkDirectoryState(self.rootDir);
+        if (state == 1) {
+            if (not removeTree(self.tool, self.rootDir, true)) { removeTree(self.tool, self.rootDir, true); }
+        } else if (state < 0) {
+            self.say("could not access directory \"" + self.rootDir + "\": " + errnoText(state));
+        }
+    }
+
+    # ------------------------------------------------------------ Files and programs
+
+    ## Appends to a log file; `failure` starts the message when that fails.
+    pub safe func appendLog(path: string, text: string, failure: string): void {
+        let fd = openToWrite(path, true);
+        if (fd < 0) { self.fatal(failure + " log file \"" + path + "\": " + errnoText(fd)); }
+        writeFdAll(fd, unescapedBytes(text));
+        closeFd(fd);
+    }
+
+    ## Writes a new text file.
+    pub safe func writeFile(path: string, text: string): void {
+        let fd = openToWrite(path, false);
+        if (fd < 0) { self.fatal("could not open file \"" + path + "\": " + errnoText(fd)); }
+        writeFdAll(fd, unescapedBytes(text));
+        closeFd(fd);
+    }
+
+    ## exec_prog: runs a command, whose output goes to a log file; whether it succeeded.
+    pub safe func exec(logName: string, command: string, reportError: bool, exitOnError: bool): bool {
+        let log = self.logDir + "/" + logName;
+        let cmd = command + " >> \"" + log + "\" 2>&1";
+        if (cmd.byteLength() >= MAXCMDLEN) { self.fatal("command too long"); }
+        self.detail(cmd);
+        self.appendLog(log, "command: " + cmd + "\n", "could not open");
+        let result = systemCommand(cmd);
+        if (result != 0 and reportError) {
+            self.say("\n*failure*");
+            self.detail("There were problems executing \"" + cmd + "\"");
+            let m = "Consult the last few lines of \"" + log + "\" for\nthe probable cause of the failure.";
+            if (exitOnError) { self.fatal(m); } else { self.say(m); }
+        }
+        self.appendLog(log, "\n\n", "could not write to");
+        return result == 0;
+    }
+
+    ## A program of the new cluster with its arguments, which must succeed.
+    pub safe func utility(program: string, arguments: string): void {
+        let c = self.new_;
+        self.exec(UTILITY_LOG_FILE, "\"" + c.bin + "/" + program + "\" " + arguments, true, true);
+    }
+
+    ## parallel_exec_prog.
+    pub safe func execInParallel(logName: string, command: string): void {
+        if (self.jobs <= 1) {
+            self.exec(logName, command, true, true);
+            return;
+        }
+        if (self.beginChild()) {
+            if (self.exec(logName, command, true, true)) { leaveProcess(0); }
+            leaveProcess(1);
+        }
+    }
+
+    ## Starts another process, once fewer than --jobs of them run: true in that process.
+    pub safe func beginChild(): bool {
+        var me = self;
+        # harvest any dead children
+        while (self.reapChild(false)) { }
+        # must we wait for a dead child?
+        if (self.children >= self.jobs) { self.reapChild(true); }
+        # set this before we start the job
+        me.children = self.children + 1;
+        let pid = forkProcess();
+        if (pid < 0) { self.fatal("could not create worker process: " + errnoText(pid)); }
+        return pid == 0;
+    }
+
+    ## reap_child: whether a process had ended.
+    pub safe func reapChild(wait: bool): bool {
+        if (self.jobs <= 1 or self.children == 0) { return false; }
+        let r = waitAnyChild(wait);
+        if (r[0] < 0) { self.fatal("waitpid() failed: " + errnoText(r[0])); }
+        if (r[0] == 0) { return false; }
+        if (r[1] != 0) { self.fatal("child process exited abnormally: status " + r[1].to_string()); }
+        # do this after job has been removed
+        var me = self;
+        me.children = self.children - 1;
+        return true;
+    }
+
+    # ------------------------------------------------------------ Servers
+
+    pub safe func startServer(cluster: Cluster, mustStart: bool): bool {
+        var sockets = " -c listen_addresses='' -c unix_socket_permissions=0700";
+        # Have a sockdir?  Tell the postmaster.
+        if (cluster.socketDir != "") {
+            var name = "unix_socket_directories";
+            if (cluster.major() <= 902) { name = "unix_socket_directory"; }
+            sockets = sockets + " -c " + name + "='" + cluster.socketDir + "'";
+        }
+        # Durability does not matter for the new cluster until the end, when it is synced
+        var options = "";
+        if (cluster.isNew) { options = " -c synchronous_commit=off -c fsync=off -c full_page_writes=off"; }
+        # -b keeps autovacuum away and allows what only an upgrade may do
+        let cmd = "\"" + cluster.bin + "/pg_ctl\" -w -l \"" + self.logDir + "/" + SERVER_LOG_FILE + "\" -D \"" +
+            cluster.config + "\" -o \"-p " + cluster.port.to_string() + " -b" + options + " " + cluster.options +
+            sockets + "\" start";
+        # A failed start is told below, when the connection fails too: that says more
+        let started = self.exec(SERVER_LOG_FILE, cmd, mustStart, false);
+        # Did it fail and we are just testing if the server could be started?
+        if (not started and not mustStart) { return false; }
+        # The server is to be stopped at the end if it was started here
+        if (started) {
+            var me = self;
+            me.running = Some(cluster);
+        }
+        var which = "target";
+        if (not cluster.isNew) { which = "source"; }
+        var c = self.openConnection(cluster, "template1");
+        if (PQstatus(c) != CONNECTION_OK) {
+            self.say("\n" + PQerrorMessage(c));
+            PQfinish(edits: c);
+            self.fatal("could not connect to " + which + " postmaster started with the command:\n" + cmd);
+        }
+        PQfinish(edits: c);
+        # A connection without a start: some other server answered
+        if (not started) { self.fatal("pg_ctl failed to start the " + which + " server, or connection failed"); }
+        return true;
+    }
+
+    ## Stops the server that runs, if any; `failing`: on the way out, where more errors are not told.
+    pub safe func stopServer(failing: bool): void {
+        let r = self.running;
+        match (r) {
+            Some(cluster) => {
+                var me = self;
+                if (failing) { me.running = None; }
+                var mode = "-m smart";
+                if (failing) { mode = "-m fast"; }
+                self.exec(SERVER_LOG_FILE, "\"" + cluster.bin + "/pg_ctl\" -w -D \"" + cluster.config + "\" -o \"" +
+                    cluster.options + "\" " + mode + " stop", not failing, not failing);
+                me.running = None;
+            }
+            None => { }
+        }
+    }
+
+    # ------------------------------------------------------------ Connections
+
+    pub safe func connectionString(cluster: Cluster, db: string): string {
+        let b = ByteBuf();
+        b.puts("dbname=");
+        appendConnStrVal(b, db);
+        b.puts(" user=");
+        appendConnStrVal(b, self.user);
+        b.puts(" port=" + cluster.port.to_string());
+        if (cluster.socketDir != "") {
+            b.puts(" host=");
+            appendConnStrVal(b, cluster.socketDir);
+        }
+        if (not negotiatesProtocol(cluster)) { b.puts(" max_protocol_version=3.0"); }
+        return b.text();
+    }
+
+    safe func openConnection(cluster: Cluster, db: string): PGconn {
+        return PQconnectdb(SysSockets(), self.connectionString(cluster, db));
+    }
+
+    ## connectToServer: a connection, with a safe search_path.
+    pub safe func connect(cluster: Cluster, db: string): PGconn {
+        var c = self.openConnection(cluster, db);
+        if (PQstatus(c) != CONNECTION_OK) {
+            self.say(PQerrorMessage(c));
+            PQfinish(edits: c);
+            self.giveUp();
+        }
+        self.query(c, ALWAYS_SECURE_SEARCH_PATH);
+        return c;
+    }
+
+    ## executeQueryOrDie.
+    pub safe func query(conn: PGconn, sql: string): PGresult {
+        var c = conn;
+        self.detail("executing: " + sql);
+        let res = PQexec(edits: c, sql);
+        let status = PQresultStatus(res);
+        if (status != PGRES_TUPLES_OK and status != PGRES_COMMAND_OK) {
+            self.say("SQL command failed\n" + sql + "\n" + PQerrorMessage(c));
+            PQfinish(edits: c);
+            self.giveUp();
+        }
+        let r: PGresult = res!;
+        return r;
+    }
+
+    ## cluster_conn_opts: the options that make a client program connect.
+    pub safe func clientOptions(cluster: Cluster): string {
+        var host = "";
+        if (cluster.socketDir != "") { host = "--host " + shellWord(self, cluster.socketDir) + " "; }
+        return host + "--port " + cluster.port.to_string() + " --username " + shellWord(self, self.user);
+    }
+}
+
+## protocol_negotiation_supported: servers before 11 may refuse a client that asks for more than protocol 3.0.
+pub func negotiatesProtocol(cluster: Cluster): bool { return cluster.major() >= 1100; }

@@ -36,6 +36,7 @@ for t in "$@"; do
     (cd "$dir" && timeout "$limit" "${as[@]}" env HOME="$dir" LANG=C PATH="$bin:$PATH" with_icu=no with_readline=no \
         enable_injection_points=no TESTDATADIR="$dir" TESTLOGDIR="$dir/log" PG_TEST_PORT_DIR="$dir/ports" \
         PG_REGRESS="$third/pg-ref-build/src/test/regress/pg_regress" top_builddir="$third/pg-ref-build" \
+        REGRESS_SHLIB="$third/pg-ref-build/src/test/regress/regress.so" \
         PERL5LIB="$here/perl:$src/src/test/perl" \
         prove -v --exec "perl ${LOUP_PG_TAP_TCP--MLoupTcp} -I$src/$(dirname "$(dirname "$t")")" "$src/$t") > "$out/$name.txt" 2>&1
     rc=$?

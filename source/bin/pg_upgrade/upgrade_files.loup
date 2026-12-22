@@ -1,0 +1,417 @@
+@mode(host.native)
+
+# Takes the files of relations over from the old cluster. Upstream: src/bin/pg_upgrade/file.c and relfilenumber.c.
+
+from backend.storage.page.verify import (pg_checksum_page);
+from bin.pg_upgrade.upgrade_info import (FileMap, matchRelations);
+from bin.pg_upgrade.upgrade_run import (Upgrade);
+from bin.pg_upgrade.upgrade_state import (Cluster, DbInfo, TRANSFER_CLONE, TRANSFER_COPY, TRANSFER_COPY_FILE_RANGE,
+    TRANSFER_LINK, TRANSFER_SWAP, VISIBILITY_MAP_FROZEN_BIT_CAT_VER);
+from fe_utils.data_dirs import (MODE_KIND, MODE_REGULAR, makeDirectories, syncOne, syncParent);
+from port.filestore import (ENOENT, errnoText);
+from port.process_sys import (cloneDescriptor, closeFd, copyDescriptor, copyFileRange, createNewFile, directoryNames,
+    leaveProcess, linkMode, makeHardLink, openToRead, pathMode, readFd, removeFile, renamePath, sizeAndTime,
+    writeFdAll);
+
+const BLOCK_SIZE: int = 8192;
+const PAGE_HEADER_SIZE: int = 24;
+const ENOSPC: int = -28;
+## As much as one call may copy.
+const COPY_MOST: int = 9223372036854775807;
+
+## pg_checksum_page of the bytes of a page.
+func pageBytesChecksum(page: list[int], blockNumber: int): int {
+    var words: list[int] = [];
+    for (var at = 0; at < BLOCK_SIZE; at = at + 8) {
+        var w = 0;
+        for (var i = 7; i >= 0; i = i - 1) { w = (w << 8) | page[at + i]; }
+        words.push(w);
+    }
+    return pg_checksum_page(words, 0, blockNumber);
+}
+
+# ---------------------------------------------------------------- One file
+
+## What is being done with a file, for the messages.
+class FileJob {
+    let u: Upgrade;
+    let what: string;
+    pub let old: string;
+    pub let new_: string;
+    pub var input: int = -1;
+    pub var output: int = -1;
+
+    pub func constructor(u: Upgrade, relation: string, old: string, new_: string) {
+        self.u = u;
+        self.what = "relation \"" + relation + "\"";
+        self.old = old;
+        self.new_ = new_;
+    }
+
+    pub safe func fail(doing: string, m: string): void { self.u.fatal("error while " + doing + " " + self.what + m); }
+
+    pub safe func open(doing: string): void {
+        var me = self;
+        me.input = openToRead(self.old);
+        if (self.input < 0) {
+            self.fail(doing, ": could not open file \"" + self.old + "\": " + errnoText(self.input));
+        }
+        me.output = createNewFile(self.new_, self.u.fileMode);
+        if (self.output < 0) {
+            self.fail(doing, ": could not create file \"" + self.new_ + "\": " + errnoText(self.output));
+        }
+    }
+
+    pub safe func close(): void {
+        closeFd(self.input);
+        closeFd(self.output);
+    }
+
+    ## The two paths of a call that takes both.
+    pub func pair(): string { return "\"" + self.old + "\" to \"" + self.new_ + "\""; }
+
+    ## cloneFile.
+    pub safe func clone(): void {
+        self.open("cloning");
+        let r = cloneDescriptor(self.input, self.output);
+        if (r < 0) {
+            removeFile(self.new_);
+            self.fail("cloning", " (" + self.pair() + "): " + errnoText(r));
+        }
+        self.close();
+    }
+
+    ## copyFile.
+    pub safe func copy(): void {
+        self.open("copying");
+        let r = copyDescriptor(self.input, self.output);
+        if (r[0] == 1) { self.fail("copying", ": could not read file \"" + self.old + "\": " + errnoText(r[1])); }
+        if (r[0] == 2) { self.fail("copying", ": could not write file \"" + self.new_ + "\": " + errnoText(r[1])); }
+        self.close();
+    }
+
+    ## copyFileByRange.
+    pub safe func copyByRange(): void {
+        self.open("copying");
+        var n = 1;
+        while (n > 0) { n = copyFileRange(self.input, -1, self.output, COPY_MOST); }
+        if (n < 0) { self.fail("copying", ": could not copy file range from " + self.pair() + ": " + errnoText(n)); }
+        self.close();
+    }
+
+    ## linkFile.
+    pub safe func link(): void {
+        let r = makeHardLink(self.old, self.new_);
+        if (r < 0) { self.fail("creating link for", " (" + self.pair() + "): " + errnoText(r)); }
+    }
+
+    ## rewriteVisibilityMap: since 9.6 a map has two bits for each page of the table, all-visible and all-frozen,
+    ## instead of one, so that a page of the old map becomes two.
+    pub safe func rewriteVisibilityMap(checksums: bool): void {
+        self.open("copying");
+        let size = sizeAndTime(self.old)[0];
+        let half = (BLOCK_SIZE - PAGE_HEADER_SIZE) / 2;
+        var blockNumber = 0;
+        for (var done = 0; done < size; done = done + BLOCK_SIZE) {
+            var page: list[int] = [];
+            var r = 1;
+            while (r > 0 and page.length() < BLOCK_SIZE) {
+                r = readFd(self.input, edits: page, BLOCK_SIZE - page.length());
+            }
+            if (r < 0) { self.fail("copying", ": could not read file \"" + self.old + "\": " + errnoText(r)); }
+            if (page.length() < BLOCK_SIZE) {
+                self.fail("copying", ": partial page found in file \"" + self.old + "\"");
+            }
+            let isLast = done + BLOCK_SIZE >= size;
+            for (var part = 0; part < 2; part = part + 1) {
+                # The header of the old page goes to both
+                var out = page.slice(0, PAGE_HEADER_SIZE);
+                var empty = true;
+                let from_ = PAGE_HEADER_SIZE + part * half;
+                for (var i = from_; i < from_ + half; i = i + 1) {
+                    var bits = 0;
+                    for (var bit = 0; bit < 8; bit = bit + 1) {
+                        if (((page[i] >> bit) & 1) != 0) { bits = bits | (1 << (2 * bit)); }
+                    }
+                    if (bits != 0) { empty = false; }
+                    out.push(bits & 255);
+                    out.push(bits >> 8);
+                }
+                # If the last part of the last page is empty, skip writing it
+                if (isLast and part == 1 and empty) { break; }
+                if (checksums) {
+                    let sum = pageBytesChecksum(out, blockNumber);
+                    out[8] = sum & 255;
+                    out[9] = sum >> 8;
+                }
+                let w = writeFdAll(self.output, out);
+                if (w < 0) { self.fail("copying", ": could not write file \"" + self.new_ + "\": " + errnoText(w)); }
+                blockNumber = blockNumber + 1;
+            }
+        }
+        self.close();
+    }
+}
+
+# ---------------------------------------------------------------- Tests before the transfer
+
+## The files for a test, PG_VERSION of the old cluster and a new one: opened, with the paths.
+safe func openTestFiles(u: Upgrade, old: string, new_: string): list[int] {
+    let input = openToRead(old);
+    if (input < 0) { u.fatal("could not open file \"" + old + "\": " + errnoText(input)); }
+    let output = createNewFile(new_, u.fileMode);
+    if (output < 0) { u.fatal("could not create file \"" + new_ + "\": " + errnoText(output)); }
+    return [input, output];
+}
+
+pub safe func checkFileClone(u: Upgrade): void {
+    let test = u.new_.data + "/PG_VERSION.clonetest";
+    removeFile(test);
+    let fds = openTestFiles(u, u.old.data + "/PG_VERSION", test);
+    let r = cloneDescriptor(fds[0], fds[1]);
+    if (r < 0) { u.fatal("could not clone file between old and new data directories: " + errnoText(r)); }
+    closeFd(fds[0]);
+    closeFd(fds[1]);
+    removeFile(test);
+}
+
+pub safe func checkCopyFileRange(u: Upgrade): void {
+    let test = u.new_.data + "/PG_VERSION.copy_file_range_test";
+    removeFile(test);
+    let fds = openTestFiles(u, u.old.data + "/PG_VERSION", test);
+    let r = copyFileRange(fds[0], -1, fds[1], COPY_MOST);
+    if (r < 0) { u.fatal("could not copy file range between old and new data directories: " + errnoText(r)); }
+    closeFd(fds[0]);
+    closeFd(fds[1]);
+    removeFile(test);
+}
+
+## Links need one file system, and so does swapping.
+pub safe func checkHardLink(u: Upgrade): void {
+    let test = u.new_.data + "/PG_VERSION.linktest";
+    removeFile(test);
+    let r = makeHardLink(u.old.data + "/PG_VERSION", test);
+    if (r < 0) {
+        var mode = "link";
+        if (u.transfer == TRANSFER_SWAP) { mode = "swap"; }
+        u.fatal("could not create hard link between old and new data directories: " + errnoText(r) + "\nIn " + mode +
+            " mode the old and new data directories must be on the same file system.");
+    }
+    removeFile(test);
+}
+
+# ---------------------------------------------------------------- Relations
+
+## transfer_relfile: a fork of a relation, with all its segments.
+safe func transferFork(u: Upgrade, map: FileMap, fork: string, rewriteMap: bool): void {
+    let r = map.rel;
+    let name = r.fileNumber.to_string() + fork;
+    let relation = r.schema + "." + r.name;
+    var segment = 0;
+    while (true) {
+        var part = "";
+        if (segment > 0) { part = "." + segment.to_string(); }
+        let old = map.oldDir + "/" + name + part;
+        let new_ = map.newDir + "/" + name + part;
+        # Did file open fail? The first segment of the main fork must be there; an empty one is taken over too
+        if (fork != "" or segment != 0) {
+            let mode = pathMode(old);
+            if (mode == ENOENT) { return; }
+            if (mode < 0) {
+                u.fatal("error while checking for file existence \"" + relation + "\" (\"" + old + "\" to \"" + new_ +
+                    "\"): " + errnoText(mode));
+            }
+            # If file is empty, just return
+            if (sizeAndTime(old)[0] == 0) { return; }
+        }
+        removeFile(new_);
+        # Copying files might take some time, so give feedback.
+        u.status(old);
+        let job = FileJob(u, relation, old, new_);
+        if (rewriteMap and fork == "_vm") {
+            # Need to rewrite visibility map format
+            u.detail("rewriting " + job.pair());
+            job.rewriteVisibilityMap(u.new_.control.get("data_checksum_version") != 0);
+        } else if (u.transfer == TRANSFER_CLONE) {
+            u.detail("cloning " + job.pair());
+            job.clone();
+        } else if (u.transfer == TRANSFER_COPY) {
+            u.detail("copying " + job.pair());
+            job.copy();
+        } else if (u.transfer == TRANSFER_COPY_FILE_RANGE) {
+            u.detail("copying " + job.pair() + " with copy_file_range");
+            job.copyByRange();
+        } else {
+            u.detail("linking " + job.pair());
+            job.link();
+        }
+        segment = segment + 1;
+    }
+}
+
+# ---------------------------------------------------------------- Swapping directories
+
+## Synchronizes files; the list is empty after it.
+safe func syncAll(u: Upgrade, paths: list[string]): void {
+    for (p in paths) {
+        let r = syncOne(p);
+        if (r < 0) { u.fatal("could not synchronize file \"" + p + "\": " + errnoText(r)); }
+    }
+}
+
+safe func renameOrFail(u: Upgrade, kind: string, old: string, path: string): void {
+    let r = renamePath(old, path);
+    if (r < 0) { u.fatal("could not rename " + kind + " \"" + old + "\" to \"" + path + "\": " + errnoText(r)); }
+}
+
+## parse_relfilenumber: 0 for a file that belongs to no relation.
+func fileNumberOf(name: string): int {
+    var v = 0;
+    for (var i = 0; i < name.byteLength(); i = i + 1) {
+        let c = name.byteAt(i) as int;
+        if (c < 48 or c > 57) { break; }
+        if (i == 0 and c == 48) { return 0; }
+        v = v * 10 + c - 48;
+        if (v > 4294967295) { return 0; }
+    }
+    return v;
+}
+
+## The files of a directory that are not those of relations to take over.
+safe func catalogFiles(u: Upgrade, dir: string, taken: dict[int, bool]): list[string] {
+    let h = openToRead(dir);
+    if (h < 0) { u.fatal("could not open directory \"" + dir + "\": " + errnoText(h)); }
+    closeFd(h);
+    var out: list[string] = [];
+    for (name in directoryNames(dir)) {
+        if ((linkMode(dir + "/" + name) & MODE_KIND) != MODE_REGULAR) { continue; }
+        let n = fileNumberOf(name);
+        if (n != 0) { if (taken.contains(n)) { continue; } }
+        out.push(name);
+    }
+    return out;
+}
+
+func spaceDirectory(cluster: Cluster, space: string): string {
+    if (space == cluster.data) { return space + "/base"; }
+    return space + cluster.tablespaceSuffix;
+}
+
+## The files of one database in one tablespace: the old directory takes the place of the new one, and then the catalogs
+## of the new cluster that of the old ones. Those, and what else was in the new directory, stay in a directory
+## "moved_for_upgrade" of the old cluster.
+safe func swapDirectory(u: Upgrade, oldSpace: string, newSpace: string, dbOid: int, taken: dict[int, bool]): void {
+    let id = dbOid.to_string();
+    let moved = spaceDirectory(u.old, oldSpace) + "/moved_for_upgrade";
+    let oldDir = spaceDirectory(u.old, oldSpace) + "/" + id;
+    let newDir = spaceDirectory(u.new_, newSpace) + "/" + id;
+    let oldCatalogs = moved + "/" + id + "_old_catalogs";
+    let movedDir = moved + "/" + id;
+    # No directory of the old cluster: the database has nothing in this tablespace
+    let mode = pathMode(oldDir);
+    if (mode == ENOENT) { return; }
+    if (mode < 0) { u.fatal("could not stat file \"" + oldDir + "\": " + errnoText(mode)); }
+    for (dir in [moved, oldCatalogs]) {
+        let r = makeDirectories(dir, u.dirMode);
+        if (r < 0) { u.fatal("could not create directory \"" + dir + "\": " + errnoText(r)); }
+    }
+    renameOrFail(u, "directory", newDir, movedDir);
+    renameOrFail(u, "directory", oldDir, newDir);
+    # Move the old catalog files aside.
+    for (name in catalogFiles(u, newDir, taken)) {
+        renameOrFail(u, "file", newDir + "/" + name, oldCatalogs + "/" + name);
+    }
+    # Move the new cluster's catalog files into place.
+    var arrived: list[string] = [];
+    for (name in catalogFiles(u, movedDir, taken)) {
+        renameOrFail(u, "file", movedDir + "/" + name, newDir + "/" + name);
+        arrived.push(newDir + "/" + name);
+    }
+    # They are written since the new cluster runs without fsync; initdb is told not to sync the rest
+    if (u.sync) { syncAll(u, arrived); }
+    # Ensure the directory entries are persisted to disk.
+    var r = syncOne(newDir);
+    if (r < 0) { u.fatal("could not synchronize directory \"" + newDir + "\": " + errnoText(r)); }
+    r = syncParent(newDir);
+    if (r < 0) { u.fatal("could not synchronize parent directory of \"" + newDir + "\": " + errnoText(r)); }
+}
+
+# ---------------------------------------------------------------- Databases
+
+## transfer_single_new_db: the relations of a database in `space`, or in all tablespaces when that is "".
+safe func transferDatabase(u: Upgrade, dbOid: int, maps: list[FileMap], space: string, newSpace: string): void {
+    if (u.transfer == TRANSFER_SWAP) {
+        var taken: dict[int, bool] = {};
+        for (m in maps) { taken[m.rel.fileNumber] = true; }
+        if (space != "") {
+            swapDirectory(u, space, newSpace, dbOid, taken);
+            return;
+        }
+        swapDirectory(u, u.old.data, u.new_.data, dbOid, taken);
+        for ((i, t) in u.old.tablespaces.enumerate()) {
+            swapDirectory(u, t, u.new_.tablespaces[i], dbOid, taken);
+        }
+        return;
+    }
+    # Do we need to rewrite visibilitymap?
+    let rewriteMap = u.old.control.catalogVersion() < VISIBILITY_MAP_FROZEN_BIT_CAT_VER and
+        u.new_.control.catalogVersion() >= VISIBILITY_MAP_FROZEN_BIT_CAT_VER;
+    for (m in maps) {
+        if (space != "" and m.oldSpace != space) { continue; }
+        # transfer primary file, then the free space and visibility maps
+        transferFork(u, m, "", rewriteMap);
+        transferFork(u, m, "_fsm", rewriteMap);
+        transferFork(u, m, "_vm", rewriteMap);
+    }
+}
+
+## transfer_all_new_dbs.
+safe func transferDatabases(u: Upgrade, space: string, newSpace: string): void {
+    # Scan the old cluster databases and transfer their files; the new cluster's are in the same order
+    var at = 0;
+    let news = u.new_.dbs;
+    for (old in u.old.dbs) {
+        # Advance past any databases that exist in the new cluster but not in the old, e.g. "postgres".
+        while (at < news.length()) {
+            if (news[at].name == old.name) { break; }
+            at = at + 1;
+        }
+        if (at >= news.length()) {
+            u.fatal("old database \"" + old.name + "\" not found in the new cluster");
+            return;
+        }
+        let maps = matchRelations(u, old, news[at]);
+        if (maps.length() > 0) { transferDatabase(u, old.oid, maps, space, newSpace); }
+        at = at + 1;
+    }
+}
+
+## transfer_all_new_tablespaces. With --jobs a process does each tablespace.
+pub safe func transferRelations(u: Upgrade): void {
+    var what = "Copying user relation files";
+    if (u.transfer == TRANSFER_CLONE) { what = "Cloning user relation files"; }
+    if (u.transfer == TRANSFER_COPY_FILE_RANGE) { what = what + " with copy_file_range"; }
+    if (u.transfer == TRANSFER_LINK) { what = "Linking user relation files"; }
+    if (u.transfer == TRANSFER_SWAP) { what = "Swapping data directories"; }
+    u.stepWithProgress(what);
+    if (u.jobs <= 1) {
+        transferDatabases(u, "", "");
+    } else {
+        for (var i = -1; i < u.old.tablespaces.length(); i = i + 1) {
+            var space = u.old.data;
+            var newSpace = u.new_.data;
+            if (i >= 0) {
+                space = u.old.tablespaces[i];
+                newSpace = u.new_.tablespaces[i];
+            }
+            if (u.beginChild()) {
+                transferDatabases(u, space, newSpace);
+                leaveProcess(0);
+            }
+        }
+        # reap all children
+        while (u.reapChild(true)) { }
+    }
+    u.endProgress();
+    u.ok();
+}

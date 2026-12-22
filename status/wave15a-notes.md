@@ -80,3 +80,12 @@ Differences left:
 - pg_ctl passes `src/bin/pg_ctl/t` with upstream's server and initdb, and serves the TAP framework itself;
   `tests/native/pg_ctl.sh REFERENCE_BINDIR LOUP_BINDIR` compares 53 calls. With the Loup server: not run yet.
 - pg_config passes `src/bin/pg_config/t`; compiler and flags are "not recorded".
+
+## pg_upgrade (E14.7)
+- pg_upgrade passes `src/bin/pg_upgrade/t` between clusters of upstream's server (`LOUP_PG_TAP_TCP=`: it talks to the
+  servers through Unix-domain sockets); 007 needs an installation older than 19 and is skipped.
+  `tests/native/pg_upgrade.sh REFERENCE_BINDIR LOUP_BINDIR` compares messages, logs, lists and the resulting files with
+  those of the C program, and makes clusters that look like 11, 13, 14 and 17 to reach the checks for old versions and
+  the conversion of version 18's multixacts. What only 9.x clusters need (hash indexes, `pg_clog`) is written but never ran.
+- This server cannot be the new cluster: it has its own file format (user decision 2026-12-06), no Unix-domain sockets
+  (E01.2), and neither `--binary-upgrade` nor the `binary_upgrade_*` functions.
