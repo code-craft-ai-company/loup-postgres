@@ -31,9 +31,9 @@ def pieces(line, width):
 def help_texts():
     """The texts of usage(), slashUsage() and helpVariables(); %s stands where help.c puts a value in."""
     source = (UPSTREAM / "src/bin/psql/help.c").read_text()
-    # Not on Windows, and without readline
+    # Not on Windows; our line editor takes readline's place
     source = re.sub(r"#ifndef WIN32\n(.*?)(?:#else\n.*?)?#endif\n", r"\1", source, flags=re.S)
-    source = re.sub(r"#ifdef USE_READLINE\n.*?#endif\n", "", source, flags=re.S)
+    source = re.sub(r"#ifdef USE_READLINE\n(.*?)#endif\n", r"\1", source, flags=re.S)
     # The variant for a psql that isn't connected is made by help.loup
     source = re.sub(r"\telse\n\t\tHELP0\((?:[^;]|;(?!\n))*;\n", "", source)
     out = list(HEAD)
