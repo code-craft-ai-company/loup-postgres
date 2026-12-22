@@ -8,6 +8,8 @@
   handling and the report (one line differs: our REDO location is the checkpoint's own).
 - `pg_walsummary`, `pg_resetwal` (tests/native/pg_resetwal.sh, 70 runs) and `pg_checksums`
   (tests/native/pg_checksums.sh, 46 runs): output, exit status and files identical to upstream's on an upstream cluster.
+- `pg_waldump` (tests/native/pg_waldump.sh, 62 runs of arguments and errors): our records shown as the upstream records
+  that do their work; compressed archives are refused as by an upstream build without the libraries.
 - Page checksums (`storage/page/verify.loup`): stored in the data files, checked on reading, with
   `ignore_checksum_failure` and `zero_damaged_pages`; `initdb --no-data-checksums`.
 - `initdb --wal-segsize`: the server takes the segment size from the control file.
@@ -23,4 +25,4 @@
 - `initdb --wal-segsize=1`, then crash recovery and archiving; pg_resetwal on our own data directory, then a start.
 
 ## Left of E14.4
-- pg_waldump. The TAP suites of the tools need a Perl test harness run against our binaries.
+- The TAP suites of the tools need a Perl test harness run against our binaries.
