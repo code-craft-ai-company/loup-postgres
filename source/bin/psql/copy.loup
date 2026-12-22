@@ -1,0 +1,248 @@
+@mode(host.native)
+
+# \copy. Upstream: src/bin/psql/copy.c.
+
+from bin.psql.common import (sendQuery, writeError);
+from bin.psql.connection import (setShellResultVariables, standardStrings);
+from bin.psql.home import (expandTilde);
+from bin.psql.settings import (flushOutput, logError, pset);
+from bin.psql.stringutils import (WordScanner, stripQuotes);
+from common.wait_error import (wait_result_to_str);
+from fe_utils.out_file import (OutFile);
+from fe_utils.print import (stdoutFile);
+from fe_utils.sys_files import (SysOutFile);
+from fe_utils.sys_input import (InFile);
+from interfaces.libpq.libpq_int import (sockStrerror);
+from port.path import (canonicalize_path);
+from port.pgstrcasecmp import (equalNoCase);
+from port.process_sys import (closeFd, openToRead, openToWrite, pathMode, pipeCommand, sigpipeAction);
+
+const WHITESPACE: string = " \t\n\r";
+
+## The words of a \copy.
+class CopyOptions {
+    ## COPY string before TO/FROM, and after TO/FROM filename.
+    pub var before: string = "";
+    pub var after: string = "";
+    ## None = stdin/stdout
+    pub var file: Option[string] = None;
+    pub var program: bool = false;
+    pub var psqlInout: bool = false;
+    pub var reading: bool = false;
+
+    pub func constructor() { }
+}
+
+## parse_slash_copy, a word at a time.
+class CopyParser {
+    let words: WordScanner;
+    pub let options: CopyOptions = CopyOptions();
+    ## The current word, None at the end.
+    pub var token: Option[string] = None;
+
+    pub func constructor(args: string) { self.words = WordScanner(args, pset().encoding); }
+
+    ## The next word; false at the end.
+    safe func step(delim: string, quote: string, escape: int, eStrings: bool): bool {
+        var me = self;
+        me.token = me.words.next(WHITESPACE, delim, quote, escape, eStrings, false);
+        match (me.token) {
+            Some(t) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    safe func name(): bool { return self.step(".,()", "\"", 0, false); }
+
+    func word(): string {
+        match (self.token) {
+            Some(t) => { return t; }
+            None => { return ""; }
+        }
+    }
+
+    safe func add(text: string): void {
+        var o = self.options;
+        o.before = o.before + text;
+    }
+
+    ## False at the word that is wrong.
+    pub safe func parse(): bool {
+        var o = self.options;
+        if (not self.name()) { return false; }
+        # The following can be removed when we drop 7.3 syntax support
+        if (equalNoCase(self.word(), "binary")) {
+            self.add(self.word());
+            if (not self.name()) { return false; }
+        }
+        # Handle COPY (query) case
+        if (self.word() == "(") {
+            var escape = 92;
+            if (standardStrings()) { escape = 0; }
+            var parens = 1;
+            while (parens > 0) {
+                self.add(" " + self.word());
+                if (not self.step("()", "\"'", escape, true)) { return false; }
+                if (self.word() == "(") { parens = parens + 1; }
+                if (self.word() == ")") { parens = parens - 1; }
+            }
+        }
+        self.add(" " + self.word());
+        if (not self.name()) { return false; }
+        # strtokx() will not have returned a multi-character token starting with '.', so we don't need strcmp() here.
+        # Likewise for '(', etc, below
+        if (self.word() == ".") {
+            # handle schema . table
+            self.add(self.word());
+            if (not self.name()) { return false; }
+            self.add(self.word());
+            if (not self.name()) { return false; }
+        }
+        if (self.word() == "(") {
+            # handle parenthesized column list
+            while (true) {
+                self.add(" " + self.word());
+                if (not self.step("()", "\"", 0, false)) { return false; }
+                if (self.word() == ")") { break; }
+            }
+            self.add(" " + self.word());
+            if (not self.name()) { return false; }
+        }
+        if (equalNoCase(self.word(), "from")) {
+            o.reading = true;
+        } else if (not equalNoCase(self.word(), "to")) {
+            return false;
+        }
+        # { 'filename' | PROGRAM 'command' | STDIN | STDOUT | PSTDIN | PSTDOUT }
+        if (not self.step(";", "'", 0, false)) { return false; }
+        let w = self.word();
+        let enc = pset().encoding;
+        if (equalNoCase(w, "program")) {
+            if (not self.step(";", "'", 0, false)) { return false; }
+            # The shell command must be quoted. This isn't fool-proof, but catches most quoting errors
+            let command = self.word();
+            if (not command.startsWith("'") or command.length() < 2 or not command.endsWith("'")) { return false; }
+            o.program = true;
+            o.file = Some(stripQuotes(command, 39, 0, enc));
+        } else if (equalNoCase(w, "pstdin") or equalNoCase(w, "pstdout")) {
+            o.psqlInout = true;
+        } else if (not (equalNoCase(w, "stdin") or equalNoCase(w, "stdout"))) {
+            # filename can be optionally quoted
+            o.file = Some(expandTilde(stripQuotes(w, 39, 0, enc)));
+        }
+        # Collect the rest of the line (COPY options)
+        match (self.words.next("", "", "", 0, false, false)) {
+            Some(rest) => { o.after = rest; }
+            None => { }
+        }
+        return true;
+    }
+}
+
+## do_copy: executes a \copy command (frontend copy). We have to open a file (or execute a command), then submit a COPY
+## query to the backend and either feed it data from the file or route its response into the file.
+pub safe func doCopy(args: Option[string]): bool {
+    var line = "";
+    match (args) {
+        Some(a) => { line = a; }
+        None => {
+            logError("\\copy: arguments required");
+            return false;
+        }
+    }
+    let parser = CopyParser(line);
+    if (not parser.parse()) {
+        match (parser.token) {
+            Some(t) => { logError("\\copy: parse error at \"" + t + "\""); }
+            None => { logError("\\copy: parse error at end of line"); }
+        }
+        return false;
+    }
+    let o = parser.options;
+    var file = "";
+    var given = false;
+    match (o.file) {
+        Some(f) => {
+            file = f;
+            given = true;
+        }
+        None => { }
+    }
+    # prepare to read or write the target file
+    if (given and not o.program) { file = canonicalize_path(file); }
+    var ps = pset();
+    var fds = [-1, 0];
+    if (given) {
+        if (o.program) {
+            flushOutput();
+            if (not o.reading) { sigpipeAction(true); }
+            fds = pipeCommand(file, not o.reading);
+        } else if (o.reading) {
+            fds = [openToRead(file), 0];
+        } else {
+            fds = [openToWrite(file, false), 0];
+        }
+        if (fds[0] < 0) {
+            let reason = sockStrerror(-fds[0]);
+            if (o.program) {
+                logError("could not execute command \"" + file + "\": " + reason);
+            } else {
+                logError(file + ": " + reason);
+            }
+            return false;
+        }
+        # make sure the specified file is not a directory
+        if (not o.program and (pathMode(file) & 61440) == 16384) {
+            logError(file + ": cannot copy from/to a directory");
+            closeFd(fds[0]);
+            return false;
+        }
+    }
+    # build the command we will send to the backend
+    var query = "COPY " + o.before;
+    if (o.reading) { query = query + " FROM STDIN "; } else { query = query + " TO STDOUT "; }
+    query = query + o.after;
+    # run it like a user command, but with copystream as data source/sink
+    var status = 0;
+    var success = false;
+    if (o.reading) {
+        var source = ps.curCmdSource;
+        if (o.psqlInout) { source = ps.stdin; }
+        if (given) { source = InFile(fds[0], fds[1]); }
+        ps.copyIn = Some(source);
+        success = sendQuery(query, 1);
+        ps.copyIn = None;
+        if (given) { status = source.close(); }
+    } else {
+        var to = ps.queryFout;
+        ps.copyToQueryFout = not given and not o.psqlInout;
+        if (o.psqlInout) {
+            to = stdoutFile();
+            ps.copyToQueryFout = ps.queryFout.isStdout;
+        }
+        if (given) {
+            let f: OutFile = SysOutFile(fds[0], fds[1], false);
+            to = f;
+        }
+        ps.copyOut = Some(to);
+        success = sendQuery(query, 0);
+        ps.copyOut = None;
+        if (given) { status = to.close(); }
+        if (given and not o.program and status != 0) {
+            logError(file + ": " + writeError(to));
+            success = false;
+        }
+    }
+    if (given and o.program) {
+        if (status < 0) {
+            logError("could not close pipe to external command: " + sockStrerror(10));
+            success = false;
+        } else if (status > 0) {
+            logError(file + ": " + wait_result_to_str(status));
+            success = false;
+        }
+        setShellResultVariables(status);
+        sigpipeAction(ps.queryFoutPipe);
+    }
+    return success;
+}
