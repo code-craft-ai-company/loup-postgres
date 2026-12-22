@@ -1,0 +1,491 @@
+@mode(host.dual)
+
+# Applying the changes of rows that a publisher sends. Upstream: src/backend/replication/logical/worker.c
+# (should_apply_changes_for_rel, begin_replication_step, end_replication_step, slot_fill_defaults, slot_store_data,
+# slot_modify_data, TargetPrivilegesCheck, apply_handle_insert, apply_handle_update, apply_handle_delete,
+# apply_handle_tuple_routing, apply_handle_truncate).
+
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.transam.xact import (CommandCounterIncrement);
+from backend.catalog.aclchk_check import (ACLCHECK_OK, aclcheck_error, get_relkind_objtype, pg_class_aclcheck);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relispartition, Anum_pg_class_relowner);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.pg_inherits import (find_all_inheritors);
+from backend.catalog.pg_subscription import (SUBREL_STATE_READY, SUBREL_STATE_SYNCDONE);
+from backend.catalog.rellock import (LockRelationOid, UnlockRelationOid);
+from backend.commands.subscription_publisher import (CheckSubscriptionTargetRel);
+from backend.commands.tablecmds_truncate import (ExecuteTruncateGuts);
+from backend.commands.trigger_exec import (AfterTriggerBeginQuery, AfterTriggerEndQuery, ResultRelTriggers,
+    relationTriggers);
+from backend.executor.execExpr import (ExecInitExpr, ExprBuildContext);
+from backend.executor.execExprInterp import (ExecEvalExpr);
+from backend.executor.execPartition import (ExecPartitionCheckPasses, PartitionTupleRouting, RowImage, convertRow,
+    rowConversionMap);
+from backend.executor.execReplicationApply import (ApplyLog, ExecSimpleRelationDelete, ExecSimpleRelationInsert,
+    ExecSimpleRelationUpdate, LocalRow, RelationFindReplTuple, checkRow);
+from backend.executor.execnodes import (EState, ExprContext, TupleDesc);
+from backend.executor.nodeModifyTable import (ResultRel, setViewPerms);
+from backend.libpq.pqformat_getmsg import (MsgBuf);
+from backend.nodes.generated.node_enums import (DROP_RESTRICT);
+from backend.nodes.nodeFuncs import (fix_opfuncids);
+from backend.parser.analyze import (analysisEnv);
+from backend.parser.parse_node import (make_parsestate);
+from backend.replication.logical.conflict import (CT_DELETE_MISSING, CT_UPDATE_MISSING, ConflictTuple,
+    ReportApplyConflict);
+from backend.replication.logical.proto_read import (COLUMN_BINARY, COLUMN_TEXT, COLUMN_UNCHANGED, RemoteTuple,
+    logicalrep_read_delete, logicalrep_read_insert, logicalrep_read_truncate, logicalrep_read_update);
+from backend.replication.logical.relation import (RelMapEntry);
+from backend.replication.logical.worker_state import (LogicalWorker, maybe_reread_subscription, workerError);
+from backend.rewrite.rewriteHandler import (build_column_default, rwOpenRelation);
+from backend.storage.lmgr.lock_table import (AccessExclusiveLock, RowExclusiveLock);
+from backend.utils.adt.acl_roles import (GetUserNameFromId);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_BINARY_REPRESENTATION,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.fmgr.datum import (noRef);
+from backend.utils.fmgr.fmgr import (fmgr_info, getTypeBinaryInputInfo, getTypeInputInfo);
+from backend.utils.fmgr.fmgrapi import (InputFunctionCall);
+from backend.utils.fmgr.receive import (ReceiveFunctionCall);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.init.usercontext import (RestoreUserContext, RestrictedOperation, SwitchToUntrustedUser);
+from backend.utils.misc.rls import (RLS_ENABLED, check_enable_rls);
+
+const APPLY_ACL_INSERT: int = 1;
+const APPLY_ACL_SELECT: int = 2;
+const APPLY_ACL_UPDATE: int = 4;
+const APPLY_ACL_DELETE: int = 8;
+const APPLY_ACL_TRUNCATE: int = 16;
+
+const APPLY_INSERT: int = 1;
+const APPLY_UPDATE: int = 2;
+const APPLY_DELETE: int = 3;
+
+## The worker whose changes are applied, for reports from code that takes a plain function.
+var REPORTING: list[LogicalWorker] = [];
+
+func reportToLog(e: ErrorData): void {
+    for (w in REPORTING) {
+        var x = w;
+        safe { x.report(e); }
+    }
+}
+
+## begin_replication_step.
+pub safe func begin_replication_step(w: LogicalWorker): SysCache {
+    var h = w.host;
+    let started = not h.inTransaction();
+    let cache = h.begin();
+    if (started) { maybe_reread_subscription(w); }
+    h.pushSnapshot();
+    return cache;
+}
+
+## end_replication_step.
+pub safe func end_replication_step(w: LogicalWorker): void {
+    var h = w.host;
+    h.popSnapshot();
+    CommandCounterIncrement();
+    h.flushNotices();
+}
+
+## should_apply_changes_for_rel.
+func should_apply_changes_for_rel(w: LogicalWorker, e: RelMapEntry): bool {
+    if (w.isTablesync()) { return w.me.relid == e.localreloid; }
+    return e.state == SUBREL_STATE_READY or (e.state == SUBREL_STATE_SYNCDONE and e.statelsn <= w.remoteFinalLsn);
+}
+
+# ---------------------------------------------------------------- rows
+
+func columnCheck(remoteatt: int, ncols: int, line: int, routine: string): void {
+    if (remoteatt < ncols) { return; }
+    var noun = " columns received";
+    if (ncols == 1) { noun = " column received"; }
+    throw workerError("logical replication column " + (remoteatt + 1).to_string() + " not found in tuple: only " +
+        ncols.to_string() + noun, line, routine);
+}
+
+## Column `i` of `row` from column `remoteatt` of `t`.
+safe func storeColumn(w0: LogicalWorker, edits row: RowImage, i: int, desc: TupleDesc, t: RemoteTuple, remoteatt: int,
+        line: int, routine: string): void {
+    var w = w0;
+    w.remoteAttnum = remoteatt;
+    let typid = desc.atttypid[i];
+    let how = t.status[remoteatt];
+    if (how == COLUMN_TEXT) {
+        let io = getTypeInputInfo(typid);
+        let text = t.values[remoteatt].toString();
+        let r = InputFunctionCall(fmgr_info(io.procOid), Some(text), io.typioparam, desc.atttypmod[i]);
+        row.values[i] = r.word;
+        row.refs[i] = r.value;
+        row.nulls[i] = false;
+    } else if (how == COLUMN_BINARY) {
+        let io = getTypeBinaryInputInfo(typid);
+        let data = t.values[remoteatt];
+        let r = ReceiveFunctionCall(fmgr_info(io.procOid), Some(data), typid, io.typioparam, desc.atttypmod[i]);
+        if (not r.complete) {
+            throw PgError(makeError(ERRCODE_INVALID_BINARY_REPRESENTATION, "incorrect binary data format in logical " +
+                "replication column " + (remoteatt + 1).to_string(), "worker.c", line, routine));
+        }
+        row.values[i] = r.word;
+        row.refs[i] = r.value;
+        row.nulls[i] = false;
+    } else {
+        row.values[i] = 0;
+        row.refs[i] = noRef();
+        row.nulls[i] = true;
+    }
+    w.remoteAttnum = -1;
+}
+
+## slot_store_data: the row that `t` describes; what it does not have is NULL.
+safe func slot_store_data(w: LogicalWorker, e: RelMapEntry, desc: TupleDesc, t: RemoteTuple): RowImage {
+    var row = RowImage();
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        row.values.push(0);
+        row.refs.push(noRef());
+        row.nulls.push(true);
+        let r = e.attrmap[i];
+        if (r < 0) { continue; }
+        columnCheck(r, t.ncols(), 1048, "slot_store_data");
+        storeColumn(w, edits: row, i, desc, t, r, 1089, "slot_store_data");
+    }
+    return row;
+}
+
+## slot_modify_data: the local row with the columns that `t` changes.
+safe func slot_modify_data(w: LogicalWorker, e: RelMapEntry, desc: TupleDesc, was: RowImage, t: RemoteTuple): RowImage {
+    var row = RowImage();
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        row.values.push(was.values[i]);
+        row.refs.push(was.refs[i]);
+        row.nulls.push(was.nulls[i]);
+        let r = e.attrmap[i];
+        if (r < 0) { continue; }
+        columnCheck(r, t.ncols(), 1167, "slot_modify_data");
+        if (t.status[r] == COLUMN_UNCHANGED) { continue; }
+        storeColumn(w, edits: row, i, desc, t, r, 1210, "slot_modify_data");
+    }
+    return row;
+}
+
+## slot_fill_defaults: the columns that the publisher does not have.
+safe func slot_fill_defaults(cache: SysCache, e: RelMapEntry, estate: EState, edits row: RowImage): void {
+    let rel = e.rel();
+    let natts = rel.desc.natts;
+    if (natts == e.remote.attnames.length()) { return; }
+    let path: list[int] = [11];
+    let pstate = make_parsestate(None, analysisEnv(cache, path));
+    let rw = rwOpenRelation(cache, rel.relid);
+    var econtext = ExprContext(estate);
+    for (var i = 0; i < natts; i = i + 1) {
+        if (rel.desc.attisdropped[i] or rel.desc.generatedOf(i) != "" or e.attrmap[i] >= 0) { continue; }
+        let expr = build_column_default(pstate, rw, i + 1);
+        if (expr == None) { continue; }
+        fix_opfuncids(expr);
+        var st = ExecInitExpr(expr, ExprBuildContext(estate, false));
+        let word = ExecEvalExpr(edits: st, edits: econtext);
+        row.values[i] = word;
+        row.refs[i] = st.regref[0];
+        row.nulls[i] = st.regnull[0];
+    }
+}
+
+# ---------------------------------------------------------------- targets
+
+## TargetPrivilegesCheck.
+pub safe func TargetPrivilegesCheck(cache: SysCache, rel: Relation, mode: int): void {
+    let res = pg_class_aclcheck(cache, rel.relid, GetUserId(), mode);
+    if (res != ACLCHECK_OK) { aclcheck_error(res, get_relkind_objtype(rel.relkind), rel.relname); }
+    if (check_enable_rls(cache, rel.relid, 0, false) == RLS_ENABLED) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "user \"" + GetUserNameFromId(cache, GetUserId()) +
+            "\" cannot replicate into relation with row-level security enabled: \"" + rel.relname + "\"", "worker.c",
+            2647, "TargetPrivilegesCheck"));
+    }
+}
+
+## check_relation_updatable.
+func check_relation_updatable(e: RelMapEntry): void {
+    if (e.rel().relkind == "p" or e.updatable) { return; }
+    let name = "\"" + e.remote.nspname + "." + e.remote.relname + "\"";
+    if (e.idxisreplident) {
+        throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "publisher did not send replica identity " +
+            "column expected by the logical replication target relation " + name, "worker.c", 2791,
+            "check_relation_updatable"));
+    }
+    throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "logical replication target relation " + name +
+        " has neither REPLICA IDENTITY index nor PRIMARY KEY and published relation does not have REPLICA IDENTITY " +
+        "FULL",
+        "worker.c", 2798, "check_relation_updatable"));
+}
+
+## InitResultRelInfo for a target: its triggers and whether it is a partition. `updatedCols` (from 1): the columns an
+## update sets.
+safe func openTarget(cache: SysCache, estate: EState, rel: Relation, updatedCols: list[int]): ResultRel {
+    var rr = ResultRel(cache, rel, estate);
+    let trigdesc = relationTriggers(cache, rel.relid);
+    if (trigdesc.any()) {
+        let desc = heapTupleDesc(rel);
+        let t = ResultRelTriggers(cache, rel, desc, trigdesc, estate);
+        rr.setTriggers(t);
+    }
+    rr.setIsPartition(classTuple(cache, rel.relid).getBool(Anum_pg_class_relispartition));
+    let view = rr.view;
+    setViewPerms(view, rel.relid, updatedCols);
+    return rr;
+}
+
+func applyLog(): ApplyLog { return reportToLog; }
+
+## apply_handle_insert_internal.
+safe func insertInto(cache: SysCache, estate: EState, rel: Relation, row: RowImage, cols: list[int]): void {
+    let rr = openTarget(cache, estate, rel, cols);
+    TargetPrivilegesCheck(cache, rel, APPLY_ACL_INSERT);
+    ExecSimpleRelationInsert(rr, estate, row, cols, applyLog());
+}
+
+## FindReplTupleInLocalRel.
+safe func FindReplTupleInLocalRel(cache: SysCache, e: RelMapEntry, search: RowImage): LocalRow? {
+    let rel = e.rel();
+    TargetPrivilegesCheck(cache, rel, APPLY_ACL_SELECT);
+    return RelationFindReplTuple(cache, rel, e.localindexoid, e.idxisreplident, search, applyLog());
+}
+
+## The LOG for a row that is not here.
+safe func reportMissing(w0: LogicalWorker, cache: SysCache, rel: Relation, kind: int, search: RowImage,
+        fresh: list[RowImage], cols: list[int]): void {
+    var w = w0;
+    let key = [search];
+    let none = [ConflictTuple()];
+    w.report(ReportApplyConflict(cache, rel, "LOG", kind, key, fresh, none, cols));
+}
+
+## apply_handle_update_internal.
+safe func updateIn(w: LogicalWorker, cache: SysCache, estate: EState, e: RelMapEntry, search: RowImage,
+        fresh: RemoteTuple, cols: list[int]): void {
+    let rel = e.rel();
+    let desc = heapTupleDesc(rel);
+    match (FindReplTupleInLocalRel(cache, e, search)) {
+        Some(old) => {
+            let row = slot_modify_data(w, e, desc, old.row, fresh);
+            TargetPrivilegesCheck(cache, rel, APPLY_ACL_UPDATE);
+            let rr = openTarget(cache, estate, rel, cols);
+            ExecSimpleRelationUpdate(rr, estate, old, row, cols, applyLog());
+        }
+        None => {
+            let sent = [slot_store_data(w, e, desc, fresh)];
+            reportMissing(w, cache, rel, CT_UPDATE_MISSING, search, sent, cols);
+        }
+    }
+}
+
+## apply_handle_delete_internal.
+safe func deleteFrom(w: LogicalWorker, cache: SysCache, estate: EState, e: RelMapEntry, search: RowImage): void {
+    let rel = e.rel();
+    let none: list[int] = [];
+    match (FindReplTupleInLocalRel(cache, e, search)) {
+        Some(old) => {
+            TargetPrivilegesCheck(cache, rel, APPLY_ACL_DELETE);
+            ExecSimpleRelationDelete(openTarget(cache, estate, rel, none), estate, old);
+        }
+        None => {
+            let sent: list[RowImage] = [];
+            reportMissing(w, cache, rel, CT_DELETE_MISSING, search, sent, none);
+        }
+    }
+}
+
+# ---------------------------------------------------------------- partitioned targets
+
+## ExecFindPartition with CheckSubscriptionTargetRel: the partition for `row`.
+safe func findLeaf(cache: SysCache, estate: EState, route: PartitionTupleRouting, e: RelMapEntry, row: RowImage):
+        Relation {
+    var r = route;
+    let oid = r.findPartition(row.values, row.refs, row.nulls);
+    if (oid == 0) {
+        # the default partition does not take it: this raises
+        let none: list[int] = [];
+        let rel = RelationIdGetRelation(cache, r.violated);
+        checkRow(openTarget(cache, estate, rel, none), estate, r.violating);
+    }
+    LockRelationOid(cache, oid, RowExclusiveLock);
+    let rel = RelationIdGetRelation(cache, oid);
+    CheckSubscriptionTargetRel(cache, oid, e.remote.relkind, get_namespace_name(cache, rel.relnamespace) ?? "",
+        rel.relname);
+    return rel;
+}
+
+## `cols` of the root in partition `map` (for each column of the partition the root's, from 1).
+func partitionCols(map: list[int], cols: list[int]): list[int] {
+    var out: list[int] = [];
+    for (var i = 0; i < map.length(); i = i + 1) { if (cols.contains(map[i])) { out.push(i + 1); } }
+    return out;
+}
+
+## apply_handle_tuple_routing.
+safe func apply_handle_tuple_routing(w0: LogicalWorker, cache: SysCache, estate: EState, e: RelMapEntry, what: int,
+        row: RowImage, fresh: list[RemoteTuple], cols: list[int]): void {
+    var w = w0;
+    let parent = e.rel();
+    let route = PartitionTupleRouting(cache, estate, parent.relid);
+    let partrel = findLeaf(cache, estate, route, e, row);
+    let map = rowConversionMap(cache, parent.relid, partrel.relid);
+    let here = convertRow(map, row.values, row.refs, row.nulls);
+    let hereCols = partitionCols(map, cols);
+    if (what == APPLY_INSERT) {
+        insertInto(cache, estate, partrel, here, hereCols);
+        return;
+    }
+    var rm = w.relmap;
+    let pe = rm.openPartition(cache, e, partrel, map);
+    check_relation_updatable(pe);
+    if (what == APPLY_DELETE) {
+        deleteFrom(w, cache, estate, pe, here);
+        return;
+    }
+    let desc = heapTupleDesc(partrel);
+    let found = FindReplTupleInLocalRel(cache, pe, here);
+    if (found == None) {
+        let sent = [slot_store_data(w, pe, desc, fresh[0])];
+        reportMissing(w, cache, partrel, CT_UPDATE_MISSING, here, sent, hereCols);
+        return;
+    }
+    let old: LocalRow = found!;
+    let changed = slot_modify_data(w, pe, desc, old.row, fresh[0]);
+    var rr = openTarget(cache, estate, partrel, hereCols);
+    var stays = true;
+    if (rr.isPartition) {
+        var pc = rr.partitionCheck(estate);
+        stays = ExecPartitionCheckPasses(edits: pc, changed.values, changed.refs, changed.nulls);
+    }
+    if (stays) {
+        TargetPrivilegesCheck(cache, partrel, APPLY_ACL_UPDATE);
+        ExecSimpleRelationUpdate(rr, estate, old, changed, hereCols, applyLog());
+        return;
+    }
+    # the row moves to another partition
+    let back = rowConversionMap(cache, partrel.relid, parent.relid);
+    let whole = convertRow(back, changed.values, changed.refs, changed.nulls);
+    let newrel = findLeaf(cache, estate, route, e, whole);
+    TargetPrivilegesCheck(cache, partrel, APPLY_ACL_DELETE);
+    ExecSimpleRelationDelete(rr, estate, old);
+    let newMap = rowConversionMap(cache, parent.relid, newrel.relid);
+    let there = convertRow(newMap, whole.values, whole.refs, whole.nulls);
+    insertInto(cache, estate, newrel, there, partitionCols(newMap, cols));
+}
+
+# ---------------------------------------------------------------- messages
+
+safe func actAsOwner(w: LogicalWorker, cache: SysCache, rel: Relation): list[RestrictedOperation] {
+    var out: list[RestrictedOperation] = [];
+    if (w.sub.runasowner) { return out; }
+    out.push(SwitchToUntrustedUser(cache, classTuple(cache, rel.relid).getOid(Anum_pg_class_relowner)));
+    return out;
+}
+
+safe func actAsBefore(was: list[RestrictedOperation]): void { for (u in was) { RestoreUserContext(u); } }
+
+## The entry for the publisher's relation `relid` when its changes are for this worker.
+safe func openForChange(w0: LogicalWorker, cache: SysCache, relid: int, lockmode: int): list[RelMapEntry] {
+    var w = w0;
+    var rm = w.relmap;
+    let e = rm.open(cache, relid, lockmode, w.sub.oid);
+    var out: list[RelMapEntry] = [];
+    if (should_apply_changes_for_rel(w, e)) { out.push(e); } else { UnlockRelationOid(cache, e.localreloid, lockmode); }
+    return out;
+}
+
+## apply_handle_insert, apply_handle_update and apply_handle_delete, after the tests whether to apply at all.
+safe func applyRow(w0: LogicalWorker, cache: SysCache, e: RelMapEntry, what: int, old: list[RemoteTuple],
+        fresh: list[RemoteTuple]): void {
+    var w = w0;
+    let rel = e.rel();
+    REPORTING = [w];
+    w.setTarget(e);
+    if (what != APPLY_INSERT) { check_relation_updatable(e); }
+    let was = actAsOwner(w, cache, rel);
+    let estate = EState(cache);
+    let level = AfterTriggerBeginQuery();
+    let desc = heapTupleDesc(rel);
+    var cols: list[int] = [];
+    if (what == APPLY_UPDATE) {
+        # the columns that the publisher says it changed
+        for (var i = 0; i < desc.natts; i = i + 1) {
+            let r = e.attrmap[i];
+            if (r < 0) { continue; }
+            columnCheck(r, fresh[0].ncols(), 2890, "apply_handle_update");
+            if (fresh[0].status[r] != COLUMN_UNCHANGED) { cols.push(i + 1); }
+        }
+    }
+    var key: RemoteTuple = RemoteTuple();
+    if (old.length() > 0) { key = old[0]; } else { key = fresh[0]; }
+    var row = slot_store_data(w, e, desc, key);
+    if (what == APPLY_INSERT) { slot_fill_defaults(cache, e, estate, edits: row); }
+    if (rel.relkind == "p") {
+        apply_handle_tuple_routing(w, cache, estate, e, what, row, fresh, cols);
+    } else if (what == APPLY_INSERT) {
+        insertInto(cache, estate, rel, row, cols);
+    } else if (what == APPLY_UPDATE) {
+        updateIn(w, cache, estate, e, row, fresh[0], cols);
+    } else {
+        deleteFrom(w, cache, estate, e, row);
+    }
+    AfterTriggerEndQuery(level);
+    w.clearTarget();
+    actAsBefore(was);
+}
+
+pub safe func apply_handle_insert(w: LogicalWorker, m0: MsgBuf): void {
+    var m = m0;
+    let cache = begin_replication_step(w);
+    let c = logicalrep_read_insert(edits: m);
+    for (e in openForChange(w, cache, c.relid, RowExclusiveLock)) {
+        applyRow(w, cache, e, APPLY_INSERT, c.old, c.fresh);
+    }
+    end_replication_step(w);
+}
+
+pub safe func apply_handle_update(w: LogicalWorker, m0: MsgBuf): void {
+    var m = m0;
+    let cache = begin_replication_step(w);
+    let c = logicalrep_read_update(edits: m);
+    for (e in openForChange(w, cache, c.relid, RowExclusiveLock)) {
+        applyRow(w, cache, e, APPLY_UPDATE, c.old, c.fresh);
+    }
+    end_replication_step(w);
+}
+
+pub safe func apply_handle_delete(w: LogicalWorker, m0: MsgBuf): void {
+    var m = m0;
+    let cache = begin_replication_step(w);
+    let c = logicalrep_read_delete(edits: m);
+    for (e in openForChange(w, cache, c.relid, RowExclusiveLock)) {
+        applyRow(w, cache, e, APPLY_DELETE, c.old, c.fresh);
+    }
+    end_replication_step(w);
+}
+
+pub safe func apply_handle_truncate(w: LogicalWorker, m0: MsgBuf): void {
+    var m = m0;
+    let cache = begin_replication_step(w);
+    let t = logicalrep_read_truncate(edits: m);
+    var relids: list[int] = [];
+    for (remoteid in t.relids) {
+        for (e in openForChange(w, cache, remoteid, AccessExclusiveLock)) {
+            let rel = e.rel();
+            TargetPrivilegesCheck(cache, rel, APPLY_ACL_TRUNCATE);
+            relids.push(rel.relid);
+            if (rel.relkind != "p") { continue; }
+            for (child in find_all_inheritors(cache, rel.relid, AccessExclusiveLock)) {
+                if (relids.contains(child)) { continue; }
+                TargetPrivilegesCheck(cache, RelationIdGetRelation(cache, child), APPLY_ACL_TRUNCATE);
+                relids.push(child);
+            }
+        }
+    }
+    # CASCADE on the publisher means nothing here: other tables may be connected to this one
+    ExecuteTruncateGuts(cache, relids, DROP_RESTRICT, t.restartSeqs, w.host.notices, not w.sub.runasowner);
+    end_replication_step(w);
+}

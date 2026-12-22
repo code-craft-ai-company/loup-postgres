@@ -1,0 +1,253 @@
+@mode(host.native)
+
+# The logical replication launcher and its workers as tasks beside the sessions. Upstream: what
+# src/backend/postmaster/bgworker.c (BackgroundWorkerInitializeConnectionByOid, WaitForBackgroundWorkerStartup) and
+# src/backend/postmaster/postmaster.c (maybe_start_bgworkers, CleanupBackend) do for them.
+
+import system.time;
+from core.time import (Duration, sleep);
+from backend.access.transam.recovery_state import (recoveryState);
+from backend.catalog.catxact import (catalogStore);
+from backend.catalog.generated.pg_authid_d import (Anum_pg_authid_oid, Anum_pg_authid_rolcanlogin,
+    Anum_pg_authid_rolname, Anum_pg_authid_rolsuper, AuthIdRelationId);
+from backend.catalog.generated.pg_database_d import (Anum_pg_database_datname, Anum_pg_database_oid,
+    DatabaseRelationId);
+from backend.commands.dbcommands import (databaseSettings);
+from backend.postmaster.worker_session import (WorkerBody);
+from backend.replication.logical.launcher import (ApplyLauncherWakeup, LogicalRepWorker, WORKERTYPE_SEQUENCESYNC,
+    WORKERTYPE_TABLESYNC, installLogicalWorkers, logicalRepCtx);
+from backend.replication.logical.launcher_main import (ApplyLauncher);
+from backend.replication.logical.sequencesync import (SequenceSyncWorker);
+from backend.replication.logical.tablesync import (TableSyncWorker);
+from backend.replication.logical.worker import (ApplyWorker);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (terminateBackend);
+from backend.tcop.postgres import (ServerContext, ensureCatalogStores);
+from backend.tcop.session_log import (SessionLog);
+from backend.tcop.simple_query import (BackendSession);
+from backend.tcop.statement_stack import (endWorkerSession, runWorkerWork);
+from backend.utils.cache.syscache import (sysCacheFor);
+from backend.utils.errcodes import (ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION, ERRCODE_UNDEFINED_DATABASE);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.log_format import (LogProc);
+from backend.utils.error.server_log import (serverLog);
+from backend.utils.misc.guc import (GUC_ACTION_SET, GucSession, PGC_SUSET, PGC_S_DATABASE);
+
+const LAUNCHER_TYPE: string = "logical replication launcher";
+## bgw_restart_time of the launcher.
+const LAUNCHER_RESTART_NS: int = 5000000000;
+
+## The workers whose sessions are to be started, and how many there may be.
+var TO_START: list[LogicalRepWorker] = [];
+var MAX_WORKERS: int = 8;
+## The pids of the sessions that run.
+var WORKER_PIDS: list[int] = [];
+var STOPPING: bool = false;
+
+func queueWorker(w: LogicalRepWorker): bool {
+    if (STOPPING or WORKER_PIDS.length() + TO_START.length() >= MAX_WORKERS) { return false; }
+    TO_START.push(w);
+    return true;
+}
+
+func applyWorkerSettings(g: GucSession): void {
+    var ctx = logicalRepCtx();
+    safe {
+        ctx.maxSyncWorkers = g.intValue("max_sync_workers_per_subscription");
+        ctx.startTimeoutMs = g.intValue("wal_receiver_timeout");
+    }
+}
+
+func forgetWorkerPid(pid: int): void {
+    var kept: list[int] = [];
+    for (p in WORKER_PIDS) { if (p != pid) { kept.push(p); } }
+    WORKER_PIDS = kept;
+}
+
+## Who a worker is and where: what BackgroundWorkerInitializeConnectionByOid looks up.
+class WorkerIdentity {
+    pub var user: string = "";
+    pub var isSuper: bool = false;
+    pub var canLogin: bool = false;
+    pub var database: string = "";
+
+    pub func constructor() { }
+}
+
+safe func identityOf(userid: int, dbid: int): WorkerIdentity {
+    var id = WorkerIdentity();
+    let v = catalogStore(1).current;
+    for (t in v.relation(AuthIdRelationId).tuples) {
+        if (t.getOid(Anum_pg_authid_oid) == userid) {
+            id.user = t.getText(Anum_pg_authid_rolname);
+            id.isSuper = t.getBool(Anum_pg_authid_rolsuper);
+            id.canLogin = t.getBool(Anum_pg_authid_rolcanlogin);
+        }
+    }
+    for (t in v.relation(DatabaseRelationId).tuples) {
+        if (t.getOid(Anum_pg_database_oid) == dbid) { id.database = t.getText(Anum_pg_database_datname); }
+    }
+    return id;
+}
+
+func startupFatal(sqlstate: string, message: string, file: string, line: int, routine: string): ErrorData {
+    return ErrorData(severity = "FATAL", sqlstate = sqlstate, message = message, file = file, line = line,
+        routine = routine);
+}
+
+## Why the worker cannot connect ([]: it can).
+func refusal(id: WorkerIdentity, userid: int, dbid: int): list[ErrorData] {
+    if (id.user == "") {
+        return [startupFatal(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION, "role with OID " + userid.to_string() +
+            " does not exist", "miscinit.c", 760, "InitializeSessionUserId")];
+    }
+    if (not id.canLogin) {
+        return [startupFatal(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION, "role \"" + id.user +
+            "\" is not permitted to log in", "miscinit.c", 806, "InitializeSessionUserId")];
+    }
+    if (dbid != 0 and id.database == "") {
+        return [startupFatal(ERRCODE_UNDEFINED_DATABASE, "database " + dbid.to_string() + " does not exist",
+            "postinit.c", 1107, "InitPostgres")];
+    }
+    return [];
+}
+
+safe func prepareSession(ctx: ServerContext, slog0: SessionLog, id: WorkerIdentity, userid: int, dbid: int):
+        BackendSession {
+    var slog = slog0;
+    var g = ctx.settings.copy();
+    var catOid = dbid;
+    if (dbid == 0) { catOid = 1; }
+    var ident = g.identity;
+    ident.initialize(userid, id.isSuper);
+    let cache = sysCacheFor(catalogStore(catOid).current);
+    g.catalog = Some(cache);
+    g.initializeClientEncoding();
+    g.setInternal("session_authorization", id.user);
+    if (id.isSuper) { g.setInternal("is_superuser", "on"); } else { g.setInternal("is_superuser", "off"); }
+    if (dbid != 0) {
+        for (item in databaseSettings(cache, dbid)) {
+            let eq = item.indexOf("=");
+            if (eq <= 0) { continue; }
+            try {
+                g.setConfigOption(item.substring(0, eq), Some(item.substring(eq + 1, item.length())), PGC_SUSET,
+                    PGC_S_DATABASE, GUC_ACTION_SET);
+            } catch (PgError as e) {
+                let d = e.edata;
+                slog.report(ErrorData(severity = "WARNING", sqlstate = d.sqlstate, message = d.message,
+                    detail = d.detail, hint = d.hint, file = d.file, line = d.line, routine = d.routine), true, "", 0);
+            }
+        }
+    }
+    var sess = BackendSession(cache, g, id.user, id.database);
+    slog.useSettings(g);
+    sess.log = slog;
+    sess.attach(slog.proc.pid, dbid);
+    lockBackend(slog.proc.pid).roleId = userid;
+    return sess;
+}
+
+## One worker's session from beginning to end: whether it ended well. `me`: its place in the workers' table.
+async func workerMain(ctx: ServerContext, body: WorkerBody, typeName: string, userid: int, dbid: int,
+        me: list[LogicalRepWorker]): Task[bool] {
+    let pid = ctx.reservePid();
+    let slog = SessionLog(LogProc(typeName, pid, system.time.realtimeNs() / 1000000000), ctx.settings);
+    WORKER_PIDS.push(pid);
+    var ok = false;
+    try {
+        ensureCatalogStores(ctx.catalog);
+        var id = WorkerIdentity();
+        safe { id = identityOf(userid, dbid); }
+        let why = refusal(id, userid, dbid);
+        if (why.length() > 0) {
+            var l = slog;
+            safe { l.report(why[0], true, "", 0); }
+        } else {
+            var sess: list[BackendSession] = [];
+            safe { sess.push(prepareSession(ctx, slog, id, userid, dbid)); }
+            for (w in me) {
+                # logicalrep_worker_attach
+                var x = w;
+                safe { x.pid = pid; }
+            }
+            ok = await runWorkerWork(sess[0], body);
+            await endWorkerSession(sess[0]);
+        }
+    } catch (Exception as e) {
+        var l = slog;
+        safe { l.line("the worker ended by an internal error: " + e.message); }
+    }
+    # logicalrep_worker_onexit
+    for (w in me) {
+        var x = w;
+        safe { x.cleanup(); }
+    }
+    forgetWorkerPid(pid);
+    if (me.length() > 0) { safe { ApplyLauncherWakeup(); } }
+    if (not ok) {
+        serverLog("background worker \"" + typeName + "\" (PID " + pid.to_string() + ") exited with exit code 1");
+    }
+    return ok;
+}
+
+async func launcherSession(ctx: ServerContext): Task[void] {
+    let none: list[LogicalRepWorker] = [];
+    await workerMain(ctx, ApplyLauncher(), LAUNCHER_TYPE, 10, 0, none);
+    var rc = logicalRepCtx();
+    safe { rc.launcherPid = 0; }
+}
+
+async func workerSession(ctx: ServerContext, w: LogicalRepWorker): Task[void] {
+    let me = [w];
+    let kind = w.kind;
+    let name = w.typeName();
+    let userid = w.userid;
+    let dbid = w.dbid;
+    if (kind == WORKERTYPE_TABLESYNC) {
+        await workerMain(ctx, TableSyncWorker(w), name, userid, dbid, me);
+    } else if (kind == WORKERTYPE_SEQUENCESYNC) {
+        await workerMain(ctx, SequenceSyncWorker(w), name, userid, dbid, me);
+    } else {
+        await workerMain(ctx, ApplyWorker(w), name, userid, dbid, me);
+    }
+}
+
+## Starts the launcher and what it and the workers ask for; runs as long as the server.
+pub async func logicalWorkersLoop(ctx: ServerContext): Task[void] {
+    let settings = ctx.settings;
+    let limit = settings.intValue("max_logical_replication_workers");
+    if (limit <= 0) { return; }
+    MAX_WORKERS = settings.intValue("max_worker_processes");
+    applyWorkerSettings(settings);
+    safe { installLogicalWorkers(limit, queueWorker); }
+    var launcherStarted = 0;
+    await group {
+        while (not STOPPING) {
+            await sleep(Duration.ofMillis(10));
+            if (STOPPING) { break; }
+            let starting = TO_START;
+            if (starting.length() > 0) {
+                TO_START = [];
+                applyWorkerSettings(settings);
+                for (w in starting) { spawn workerSession(ctx, w); }
+            }
+            # BgWorkerStart_RecoveryFinished
+            if (logicalRepCtx().launcherPid != 0 or recoveryState().active or not ctx.accepting) { continue; }
+            let now = system.time.monotonicNs();
+            if (launcherStarted != 0 and now - launcherStarted < LAUNCHER_RESTART_NS) { continue; }
+            launcherStarted = now;
+            spawn launcherSession(ctx);
+        }
+    }
+}
+
+## The server shuts down: all of them end.
+pub async func stopLogicalWorkers(): Task[void] {
+    STOPPING = true;
+    let end = system.time.monotonicNs() + 10000000000;
+    while (WORKER_PIDS.length() > 0 and system.time.monotonicNs() < end) {
+        let pids = WORKER_PIDS;
+        for (p in pids) { safe { terminateBackend(p); } }
+        await sleep(Duration.ofMillis(5));
+    }
+}

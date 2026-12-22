@@ -1,0 +1,574 @@
+@mode(host.dual)
+
+# Changing rows for logical replication: finding the row that a change from the publisher is about, and inserting,
+# updating and deleting without a plan. Upstream: src/backend/executor/execReplication.c
+# (build_replindex_scan_key, RelationFindReplTupleByIndex, RelationFindReplTupleSeq, tuples_equal,
+# ExecSimpleRelationInsert, ExecSimpleRelationUpdate, ExecSimpleRelationDelete, CheckAndReportConflict).
+# The checks of UPDATE and DELETE against publications are in execReplication.loup.
+
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexInfo);
+from backend.utils.cache.typcache import (typeEqProc, noFunctionError);
+from backend.access.common.scankey import (ScanKey, scanKeyCallOp, SK_ISNULL, SK_SEARCHNULL);
+from backend.access.common.heaptuple import (heap_form_tuple, htXmin);
+from backend.access.index.indexam import (indexEntryDesc, index_beginscan_snapshot);
+from backend.access.index.genam import (IndexScanDesc);
+from backend.access.heap.heapam import (HeapScan, HeapSlotDeformer, TM_FailureData, heap_delete_part, heap_fetch,
+    heap_insert, heap_update);
+from backend.access.heap.heapam_tuple_lock import (heapam_tuple_lock);
+from backend.access.heap.heapam_visibility import (TM_Ok, TM_SelfModified, TM_Updated, TM_Deleted, TM_Invisible);
+from backend.access.heap.tuplock import (LockTupleExclusive, LockTupleShare, LockWaitBlock);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.transam.xact import (GetCurrentCommandId);
+from backend.storage.lmgr.lmgr import (XactLockTableWait, XLTW_None);
+from backend.storage.lmgr.lock_table import (RowExclusiveLock);
+from backend.catalog.rellock import (LockRelationOid);
+from backend.executor.execnodes import (EState, TupleTableSlot, slot_getallattrs);
+from backend.executor.execIndexKeys import (operatorKey);
+from backend.executor.execIndexing import (IndexTargets, ExecInsertIndexTuples, ExecInsertIndexTuplesNoDupe,
+    ExecIndexedColumnsUnchanged, ExecInsertSummarizingIndexTuples, ExecKeyColumnsUnchanged,
+    ExecSummarizedColumnsUnchanged, uniqueIndexConflict);
+from backend.executor.execGenerated import (ExecComputeStoredGenerated);
+from backend.executor.execPartition import (RowImage);
+from backend.executor.execReplication import (CheckCmdReplicaIdentity);
+from backend.executor.nodeModifyTable import (ResultRel, ExecConstraintsIn, ExecPartitionCheck);
+from backend.commands.trigger_types import (TRIGGER_EVENT_INSERT, TRIGGER_EVENT_UPDATE, TRIGGER_EVENT_DELETE,
+    TRIGGER_TYPE_INSERT, TRIGGER_TYPE_UPDATE, TRIGGER_TYPE_DELETE);
+from backend.nodes.generated.node_enums import (CMD_UPDATE, CMD_DELETE, COMPARE_EQ);
+from backend.optimizer.util.lsys import (get_opfamily_member_for_cmptype);
+from backend.replication.logical.conflict import (ConflictTuple, ReportApplyConflict, CT_INSERT_EXISTS,
+    CT_UPDATE_EXISTS, CT_MULTIPLE_UNIQUE_CONFLICTS);
+from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_ANY, SNAPSHOT_DIRTY);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_T_R_SERIALIZATION_FAILURE);
+from backend.utils.fmgr.fmgr import (fmgr_info);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
+
+## A row of a table: its values and where it is.
+pub class LocalRow {
+    pub var row: RowImage;
+    pub var blk: int = -1;
+    pub var pos: int = 0;
+    pub var xmin: int = 0;
+
+    pub func constructor(row: RowImage) { self.row = row; }
+
+    pub func tid(): int { return self.blk * 65536 + self.pos; }
+}
+
+func applyError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "execReplication.c", line, routine));
+}
+
+## The deformed values of `slot`.
+safe func imageOfSlot(slot: TupleTableSlot): RowImage {
+    var s = slot;
+    slot_getallattrs(edits: s);
+    var out = RowImage();
+    for (var i = 0; i < s.values.length(); i = i + 1) {
+        out.values.push(s.values[i]);
+        out.refs.push(s.refs[i]);
+        out.nulls.push(s.isnull[i]);
+    }
+    return out;
+}
+
+## `slot` holding `row`.
+pub safe func storeImage(slot: TupleTableSlot, row: RowImage): void {
+    var s = slot;
+    s.clear();
+    for (var i = 0; i < row.values.length(); i = i + 1) {
+        s.values[i] = row.values[i];
+        s.refs[i] = row.refs[i];
+        s.isnull[i] = row.nulls[i];
+    }
+    s.storeVirtual();
+}
+
+# ---------------------------------------------------------------- comparing rows
+
+## tuples_equal, with the equality functions looked up so far.
+class TupleComparer {
+    let rel: Relation;
+    ## By column: a one-element list when looked up.
+    var fcs: list[list[FunctionCallInfo]] = [];
+
+    pub func constructor(rel: Relation) {
+        self.rel = rel;
+        for (var i = 0; i < rel.desc.natts; i = i + 1) {
+            let none: list[FunctionCallInfo] = [];
+            self.fcs.push(none);
+        }
+    }
+
+    safe modifier func equality(i: int): FunctionCallInfo {
+        let known = self.fcs[i];
+        if (known.length() > 0) { return known[0]; }
+        let typid = self.rel.desc.typid[i];
+        let proc = typeEqProc(typid);
+        if (proc == 0) {
+            throw noFunctionError("an equality operator", typid, "execReplication.c", 354, "tuples_equal");
+        }
+        let fc = FunctionCallInfo(fmgr_info(proc), 2, self.rel.desc.attcollation[i], None, None);
+        self.fcs[i].push(fc);
+        return fc;
+    }
+
+    pub safe modifier func equal(a: RowImage, b: RowImage): bool {
+        let hd = self.rel.desc;
+        for (var i = 0; i < hd.natts; i = i + 1) {
+            # the publisher does not send generated columns
+            if (hd.attisdropped[i] or hd.generatedOf(i) != "") { continue; }
+            if (a.nulls[i] != b.nulls[i]) { return false; }
+            if (a.nulls[i]) { continue; }
+            var fc = self.equality(i);
+            if (hd.attbyval[i]) {
+                setArg(edits: fc, 0, a.values[i]);
+                setArg(edits: fc, 1, b.values[i]);
+            } else {
+                setArgRef(edits: fc, 0, a.refs[i]);
+                setArgRef(edits: fc, 1, b.refs[i]);
+            }
+            let r = FunctionCallInvoke(edits: fc);
+            if (r == 0) { return false; }
+        }
+        return true;
+    }
+}
+
+## build_replindex_scan_key: one key per index column that is a table column.
+safe func build_replindex_scan_key(cache: SysCache, info: IndexRelInfo, search: RowImage): list[ScanKey] {
+    var keys: list[ScanKey] = [];
+    for (var i = 0; i < info.nkeyatts; i = i + 1) {
+        let attno = info.indkey[i];
+        if (attno == 0) { continue; }
+        let optype = info.opcintype[i];
+        let op = get_opfamily_member_for_cmptype(cache, info.opfamily[i], optype, optype, COMPARE_EQ);
+        if (op == 0) {
+            throw applyError("missing operator " + COMPARE_EQ.to_string() + "(" + optype.to_string() + "," +
+                optype.to_string() + ") in opfamily " + info.opfamily[i].to_string(), 105, "build_replindex_scan_key");
+        }
+        var k = operatorKey(cache, info, i + 1, op, 0, info.collation[i], optype);
+        k.argByval = info.byval[i];
+        k.argWord = search.values[attno - 1];
+        k.argRef = search.refs[attno - 1];
+        if (search.nulls[attno - 1]) { k.flags = k.flags | SK_ISNULL | SK_SEARCHNULL; }
+        keys.push(k);
+    }
+    return keys;
+}
+
+## repl_index_key_equal: the recheck of an index that only says where the row may be.
+safe func repl_index_key_equal(info: IndexRelInfo, keys: list[ScanKey], a: RowImage, b: RowImage): bool {
+    for (k in keys) {
+        let c = info.indkey[k.attno - 1] - 1;
+        if (a.nulls[c] != b.nulls[c]) { return false; }
+        if (a.nulls[c]) { continue; }
+        if (not scanKeyCallOp(k, a.values[c], a.refs[c], b.values[c], b.refs[c])) { return false; }
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- finding the row
+
+## What one search found: the row, and the transaction that is still changing it (0: none).
+class FoundRow {
+    pub var rows: list[LocalRow] = [];
+    pub var xwait: int = 0;
+    pub func constructor() { }
+}
+
+safe func localRowAt(slot: TupleTableSlot, deformer: HeapSlotDeformer): LocalRow {
+    var out = LocalRow(imageOfSlot(slot));
+    out.blk = deformer.blk;
+    out.pos = deformer.posid;
+    out.xmin = htXmin(deformer.page, deformer.off);
+    return out;
+}
+
+## The row at (blk, pos) as any snapshot sees it, None when nothing is there.
+safe func rowAt(rel: Relation, blk: int, pos: int, snapshot: Snapshot): LocalRow? {
+    let deformer = HeapSlotDeformer(rel.desc, rel.relid);
+    var slot = TupleTableSlot(heapTupleDesc(rel));
+    slot.setDeformer(deformer);
+    if (not heap_fetch(rel, blk, pos, snapshot, deformer, edits: slot)) { return None; }
+    let r = localRowAt(slot, deformer);
+    return Some(r);
+}
+
+safe func searchByIndex(cache: SysCache, rel: Relation, info: IndexRelInfo, skipduplicates: bool,
+        search: RowImage): FoundRow {
+    var out = FoundRow();
+    let index = RelationIdGetRelation(cache, info.indexoid);
+    let keys = build_replindex_scan_key(cache, info, search);
+    let dirty = Snapshot(SNAPSHOT_DIRTY);
+    var slot = TupleTableSlot(heapTupleDesc(rel));
+    let itupDesc = indexEntryDesc(cache, info);
+    var scan: IndexScanDesc = index_beginscan_snapshot(cache, info, itupDesc, rel, index, dirty, edits: slot);
+    scan.rescan(keys, true);
+    var cmp = TupleComparer(rel);
+    while (scan.getNextTid()) {
+        if (not scan.fetchHeap(edits: slot)) { continue; }
+        var xwait = dirty.dirtyXmin;
+        if (xwait == 0) { xwait = dirty.dirtyXmax; }
+        let row = imageOfSlot(slot);
+        if (not skipduplicates) {
+            if (not cmp.equal(row, search)) { continue; }
+        } else if (scan.recheck) {
+            if (not repl_index_key_equal(info, keys, row, search)) { continue; }
+        }
+        let found = LocalRow(row);
+        let sd = slot.deformer;
+        let ctid = sd.tid();
+        found.blk = ctid / 65536;
+        found.pos = ctid % 65536;
+        out.rows.push(found);
+        out.xwait = xwait;
+        break;
+    }
+    scan.end();
+    return out;
+}
+
+safe func searchByScan(rel: Relation, search: RowImage): FoundRow {
+    var out = FoundRow();
+    let dirty = Snapshot(SNAPSHOT_DIRTY);
+    var slot = TupleTableSlot(heapTupleDesc(rel));
+    var scan = HeapScan(rel, dirty);
+    let sd = scan.deformer;
+    slot.setDeformer(sd);
+    var cmp = TupleComparer(rel);
+    while (scan.next(edits: slot)) {
+        let row = imageOfSlot(slot);
+        if (not cmp.equal(row, search)) { continue; }
+        let found = localRowAt(slot, sd);
+        # the scan looks at a page at a time: ask again which transaction is changing this row
+        let again = Snapshot(SNAPSHOT_DIRTY);
+        if (rowAt(rel, found.blk, found.pos, again) == None) { continue; }
+        out.xwait = again.dirtyXmin;
+        if (out.xwait == 0) { out.xwait = again.dirtyXmax; }
+        out.rows.push(found);
+        break;
+    }
+    scan.end();
+    return out;
+}
+
+func retryLog(message: string, line: int): ErrorData {
+    return ErrorData(severity = "LOG", sqlstate = ERRCODE_T_R_SERIALIZATION_FAILURE, message = message,
+        file = "execReplication.c", line = line, routine = "should_refetch_tuple");
+}
+
+## What the apply code tells the server log.
+pub type ApplyLog = fn(ErrorData): void;
+
+## should_refetch_tuple.
+func should_refetch_tuple(res: int, log: ApplyLog): bool {
+    if (res == TM_Ok) { return false; }
+    if (res == TM_Updated) {
+        log(retryLog("concurrent update, retrying", 155));
+        return true;
+    }
+    if (res == TM_Deleted) {
+        log(retryLog("concurrent delete, retrying", 162));
+        return true;
+    }
+    if (res == TM_Invisible) { throw applyError("attempted to lock invisible tuple", 168, "should_refetch_tuple"); }
+    throw applyError("unexpected table_tuple_lock status: " + res.to_string(), 171, "should_refetch_tuple");
+}
+
+## RelationFindReplTupleByIndex (`indexoid` 0: RelationFindReplTupleSeq): the row with the values of `search`, locked;
+## None when there is none.
+pub safe func RelationFindReplTuple(cache: SysCache, rel: Relation, indexoid: int, skipduplicates: bool,
+        search: RowImage, log: ApplyLog): LocalRow? {
+    if (indexoid != 0) { LockRelationOid(cache, indexoid, RowExclusiveLock); }
+    while (true) {
+        var found: FoundRow = FoundRow();
+        if (indexoid != 0) {
+            let info = RelationGetIndexInfo(cache, indexoid);
+            found = searchByIndex(cache, rel, info, skipduplicates, search);
+        } else {
+            found = searchByScan(rel, search);
+        }
+        if (found.rows.length() == 0) { return None; }
+        if (found.xwait != 0) {
+            XactLockTableWait(found.xwait, XLTW_None, 0, 0, rel.relname);
+            continue;
+        }
+        let row: LocalRow = found.rows[0];
+        var fd = TM_FailureData();
+        let res = heapam_tuple_lock(rel, row.tid(), GetCurrentCommandId(false), LockTupleExclusive, LockWaitBlock,
+            false,
+            false, edits: fd);
+        if (should_refetch_tuple(res, log)) { continue; }
+        return Some(row);
+    }
+    return None;
+}
+
+# ---------------------------------------------------------------- unique conflicts
+
+## CheckAndReportConflict: raises when a unique index already has another row with the key of `row`, stored at `tid`.
+safe func CheckAndReportConflict(cache: SysCache, rr: ResultRel, ix: IndexTargets, kind: int,
+        conflictIndexes: list[int],
+        search: list[RowImage], row: RowImage, tid: int, modifiedCols: list[int], log: ApplyLog): void {
+    var found: list[ConflictTuple] = [];
+    let rel = rr.rel;
+    for (var k = 0; k < ix.infos.length(); k = k + 1) {
+        let indexoid = ix.infos[k].indexoid;
+        if (not conflictIndexes.contains(indexoid)) { continue; }
+        while (true) {
+            let ctid = uniqueIndexConflict(cache, ix, k, row.values, row.refs, row.nulls, tid);
+            if (ctid < 0) { break; }
+            var fd = TM_FailureData();
+            let res = heapam_tuple_lock(rel, ctid, GetCurrentCommandId(false), LockTupleShare, LockWaitBlock, false,
+                false, edits: fd);
+            if (should_refetch_tuple(res, log)) { continue; }
+            match (rowAt(rel, ctid / 65536, ctid % 65536, Snapshot(SNAPSHOT_ANY))) {
+                Some(r) => {
+                    var t = ConflictTuple();
+                    let img = r.row;
+                    t.local = [img];
+                    t.indexoid = indexoid;
+                    t.xmin = r.xmin;
+                    found.push(t);
+                }
+                None => { }
+            }
+            break;
+        }
+    }
+    if (found.length() == 0) { return; }
+    var reported = kind;
+    if (found.length() > 1) { reported = CT_MULTIPLE_UNIQUE_CONFLICTS; }
+    let remote = [row];
+    throw PgError(ReportApplyConflict(cache, rel, "ERROR", reported, search, remote, found, modifiedCols));
+}
+
+## InitConflictIndexes: the unique indexes that are not deferrable.
+func conflictIndexesOf(ix: IndexTargets): list[int] {
+    var out: list[int] = [];
+    for (info in ix.infos) { if (info.isUnique and info.immediate) { out.push(info.indexoid); } }
+    return out;
+}
+
+# ---------------------------------------------------------------- inserting, updating, deleting
+
+## ExecConstraints and ExecPartitionCheck.
+pub safe func checkRow(rr: ResultRel, estate: EState, row: RowImage): void {
+    var r = rr;
+    let cache = estate.es_catalog;
+    let view = rr.view;
+    var checks = r.checkConstraints(estate);
+    ExecConstraintsIn(cache, rr.rel, rr.desc, row.values, row.refs, row.nulls, edits: checks, view);
+    if (rr.isPartition) {
+        var pc = r.partitionCheck(estate);
+        ExecPartitionCheck(cache, rr.rel, rr.desc, row.values, row.refs, row.nulls, edits: pc, view);
+    }
+}
+
+safe func computeGenerated(rr: ResultRel, estate: EState, isUpdate: bool, edits row: RowImage): void {
+    if (not rr.rel.desc.hasGeneratedStored) { return; }
+    var r = rr;
+    var gs = r.generated(estate, isUpdate, false);
+    var values = row.values;
+    var refs = row.refs;
+    var nulls = row.nulls;
+    ExecComputeStoredGenerated(edits: gs, rr.relid, edits: values, edits: refs, edits: nulls);
+    row.values = values;
+    row.refs = refs;
+    row.nulls = nulls;
+}
+
+## ExecSimpleRelationInsert: `row` is changed by the triggers and generated columns.
+pub safe func ExecSimpleRelationInsert(rr: ResultRel, estate: EState, row0: RowImage, modifiedCols: list[int],
+        log: ApplyLog): void {
+    var row = row0;
+    var r = rr;
+    let cache = estate.es_catalog;
+    if (rr.hasTriggers) {
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                var values = row.values;
+                var refs = row.refs;
+                var nulls = row.nulls;
+                if (not tt.ExecBRInsertTriggers(edits: values, edits: refs, edits: nulls)) { return; }
+                row.values = values;
+                row.refs = refs;
+                row.nulls = nulls;
+            }
+            None => { }
+        }
+    }
+    computeGenerated(rr, estate, false, edits: row);
+    checkRow(rr, estate, row);
+    let rel = rr.rel;
+    let tup = heap_form_tuple(rel.desc, row.values, row.refs, row.nulls);
+    heap_insert(rel, tup, GetCurrentCommandId(true), 0, None);
+    let tid = tup.blk * 65536 + tup.posid;
+    let ix = r.indexes(estate);
+    if (ix.any()) {
+        let search: list[RowImage] = [];
+        insertIndexEntries(cache, rr, ix, CT_INSERT_EXISTS, search, row, tid, modifiedCols, log);
+    }
+    if (rr.hasTriggers) {
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                let none: list[int] = [];
+                let recheck = r.recheckIndexes();
+                tt.AfterTriggerSaveEvent(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT, tt.emptySlot(), -1, 0, 0,
+                    tt.newRowSlot(row.values, row.refs, row.nulls), tup.blk, tup.posid, none, None, false, recheck);
+            }
+            None => { }
+        }
+    }
+}
+
+## ExecInsertIndexTuples with the unique indexes' conflicts reported as conflicts.
+safe func insertIndexEntries(cache: SysCache, rr: ResultRel, ix: IndexTargets, kind: int, search: list[RowImage],
+        row: RowImage, tid: int, modifiedCols: list[int], log: ApplyLog): void {
+    let arbiters = conflictIndexesOf(ix);
+    if (arbiters.length() == 0) {
+        ExecInsertIndexTuples(cache, ix, row.values, row.refs, row.nulls, tid, false);
+        return;
+    }
+    if (ExecInsertIndexTuplesNoDupe(cache, ix, row.values, row.refs, row.nulls, tid, arbiters)) {
+        CheckAndReportConflict(cache, rr, ix, kind, arbiters, search, row, tid, modifiedCols, log);
+    }
+}
+
+func tableamError(res: int, updating: bool): PgError {
+    var line = 331;
+    var message = "tuple already updated by self";
+    var routine = "simple_table_tuple_delete";
+    if (res == TM_Updated) {
+        line = 339;
+        message = "tuple concurrently updated";
+    } else if (res == TM_Deleted) {
+        line = 343;
+        message = "tuple concurrently deleted";
+    } else if (res != TM_SelfModified) {
+        line = 347;
+        message = "unrecognized table_tuple_delete status: " + res.to_string();
+    }
+    if (updating) {
+        line = line + 49;
+        routine = "simple_table_tuple_update";
+        if (res != TM_SelfModified and res != TM_Updated and res != TM_Deleted) {
+            message = "unrecognized table_tuple_update status: " + res.to_string();
+        }
+    }
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "tableam.c", line, routine));
+}
+
+## The old row in the relation's slot for it, where the triggers read it.
+safe func oldRowSlot(rr: ResultRel, old: LocalRow): TupleTableSlot {
+    var slot = TupleTableSlot(rr.desc);
+    storeImage(slot, old.row);
+    slot.tableOid = rr.relid;
+    return slot;
+}
+
+## ExecSimpleRelationUpdate: the row `old`, which is locked, becomes `row0`.
+pub safe func ExecSimpleRelationUpdate(rr: ResultRel, estate: EState, old: LocalRow, row0: RowImage,
+        modifiedCols: list[int], log: ApplyLog): void {
+    var row = row0;
+    var r = rr;
+    let cache = estate.es_catalog;
+    CheckCmdReplicaIdentity(cache, rr.relid, CMD_UPDATE);
+    let oldslot = oldRowSlot(rr, old);
+    if (rr.hasTriggers) {
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                var values = row.values;
+                var refs = row.refs;
+                var nulls = row.nulls;
+                if (not tt.ExecBRUpdateTriggers(oldslot, edits: values, edits: refs, edits: nulls, modifiedCols)) {
+                    return;
+                }
+                row.values = values;
+                row.refs = refs;
+                row.nulls = nulls;
+            }
+            None => { }
+        }
+    }
+    computeGenerated(rr, estate, true, edits: row);
+    checkRow(rr, estate, row);
+    let rel = rr.rel;
+    let was = old.row;
+    let newtup = heap_form_tuple(rel.desc, row.values, row.refs, row.nulls);
+    let ix = r.indexes(estate);
+    var hotOk = true;
+    var keyIntact = true;
+    var summariesIntact = true;
+    if (ix.any()) {
+        let byval = rel.desc.attbyval;
+        hotOk = ExecIndexedColumnsUnchanged(ix, was.values, was.refs, was.nulls, row.values, row.refs, row.nulls,
+            byval);
+        keyIntact = ExecKeyColumnsUnchanged(ix, was.values, was.refs, was.nulls, row.values, row.refs, row.nulls,
+            byval);
+        summariesIntact = ExecSummarizedColumnsUnchanged(ix, was.values, was.refs, was.nulls, row.values, row.refs,
+            row.nulls, byval);
+    }
+    var fd = TM_FailureData();
+    let res = heap_update(rel, old.blk, old.pos, newtup, GetCurrentCommandId(true), hotOk, keyIntact, edits: fd);
+    if (res != TM_Ok) { throw tableamError(res, true); }
+    let tid = newtup.blk * 65536 + newtup.posid;
+    var recheck: list[int] = [];
+    if (ix.any()) {
+        if (not (hotOk and newtup.blk == old.blk)) {
+            let search = [was];
+            insertIndexEntries(cache, rr, ix, CT_UPDATE_EXISTS, search, row, tid, modifiedCols, log);
+            recheck = r.recheckIndexes();
+        } else if (not summariesIntact) {
+            ExecInsertSummarizingIndexTuples(cache, ix, row.values, row.refs, row.nulls, tid);
+        }
+    }
+    if (rr.hasTriggers) {
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                tt.AfterTriggerSaveEvent(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE, oldslot, old.blk, old.pos, old.xmin,
+                    tt.newRowSlot(row.values, row.refs, row.nulls), newtup.blk, newtup.posid, modifiedCols, None, false,
+                    recheck);
+            }
+            None => { }
+        }
+    }
+}
+
+## ExecSimpleRelationDelete: the row `old`, which is locked.
+pub safe func ExecSimpleRelationDelete(rr: ResultRel, estate: EState, old: LocalRow): void {
+    let cache = estate.es_catalog;
+    CheckCmdReplicaIdentity(cache, rr.relid, CMD_DELETE);
+    let oldslot = oldRowSlot(rr, old);
+    if (rr.hasTriggers) {
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                if (not tt.ExecBRDeleteTriggers(oldslot)) { return; }
+            }
+            None => { }
+        }
+    }
+    let rel = rr.rel;
+    var fd = TM_FailureData();
+    let res = heap_delete_part(rel, old.blk, old.pos, GetCurrentCommandId(true), false, edits: fd);
+    if (res != TM_Ok) { throw tableamError(res, false); }
+    if (rr.hasTriggers) {
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                let none: list[int] = [];
+                tt.AfterTriggerSaveEvent(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE, oldslot, old.blk, old.pos, old.xmin,
+                    tt.emptySlot(), -1, 0, none, None, false);
+            }
+            None => { }
+        }
+    }
+}

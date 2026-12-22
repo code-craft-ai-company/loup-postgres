@@ -1,0 +1,343 @@
+@mode(host.dual)
+
+# The worker that brings the sequences of a subscription to the publisher's values. Upstream:
+# src/backend/replication/logical/sequencesync.c.
+
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.catalog.aclchk_check import (ACLCHECK_OK, pg_class_aclcheck);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relowner);
+from backend.catalog.generated.pg_sequence_d import (Anum_pg_sequence_seqcycle, Anum_pg_sequence_seqincrement,
+    Anum_pg_sequence_seqmax, Anum_pg_sequence_seqmin, Anum_pg_sequence_seqstart, Anum_pg_sequence_seqtypid);
+from backend.catalog.generated.pg_subscription_d import (SubscriptionRelationId);
+from backend.catalog.generated.syscache_ids import (SEQRELID);
+from backend.catalog.catstore import (CatTuple, Datum);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.pg_subscription import (GetSubscriptionRelState, GetSubscriptionRelations, SUBREL_STATE_INIT,
+    SUBREL_STATE_READY, SUBREL_STATE_UNKNOWN, UpdateSubscriptionRelState);
+from backend.catalog.rellock import (LockDatabaseObject, LockRelationOid, lockedRelationExists);
+from backend.commands.sequence import (SetSequence);
+from backend.postmaster.worker_session import (WorkerBody, WorkerHost);
+from backend.replication.libpqwalreceiver.libpqwalreceiver import (WALRCV_OK_TUPLES, WalRcvExecResult,
+    walrcv_connect);
+from backend.replication.logical.launcher import (LogicalRepWorker);
+from backend.replication.logical.syncutils import (FinishSyncWorker, logOf);
+from backend.replication.logical.worker import (SetupApplyOrSyncWorker, leaveWorker, workerFailure);
+from backend.replication.logical.worker_state import (LogicalWorker, maybe_reread_subscription);
+from backend.storage.lmgr.lock_table import (AccessShareLock, RowExclusiveLock, lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts);
+from backend.utils.adt.pg_lsn import (pg_lsn_in);
+from backend.utils.adt.varlena import (quote_literal_cstr);
+from backend.utils.cache.lsyscache import (get_namespace_name, get_rel_name, get_rel_relkind);
+from backend.utils.cache.relcache import (RelationIdGetRelation);
+from backend.utils.cache.syscache import (SearchSysCache1, SysCache);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (ErrorData, PgError, errorDataCopy, makeError);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.init.usercontext import (RestoreUserContext, RestrictedOperation, SwitchToUntrustedUser);
+from backend.utils.misc.guc import (PGC_SUSET, PGC_S_OVERRIDE);
+from backend.utils.time.snapmgr import (MyProc);
+
+const MAX_SEQUENCES_SYNC_PER_BATCH: int = 100;
+const SEQSYNC_ACL_UPDATE: int = 4;
+
+# CopySeqResult.
+const COPYSEQ_SUCCESS: int = 0;
+const COPYSEQ_MISMATCH: int = 1;
+const COPYSEQ_SUBSCRIBER_INSUFFICIENT_PERM: int = 2;
+const COPYSEQ_PUBLISHER_INSUFFICIENT_PERM: int = 3;
+const COPYSEQ_SKIPPED: int = 4;
+const COPYSEQ_NOT_SUBSCRIBED: int = 5;
+
+## LogicalRepSequenceInfo.
+class SequenceInfo {
+    pub var localrelid: int = 0;
+    pub var nspname: string = "";
+    pub var seqname: string = "";
+    pub var lastValue: int = 0;
+    pub var isCalled: bool = false;
+    pub var pageLsn: int = 0;
+    pub var foundOnPub: bool = false;
+
+    pub func constructor() { }
+
+    pub func name(): string { return self.nspname + "." + self.seqname; }
+}
+
+func seqError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "sequencesync.c", line, routine));
+}
+
+## get_sequences_string.
+func namesOf(all: list[SequenceInfo], which: list[int]): string {
+    var parts: list[string] = [];
+    for (i in which) { parts.push("\"" + all[i].name() + "\""); }
+    return parts.join(", ");
+}
+
+func problemWarning(all: list[SequenceInfo], which: list[int], one: string, many: string, hintOne: string,
+        hintMany: string, line: int): ErrorData {
+    var text = many;
+    var hint = hintMany;
+    if (which.length() == 1) {
+        text = one;
+        hint = hintOne;
+    }
+    return ErrorData(severity = "WARNING", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        message = text + " (" + namesOf(all, which) + ")", hint = hint, file = "sequencesync.c", line = line,
+        routine = "report_sequence_errors");
+}
+
+## The sequences that could not be copied, by reason.
+class SequenceProblems {
+    pub var mismatched: list[int] = [];
+    pub var missing: list[int] = [];
+    pub var subscriberPerm: list[int] = [];
+    pub var publisherPerm: list[int] = [];
+
+    pub func constructor() { }
+}
+
+## report_sequence_errors.
+safe func report_sequence_errors(w0: LogicalWorker, all: list[SequenceInfo], p: SequenceProblems): void {
+    var w = w0;
+    if (p.mismatched.length() + p.missing.length() + p.subscriberPerm.length() + p.publisherPerm.length() == 0) {
+        return;
+    }
+    if (p.mismatched.length() > 0) {
+        w.report(problemWarning(all, p.mismatched, "mismatched or renamed sequence on subscriber",
+            "mismatched or renamed sequences on subscriber", "", "", 211));
+    }
+    if (p.subscriberPerm.length() > 0) {
+        var one = "";
+        var many = "";
+        if (w.sub.runasowner) {
+            one = "Grant UPDATE on the sequence to the subscription owner on the subscriber.";
+            many = "Grant UPDATE on the sequences to the subscription owner on the subscriber.";
+        }
+        w.report(problemWarning(all, p.subscriberPerm, "insufficient privileges on subscriber sequence",
+            "insufficient privileges on subscriber sequences", one, many, 230));
+    }
+    if (p.publisherPerm.length() > 0) {
+        w.report(problemWarning(all, p.publisherPerm, "insufficient privileges on publisher sequence",
+            "insufficient privileges on publisher sequences",
+            "Grant SELECT on the sequence to the role used for the replication connection on the publisher.",
+            "Grant SELECT on the sequences to the role used for the replication connection on the publisher.", 247));
+    }
+    if (p.missing.length() > 0) {
+        w.report(problemWarning(all, p.missing, "missing sequence on publisher", "missing sequences on publisher", "",
+            "", 263));
+    }
+    throw seqError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "logical replication sequence synchronization failed for subscription \"" + w.sub.name + "\"", 271,
+        "report_sequence_errors");
+}
+
+safe func localSequence(cache: SysCache, relid: int): CatTuple {
+    let key = Datum.Int(relid);
+    match (SearchSysCache1(cache, SEQRELID, key)) {
+        Some(t) => { return t; }
+        None => {
+            throw seqError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for sequence " + relid.to_string(), 406,
+                "get_and_validate_seq_info");
+        }
+    }
+}
+
+func lsnOf(text: string): int {
+    match (pg_lsn_in(text)) {
+        Ok(v) => { return v; }
+        Err(e) => { throw PgError(e); }
+    }
+}
+
+## get_and_validate_seq_info for row `row` of the publisher's answer.
+safe func validateSequence(cache: SysCache, res: WalRcvExecResult, row: int, s0: SequenceInfo): int {
+    var s = s0;
+    let cells = res.rows[row];
+    # dropped at the publisher in the meantime
+    if (cells[1] == None) { return COPYSEQ_SKIPPED; }
+    let maySelect = res.text(row, 1) == "t";
+    if (cells[2] == None) {
+        if (maySelect) { return COPYSEQ_SKIPPED; }
+        s.foundOnPub = true;
+        return COPYSEQ_PUBLISHER_INSUFFICIENT_PERM;
+    }
+    s.lastValue = res.text(row, 2).to_int();
+    s.isCalled = res.text(row, 3) == "t";
+    s.pageLsn = lsnOf(res.text(row, 4));
+    s.foundOnPub = true;
+    LockRelationOid(cache, s.localrelid, RowExclusiveLock);
+    if (not lockedRelationExists(cache, s.localrelid)) { return COPYSEQ_SKIPPED; }
+    let t = localSequence(cache, s.localrelid);
+    if (t.getOid(Anum_pg_sequence_seqtypid) != res.text(row, 5).to_int() or
+            t.getInt(Anum_pg_sequence_seqstart) != res.text(row, 6).to_int() or
+            t.getInt(Anum_pg_sequence_seqincrement) != res.text(row, 7).to_int() or
+            t.getInt(Anum_pg_sequence_seqmin) != res.text(row, 8).to_int() or
+            t.getInt(Anum_pg_sequence_seqmax) != res.text(row, 9).to_int() or
+            t.getBool(Anum_pg_sequence_seqcycle) != (res.text(row, 10) == "t")) {
+        return COPYSEQ_MISMATCH;
+    }
+    let rel = RelationIdGetRelation(cache, s.localrelid);
+    if (s.nspname != (get_namespace_name(cache, rel.relnamespace) ?? "") or s.seqname != rel.relname) {
+        return COPYSEQ_MISMATCH;
+    }
+    return COPYSEQ_SUCCESS;
+}
+
+## copy_sequence.
+safe func copy_sequence(w: LogicalWorker, cache: SysCache, s: SequenceInfo): int {
+    let subid = w.sub.oid;
+    LockDatabaseObject(cache, SubscriptionRelationId, subid, AccessShareLock);
+    if (GetSubscriptionRelState(cache, subid, s.localrelid).state == SUBREL_STATE_UNKNOWN) {
+        return COPYSEQ_NOT_SUBSCRIBED;
+    }
+    var before: list[RestrictedOperation] = [];
+    if (not w.sub.runasowner) {
+        before.push(SwitchToUntrustedUser(cache, classTuple(cache, s.localrelid).getOid(Anum_pg_class_relowner)));
+    }
+    let acl = pg_class_aclcheck(cache, s.localrelid, GetUserId(), SEQSYNC_ACL_UPDATE);
+    if (acl == ACLCHECK_OK) { SetSequence(cache, s.localrelid, s.lastValue, s.isCalled, false); }
+    for (u in before) { RestoreUserContext(u); }
+    if (acl != ACLCHECK_OK) { return COPYSEQ_SUBSCRIBER_INSUFFICIENT_PERM; }
+    UpdateSubscriptionRelState(cache, subid, s.localrelid, SUBREL_STATE_READY, s.pageLsn);
+    return COPYSEQ_SUCCESS;
+}
+
+## The two of them, with sequence_sync_error_callback's context on an error.
+safe func syncSequence(w: LogicalWorker, cache: SysCache, res: WalRcvExecResult, row: int, s: SequenceInfo): int {
+    try {
+        let r = validateSequence(cache, res, row, s);
+        if (r != COPYSEQ_SUCCESS) { return r; }
+        return copy_sequence(w, cache, s);
+    } catch (PgError as e) {
+        let ed = e.edata;
+        let mine = "synchronizing sequence \"" + s.name() + "\" for subscription \"" + w.sub.name + "\"";
+        var ctx = mine;
+        if (ed.context != "") { ctx = ed.context + "\n" + mine; }
+        throw PgError(errorDataCopy(ed, ed.severity, ed.position, ctx));
+    }
+}
+
+## copy_sequences.
+safe func copy_sequences(w0: LogicalWorker, all: list[SequenceInfo]): void {
+    var w = w0;
+    var h = w.host;
+    let conn = w.publisher();
+    if (conn.serverVersion() < 190000) {
+        throw seqError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot synchronize sequences if the publisher is " +
+            "running a version earlier than PostgreSQL 19", 533, "copy_sequences");
+    }
+    let be = lockBackend(MyProc().pid);
+    var p = SequenceProblems();
+    var base = 0;
+    while (base < all.length()) {
+        let cache = h.begin();
+        maybe_reread_subscription(w);
+        var values: list[string] = [];
+        var end = base;
+        while (end < all.length() and end - base < MAX_SEQUENCES_SYNC_PER_BATCH) {
+            let s = all[end];
+            values.push("(" + quote_literal_cstr(s.nspname) + ", " + quote_literal_cstr(s.seqname) + ", " +
+                end.to_string() + ")");
+            end = end + 1;
+        }
+        let res = conn.exec("SELECT s.seqidx, has_sequence_privilege(c.oid, 'SELECT'),\n" +
+            "       ps.*, seq.seqtypid,\n" +
+            "       seq.seqstart, seq.seqincrement, seq.seqmin,\n" +
+            "       seq.seqmax, seq.seqcycle\n" +
+            "FROM ( VALUES " + values.join(", ") + " ) AS s (schname, seqname, seqidx)\n" +
+            "JOIN pg_namespace n ON n.nspname = s.schname\n" +
+            "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.seqname\n" +
+            "JOIN pg_sequence seq ON seq.seqrelid = c.oid\n" +
+            "JOIN LATERAL pg_get_sequence_data(seq.seqrelid) AS ps ON true\n");
+        if (res.status != WALRCV_OK_TUPLES) {
+            throw seqError(ERRCODE_CONNECTION_FAILURE, "could not fetch sequence information from the publisher: " +
+                res.err, 631, "copy_sequences");
+        }
+        for (var i = 0; i < res.rows.length(); i = i + 1) {
+            checkForInterrupts(be);
+            let idx = res.text(i, 0).to_int();
+            if (idx < 0 or idx >= all.length()) {
+                throw seqError(ERRCODE_INTERNAL_ERROR, "invalid sequence index " + idx.to_string() +
+                    " received from the publisher", 320, "get_and_validate_seq_info");
+            }
+            let s = all[idx];
+            let r = syncSequence(w, cache, res, i, s);
+            if (r == COPYSEQ_MISMATCH) {
+                p.mismatched.push(idx);
+            } else if (r == COPYSEQ_SUBSCRIBER_INSUFFICIENT_PERM) {
+                p.subscriberPerm.push(idx);
+            } else if (r == COPYSEQ_PUBLISHER_INSUFFICIENT_PERM) {
+                p.publisherPerm.push(idx);
+            } else if (r == COPYSEQ_SKIPPED and s.foundOnPub) {
+                w.report(logOf("skip synchronization of sequence \"" + s.name() +
+                    "\" because it has been dropped concurrently", "sequencesync.c", 729, "copy_sequences"));
+            } else if (r == COPYSEQ_NOT_SUBSCRIBED) {
+                w.report(logOf("skip synchronization of sequence \"" + s.name() + "\" because it is no longer part " +
+                    "of subscription \"" + w.sub.name + "\"", "sequencesync.c", 743, "copy_sequences"));
+            }
+        }
+        h.commit();
+        for (var i = base; i < end; i = i + 1) { if (not all[i].foundOnPub) { p.missing.push(i); } }
+        base = end;
+    }
+    report_sequence_errors(w, all, p);
+}
+
+## LogicalRepSyncSequences.
+safe func LogicalRepSyncSequences(w0: LogicalWorker): void {
+    var w = w0;
+    var h = w.host;
+    let cache = h.begin();
+    maybe_reread_subscription(w);
+    var all: list[SequenceInfo] = [];
+    for (r in GetSubscriptionRelations(cache, w.sub.oid, false, true, true)) {
+        if (r.state != SUBREL_STATE_INIT) { continue; }
+        LockRelationOid(cache, r.relid, AccessShareLock);
+        if (not lockedRelationExists(cache, r.relid)) { continue; }
+        if (get_rel_relkind(cache, r.relid) != "S") { continue; }
+        var s = SequenceInfo();
+        s.localrelid = r.relid;
+        s.nspname = get_namespace_name(cache, RelationIdGetRelation(cache, r.relid).relnamespace) ?? "";
+        s.seqname = get_rel_name(cache, r.relid) ?? "";
+        all.push(s);
+    }
+    h.commit();
+    if (all.length() == 0) { return; }
+    let id = xlogShared().control.systemIdentifier;
+    let c = walrcv_connect(w.conninfo, w.sub.passwordrequired and not w.sub.ownersuperuser, "pg_" +
+        w.sub.oid.to_string() + "_sequence_sync_" + id.to_string());
+    if (c.conn.length() == 0) {
+        throw seqError(ERRCODE_CONNECTION_FAILURE, "sequencesync worker for subscription \"" + w.sub.name +
+            "\" could not connect to the publisher: " + c.err, 913, "LogicalRepSyncSequences");
+    }
+    w.conn = c.conn;
+    copy_sequences(w, all);
+}
+
+## SequenceSyncWorkerMain.
+pub class SequenceSyncWorker : WorkerBody {
+    let me: LogicalRepWorker;
+
+    pub func constructor(me: LogicalRepWorker) {
+        super();
+        self.me = me;
+    }
+
+    override pub safe modifier func run(host: WorkerHost): void {
+        var h = host;
+        h.setOption("default_transaction_read_only", Some("off"), PGC_SUSET, PGC_S_OVERRIDE);
+        let w = SetupApplyOrSyncWorker(host, self.me);
+        try {
+            LogicalRepSyncSequences(w);
+        } catch (PgError as e) {
+            let ed = e.edata;
+            let f = workerFailure(w, ed);
+            leaveWorker(w);
+            throw f;
+        }
+        leaveWorker(w);
+        throw FinishSyncWorker(w);
+    }
+}

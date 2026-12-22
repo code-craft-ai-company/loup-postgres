@@ -1,0 +1,254 @@
+@mode(host.dual)
+
+# Where the tables and sequences of a subscription are on their way to being replicated, as its workers see it, and
+# starting the workers that copy them. Upstream: src/backend/replication/logical/syncutils.c, the state changes of
+# tablesync.c (ProcessSyncingTablesForSync, ProcessSyncingTablesForApply, the waits, AllTablesyncsReady) and
+# ProcessSequencesForSync of sequencesync.c.
+
+from backend.access.transam.xact import (CommandCounterIncrement);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.catalog.generated.pg_subscription_d import (SubscriptionRelationId);
+from backend.catalog.pg_subscription import (GetSubscriptionRelState, GetSubscriptionRelations, HasSubscriptionTables,
+    ReplicationOriginNameForLogicalRep, ReplicationSlotNameForTablesync, SUBREL_STATE_CATCHUP, SUBREL_STATE_READY,
+    SUBREL_STATE_SYNCDONE, SUBREL_STATE_SYNCWAIT, SUBREL_STATE_UNKNOWN, SubscriptionRelState,
+    UpdateSubscriptionRelState);
+from backend.catalog.rellock import (AcceptInvalidationMessages, LockDatabaseObject);
+from backend.commands.subscription_publisher import (ReplicationSlotDropAtPubNode);
+from backend.postmaster.worker_session import (workerExit);
+from backend.replication.logical.launcher import (ApplyLauncherForgetWorkerStartTime, WORKERTYPE_APPLY,
+    WORKERTYPE_SEQUENCESYNC, WORKERTYPE_TABLESYNC, logicalRepCtx, logicalrep_sync_worker_count,
+    logicalrep_worker_find, logicalrep_worker_launch, logicalrep_worker_wakeup);
+from backend.replication.logical.origin import (replorigin_drop_by_name, replorigin_session_reset,
+    replorigin_xact_clear);
+from backend.replication.logical.worker_state import (LogicalWorker);
+from backend.storage.lmgr.lock_table import (AccessShareLock, lockBackend);
+from backend.storage.lmgr.proc import (timestampNow, waitForLatch);
+from backend.utils.cache.lsyscache import (get_rel_name, get_rel_relkind);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_SUCCESSFUL_COMPLETION);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.time.snapmgr import (MyProc);
+
+pub func logOf(message: string, file: string, line: int, routine: string): ErrorData {
+    return ErrorData(severity = "LOG", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION, message = message, file = file,
+        line = line, routine = routine);
+}
+
+## FinishSyncWorker: what to raise once the copying worker is done.
+pub safe func FinishSyncWorker(w0: LogicalWorker): PgError {
+    var w = w0;
+    var h = w.host;
+    if (h.inTransaction()) { h.commit(); }
+    var s = xlogShared().stream;
+    s.flush(s.insertLsn);
+    if (not w.isTablesync()) {
+        w.report(logOf("logical replication sequence synchronization worker for subscription \"" + w.sub.name +
+            "\" has finished", "syncutils.c", 69, "FinishSyncWorker"));
+        # logicalrep_reset_seqsync_start_time
+        match (logicalrep_worker_find(WORKERTYPE_APPLY, w.me.subid, 0, true)) {
+            Some(leader) => {
+                var x = leader;
+                x.lastSeqsyncStart = 0;
+            }
+            None => { }
+        }
+        return workerExit();
+    }
+    let cache = h.begin();
+    w.report(logOf("logical replication table synchronization worker for subscription \"" + w.sub.name +
+        "\", table \"" + (get_rel_name(cache, w.me.relid) ?? "") + "\" has finished", "syncutils.c", 82,
+        "FinishSyncWorker"));
+    h.commit();
+    logicalrep_worker_wakeup(WORKERTYPE_APPLY, w.me.subid, 0);
+    return workerExit();
+}
+
+## launch_sync_worker: unless one was started too recently. Returns when the last one was started.
+safe func launch_sync_worker(w: LogicalWorker, kind: int, running: int, relid: int, lastStart: int): int {
+    if (running >= logicalRepCtx().maxSyncWorkers) { return lastStart; }
+    var h = w.host;
+    let now = timestampNow();
+    if (lastStart != 0 and now - lastStart < h.gucs.intValue("wal_retrieve_retry_interval") * 1000) {
+        return lastStart;
+    }
+    logicalrep_worker_launch(kind, w.me.dbid, w.sub.oid, w.me.userid, relid, 0, h.notices);
+    h.flushNotices();
+    return now;
+}
+
+## FetchRelationStates: `hasSubtables`, `hasPendingSequences` and `notReady` are current; true when it started a
+## transaction.
+pub safe func FetchRelationStates(w0: LogicalWorker): bool {
+    var w = w0;
+    var h = w.host;
+    let version = h.catalogVersion();
+    if (w.statesVersion == version) { return false; }
+    let started = not h.inTransaction();
+    let cache = h.begin();
+    w.hasPendingSequences = false;
+    var states: list[SubscriptionRelState] = [];
+    for (s in GetSubscriptionRelations(cache, w.sub.oid, true, true, true)) {
+        if (get_rel_relkind(cache, s.relid) == "S") { w.hasPendingSequences = true; } else { states.push(s); }
+    }
+    w.notReady = states;
+    w.hasSubtables = states.length() > 0 or HasSubscriptionTables(cache, w.sub.oid);
+    w.statesVersion = version;
+    return started;
+}
+
+safe func fetchAndCommit(w: LogicalWorker): void {
+    if (not FetchRelationStates(w)) { return; }
+    var h = w.host;
+    h.commit();
+}
+
+## AllTablesyncsReady.
+pub safe func AllTablesyncsReady(w: LogicalWorker): bool {
+    fetchAndCommit(w);
+    return w.hasSubtables and w.notReady.length() == 0;
+}
+
+# ---------------------------------------------------------------- waiting for each other
+
+## wait_for_table_state_change: until the table's worker is there; false when there is none any more.
+safe func wait_for_table_state_change(w: LogicalWorker, cache: SysCache, relid: int, expected: string): bool {
+    let be = lockBackend(MyProc().pid);
+    while (true) {
+        AcceptInvalidationMessages(cache);
+        let now = GetSubscriptionRelState(cache, w.me.subid, relid);
+        if (now.state == SUBREL_STATE_UNKNOWN) { return false; }
+        if (now.state == expected) { return true; }
+        if (logicalrep_worker_find(WORKERTYPE_TABLESYNC, w.me.subid, relid, false) == None) { return false; }
+        waitForLatch(be, 1000, "IPC", "LogicalSyncStateChange");
+    }
+    return false;
+}
+
+## wait_for_worker_state_change: until the apply worker lets this one catch up; false when there is none any more.
+pub safe func wait_for_worker_state_change(w: LogicalWorker, expected: string): bool {
+    let be = lockBackend(MyProc().pid);
+    while (true) {
+        if (w.me.relstate == expected) { return true; }
+        logicalrep_worker_wakeup(WORKERTYPE_APPLY, w.me.subid, 0);
+        if (logicalrep_worker_find(WORKERTYPE_APPLY, w.me.subid, 0, false) == None) { return false; }
+        waitForLatch(be, 1000, "IPC", "LogicalSyncStateChange");
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- state changes
+
+## ProcessSyncingTablesForSync: this worker has caught up with the apply worker, which takes over.
+safe func ProcessSyncingTablesForSync(w0: LogicalWorker, currentLsn: int): void {
+    var w = w0;
+    var me = w.me;
+    if (me.relstate != SUBREL_STATE_CATCHUP or currentLsn < me.relstateLsn) { return; }
+    me.relstate = SUBREL_STATE_SYNCDONE;
+    me.relstateLsn = currentLsn;
+    var h = w.host;
+    var cache = h.begin();
+    UpdateSubscriptionRelState(cache, me.subid, me.relid, me.relstate, me.relstateLsn);
+    let conn = w.publisher();
+    conn.endStreaming();
+    ReplicationSlotDropAtPubNode(conn, ReplicationSlotNameForTablesync(me.subid, me.relid), false, h.notices);
+    h.commit();
+    h.flushNotices();
+    # the origin is dropped in a transaction of its own: the state has to be stored first
+    cache = h.begin();
+    replorigin_session_reset();
+    replorigin_xact_clear(true);
+    replorigin_drop_by_name(cache, ReplicationOriginNameForLogicalRep(me.subid, me.relid), true);
+    throw FinishSyncWorker(w);
+}
+
+## The last start of the worker for `relid`, 0: none.
+func startOf(w: LogicalWorker, relid: int): int {
+    if (not w.syncStarts.contains(relid)) { return 0; }
+    return w.syncStarts.get(relid) ?? 0;
+}
+
+## ProcessSyncingTablesForApply.
+safe func ProcessSyncingTablesForApply(w0: LogicalWorker, currentLsn: int): void {
+    var w = w0;
+    var h = w.host;
+    let subid = w.me.subid;
+    var started = FetchRelationStates(w);
+    if (w.notReady.length() == 0) {
+        let none: dict[int, int] = {};
+        w.syncStarts = none;
+    }
+    let states = w.notReady;
+    for (s in states) {
+        var rstate = s;
+        let cache = h.begin();
+        started = true;
+        if (rstate.state == SUBREL_STATE_SYNCDONE) {
+            if (currentLsn < rstate.lsn) { continue; }
+            rstate.state = SUBREL_STATE_READY;
+            rstate.lsn = currentLsn;
+            LockDatabaseObject(cache, SubscriptionRelationId, subid, AccessShareLock);
+            replorigin_drop_by_name(cache, ReplicationOriginNameForLogicalRep(subid, rstate.relid), true);
+            UpdateSubscriptionRelState(cache, subid, rstate.relid, rstate.state, rstate.lsn);
+            w.statesVersion = -1;
+            continue;
+        }
+        match (logicalrep_worker_find(WORKERTYPE_TABLESYNC, subid, rstate.relid, false)) {
+            Some(found) => {
+                var syncworker = found;
+                rstate.state = syncworker.relstate;
+                rstate.lsn = syncworker.relstateLsn;
+                if (rstate.state == SUBREL_STATE_SYNCWAIT) {
+                    syncworker.relstate = SUBREL_STATE_CATCHUP;
+                    if (currentLsn > syncworker.relstateLsn) { syncworker.relstateLsn = currentLsn; }
+                    logicalrep_worker_wakeup(WORKERTYPE_TABLESYNC, subid, rstate.relid);
+                    # its state is looked up in a transaction of its own, without the locks taken so far
+                    h.commit();
+                    let fresh = h.begin();
+                    wait_for_table_state_change(w, fresh, rstate.relid, SUBREL_STATE_SYNCDONE);
+                    w.statesVersion = -1;
+                }
+            }
+            None => {
+                let last = launch_sync_worker(w, WORKERTYPE_TABLESYNC, logicalrep_sync_worker_count(subid),
+                    rstate.relid, startOf(w, rstate.relid));
+                w.syncStarts[rstate.relid] = last;
+            }
+        }
+    }
+    if (not started) { return; }
+    var restart = false;
+    if (w.sub.twophasestate == "p") {
+        CommandCounterIncrement();
+        if (AllTablesyncsReady(w)) {
+            w.report(logOf("logical replication apply worker for subscription \"" + w.sub.name +
+                "\" will restart so that two_phase can be enabled", "tablesync.c", 599,
+                "ProcessSyncingTablesForApply"));
+            restart = true;
+        }
+    }
+    h.commit();
+    if (restart) {
+        ApplyLauncherForgetWorkerStartTime(w.sub.oid);
+        throw workerExit();
+    }
+}
+
+## ProcessSequencesForSync.
+safe func ProcessSequencesForSync(w: LogicalWorker): void {
+    fetchAndCommit(w);
+    if (not w.hasPendingSequences) { return; }
+    if (logicalrep_worker_find(WORKERTYPE_SEQUENCESYNC, w.me.subid, 0, true) != None) { return; }
+    var me = w.me;
+    let n = logicalrep_sync_worker_count(me.subid);
+    me.lastSeqsyncStart = launch_sync_worker(w, WORKERTYPE_SEQUENCESYNC, n, 0, me.lastSeqsyncStart);
+}
+
+## ProcessSyncingRelations.
+pub safe func ProcessSyncingRelations(w: LogicalWorker, currentLsn: int): void {
+    if (w.isTablesync()) {
+        ProcessSyncingTablesForSync(w, currentLsn);
+    } else if (w.isLeader()) {
+        ProcessSyncingTablesForApply(w, currentLsn);
+        ProcessSequencesForSync(w);
+    }
+}

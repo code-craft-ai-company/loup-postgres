@@ -1,0 +1,396 @@
+@mode(host.dual)
+
+# The worker that copies one table of a subscription and then catches up with the apply worker. Upstream:
+# src/backend/replication/logical/tablesync.c; the state changes are in syncutils.loup.
+#
+# The copy is always in the text format, also for a subscription with binary = true, and the rows are inserted once they
+# have all arrived.
+
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.transam.xact import (CommandCounterIncrement);
+from backend.catalog.aclchk_check import (ACLCHECK_OK, aclcheck_error, get_relkind_objtype, pg_class_aclcheck);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relowner);
+from backend.catalog.generated.pg_replication_origin_d import (ReplicationOriginRelationId);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.pg_subscription import (GetPublicationsStr, GetSubscriptionRelState,
+    ReplicationOriginNameForLogicalRep, ReplicationSlotNameForTablesync, SUBREL_STATE_CATCHUP, SUBREL_STATE_DATASYNC,
+    SUBREL_STATE_FINISHEDCOPY, SUBREL_STATE_READY, SUBREL_STATE_SYNCDONE, SUBREL_STATE_SYNCWAIT,
+    SUBREL_STATE_UNKNOWN, UpdateSubscriptionRelState);
+from backend.catalog.rellock import (LockRelationOid, UnlockRelationOid);
+from backend.commands.copy import (CopyFromLines, CopyInBuffer, CopyOptions, CopyTarget);
+from backend.commands.subscription_publisher import (ReplicationSlotDropAtPubNode);
+from backend.postmaster.worker_session import (WorkerBody, WorkerHost);
+from backend.replication.libpqwalreceiver.libpqwalreceiver import (PublisherConn, RECEIVED_END, RECEIVED_NOTHING,
+    WALRCV_OK_COMMAND, WALRCV_OK_COPY_OUT, WALRCV_OK_TUPLES, walrcv_connect);
+from backend.replication.logical.launcher import (LogicalRepWorker);
+from backend.replication.logical.origin import (replorigin_advance, replorigin_by_name, replorigin_get_progress);
+from backend.replication.logical.proto_read import (RemoteRelation);
+from backend.replication.logical.syncutils import (FinishSyncWorker, wait_for_worker_state_change);
+from backend.replication.logical.worker import (SetupApplyOrSyncWorker, adoptOrigin, leaveWorker, originFor,
+    set_stream_options, start_apply, workerFailure);
+from backend.replication.logical.worker_state import (LogicalWorker);
+from backend.storage.lmgr.lock_table import (NoLock, RowExclusiveLock, lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts, waitForLatch);
+from backend.utils.adt.acl_roles import (GetUserNameFromId);
+from backend.utils.adt.format_type import (quote_qualified_identifier);
+from backend.utils.adt.ruleutils_quote import (quote_identifier);
+from backend.utils.adt.varlena import (quote_literal_cstr);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_UNDEFINED_OBJECT);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.init.usercontext import (RestoreUserContext, RestrictedOperation, SwitchToUntrustedUser);
+from backend.utils.misc.rls import (RLS_ENABLED, check_enable_rls);
+from backend.utils.time.snapmgr import (MyProc);
+
+const TABLESYNC_ACL_INSERT: int = 1;
+
+func syncError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "tablesync.c", line, routine));
+}
+
+# ---------------------------------------------------------------- the table at the publisher
+
+## What fetch_remote_table_info finds out.
+class RemoteTable {
+    pub var rel: RemoteRelation = RemoteRelation();
+    ## The row filters, whose OR selects the rows ([]: all).
+    pub var quals: list[string] = [];
+    pub var generated: bool = false;
+
+    pub func constructor() { }
+}
+
+func isTrue(text: string): bool { return text == "t"; }
+
+## The elements of an int2vector's text ("1 2 3") or an int2 array's ("{1,2,3}").
+func columnNumbers(text: string): list[int] {
+    var out: list[int] = [];
+    let plain = text.replace("{", "").replace("}", "").replace(",", " ");
+    for (part in plain.split(" ")) { if (part != "") { out.push(part.to_int()); } }
+    return out;
+}
+
+## The columns that the publications publish; [] for all.
+safe func publishedColumns(conn: PublisherConn, remoteid: int, names: string, version: int, title: string): list[int] {
+    var cmd = "SELECT DISTINCT  (CASE WHEN (array_length(gpt.attrs, 1) = c.relnatts)   THEN NULL ELSE gpt.attrs END)";
+    if (version >= 190000) {
+        cmd = cmd + "  FROM pg_get_publication_tables(ARRAY[" + names + "], " + remoteid.to_string() +
+            ") gpt,  pg_class c WHERE c.oid = gpt.relid";
+    } else {
+        cmd = cmd + "  FROM pg_publication p,  LATERAL pg_get_publication_tables(p.pubname) gpt,  pg_class c" +
+            " WHERE gpt.relid = " + remoteid.to_string() + " AND c.oid = gpt.relid   AND p.pubname IN ( " + names +
+            " )";
+    }
+    let res = conn.exec(cmd);
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw syncError(ERRCODE_CONNECTION_FAILURE, "could not fetch column list info for table " + title +
+            " from publisher: " + res.err, 835, "fetch_remote_table_info");
+    }
+    let rows = res.rows;
+    if (rows.length() > 1) {
+        throw syncError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot use different column lists for table " + title +
+            " in different publications", 849, "fetch_remote_table_info");
+    }
+    if (rows.length() == 0) {
+        let none: list[int] = [];
+        return none;
+    }
+    return columnNumbers(res.text(0, 0));
+}
+
+## fetch_remote_table_info.
+safe func fetch_remote_table_info(w: LogicalWorker, nspname: string, relname: string): RemoteTable {
+    let conn = w.publisher();
+    let version = conn.serverVersion();
+    let routine = "fetch_remote_table_info";
+    let title = "\"" + nspname + "." + relname + "\"";
+    var out = RemoteTable();
+    var rel = out.rel;
+    rel.nspname = nspname;
+    rel.relname = relname;
+    var res = conn.exec("SELECT c.oid, c.relreplident, c.relkind  FROM pg_catalog.pg_class c" +
+        "  INNER JOIN pg_catalog.pg_namespace n        ON (c.relnamespace = n.oid) WHERE n.nspname = " +
+        quote_literal_cstr(nspname) + "   AND c.relname = " + quote_literal_cstr(relname));
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw syncError(ERRCODE_CONNECTION_FAILURE, "could not fetch table info for table " + title +
+            " from publisher: " + res.err, 757, routine);
+    }
+    if (res.rows.length() == 0) {
+        throw syncError(ERRCODE_UNDEFINED_OBJECT, "table " + title + " not found on publisher", 764, routine);
+    }
+    rel.remoteid = res.text(0, 0).to_int();
+    rel.replident = res.text(0, 1);
+    rel.relkind = res.text(0, 2);
+    let id = rel.remoteid.to_string();
+
+    # the columns of a column list; the publications may not disagree
+    let names = GetPublicationsStr(w.sub.publications, true);
+    var included: list[int] = [];
+    if (version >= 150000) { included = publishedColumns(conn, rel.remoteid, names, version, title); }
+
+    var cmd = "SELECT a.attnum,       a.attname,       a.atttypid,       a.attnum = ANY(i.indkey)";
+    if (version >= 180000) { cmd = cmd + ", a.attgenerated != ''"; }
+    var plain = "";
+    if (version >= 120000 and version < 180000) { plain = "AND a.attgenerated = ''"; }
+    cmd = cmd + "  FROM pg_catalog.pg_attribute a  LEFT JOIN pg_catalog.pg_index i" +
+        "       ON (i.indexrelid = pg_get_replica_identity_index(" + id + ")) WHERE a.attnum > 0::pg_catalog.int2" +
+        "   AND NOT a.attisdropped " + plain + "   AND a.attrelid = " + id + " ORDER BY a.attnum";
+    res = conn.exec(cmd);
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw syncError(ERRCODE_CONNECTION_FAILURE, "could not fetch table info for table " + title +
+            " from publisher: " + res.err, 916, routine);
+    }
+    for (var i = 0; i < res.rows.length(); i = i + 1) {
+        if (included.length() > 0 and not included.contains(res.text(i, 0).to_int())) { continue; }
+        if (isTrue(res.text(i, 3))) { rel.keys.push(rel.attnames.length()); }
+        rel.attnames.push(res.text(i, 1));
+        rel.atttyps.push(res.text(i, 2).to_int());
+        if (version >= 180000) { if (isTrue(res.text(i, 4))) { out.generated = true; } }
+    }
+    if (version < 150000) { return out; }
+
+    # the row filters: a publication without one publishes all rows
+    if (version >= 190000) {
+        cmd = "SELECT DISTINCT pg_get_expr(gpt.qual, gpt.relid)  FROM pg_get_publication_tables(ARRAY[" + names +
+            "], " + id + ") gpt";
+    } else {
+        cmd = "SELECT DISTINCT pg_get_expr(gpt.qual, gpt.relid)  FROM pg_publication p," +
+            "  LATERAL pg_get_publication_tables(p.pubname) gpt WHERE gpt.relid = " + id +
+            "   AND p.pubname IN ( " + names + " )";
+    }
+    res = conn.exec(cmd);
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw syncError(ERRCODE_INTERNAL_ERROR, "could not fetch table WHERE clause info for table " + title +
+            " from publisher: " + res.err, 1029, routine);
+    }
+    for (row in res.rows) {
+        let q = row[0];
+        if (q == None) {
+            let all: list[string] = [];
+            out.quals = all;
+            break;
+        }
+        out.quals.push(q ?? "");
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------- the copy
+
+## The COPY that the publisher is to run.
+func copyCommand(t: RemoteTable, version: int): string {
+    let rel = t.rel;
+    var cols = "";
+    for (c in rel.attnames) {
+        if (cols != "") { cols = cols + ", "; }
+        cols = cols + quote_identifier(c);
+    }
+    let table = quote_qualified_identifier(Some(rel.nspname), rel.relname);
+    let plain = rel.relkind == "r" or (rel.relkind == "p" and version >= 190000);
+    if (plain and t.quals.length() == 0 and not t.generated) {
+        if (cols == "") { return "COPY " + table + " TO STDOUT"; }
+        return "COPY " + table + " (" + cols + ") TO STDOUT";
+    }
+    # COPY of a table takes neither a filter nor generated columns
+    var cmd = "COPY (SELECT " + cols + " FROM ";
+    if (rel.relkind == "r") { cmd = cmd + "ONLY "; }
+    cmd = cmd + table;
+    if (t.quals.length() > 0) { cmd = cmd + " WHERE " + t.quals.join(" OR "); }
+    return cmd + ") TO STDOUT";
+}
+
+## The rows that the publisher sends.
+safe func receiveCopy(conn0: PublisherConn, into: CopyInBuffer): void {
+    var conn = conn0;
+    var buf = into;
+    let be = lockBackend(MyProc().pid);
+    var n = 0;
+    while (true) {
+        checkForInterrupts(be);
+        let got = conn.receive();
+        if (got == RECEIVED_END) { break; }
+        if (got == RECEIVED_NOTHING) {
+            waitForLatch(be, 2, "Extension", "LogicalSyncData");
+            continue;
+        }
+        let message = conn.message;
+        buf.feed(bytesFromInts(message));
+        n = n + 1;
+        # the other sessions get their turn
+        if (n % 1000 == 0) { waitForLatch(be, 1, "IPC", "LogicalSyncData"); }
+    }
+    buf.finish();
+}
+
+## copy_table.
+safe func copy_table(w: LogicalWorker, cache: SysCache, rel: Relation): void {
+    let conn = w.publisher();
+    let t = fetch_remote_table_info(w, get_namespace_name(cache, rel.relnamespace) ?? "", rel.relname);
+    var rm = w.relmap;
+    rm.update(t.rel);
+    let entry = rm.open(cache, t.rel.remoteid, NoLock, w.sub.oid);
+    let res = conn.exec(copyCommand(t, conn.serverVersion()));
+    if (res.status != WALRCV_OK_COPY_OUT) {
+        throw syncError(ERRCODE_CONNECTION_FAILURE, "could not start initial contents copy for table \"" +
+            t.rel.nspname + "." + t.rel.relname + "\": " + res.err, 1201, "copy_table");
+    }
+    let buf = CopyInBuffer();
+    receiveCopy(conn, buf);
+    # the columns here of the remote ones, in the publisher's order
+    var cols: list[int] = [];
+    for (var r = 0; r < t.rel.attnames.length(); r = r + 1) {
+        for (var i = 0; i < entry.attrmap.length(); i = i + 1) { if (entry.attrmap[i] == r) { cols.push(i); } }
+    }
+    let target = CopyTarget(rel, heapTupleDesc(rel), cols, cache);
+    var h = w.host;
+    var env = h.env();
+    env.userid = GetUserId();
+    let lines = buf.lines;
+    CopyFromLines(env, target, CopyOptions(), lines);
+}
+
+# ---------------------------------------------------------------- the worker
+
+safe func setState(w: LogicalWorker, state: string, lsn: int): void {
+    var me = w.me;
+    me.relstate = state;
+    me.relstateLsn = lsn;
+}
+
+## The copy's part of LogicalRepSyncTableStart: returns where the changes after it start.
+safe func copyWithSlot(w: LogicalWorker, slotname: string, originname: string): int {
+    var h = w.host;
+    let me = w.me;
+    let conn = w.publisher();
+    let routine = "LogicalRepSyncTableStart";
+    setState(w, SUBREL_STATE_DATASYNC, 0);
+    var cache = h.begin();
+    UpdateSubscriptionRelState(cache, me.subid, me.relid, me.relstate, me.relstateLsn);
+    let originid = originFor(w, originname);
+    h.commit();
+
+    cache = h.begin();
+    LockRelationOid(cache, me.relid, RowExclusiveLock);
+    var rel = RelationIdGetRelation(cache, me.relid);
+    # the copy sees what the new slot does not send
+    var res = conn.exec("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ");
+    if (res.status != WALRCV_OK_COMMAND) {
+        throw syncError(ERRCODE_CONNECTION_FAILURE, "table copy could not start transaction on publisher: " + res.err,
+            1417, routine);
+    }
+    let startpoint = conn.createSlot(slotname, false, false, w.sub.failover, "use");
+    LockRelationOid(cache, ReplicationOriginRelationId, RowExclusiveLock);
+    replorigin_advance(originid, startpoint);
+    UnlockRelationOid(cache, ReplicationOriginRelationId, RowExclusiveLock);
+    adoptOrigin(originid);
+
+    let relowner = classTuple(cache, me.relid).getOid(Anum_pg_class_relowner);
+    var before: list[RestrictedOperation] = [];
+    if (not w.sub.runasowner) { before.push(SwitchToUntrustedUser(cache, relowner)); }
+    let acl = pg_class_aclcheck(cache, rel.relid, GetUserId(), TABLESYNC_ACL_INSERT);
+    if (acl != ACLCHECK_OK) { aclcheck_error(acl, get_relkind_objtype(rel.relkind), rel.relname); }
+    if (check_enable_rls(cache, rel.relid, 0, false) == RLS_ENABLED) {
+        throw syncError(ERRCODE_FEATURE_NOT_SUPPORTED, "user \"" + GetUserNameFromId(cache, GetUserId()) +
+            "\" cannot replicate into relation with row-level security enabled: \"" + rel.relname + "\"", 1477,
+            routine);
+    }
+    h.pushSnapshot();
+    copy_table(w, cache, rel);
+    h.popSnapshot();
+    res = conn.exec("COMMIT");
+    if (res.status != WALRCV_OK_COMMAND) {
+        throw syncError(ERRCODE_CONNECTION_FAILURE, "table copy could not finish transaction on publisher: " +
+            res.err, 1490, routine);
+    }
+    for (u in before) { RestoreUserContext(u); }
+    CommandCounterIncrement();
+    UpdateSubscriptionRelState(cache, me.subid, me.relid, SUBREL_STATE_FINISHEDCOPY, me.relstateLsn);
+    h.commit();
+    h.flushNotices();
+    return startpoint;
+}
+
+## LogicalRepSyncTableStart: returns where the changes after the copy start.
+safe func LogicalRepSyncTableStart(w0: LogicalWorker, slotname: string, originname: string): int {
+    var w = w0;
+    var h = w.host;
+    let me = w.me;
+    let cache = h.begin();
+    let known = GetSubscriptionRelState(cache, me.subid, me.relid);
+    h.commit();
+    setState(w, known.state, known.lsn);
+    if (known.state == SUBREL_STATE_SYNCDONE or known.state == SUBREL_STATE_READY or
+            known.state == SUBREL_STATE_UNKNOWN) {
+        throw FinishSyncWorker(w);
+    }
+    let c = walrcv_connect(w.conninfo, w.sub.passwordrequired and not w.sub.ownersuperuser, slotname);
+    if (c.conn.length() == 0) {
+        throw syncError(ERRCODE_CONNECTION_FAILURE, "table synchronization worker for subscription \"" + w.sub.name +
+            "\" could not connect to the publisher: " + c.err, 1317, "LogicalRepSyncTableStart");
+    }
+    w.conn = c.conn;
+    var startpoint = 0;
+    if (known.state == SUBREL_STATE_FINISHEDCOPY) {
+        # an earlier worker has copied the table and got no further
+        let c2 = h.begin();
+        let id = replorigin_by_name(c2, originname, false);
+        adoptOrigin(id);
+        startpoint = replorigin_get_progress(id, false);
+        h.commit();
+    } else {
+        if (known.state == SUBREL_STATE_DATASYNC) {
+            # an earlier worker failed while copying; its slot may be left
+            ReplicationSlotDropAtPubNode(w.publisher(), slotname, true, h.notices);
+            h.flushNotices();
+        }
+        startpoint = copyWithSlot(w, slotname, originname);
+    }
+    setState(w, SUBREL_STATE_SYNCWAIT, startpoint);
+    wait_for_worker_state_change(w, SUBREL_STATE_CATCHUP);
+    return startpoint;
+}
+
+## run_tablesync_worker.
+safe func run_tablesync_worker(w0: LogicalWorker): void {
+    var w = w0;
+    let slotname = ReplicationSlotNameForTablesync(w.sub.oid, w.me.relid);
+    let originname = ReplicationOriginNameForLogicalRep(w.sub.oid, w.me.relid);
+    var startpoint = 0;
+    try {
+        startpoint = LogicalRepSyncTableStart(w, slotname, originname);
+    } catch (PgError as e) {
+        let ed = e.edata;
+        throw workerFailure(w, ed);
+    }
+    w.originName = originname;
+    let conn = w.publisher();
+    conn.startStreaming(set_stream_options(w, slotname, startpoint));
+    start_apply(w, startpoint);
+    throw FinishSyncWorker(w);
+}
+
+## TableSyncWorkerMain.
+pub class TableSyncWorker : WorkerBody {
+    let me: LogicalRepWorker;
+
+    pub func constructor(me: LogicalRepWorker) {
+        super();
+        self.me = me;
+    }
+
+    override pub safe modifier func run(host: WorkerHost): void {
+        let w = SetupApplyOrSyncWorker(host, self.me);
+        try {
+            run_tablesync_worker(w);
+        } catch (PgError as e) {
+            let ed = e.edata;
+            leaveWorker(w);
+            throw PgError(ed);
+        }
+        leaveWorker(w);
+    }
+}

@@ -1,0 +1,345 @@
+@mode(host.dual)
+
+# What an apply or table synchronization worker keeps, its reports, and its subscription as it changes. Upstream: the
+# file-level variables of src/backend/replication/logical/worker.c with apply_error_callback, maybe_reread_subscription,
+# set_wal_receiver_timeout, the functions that skip a transaction, and store_flush_position.
+
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.catalog.catstore import (Datum);
+from backend.catalog.generated.pg_subscription_d import (Anum_pg_subscription_subskiplsn, SubscriptionRelationId);
+from backend.catalog.generated.syscache_ids import (SUBSCRIPTIONOID);
+from backend.catalog.pg_subscription import (GetSubscription, Subscription, SubscriptionRelState,
+    updateSubscriptionRow);
+from backend.catalog.rellock import (LockDatabaseObject);
+from backend.commands.subscriptioncmds import (requiredConninfo);
+from backend.postmaster.worker_session import (WorkerHost, workerExit);
+from backend.replication.libpqwalreceiver.libpqwalreceiver import (PublisherConn);
+from backend.replication.logical.launcher import (ApplyLauncherForgetWorkerStartTime, LogicalRepWorker,
+    WORKERTYPE_APPLY, WORKERTYPE_TABLESYNC);
+from backend.replication.logical.proto_read import (logicalrep_message_type);
+from backend.replication.logical.relation import (RelMapEntry, RelationMap);
+from backend.storage.lmgr.lock_table import (AccessShareLock);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_PROTOCOL_VIOLATION,
+    ERRCODE_SUCCESSFUL_COMPLETION, ERRCODE_WARNING);
+from backend.utils.error.elog import (ErrorData, PgError, errorDataCopy, makeError);
+from backend.utils.misc.guc import (PGC_BACKEND, PGC_S_OVERRIDE, PGC_S_SESSION);
+from backend.utils.time.snapmgr import (MyProc);
+
+## The changes of a transaction that the publisher streams before its end, kept until then: the type and the rest of
+## each message without its XID, and where each subtransaction begins. (Upstream spools them to files.)
+pub class SpooledTransaction {
+    pub var kinds: list[int] = [];
+    pub var messages: list[bytes] = [];
+    pub var subxids: list[int] = [];
+    pub var starts: list[int] = [];
+
+    pub func constructor() { }
+
+    ## subxact_info_add and stream_write_change.
+    pub modifier func add(top: int, xid: int, kind: int, message: bytes): void {
+        if (xid != top and not self.subxids.contains(xid)) {
+            self.subxids.push(xid);
+            self.starts.push(self.messages.length());
+        }
+        self.kinds.push(kind);
+        self.messages.push(message);
+    }
+
+    ## Forget subtransaction `xid` and those after it.
+    pub modifier func truncate(xid: int): void {
+        for (var i = self.subxids.length() - 1; i >= 0; i = i - 1) {
+            if (self.subxids[i] != xid) { continue; }
+            let at = self.starts[i];
+            self.kinds = self.kinds.slice(0, at);
+            self.messages = self.messages.slice(0, at);
+            self.subxids = self.subxids.slice(0, i);
+            self.starts = self.starts.slice(0, i);
+            return;
+        }
+    }
+}
+
+pub class LogicalWorker {
+    pub let host: WorkerHost;
+    ## MyLogicalRepWorker.
+    pub let me: LogicalRepWorker;
+    ## MySubscription, MySubscriptionConninfo, and the catalog version they were read from (MySubscriptionValid).
+    pub var sub: Subscription = Subscription();
+    pub var conninfo: string = "";
+    pub var subVersion: int = -1;
+    ## LogRepWorkerWalRcvConn (empty: not connected).
+    pub var conn: list[PublisherConn] = [];
+    pub var relmap: RelationMap = RelationMap();
+
+    # the transaction that is applied
+    pub var remoteFinalLsn: int = 0;
+    pub var inRemote: bool = false;
+    ## skip_xact_finish_lsn; 0: nothing is skipped.
+    pub var skipping: int = 0;
+    # streamed transactions
+    pub var inStreamed: bool = false;
+    pub var streamXid: int = 0;
+    pub var spooled: dict[int, SpooledTransaction] = {};
+
+    # apply_error_callback_arg, and whether the callback is on the stack
+    pub var inLoop: bool = false;
+    pub var command: int = 0;
+    pub var target: list[RelMapEntry] = [];
+    pub var remoteAttnum: int = -1;
+    pub var remoteXid: int = 0;
+    pub var finishLsn: int = 0;
+    pub var originName: string = "";
+
+    ## lsn_mapping: the ends of the applied transactions, here and at the publisher.
+    pub var localEnds: list[int] = [];
+    pub var remoteEnds: list[int] = [];
+    # send_feedback's
+    pub var feedbackTime: int = 0;
+    pub var lastRecvpos: int = 0;
+    pub var lastWritepos: int = 0;
+    pub var lastFlushpos: int = 0;
+    ## When the other sessions last had their turn (monotonic ns).
+    pub var lastBreath: int = 0;
+
+    # table_states_not_ready, has_subtables, has_subsequences_non_ready, and the catalog version they are from
+    pub var statesVersion: int = -1;
+    pub var notReady: list[SubscriptionRelState] = [];
+    pub var hasSubtables: bool = false;
+    pub var hasPendingSequences: bool = false;
+    ## When a worker was last started for each table.
+    pub var syncStarts: dict[int, int] = {};
+
+    pub func constructor(host: WorkerHost, me: LogicalRepWorker) {
+        self.host = host;
+        self.me = me;
+    }
+
+    pub func isTablesync(): bool { return self.me.kind == WORKERTYPE_TABLESYNC; }
+    pub func isLeader(): bool { return self.me.kind == WORKERTYPE_APPLY; }
+
+    pub func publisher(): PublisherConn { return self.conn[0]; }
+
+    ## apply_error_callback: "" when it has nothing to add.
+    pub func errorContext(): string {
+        if (not self.inLoop or self.command == 0) { return ""; }
+        var out = "processing remote data for replication origin \"" + self.originName + "\" during message type \"" +
+            logicalrep_message_type(self.command) + "\"";
+        for (e in self.target) {
+            out = out + " for replication target relation \"" + e.remote.nspname + "." + e.remote.relname + "\"";
+            if (self.remoteAttnum >= 0) { out = out + " column \"" + e.remote.attnames[self.remoteAttnum] + "\""; }
+        }
+        if (self.target.length() > 0 or self.remoteXid != 0) {
+            out = out + " in transaction " + self.remoteXid.to_string();
+            if (self.finishLsn != 0) { out = out + ", finished at " + pg_lsn_out(self.finishLsn); }
+        }
+        return out;
+    }
+
+    ## `e` with that context.
+    pub func inContext(e: ErrorData): ErrorData {
+        let more = self.errorContext();
+        if (more == "") { return e; }
+        var ctx = more;
+        if (e.context != "") { ctx = e.context + "\n" + more; }
+        return errorDataCopy(e, e.severity, e.position, ctx);
+    }
+
+    ## A report for the server log.
+    pub safe modifier func report(e: ErrorData): void {
+        var h = self.host;
+        h.log(self.inContext(e));
+    }
+
+    pub safe modifier func logLine(message: string, line: int, routine: string): void {
+        self.report(ErrorData(severity = "LOG", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION, message = message,
+            file = "worker.c", line = line, routine = routine));
+    }
+
+    ## set_apply_error_context_xact, reset_apply_error_context_info.
+    pub modifier func setContextXact(xid: int, lsn: int): void {
+        self.remoteXid = xid;
+        self.finishLsn = lsn;
+    }
+
+    pub modifier func resetContext(): void {
+        self.command = 0;
+        self.target = [];
+        self.remoteAttnum = -1;
+        self.setContextXact(0, 0);
+    }
+
+    pub modifier func setTarget(e: RelMapEntry): void { self.target = [e]; }
+    pub modifier func clearTarget(): void { self.target = []; }
+
+    ## The first `n` of them are flushed here.
+    pub modifier func forgetFlushed(n: int): void {
+        self.localEnds = self.localEnds.slice(n, self.localEnds.length());
+        self.remoteEnds = self.remoteEnds.slice(n, self.remoteEnds.length());
+    }
+
+    pub modifier func dropSpooled(xid: int): void { self.spooled.remove(xid); }
+
+    ## store_flush_position.
+    pub modifier func storeFlushPosition(remote: int, local: int): void {
+        self.remoteEnds.push(remote);
+        self.localEnds.push(local);
+    }
+}
+
+pub func workerError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, message, "worker.c", line, routine));
+}
+
+## XactLastCommitEnd, right after a commit.
+pub safe func lastCommitEnd(): int { return xlogShared().stream.insertLsn; }
+
+# ---------------------------------------------------------------- the subscription
+
+## Where the origin's progress of the next commit is (replorigin_xact_state).
+pub safe func setOriginXact(lsn: int, time: int): void {
+    var me = MyProc();
+    me.replOriginLsn = lsn;
+    me.replOriginTime = time;
+}
+
+safe func conninfoOf(cache: SysCache, subid: int): string {
+    let key = Datum.Int(subid);
+    match (SearchSysCache1(cache, SUBSCRIPTIONOID, key)) {
+        Some(t) => { return requiredConninfo(cache, t); }
+        None => { return ""; }
+    }
+}
+
+## The subscription as the worker starts: MySubscription is set.
+pub safe func adoptSubscription(w0: LogicalWorker, cache: SysCache, sub: Subscription): void {
+    var w = w0;
+    w.conninfo = conninfoOf(cache, sub.oid);
+    w.sub = sub;
+    w.subVersion = cache.version().versionId;
+    applySettings(w);
+}
+
+## The settings that the subscription has.
+safe func applySettings(w: LogicalWorker): void {
+    var h = w.host;
+    h.setOption("synchronous_commit", Some(w.sub.synccommit), PGC_BACKEND, PGC_S_OVERRIDE);
+    # set_wal_receiver_timeout: -1 is the server's
+    let text = w.sub.walrcvtimeout;
+    var value: Option[string] = Some(text);
+    if (text == "-1" or text == "") { value = None; }
+    h.setOption("wal_receiver_timeout", value, PGC_BACKEND, PGC_S_SESSION);
+}
+
+## apply_worker_exit.
+pub safe func apply_worker_exit(w: LogicalWorker): PgError {
+    # so that the launcher starts the worker again at once
+    if (w.isLeader()) { ApplyLauncherForgetWorkerStartTime(w.me.subid); }
+    return workerExit();
+}
+
+func sameNames(a: list[string], b: list[string]): bool {
+    if (a.length() != b.length()) { return false; }
+    for (var i = 0; i < a.length(); i = i + 1) { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
+## maybe_reread_subscription: ends the worker when the subscription has changed in a way it cannot follow.
+pub safe func maybe_reread_subscription(w0: LogicalWorker): void {
+    var w = w0;
+    var h = w.host;
+    let routine = "maybe_reread_subscription";
+    if (h.catalogVersion() == w.subVersion) { return; }
+    let started = not h.inTransaction();
+    let cache = h.begin();
+    let name = w.sub.name;
+    let found = GetSubscription(cache, w.me.subid);
+    if (found == None) {
+        w.logLine("logical replication worker for subscription \"" + name +
+            "\" will stop because the subscription was removed", 5124, routine);
+        throw apply_worker_exit(w);
+    }
+    let fresh: Subscription = found!;
+    if (not fresh.enabled) {
+        w.logLine("logical replication worker for subscription \"" + name +
+            "\" will stop because the subscription was disabled", 5138, routine);
+        throw apply_worker_exit(w);
+    }
+    let conninfo = conninfoOf(cache, fresh.oid);
+    let old = w.sub;
+    if (conninfo != w.conninfo or fresh.name != name or fresh.slotname != old.slotname or
+            fresh.binary != old.binary or fresh.streaming != old.streaming or
+            fresh.passwordrequired != old.passwordrequired or fresh.origin != old.origin or
+            fresh.owner != old.owner or not sameNames(fresh.publications, old.publications)) {
+        w.logLine("logical replication worker for subscription \"" + name +
+            "\" will restart because of a parameter change", 5180, routine);
+        throw apply_worker_exit(w);
+    }
+    if (not fresh.ownersuperuser and old.ownersuperuser) {
+        w.logLine("logical replication worker for subscription \"" + name + "\" will restart because the " +
+            "subscription owner's superuser privileges have been revoked", 5198, routine);
+        throw apply_worker_exit(w);
+    }
+    if (fresh.dbid != old.dbid) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "subscription " + w.me.subid.to_string() +
+            " changed unexpectedly", "worker.c", 5208, routine));
+    }
+    w.sub = fresh;
+    w.subVersion = cache.version().versionId;
+    applySettings(w);
+    if (started) { h.commit(); }
+}
+
+# ---------------------------------------------------------------- ALTER SUBSCRIPTION ... SKIP
+
+## maybe_start_skipping_changes.
+pub safe func maybe_start_skipping_changes(w0: LogicalWorker, finishLsn: int): void {
+    var w = w0;
+    if (w.sub.skiplsn == 0 or w.sub.skiplsn != finishLsn) { return; }
+    w.skipping = finishLsn;
+    w.logLine("logical replication starts skipping transaction at LSN " + pg_lsn_out(finishLsn), 6195,
+        "maybe_start_skipping_changes");
+}
+
+## stop_skipping_changes.
+pub safe func stop_skipping_changes(w0: LogicalWorker): void {
+    var w = w0;
+    if (w.skipping == 0) { return; }
+    w.logLine("logical replication completed skipping transaction at LSN " + pg_lsn_out(w.skipping), 6209,
+        "stop_skipping_changes");
+    w.skipping = 0;
+}
+
+## clear_subscription_skip_lsn: the transaction that the subscription is to skip has been reached, or another one was
+## applied, so that the setting was wrong.
+pub safe func clear_subscription_skip_lsn(w0: LogicalWorker, finishLsn: int): void {
+    var w = w0;
+    let mine = w.sub.skiplsn;
+    if (mine == 0) { return; }
+    var h = w.host;
+    let started = not h.inTransaction();
+    let cache = h.begin();
+    LockDatabaseObject(cache, SubscriptionRelationId, w.sub.oid, AccessShareLock);
+    match (GetSubscription(cache, w.sub.oid)) {
+        Some(now) => {
+            # not when the user has set it to something else since
+            if (now.skiplsn == mine) {
+                let cols = [Anum_pg_subscription_subskiplsn];
+                let vals = [Datum.Int(0)];
+                updateSubscriptionRow(cache, w.sub.oid, cols, vals, 6263, "clear_subscription_skip_lsn", "worker.c");
+                if (mine != finishLsn) {
+                    w.report(ErrorData(severity = "WARNING", sqlstate = ERRCODE_WARNING, message = "skip-LSN of " +
+                        "subscription \"" + w.sub.name + "\" cleared", detail = "Remote transaction's finish WAL " +
+                        "location (LSN) " + pg_lsn_out(finishLsn) + " did not match skip-LSN " + pg_lsn_out(mine) + ".",
+                        file = "worker.c", line = 6297, routine = "clear_subscription_skip_lsn"));
+                }
+            }
+        }
+        None => {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "subscription \"" + w.sub.name + "\" does not exist",
+                "worker.c", 6263, "clear_subscription_skip_lsn"));
+        }
+    }
+    if (started) { h.commit(); }
+}

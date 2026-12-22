@@ -81,7 +81,7 @@ from backend.executor.execnodes import (SetExecutorMemorySettings);
 from backend.access.common.printtup import (DestReceiver, PrinttupReceiver);
 from backend.access.transam.xact import (SerializableMode, Xact, XactCallbacks, haveCurrentXact, GetCurrentTransactionNestLevel);
 from backend.catalog.namespaces import (recomputeNamespacePath);
-from backend.catalog.catxact import (namespaceGeneration);
+from backend.catalog.catxact import (catalogStore, namespaceGeneration);
 from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
 from backend.catalog.catstore import (Datum as CatDatum);
 from backend.catalog.generated.syscache_ids import (PROCOID);
@@ -90,7 +90,7 @@ from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_proname, Anum_pg_p
 from backend.utils.cache.lsyscache import (get_namespace_name);
 from backend.utils.adt.ruleutils_quote import (quote_identifier);
 from backend.utils.error.elog import (ErrorData, PgError, errorMessage, makeError);
-from backend.utils.errcodes import (ERRCODE_IN_FAILED_SQL_TRANSACTION, ERRCODE_INTERNAL_ERROR);
+from backend.utils.errcodes import (ERRCODE_ADMIN_SHUTDOWN, ERRCODE_IN_FAILED_SQL_TRANSACTION, ERRCODE_INTERNAL_ERROR);
 from backend.utils.error.notices import (NoticeFlusher, NoticeSink, sentToClient);
 from backend.utils.adt.datetime_settings import (DateTimeSettings, setSessionDateTimeSettings);
 from backend.utils.adt.float import (set_extra_float_digits);
@@ -99,6 +99,8 @@ from backend.utils.init.miscinit import (setRunningIdentity, GetUserId);
 from backend.utils.misc.rls import (setRunningRowSecurity);
 from backend.utils.misc.guc_funcs import (GucXactState, ExecSetVariableStmt);
 from backend.libpq.pqformat import (OutMsg);
+from backend.postmaster.worker_session import (WorkerBody, WorkerHost, isWorkerExit, workerExit);
+from backend.access.transam.twophase import (FinishPreparedTransaction);
 from backend.tcop.utility import (commitSyncOf, UtilityContext, ProcessUtility, CreateCommandTag,
     beginUtilityEvents, endUtilityEvents, abortUtilityEvents);
 from backend.commands.copy import (PendingCopyIn, CopyFromLines, copyResponse);
@@ -1318,6 +1320,89 @@ pub class BackendSession {
         self.streams = [];
         return r;
     }
+
+    # ------------------------------------------------------------ a worker's session (postmaster/worker_session.loup)
+
+    ## Runs `body` to its end; false when it failed. What it has to say goes to the server log.
+    pub safe modifier func runWorker(body: WorkerBody): bool {
+        self.xact.beginStatement();
+        let host = SessionWorkerHost(self);
+        var b = body;
+        var ended = workerExit().edata;
+        try {
+            b.run(host);
+        } catch (PgError as e) {
+            ended = e.edata;
+        }
+        let ok = isWorkerExit(ended);
+        if (not ok) {
+            if (ended.severity == "FATAL" and ended.sqlstate == ERRCODE_ADMIN_SHUTDOWN) {
+                # the launcher goes quietly (DEBUG1)
+                if (self.log.proc.backendType != "logical replication launcher") {
+                    self.logReport(ErrorData(severity = "FATAL", sqlstate = ERRCODE_ADMIN_SHUTDOWN,
+                        message = "terminating logical replication worker due to administrator command",
+                        file = "postgres.c", line = 3396, routine = "ProcessInterrupts"), true);
+                }
+            } else {
+                self.workerNotices();
+                self.logReport(ended, true);
+            }
+        }
+        try {
+            self.workerAbort();
+        } catch (Exception as x) {
+            self.logReport(ErrorData(severity = "WARNING", sqlstate = ERRCODE_INTERNAL_ERROR,
+                message = "AbortCurrentTransaction failed: " + x.message), true);
+        }
+        return ok;
+    }
+
+    pub safe modifier func workerBegin(): SysCache {
+        if (not self.xact.IsTransactionState()) { self.xact.setStatementStartTimestamp(GetCurrentTimestamp()); }
+        if (not self.xactStarted) {
+            self.xact.beginStatement();
+            if (not self.xact.IsTransactionBlock()) {
+                var l = self.log;
+                l.startTransaction();
+            }
+            self.xact.StartTransactionCommand();
+            self.xactStarted = true;
+        }
+        self.workerEnv();
+        return self.catalog;
+    }
+
+    pub safe modifier func workerEnv(): ParseEnv {
+        let dts = self.installSessionGlobals();
+        return self.statementEnv(dts);
+    }
+
+    pub safe modifier func workerCommit(): void {
+        self.xact.CommitTransactionCommand();
+        self.xactStarted = false;
+    }
+
+    ## AbortOutOfAnyTransaction.
+    pub safe modifier func workerAbort(): void {
+        self.xact.popStatementSnapshots();
+        self.xact.AbortCurrentTransaction();
+        if (self.xact.IsTransactionBlock()) {
+            # a transaction block is left in its aborted state
+            self.xact.UserAbortTransactionBlock(false);
+            self.xact.CommitTransactionCommand();
+        }
+        runErrorCleanups(MyProc().pid);
+        self.xactStarted = false;
+    }
+
+    pub safe modifier func workerFollowConfig(): void { self.followConfig(); }
+
+    pub safe modifier func workerNotices(): void {
+        let items = self.notices.take();
+        for (e in items) { self.logReport(e, true); }
+    }
+
+    pub safe modifier func workerLog(e: ErrorData): void { self.logReport(e, true); }
 
     ## A transaction in which the decoding plugin's callbacks can run.
     safe modifier func enterStreamTransaction(): SysCache {
@@ -2974,6 +3059,94 @@ class SessionExplainExecute : ExplainExecuteHook {
         var plans = ExplainExecutePlan(none, None, 0.0);
         safe { plans = s.explainExecutePlans(self.env, stmt, pstate); }
         return plans;
+    }
+}
+
+## A worker's session.
+class SessionWorkerHost : WorkerHost {
+    let sess: BackendSession;
+
+    pub func constructor(sess: BackendSession) {
+        super(sess.gucs, sess.notices);
+        self.sess = sess;
+    }
+
+    override pub safe modifier func begin(): SysCache {
+        var s = self.sess;
+        return s.workerBegin();
+    }
+
+    override pub safe modifier func env(): ParseEnv {
+        var s = self.sess;
+        return s.workerEnv();
+    }
+
+    override pub safe modifier func followConfig(): void {
+        var s = self.sess;
+        s.workerFollowConfig();
+    }
+
+    override pub func catalogVersion(): int {
+        var v = 0;
+        var db = MyProc().databaseId;
+        if (db == 0) { db = 1; }
+        safe { v = catalogStore(db).current.versionId; }
+        return v;
+    }
+
+    override pub func inTransaction(): bool { return self.sess.xact.IsTransactionState(); }
+    override pub func inBlock(): bool { return self.sess.xact.IsTransactionBlock(); }
+
+    override pub safe modifier func pushSnapshot(): void {
+        var x = self.sess.xact;
+        x.pushStatementSnapshot(false);
+    }
+
+    override pub safe modifier func popSnapshot(): void {
+        var x = self.sess.xact;
+        x.popStatementSnapshots();
+    }
+
+    override pub safe modifier func commit(): void {
+        var s = self.sess;
+        s.workerCommit();
+    }
+
+    override pub safe modifier func beginBlock(): void {
+        var x = self.sess.xact;
+        x.BeginTransactionBlock();
+        x.CommitTransactionCommand();
+    }
+
+    override pub safe modifier func endBlock(): void {
+        var x = self.sess.xact;
+        x.EndTransactionBlock(false);
+        x.CommitTransactionCommand();
+    }
+
+    override pub safe modifier func prepareBlock(gid: string): void {
+        var x = self.sess.xact;
+        x.PrepareTransactionBlock(gid);
+    }
+
+    override pub safe modifier func finishPrepared(gid: string, isCommit: bool): void {
+        let s = self.sess;
+        FinishPreparedTransaction(s.catalog, gid, GetUserId(), isCommit, commitSyncOf(s.gucs, s.notices));
+    }
+
+    override pub safe modifier func abort(): void {
+        var s = self.sess;
+        s.workerAbort();
+    }
+
+    override pub safe modifier func log(e: ErrorData): void {
+        var s = self.sess;
+        s.workerLog(e);
+    }
+
+    override pub safe modifier func flushNotices(): void {
+        var s = self.sess;
+        s.workerNotices();
     }
 }
 

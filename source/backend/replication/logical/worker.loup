@@ -1,0 +1,754 @@
+@mode(host.dual)
+
+# The apply worker of a subscription: receives the publisher's changes and applies them. Upstream:
+# src/backend/replication/logical/worker.c. The changes of rows are in apply_change.loup, what a worker keeps in
+# worker_state.loup. Transactions that the publisher streams before their end are kept until it commits them, also with
+# streaming = parallel: there are no parallel apply workers.
+
+import system.time;
+from backend.catalog.generated.pg_subscription_d import (SubscriptionRelationId);
+from backend.catalog.pg_subscription import (DisableSubscription, GetSubscription, ReplicationOriginNameForLogicalRep,
+    Subscription, UpdateTwoPhaseState);
+from backend.catalog.rellock import (LockDatabaseObject);
+from backend.access.transam.twophase import (LookupGXact, TwoPhaseTransactionGid);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.commands.subscription_publisher import (CheckPubDeadTupleRetention);
+from backend.libpq.pqformat_getmsg import (MsgBuf, pq_getmsgbyte, pq_getmsgbytes, pq_getmsgint, pq_getmsgint64,
+    pq_sendint);
+from backend.postmaster.worker_session import (WorkerBody, WorkerHost, isWorkerExit, workerExit);
+from backend.replication.libpqwalreceiver.libpqwalreceiver import (LogicalStreamOptions, RECEIVED_END,
+    RECEIVED_NOTHING, walrcv_connect);
+from backend.replication.logical.apply_change import (apply_handle_delete, apply_handle_insert,
+    apply_handle_truncate, apply_handle_update, begin_replication_step, end_replication_step);
+from backend.replication.logical.launcher import (ApplyLauncherForgetWorkerStartTime, LogicalRepWorker,
+    WORKERTYPE_SEQUENCESYNC, WORKERTYPE_TABLESYNC);
+from backend.replication.logical.origin import (replorigin_by_name, replorigin_create, replorigin_get_progress,
+    replorigin_session_setup, replorigin_xact_clear);
+from backend.replication.logical.proto_read import (MSG_BEGIN, MSG_BEGIN_PREPARE, MSG_COMMIT, MSG_COMMIT_PREPARED,
+    MSG_DELETE, MSG_INSERT, MSG_MESSAGE, MSG_ORIGIN, MSG_PREPARE, MSG_RELATION, MSG_ROLLBACK_PREPARED,
+    MSG_STREAM_ABORT, MSG_STREAM_COMMIT, MSG_STREAM_PREPARE, MSG_STREAM_START, MSG_STREAM_STOP, MSG_TRUNCATE,
+    MSG_TYPE, MSG_UPDATE, RemoteXact, logicalrep_read_begin, logicalrep_read_begin_prepare, logicalrep_read_commit,
+    logicalrep_read_commit_prepared, logicalrep_read_prepare, logicalrep_read_rel, logicalrep_read_rollback_prepared,
+    logicalrep_read_stream_abort, logicalrep_read_stream_commit, logicalrep_read_stream_start);
+from backend.replication.logical.syncutils import (AllTablesyncsReady, ProcessSyncingRelations, logOf);
+from backend.replication.logical.worker_state import (LogicalWorker, SpooledTransaction, adoptSubscription,
+    apply_worker_exit, clear_subscription_skip_lsn, lastCommitEnd, maybe_reread_subscription,
+    maybe_start_skipping_changes, setOriginXact, stop_skipping_changes, workerError);
+from backend.storage.lmgr.lock_table import (AccessShareLock, lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts, napForLatch, timestampNow, waitForLatch);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.cache.lsyscache import (get_rel_name);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.misc.guc import (PGC_SUSET, PGC_S_OVERRIDE);
+from backend.utils.time.snapmgr import (MyProc);
+
+const NAPTIME_PER_CYCLE: int = 1000;
+
+# ---------------------------------------------------------------- ends of transactions
+
+## apply_handle_commit_internal.
+safe func apply_handle_commit_internal(w0: LogicalWorker, c: RemoteXact): void {
+    var w = w0;
+    var h = w.host;
+    if (w.skipping != 0) {
+        stop_skipping_changes(w);
+        # the setting is cleared in a transaction, which also stores the origin's progress
+        h.begin();
+    }
+    if (h.inTransaction()) {
+        clear_subscription_skip_lsn(w, c.lsn);
+        setOriginXact(c.endLsn, c.time);
+        h.commit();
+        if (h.inBlock()) { h.endBlock(); }
+        w.storeFlushPosition(c.endLsn, lastCommitEnd());
+        h.flushNotices();
+    } else {
+        maybe_reread_subscription(w);
+    }
+    w.inRemote = false;
+}
+
+safe func apply_handle_begin(w0: LogicalWorker, m0: MsgBuf, prepare: bool): void {
+    var w = w0;
+    var m = m0;
+    var t = RemoteXact();
+    if (prepare) {
+        if (w.isTablesync()) {
+            throw workerError("tablesync worker received a BEGIN PREPARE message", 1296, "apply_handle_begin_prepare");
+        }
+        t = logicalrep_read_begin_prepare(edits: m);
+    } else {
+        t = logicalrep_read_begin(edits: m);
+    }
+    w.setContextXact(t.xid, t.lsn);
+    w.remoteFinalLsn = t.lsn;
+    maybe_start_skipping_changes(w, t.lsn);
+    w.inRemote = true;
+}
+
+safe func apply_handle_commit(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    let c = logicalrep_read_commit(edits: m);
+    if (c.lsn != w.remoteFinalLsn) {
+        throw workerError("incorrect commit LSN " + pg_lsn_out(c.lsn) + " in commit message (expected " +
+            pg_lsn_out(w.remoteFinalLsn) + ")", 1268, "apply_handle_commit");
+    }
+    apply_handle_commit_internal(w, c);
+    ProcessSyncingRelations(w, c.endLsn);
+    w.resetContext();
+}
+
+## apply_handle_prepare_internal.
+safe func apply_handle_prepare_internal(w: LogicalWorker, p: RemoteXact): void {
+    var h = w.host;
+    # by the subscription and the publisher's transaction, so that prepared transactions of several subscriptions do not
+    # collide
+    let gid = TwoPhaseTransactionGid(w.sub.oid, p.xid);
+    if (not h.inBlock()) { h.beginBlock(); }
+    setOriginXact(p.endLsn, p.time);
+    h.prepareBlock(gid);
+}
+
+safe func apply_handle_prepare(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    let p = logicalrep_read_prepare(edits: m, "prepare");
+    if (p.lsn != w.remoteFinalLsn) {
+        throw workerError("incorrect prepare LSN " + pg_lsn_out(p.lsn) + " in prepare message (expected " +
+            pg_lsn_out(w.remoteFinalLsn) + ")", 1363, "apply_handle_prepare");
+    }
+    # an empty transaction is prepared too: the publisher skips those it knows to be empty
+    begin_replication_step(w);
+    apply_handle_prepare_internal(w, p);
+    end_replication_step(w);
+    var h = w.host;
+    h.commit();
+    # a prepared transaction is flushed at once
+    w.storeFlushPosition(p.endLsn, 0);
+    w.inRemote = false;
+    ProcessSyncingRelations(w, p.endLsn);
+    stop_skipping_changes(w);
+    clear_subscription_skip_lsn(w, p.lsn);
+    w.resetContext();
+}
+
+safe func apply_handle_commit_prepared(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    let p = logicalrep_read_commit_prepared(edits: m);
+    w.setContextXact(p.xid, p.lsn);
+    let gid = TwoPhaseTransactionGid(w.sub.oid, p.xid);
+    begin_replication_step(w);
+    setOriginXact(p.endLsn, p.time);
+    var h = w.host;
+    h.finishPrepared(gid, true);
+    end_replication_step(w);
+    h.commit();
+    w.storeFlushPosition(p.endLsn, lastCommitEnd());
+    w.inRemote = false;
+    ProcessSyncingRelations(w, p.endLsn);
+    clear_subscription_skip_lsn(w, p.endLsn);
+    w.resetContext();
+}
+
+safe func apply_handle_rollback_prepared(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    let p = logicalrep_read_rollback_prepared(edits: m);
+    w.setContextXact(p.xid, p.endLsn);
+    let gid = TwoPhaseTransactionGid(w.sub.oid, p.xid);
+    # the PREPARE may not have come: the publisher prepared before two_phase was on
+    if (LookupGXact(gid)) {
+        setOriginXact(p.endLsn, p.time);
+        begin_replication_step(w);
+        var h = w.host;
+        h.finishPrepared(gid, false);
+        end_replication_step(w);
+        h.commit();
+        clear_subscription_skip_lsn(w, p.endLsn);
+    }
+    w.storeFlushPosition(p.endLsn, 0);
+    w.inRemote = false;
+    ProcessSyncingRelations(w, p.endLsn);
+    w.resetContext();
+}
+
+# ---------------------------------------------------------------- streamed transactions
+
+## handle_streamed_transaction: a change of a transaction that is streamed is kept.
+safe func handle_streamed_transaction(w: LogicalWorker, kind: int, m0: MsgBuf): bool {
+    if (not w.inStreamed) { return false; }
+    var m = m0;
+    let xid = pq_getmsgint(edits: m, 4);
+    if (xid == 0) {
+        throw workerError("invalid transaction ID in streamed replication transaction", 814,
+            "handle_streamed_transaction");
+    }
+    match (w.spooled.get(w.streamXid)) {
+        Some(s) => {
+            var t = s;
+            let rest = pq_getmsgbytes(edits: m, m.remaining());
+            t.add(w.streamXid, xid, kind, rest);
+        }
+        None => { }
+    }
+    return true;
+}
+
+safe func apply_handle_stream_start(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    if (w.inStreamed) {
+        throw workerError("duplicate STREAM START message", 1760, "apply_handle_stream_start");
+    }
+    w.inStreamed = true;
+    let s = logicalrep_read_stream_start(edits: m);
+    if (s.xid == 0) {
+        throw workerError("invalid transaction ID in streamed replication transaction", 1774,
+            "apply_handle_stream_start");
+    }
+    w.streamXid = s.xid;
+    w.setContextXact(s.xid, 0);
+    if (s.first or not w.spooled.contains(s.xid)) { w.spooled[s.xid] = SpooledTransaction(); }
+}
+
+safe func apply_handle_stream_stop(w0: LogicalWorker): void {
+    var w = w0;
+    if (not w.inStreamed) {
+        throw workerError("STREAM STOP message without STREAM START", 1916, "apply_handle_stream_stop");
+    }
+    w.inStreamed = false;
+    w.streamXid = 0;
+    w.resetContext();
+}
+
+safe func apply_handle_stream_abort(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    if (w.inStreamed) {
+        throw workerError("STREAM ABORT message without STREAM STOP", 2109, "apply_handle_stream_abort");
+    }
+    # (what comes after the XIDs with streaming = parallel is not needed)
+    let a = logicalrep_read_stream_abort(edits: m, false);
+    w.setContextXact(a.subxid, 0);
+    if (a.xid == a.subxid) {
+        w.dropSpooled(a.xid);
+    } else {
+        match (w.spooled.get(a.xid)) {
+            Some(s) => {
+                var t = s;
+                t.truncate(a.subxid);
+            }
+            None => { }
+        }
+    }
+    w.resetContext();
+}
+
+## apply_spooled_messages.
+safe func apply_spooled_messages(w0: LogicalWorker, xid: int, lsn: int): void {
+    var w = w0;
+    maybe_start_skipping_changes(w, lsn);
+    begin_replication_step(w);
+    w.remoteFinalLsn = lsn;
+    w.inRemote = true;
+    end_replication_step(w);
+    match (w.spooled.get(xid)) {
+        Some(s) => {
+            for (var i = 0; i < s.messages.length(); i = i + 1) {
+                checkForInterrupts(lockBackend(MyProc().pid));
+                let m = MsgBuf(s.messages[i]);
+                dispatch(w, s.kinds[i], m);
+                breathe(w);
+            }
+        }
+        None => { }
+    }
+}
+
+safe func apply_handle_stream_commit(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    if (w.inStreamed) {
+        throw workerError("STREAM COMMIT message without STREAM STOP", 2426, "apply_handle_stream_commit");
+    }
+    let c = logicalrep_read_stream_commit(edits: m);
+    w.setContextXact(c.xid, c.lsn);
+    apply_spooled_messages(w, c.xid, c.lsn);
+    apply_handle_commit_internal(w, c);
+    w.dropSpooled(c.xid);
+    ProcessSyncingRelations(w, c.endLsn);
+    w.resetContext();
+}
+
+safe func apply_handle_stream_prepare(w0: LogicalWorker, m0: MsgBuf): void {
+    var w = w0;
+    var m = m0;
+    if (w.inStreamed) {
+        throw workerError("STREAM PREPARE message without STREAM STOP", 1553, "apply_handle_stream_prepare");
+    }
+    if (w.isTablesync()) {
+        throw workerError("tablesync worker received a STREAM PREPARE message", 1559, "apply_handle_stream_prepare");
+    }
+    let p = logicalrep_read_prepare(edits: m, "stream prepare");
+    w.setContextXact(p.xid, p.lsn);
+    apply_spooled_messages(w, p.xid, p.lsn);
+    # (when all its changes were skipped there is no transaction)
+    var h = w.host;
+    h.begin();
+    apply_handle_prepare_internal(w, p);
+    h.commit();
+    w.storeFlushPosition(p.endLsn, 0);
+    w.inRemote = false;
+    w.dropSpooled(p.xid);
+    ProcessSyncingRelations(w, p.endLsn);
+    stop_skipping_changes(w);
+    clear_subscription_skip_lsn(w, p.lsn);
+    w.resetContext();
+}
+
+# ---------------------------------------------------------------- messages
+
+safe func apply_handle_origin(w: LogicalWorker): void {
+    if (not w.inStreamed and (not w.inRemote or (w.host.inTransaction() and not w.isTablesync()))) {
+        throw workerError("ORIGIN message sent out of order", 1700, "apply_handle_origin");
+    }
+}
+
+safe func apply_handle_relation(w: LogicalWorker, m0: MsgBuf): void {
+    if (handle_streamed_transaction(w, MSG_RELATION, m0)) { return; }
+    var m = m0;
+    var rm = w.relmap;
+    rm.update(logicalrep_read_rel(edits: m));
+}
+
+## A change of rows: not while a transaction is skipped, and kept while one is streamed.
+safe func applyChange(w: LogicalWorker, kind: int, m: MsgBuf): void {
+    if (w.skipping != 0) { return; }
+    if (handle_streamed_transaction(w, kind, m)) { return; }
+    if (kind == MSG_INSERT) {
+        apply_handle_insert(w, m);
+    } else if (kind == MSG_UPDATE) {
+        apply_handle_update(w, m);
+    } else if (kind == MSG_DELETE) {
+        apply_handle_delete(w, m);
+    } else {
+        apply_handle_truncate(w, m);
+    }
+}
+
+## apply_dispatch, the message's type having been read.
+safe func dispatch(w0: LogicalWorker, kind: int, m: MsgBuf): void {
+    var w = w0;
+    let saved = w.command;
+    w.command = kind;
+    if (kind == MSG_INSERT or kind == MSG_UPDATE or kind == MSG_DELETE or kind == MSG_TRUNCATE) {
+        applyChange(w, kind, m);
+    } else if (kind == MSG_BEGIN) {
+        apply_handle_begin(w, m, false);
+    } else if (kind == MSG_COMMIT) {
+        apply_handle_commit(w, m);
+    } else if (kind == MSG_RELATION) {
+        apply_handle_relation(w, m);
+    } else if (kind == MSG_TYPE) {
+        handle_streamed_transaction(w, kind, m);
+    } else if (kind == MSG_ORIGIN) {
+        apply_handle_origin(w);
+    } else if (kind == MSG_MESSAGE) {
+        # nothing uses them
+    } else if (kind == MSG_STREAM_START) {
+        apply_handle_stream_start(w, m);
+    } else if (kind == MSG_STREAM_STOP) {
+        apply_handle_stream_stop(w);
+    } else if (kind == MSG_STREAM_ABORT) {
+        apply_handle_stream_abort(w, m);
+    } else if (kind == MSG_STREAM_COMMIT) {
+        apply_handle_stream_commit(w, m);
+    } else if (kind == MSG_BEGIN_PREPARE) {
+        apply_handle_begin(w, m, true);
+    } else if (kind == MSG_PREPARE) {
+        apply_handle_prepare(w, m);
+    } else if (kind == MSG_COMMIT_PREPARED) {
+        apply_handle_commit_prepared(w, m);
+    } else if (kind == MSG_ROLLBACK_PREPARED) {
+        apply_handle_rollback_prepared(w, m);
+    } else if (kind == MSG_STREAM_PREPARE) {
+        apply_handle_stream_prepare(w, m);
+    } else {
+        throw workerError("invalid logical replication message type \"??? (" + kind.to_string() + ")\"", 3927,
+            "apply_dispatch");
+    }
+    w.command = saved;
+}
+
+# ---------------------------------------------------------------- the loop
+
+## The other sessions get their turn now and then while many changes are applied.
+safe func breathe(w0: LogicalWorker): void {
+    var w = w0;
+    let now = system.time.monotonicNs();
+    if (now - w.lastBreath < 20000000) { return; }
+    let be = lockBackend(MyProc().pid);
+    let latch = be.latch;
+    waitForLatch(be, 1, "Activity", "LogicalApplyMain");
+    if (latch) {
+        var b = be;
+        b.latch = true;
+    }
+    w.lastBreath = system.time.monotonicNs();
+}
+
+## UpdateWorkerStats.
+safe func UpdateWorkerStats(w: LogicalWorker, lsn: int, sendTime: int, reply: bool): void {
+    var me = w.me;
+    me.lastLsn = lsn;
+    me.lastSendTime = sendTime;
+    me.lastRecvTime = timestampNow();
+    if (reply) {
+        me.replyLsn = lsn;
+        me.replyTime = sendTime;
+    }
+}
+
+## send_feedback, with get_flush_position.
+safe func send_feedback(w0: LogicalWorker, recv: int, force: bool, requestReply: bool): void {
+    var w = w0;
+    let interval = w.host.gucs.intValue("wal_receiver_status_interval");
+    if (not force and interval <= 0) { return; }
+    var recvpos = recv;
+    if (recvpos < w.lastRecvpos) { recvpos = w.lastRecvpos; }
+    var writepos = 0;
+    var flushpos = 0;
+    let flushed = xlogShared().stream.flushedLsn;
+    let n = w.localEnds.length();
+    var i = 0;
+    while (i < n and w.localEnds[i] <= flushed) {
+        flushpos = w.remoteEnds[i];
+        i = i + 1;
+    }
+    if (n > 0) { writepos = w.remoteEnds[n - 1]; }
+    if (i > 0) { w.forgetFlushed(i); }
+    if (i == n) {
+        flushpos = recvpos;
+        writepos = recvpos;
+    }
+    if (writepos < w.lastWritepos) { writepos = w.lastWritepos; }
+    if (flushpos < w.lastFlushpos) { flushpos = w.lastFlushpos; }
+    let now = timestampNow();
+    if (not force and writepos == w.lastWritepos and flushpos == w.lastFlushpos and
+            now - w.feedbackTime < interval * 1000000) {
+        return;
+    }
+    w.feedbackTime = now;
+    var msg: list[int] = [114];
+    pq_sendint(edits: msg, recvpos, 8);
+    pq_sendint(edits: msg, flushpos, 8);
+    pq_sendint(edits: msg, writepos, 8);
+    pq_sendint(edits: msg, now, 8);
+    if (requestReply) { msg.push(1); } else { msg.push(0); }
+    let conn = w.publisher();
+    conn.send(msg);
+    w.lastRecvpos = recvpos;
+    w.lastWritepos = writepos;
+    w.lastFlushpos = flushpos;
+}
+
+const WOKE_LATCH: int = 1;
+const WOKE_SOCKET: int = 2;
+const WOKE_TIMEOUT: int = 3;
+
+## LogicalRepApplyLoop; `lastReceived`: where the stream starts.
+safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
+    var w = w0;
+    var h = w.host;
+    var conn = w.publisher();
+    let be = lockBackend(MyProc().pid);
+    var lastReceived = startpoint;
+    var lastRecvTime = timestampNow();
+    var pingSent = false;
+    var got = RECEIVED_NOTHING;
+    w.inLoop = true;
+    while (true) {
+        checkForInterrupts(be);
+        if (got == RECEIVED_NOTHING) { got = conn.receive(); }
+        while (got != RECEIVED_NOTHING) {
+            checkForInterrupts(be);
+            if (got == RECEIVED_END) {
+                w.logLine("data stream from publisher has ended", 4101, "LogicalRepApplyLoop");
+                break;
+            }
+            h.followConfig();
+            lastRecvTime = timestampNow();
+            pingSent = false;
+            let message = conn.message;
+            var m = MsgBuf(bytesFromInts(message));
+            let c = pq_getmsgbyte(edits: m);
+            if (c == 119) {
+                let start = pq_getmsgint64(edits: m);
+                let end = pq_getmsgint64(edits: m);
+                let sent = pq_getmsgint64(edits: m);
+                if (lastReceived < start) { lastReceived = start; }
+                if (lastReceived < end) { lastReceived = end; }
+                UpdateWorkerStats(w, lastReceived, sent, false);
+                let kind = pq_getmsgbyte(edits: m);
+                dispatch(w, kind, m);
+            } else if (c == 107) {
+                let end = pq_getmsgint64(edits: m);
+                let sent = pq_getmsgint64(edits: m);
+                let reply = pq_getmsgbyte(edits: m) != 0;
+                if (lastReceived < end) { lastReceived = end; }
+                send_feedback(w, lastReceived, reply, false);
+                UpdateWorkerStats(w, lastReceived, sent, true);
+            }
+            breathe(w);
+            got = conn.receive();
+        }
+        send_feedback(w, lastReceived, false, false);
+        if (not w.inRemote and not w.inStreamed) {
+            # outside a transaction: changes of the subscription and of its tables' states
+            maybe_reread_subscription(w);
+            ProcessSyncingRelations(w, lastReceived);
+        }
+        if (got == RECEIVED_END) { break; }
+        var waitMs = NAPTIME_PER_CYCLE;
+        if (w.localEnds.length() > 0) { waitMs = h.gucs.intValue("wal_writer_delay"); }
+        let until = system.time.monotonicNs() + waitMs * 1000000;
+        var woke = 0;
+        var step = 1;
+        while (woke == 0) {
+            if (napForLatch(be, step, "Activity", "LogicalApplyMain")) {
+                woke = WOKE_LATCH;
+            } else {
+                got = conn.receive();
+                if (got != RECEIVED_NOTHING) {
+                    woke = WOKE_SOCKET;
+                } else if (system.time.monotonicNs() >= until) {
+                    woke = WOKE_TIMEOUT;
+                } else if (step < 16) {
+                    step = step * 2;
+                }
+            }
+        }
+        w.lastBreath = system.time.monotonicNs();
+        h.followConfig();
+        if (woke != WOKE_TIMEOUT) { continue; }
+        # nothing has come: is the publisher still there?
+        var requestReply = false;
+        let timeout = h.gucs.intValue("wal_receiver_timeout");
+        if (timeout > 0) {
+            let silent = timestampNow() - lastRecvTime;
+            if (silent >= timeout * 1000) {
+                throw PgError(makeError(ERRCODE_CONNECTION_FAILURE,
+                    "terminating logical replication worker due to timeout", "worker.c", 4303,
+                    "LogicalRepApplyLoop"));
+            }
+            if (not pingSent and silent >= timeout * 500) {
+                requestReply = true;
+                pingSent = true;
+            }
+        }
+        send_feedback(w, lastReceived, requestReply, requestReply);
+    }
+    w.inLoop = false;
+    conn.endStreaming();
+}
+
+# ---------------------------------------------------------------- errors
+
+## DisableSubscriptionAndExit: `e` is what went wrong.
+pub safe func DisableSubscriptionAndExit(w0: LogicalWorker, e: ErrorData): PgError {
+    var w = w0;
+    var h = w.host;
+    w.report(e);
+    w.inLoop = false;
+    h.abort();
+    let cache = h.begin();
+    h.pushSnapshot();
+    DisableSubscription(cache, w.sub.oid);
+    h.popSnapshot();
+    h.commit();
+    if (w.isLeader()) { ApplyLauncherForgetWorkerStartTime(w.me.subid); }
+    w.report(logOf("subscription \"" + w.sub.name + "\" has been disabled because of an error", "worker.c", 6138,
+        "DisableSubscriptionAndExit"));
+    return workerExit();
+}
+
+## What to raise when a worker's work has failed with `e`.
+pub safe func workerFailure(w0: LogicalWorker, e: ErrorData): PgError {
+    var w = w0;
+    # the progress of the failed transaction must not be stored by a later one
+    replorigin_xact_clear(true);
+    if (isWorkerExit(e) or e.severity == "FATAL") { return PgError(e); }
+    if (w.sub.disableonerr) { return DisableSubscriptionAndExit(w, e); }
+    let report = w.inContext(e);
+    w.inLoop = false;
+    return PgError(report);
+}
+
+## start_apply.
+pub safe func start_apply(w: LogicalWorker, startpoint: int): void {
+    try {
+        LogicalRepApplyLoop(w, startpoint);
+    } catch (PgError as e) {
+        let ed = e.edata;
+        throw workerFailure(w, ed);
+    }
+}
+
+# ---------------------------------------------------------------- starting
+
+## set_stream_options.
+pub safe func set_stream_options(w: LogicalWorker, slotname: string, startpoint: int): LogicalStreamOptions {
+    var o = LogicalStreamOptions();
+    let v = w.publisher().serverVersion();
+    o.slotname = slotname;
+    o.startpoint = startpoint;
+    o.protoVersion = 1;
+    if (v >= 140000) { o.protoVersion = 2; }
+    if (v >= 150000) { o.protoVersion = 3; }
+    if (v >= 160000) { o.protoVersion = 4; }
+    o.publications = w.sub.publications;
+    o.binary = w.sub.binary;
+    if (v >= 160000 and w.sub.streaming == "p") {
+        o.streaming = "parallel";
+    } else if (v >= 140000 and w.sub.streaming != "f") {
+        o.streaming = "on";
+    }
+    o.origin = w.sub.origin;
+    return o;
+}
+
+## The origin `name`, made when it is not there.
+pub safe func originFor(w: LogicalWorker, name: string): int {
+    var h = w.host;
+    let cache = h.begin();
+    let id = replorigin_by_name(cache, name, true);
+    if (id != 0) { return id; }
+    return replorigin_create(cache, name);
+}
+
+## replorigin_session_setup; the commits of this session store the progress of `id` from now on.
+pub safe func adoptOrigin(id: int): void {
+    replorigin_session_setup(id, 0);
+    var me = MyProc();
+    me.replOrigin = id;
+}
+
+## run_apply_worker.
+safe func run_apply_worker(w0: LogicalWorker): void {
+    var w = w0;
+    var h = w.host;
+    let slotname = w.sub.slotname;
+    if (slotname == "") {
+        throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "subscription has no replication slot set",
+            "worker.c", 5748, "run_apply_worker"));
+    }
+    let originname = ReplicationOriginNameForLogicalRep(w.sub.oid, 0);
+    let id = originFor(w, originname);
+    adoptOrigin(id);
+    let startpoint = replorigin_get_progress(id, false);
+    h.commit();
+    let c = walrcv_connect(w.conninfo, w.sub.passwordrequired and not w.sub.ownersuperuser, w.sub.name);
+    if (c.conn.length() == 0) {
+        throw PgError(makeError(ERRCODE_CONNECTION_FAILURE, "apply worker for subscription \"" + w.sub.name +
+            "\" could not connect to the publisher: " + c.err, "worker.c", 5773, "run_apply_worker"));
+    }
+    w.conn = c.conn;
+    let conn = w.publisher();
+    conn.identifySystem();
+    if (w.sub.retaindeadtuples) {
+        h.begin();
+        CheckPubDeadTupleRetention(conn);
+        h.commit();
+    }
+    w.originName = originname;
+    var o = set_stream_options(w, slotname, startpoint);
+    # two_phase only starts once all tables have been copied
+    if (w.sub.twophasestate == "p" and AllTablesyncsReady(w)) {
+        o.twophase = true;
+        conn.startStreaming(o);
+        let cache = h.begin();
+        h.pushSnapshot();
+        UpdateTwoPhaseState(cache, w.sub.oid, "e");
+        h.popSnapshot();
+        h.commit();
+        var s = w.sub;
+        s.twophasestate = "e";
+    } else {
+        conn.startStreaming(o);
+    }
+    start_apply(w, startpoint);
+}
+
+## SetupApplyOrSyncWorker, with InitializeLogRepWorker.
+pub safe func SetupApplyOrSyncWorker(host: WorkerHost, me0: LogicalRepWorker): LogicalWorker {
+    var me = me0;
+    var h = host;
+    let now = timestampNow();
+    if (me.kind != WORKERTYPE_SEQUENCESYNC) {
+        me.lastSendTime = now;
+        me.lastRecvTime = now;
+        me.replyTime = now;
+    }
+    h.setOption("session_replication_role", Some("replica"), PGC_SUSET, PGC_S_OVERRIDE);
+    h.setOption("search_path", Some(""), PGC_SUSET, PGC_S_OVERRIDE);
+    let w = LogicalWorker(h, me);
+    let cache = h.begin();
+    let routine = "InitializeLogRepWorker";
+    LockDatabaseObject(cache, SubscriptionRelationId, me.subid, AccessShareLock);
+    let found = GetSubscription(cache, me.subid);
+    if (found == None) {
+        w.logLine("logical replication worker for subscription " + me.subid.to_string() +
+            " will not start because the subscription was removed during startup", 5896, routine);
+        throw apply_worker_exit(w);
+    }
+    let sub: Subscription = found!;
+    if (not sub.enabled) {
+        w.logLine("logical replication worker for subscription \"" + sub.name +
+            "\" will not start because the subscription was disabled during startup", 5909, routine);
+        throw apply_worker_exit(w);
+    }
+    adoptSubscription(w, cache, sub);
+    if (me.kind == WORKERTYPE_TABLESYNC) {
+        w.logLine("logical replication table synchronization worker for subscription \"" + sub.name + "\", table \"" +
+            (get_rel_name(cache, me.relid) ?? "") + "\" has started", 5988, routine);
+    } else if (me.kind == WORKERTYPE_SEQUENCESYNC) {
+        w.logLine("logical replication sequence synchronization worker for subscription \"" + sub.name +
+            "\" has started", 5993, routine);
+    } else {
+        w.logLine("logical replication apply worker for subscription \"" + sub.name + "\" has started", 5997, routine);
+    }
+    h.commit();
+    return w;
+}
+
+## What a worker leaves behind: logicalrep_worker_onexit's connection and on_exit_clear_xact_state.
+pub safe func leaveWorker(w: LogicalWorker): void {
+    replorigin_xact_clear(true);
+    for (c in w.conn) { c.disconnect(); }
+}
+
+## ApplyWorkerMain.
+pub class ApplyWorker : WorkerBody {
+    let me: LogicalRepWorker;
+
+    pub func constructor(me: LogicalRepWorker) {
+        super();
+        self.me = me;
+    }
+
+    override pub safe modifier func run(host: WorkerHost): void {
+        let w = SetupApplyOrSyncWorker(host, self.me);
+        try {
+            run_apply_worker(w);
+        } catch (PgError as e) {
+            let ed = e.edata;
+            leaveWorker(w);
+            throw PgError(ed);
+        }
+        leaveWorker(w);
+    }
+}

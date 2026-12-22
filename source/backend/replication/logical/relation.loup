@@ -1,0 +1,304 @@
+@mode(host.dual)
+
+# The map from the publisher's relations to the tables here. Upstream: src/backend/replication/logical/relation.c.
+#
+# Upstream marks an entry invalid from a relcache callback. Here an entry holds the number of the catalog version that
+# it was built from, and is built again when there is a later one.
+
+from backend.access.index.indexam import (indexEntryDesc);
+from backend.catalog.catstore import (Datum);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relreplident);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indisprimary, Anum_pg_index_indisvalid,
+    Anum_pg_index_indimmediate, Anum_pg_index_indkey, Anum_pg_index_indnkeyatts, Anum_pg_index_indpred);
+from backend.catalog.generated.syscache_ids import (INDEXRELID, RELOID);
+from backend.catalog.pg_subscription import (GetSubscriptionRelState, SUBREL_STATE_READY, SUBREL_STATE_UNKNOWN);
+from backend.catalog.rellock import (LockRelationOid, RangeVarGetRelidLocked, UnlockRelationOid, lockedRelationExists);
+from backend.commands.subscription_publisher import (CheckSubscriptionTargetRel);
+from backend.executor.execReplication import (RelationGetReplicaIndex, identityKeyAttrs);
+from backend.nodes.generated.node_enums import (COMPARE_EQ);
+from backend.optimizer.util.lsys import (get_opfamily_member_for_cmptype);
+from backend.replication.logical.proto_read import (RemoteRelation);
+from backend.storage.lmgr.lock_table import (AccessShareLock);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (RelationGetIndexInfo, RelationGetIndexList);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.typcache import (typeEqProc);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (PgError, makeError);
+
+func relmapError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "relation.c", line, routine));
+}
+
+## LogicalRepRelMapEntry: a relation of the publisher and the table (or partition) its changes go to.
+pub class RelMapEntry {
+    pub let remote: RemoteRelation;
+    ## The table: its OID, and an open relation once `open` ran.
+    pub var localreloid: int = 0;
+    pub var localrel: list[Relation] = [];
+    ## The catalog version this was worked out from; -1: not yet, or no longer right.
+    pub var version: int = -1;
+    ## For each column here (from 0) the publisher's column (from 0); -1: none.
+    pub var attrmap: list[int] = [];
+    ## The replica identity suffices for updates and deletes.
+    pub var updatable: bool = false;
+    ## The index that finds a row (0: none), and whether it is the replica identity or primary key.
+    pub var localindexoid: int = 0;
+    pub var idxisreplident: bool = false;
+    ## How far the table's synchronization is (SUBREL_STATE_*).
+    pub var state: string = SUBREL_STATE_UNKNOWN;
+    pub var statelsn: int = 0;
+
+    pub func constructor(remote: RemoteRelation) { self.remote = remote; }
+
+    pub func rel(): Relation { return self.localrel[0]; }
+}
+
+## logicalrep_relmap_update and the lookups, for one worker.
+pub class RelationMap {
+    var entries: dict[int, RelMapEntry] = {};
+    ## By partition OID.
+    var partitions: dict[int, RelMapEntry] = {};
+
+    pub func constructor() { }
+
+    ## logicalrep_relmap_update, logicalrep_partmap_reset_relmap.
+    pub modifier func update(remote: RemoteRelation): void {
+        let e = RelMapEntry(remote);
+        self.entries[remote.remoteid] = e;
+        var stale: list[int] = [];
+        for (oid in self.partitions.keys()) {
+            if (self.partitions[oid].remote.remoteid == remote.remoteid) { stale.push(oid); }
+        }
+        for (oid in stale) { self.partitions.remove(oid); }
+    }
+
+    ## logicalrep_rel_open: the entry with its table open and locked. `subid`: the subscription, for the table's state.
+    pub safe modifier func open(cache: SysCache, remoteid: int, lockmode: int, subid: int): RelMapEntry {
+        if (not self.entries.contains(remoteid)) {
+            throw relmapError(ERRCODE_INTERNAL_ERROR, "no relation map entry for remote relation ID " +
+                remoteid.to_string(), 375, "logicalrep_rel_open");
+        }
+        var e = self.entries[remoteid];
+        if (e.version >= 0) {
+            LockRelationOid(cache, e.localreloid, lockmode);
+            if (not lockedRelationExists(cache, e.localreloid)) {
+                e.version = -1;
+            } else if (e.version != cache.version().versionId) {
+                UnlockRelationOid(cache, e.localreloid, lockmode);
+                e.version = -1;
+            }
+        }
+        if (e.version < 0) {
+            rebuildEntry(cache, e, lockmode);
+        } else {
+            let rel = RelationIdGetRelation(cache, e.localreloid);
+            e.localrel = [rel];
+        }
+        if (e.state != SUBREL_STATE_READY) {
+            let st = GetSubscriptionRelState(cache, subid, e.localreloid);
+            e.state = st.state;
+            e.statelsn = st.lsn;
+        }
+        return e;
+    }
+
+    ## logicalrep_partition_open: the entry of partition `partrel` of `root`'s table; `map` gives for each column of the
+    ## partition the column of the root (from 1, 0: none).
+    pub safe modifier func openPartition(cache: SysCache, root: RelMapEntry, partrel: Relation, map: list[int]):
+            RelMapEntry {
+        if (self.partitions.contains(partrel.relid)) {
+            var old = self.partitions[partrel.relid];
+            if (old.version == cache.version().versionId) {
+                old.localrel = [partrel];
+                return old;
+            }
+        }
+        var e = RelMapEntry(root.remote);
+        e.localrel = [partrel];
+        e.localreloid = partrel.relid;
+        var attrs: list[int] = [];
+        for (m in map) { if (m == 0) { attrs.push(-1); } else { attrs.push(root.attrmap[m - 1]); } }
+        e.attrmap = attrs;
+        logicalrep_rel_mark_updatable(cache, e);
+        FindLogicalRepLocalIndex(cache, e);
+        e.version = cache.version().versionId;
+        self.partitions[partrel.relid] = e;
+        return e;
+    }
+}
+
+safe func rebuildEntry(cache: SysCache, entry: RelMapEntry, lockmode: int): void {
+    var e = entry;
+    let remote = e.remote;
+    let path: list[int] = [];
+    let nspname = remote.nspname;
+    let relid = RangeVarGetRelidLocked(cache, path, "", None, Some(nspname), remote.relname, lockmode, true, 0);
+    if (relid == 0) {
+        throw relmapError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "logical replication target relation \"" + nspname +
+            "." + remote.relname + "\" does not exist", 431, "logicalrep_rel_open");
+    }
+    let rel = RelationIdGetRelation(cache, relid);
+    e.localrel = [rel];
+    e.localreloid = relid;
+    CheckSubscriptionTargetRel(cache, relid, remote.relkind, nspname, remote.relname);
+    var attrs: list[int] = [];
+    var generated: list[int] = [];
+    for (var i = 0; i < rel.desc.natts; i = i + 1) {
+        var remoteAtt = -1;
+        if (not rel.desc.attisdropped[i]) { remoteAtt = attByName(remote, rel.desc.attname[i]); }
+        attrs.push(remoteAtt);
+        if (remoteAtt >= 0 and rel.desc.generatedOf(i) != "") { generated.push(remoteAtt); }
+    }
+    e.attrmap = attrs;
+    reportMissingOrGenerated(remote, attrs, generated);
+    logicalrep_rel_mark_updatable(cache, e);
+    FindLogicalRepLocalIndex(cache, e);
+    e.version = cache.version().versionId;
+}
+
+## logicalrep_rel_att_by_name.
+func attByName(remote: RemoteRelation, name: string): int {
+    for (var i = 0; i < remote.attnames.length(); i = i + 1) { if (remote.attnames[i] == name) { return i; } }
+    return -1;
+}
+
+## logicalrep_get_attrs_str, with the plural of what comes before it.
+func columnList(remote: RemoteRelation, atts: list[int]): string {
+    var out = " column";
+    if (atts.length() > 1) { out = " columns"; }
+    for (var i = 0; i < atts.length(); i = i + 1) {
+        if (i == 0) { out = out + ": "; } else { out = out + ", "; }
+        out = out + "\"" + remote.attnames[atts[i]] + "\"";
+    }
+    return out;
+}
+
+## logicalrep_report_missing_or_gen_attrs.
+func reportMissingOrGenerated(remote: RemoteRelation, attrs: list[int], generated: list[int]): void {
+    let routine = "logicalrep_report_missing_or_gen_attrs";
+    let target = "logical replication target relation \"" + remote.nspname + "." + remote.relname + "\" ";
+    var missing: list[int] = [];
+    for (var i = 0; i < remote.attnames.length(); i = i + 1) { if (not attrs.contains(i)) { missing.push(i); } }
+    if (missing.length() > 0) {
+        throw relmapError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, target + "is missing replicated" +
+            columnList(remote, missing), 272, routine);
+    }
+    if (generated.length() == 0) { return; }
+    var ordered: list[int] = [];
+    for (var i = 0; i < remote.attnames.length(); i = i + 1) { if (generated.contains(i)) { ordered.push(i); } }
+    throw relmapError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, target + "has incompatible generated" +
+        columnList(remote, ordered), 283, routine);
+}
+
+func replidentOf(cache: SysCache, relid: int): string {
+    match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+        Some(t) => { return t.getText(Anum_pg_class_relreplident); }
+        None => { return "d"; }
+    }
+}
+
+## The key columns of the primary key (RelationGetIndexAttrBitmap with INDEX_ATTR_BITMAP_PRIMARY_KEY).
+safe func primaryKeyAttrs(cache: SysCache, relid: int): list[int] {
+    var out: list[int] = [];
+    for (indexoid in RelationGetIndexList(cache, relid)) {
+        match (SearchSysCache1(cache, INDEXRELID, Datum.Int(indexoid))) {
+            Some(ix) => {
+                if (not ix.getBool(Anum_pg_index_indisprimary)) { continue; }
+                if (not ix.getBool(Anum_pg_index_indisvalid)) { continue; }
+                let keys = ix.getIntArray(Anum_pg_index_indkey);
+                let nkey = ix.getInt(Anum_pg_index_indnkeyatts);
+                for (var i = 0; i < nkey; i = i + 1) { out.push(keys[i]); }
+            }
+            None => { }
+        }
+    }
+    return out;
+}
+
+## logicalrep_rel_mark_updatable.
+safe func logicalrep_rel_mark_updatable(cache: SysCache, entry: RelMapEntry): void {
+    var e = entry;
+    let remote = e.remote;
+    let relid = e.localreloid;
+    e.updatable = true;
+    var idkey = identityKeyAttrs(cache, relid, replidentOf(cache, relid));
+    if (idkey.length() == 0) {
+        idkey = primaryKeyAttrs(cache, relid);
+        if (idkey.length() == 0 and remote.replident != "f") { e.updatable = false; }
+    }
+    for (attnum in idkey) {
+        if (attnum <= 0) {
+            throw relmapError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "logical replication target relation \"" +
+                remote.nspname + "." + remote.relname + "\" uses system columns in REPLICA IDENTITY index", 338,
+                "logicalrep_rel_mark_updatable");
+        }
+        let r = e.attrmap[attnum - 1];
+        if (r < 0 or not remote.keys.contains(r)) {
+            e.updatable = false;
+            break;
+        }
+    }
+}
+
+## IsIndexUsableForReplicaIdentityFull, and that the index is valid.
+safe func usableForReplicaIdentityFull(cache: SysCache, indexoid: int, attrmap: list[int]): bool {
+    let info = RelationGetIndexInfo(cache, indexoid);
+    if (not info.valid or not info.pgIndex.isNull(Anum_pg_index_indpred)) { return false; }
+    # the access methods that translate comparisons to strategies and return tuples: btree, hash, gist
+    if (info.relam != 403 and info.relam != 405 and info.relam != 783) { return false; }
+    for (var i = 0; i < info.nkeyatts; i = i + 1) {
+        let t = info.opcintype[i];
+        if (get_opfamily_member_for_cmptype(cache, info.opfamily[i], t, t, COMPARE_EQ) == 0) { return false; }
+    }
+    let desc = indexEntryDesc(cache, info);
+    for (t in desc.atttypid) { if (typeEqProc(t) == 0) { return false; } }
+    let keycol = info.indkey[0];
+    if (keycol <= 0 or keycol > attrmap.length()) { return false; }
+    return attrmap[keycol - 1] >= 0;
+}
+
+## GetRelationIdentityOrPK: the replica identity index, else a primary key that is not deferrable, else 0.
+pub safe func GetRelationIdentityOrPK(cache: SysCache, relid: int): int {
+    let idx = RelationGetReplicaIndex(cache, relid, replidentOf(cache, relid));
+    if (idx != 0) { return idx; }
+    for (indexoid in RelationGetIndexList(cache, relid)) {
+        match (SearchSysCache1(cache, INDEXRELID, Datum.Int(indexoid))) {
+            Some(ix) => {
+                if (ix.getBool(Anum_pg_index_indisprimary) and ix.getBool(Anum_pg_index_indisvalid) and
+                        ix.getBool(Anum_pg_index_indimmediate)) {
+                    return indexoid;
+                }
+            }
+            None => { }
+        }
+    }
+    return 0;
+}
+
+## FindLogicalRepLocalIndex.
+safe func FindLogicalRepLocalIndex(cache: SysCache, entry: RelMapEntry): void {
+    var e = entry;
+    e.localindexoid = 0;
+    e.idxisreplident = false;
+    let rel = e.rel();
+    # a partitioned table's leaf partitions have entries of their own
+    if (rel.relkind == "p") { return; }
+    let idx = GetRelationIdentityOrPK(cache, rel.relid);
+    if (idx != 0) {
+        e.localindexoid = idx;
+        e.idxisreplident = true;
+        return;
+    }
+    if (e.remote.replident != "f") { return; }
+    let attrmap = e.attrmap;
+    for (indexoid in RelationGetIndexList(cache, rel.relid)) {
+        LockRelationOid(cache, indexoid, AccessShareLock);
+        let usable = usableForReplicaIdentityFull(cache, indexoid, attrmap);
+        UnlockRelationOid(cache, indexoid, AccessShareLock);
+        if (usable) {
+            e.localindexoid = indexoid;
+            return;
+        }
+    }
+}
