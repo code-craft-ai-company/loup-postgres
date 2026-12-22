@@ -1,0 +1,902 @@
+@mode(host.native)
+
+# What the formats of an archive and its restore share: writing to the output and the database, the header and
+# the table of contents in the file, the data of the entries, large objects.
+# Upstream: src/bin/pg_dump/pg_backup_archiver.c.
+
+import system.time;
+
+from bin.pg_dump.dump_rt import (atoi, atooid, boolInt, bytesText, ch, dumpLog, isdigit, isspace, NIL, pgFatal, pick,
+    Ref, strchr, textBytes);
+from bin.pg_dump.dump_types import (archCustom, Archive, ArchiveHandle, ArchiveOpts, CatalogId, INV_WRITE,
+    K_OFFSET_NO_DATA, K_OFFSET_POS_NOT_SET, K_OFFSET_POS_SET, K_VERS_1_0, K_VERS_1_10, K_VERS_1_11, K_VERS_1_12,
+    K_VERS_1_14, K_VERS_1_15, K_VERS_1_16, K_VERS_1_2, K_VERS_1_3, K_VERS_1_4, K_VERS_1_5, K_VERS_1_6, K_VERS_1_7,
+    K_VERS_1_8, K_VERS_1_9, K_VERS_MAX, LOBBUFSIZE, REQ_DATA, REQ_SCHEMA, REQ_SPECIAL, REQ_STATS, RestoreOptions,
+    SECTION_DATA, SECTION_NONE, SECTION_POST_DATA, SECTION_PRE_DATA, TocEntry);
+from bin.pg_dump.pg_backup_db import (CommitTransaction, ExecuteSqlCommandBuf, ExecuteSqlCommandText,
+    StartTransaction);
+from bin.pg_dump.pg_backup_toc import (getTocEntryByDumpId, warn_or_exit_horribly);
+from bin.pg_dump.pq_calls import (connLoClose, connLoCreate, connLoOpen, connLoWrite);
+from common.compression import (PG_COMPRESSION_GZIP, supports_compression);
+from common.encnames import (encodingNumberOf);
+from common.pg_version import (PG_VERSION);
+from fe_utils.byte_buf import (ByteBuf);
+from fe_utils.string_utils import (appendByteaLiteral, setFmtEncoding);
+from interfaces.libpq.fe_connect import (PQdb, PQerrorMessage);
+from timezone.localtime import (pg_localtime);
+from timezone.pgtime import (PgTm);
+from timezone.strftime import (pg_strftime);
+from timezone.local_zone import (localZone);
+
+## Write some text: to the output file, the database or the large object being restored.
+##
+## The user can only write to one of these at a time.
+pub safe func ahputs(AH: ArchiveHandle, text: string): void {
+    if (AH.writingLO or AH.fmt!.hasCustomOut()) {
+        ahwrite(AH, textBytes(text));
+    } else if (RestoringToDB(AH)) {
+        ExecuteSqlCommandText(AH, text);
+    } else {
+        AH.OF!.putText(text);
+    }
+}
+
+## Write buffer to the output file (usually stdout). This is used for
+## outputting 'restore' scripts etc. It is even possible for an archive
+## format to create a custom output routine to 'fake' a restore if it
+## wants to generate a script (see TAR output).
+pub safe func ahwrite(AH0: ArchiveHandle, data: list[int]): void {
+    var AH = AH0;
+    if (AH.writingLO) {
+        let d = data;
+        for (var i = 0; i < d.length(); i = i + 1) {
+            AH.lo_buf.push(d[i]);
+            if (AH.lo_buf.length() >= LOBBUFSIZE) { dump_lo_buf(AH); }
+        }
+    } else if (AH.fmt!.hasCustomOut()) {
+        AH.fmt!.CustomOut(AH, data);
+    } else if (RestoringToDB(AH)) {
+        # If we're doing a restore, and it's direct to DB, and we're
+        # connected then send it to the DB.
+        ExecuteSqlCommandBuf(AH, data);
+    } else {
+        AH.OF!.putBytes(data);
+    }
+}
+
+## Is this archive being restored to a database directly?
+pub func RestoringToDB(AH: ArchiveHandle): bool {
+    match (AH.ropt) {
+        Some(ropt) => { return ropt.useDB != 0 and AH.connection != None; }
+        None => { return false; }
+    }
+}
+
+## Dump current contents of the LO buffer while writing a LO
+safe func dump_lo_buf(AH0: ArchiveHandle): void {
+    var AH = AH0;
+    let data = AH.lo_buf;
+    AH.lo_buf = [];
+    let n = data.length();
+    if (AH.connection != None) {
+        let res = connLoWrite(AH.connection!, AH.loFd, data);
+        dumpLog().debug("wrote " + n.to_string() + pick(n == 1, " byte", " bytes") +
+            " of large object data (result = " + res.to_string() + ")");
+        if (res != n) {
+            warn_or_exit_horribly(AH, "could not write to large object: " + PQerrorMessage(AH.connection!));
+        }
+    } else {
+        let buf = ByteBuf();
+        appendByteaLiteral(buf, data, AH.std_strings);
+        # Hack: turn off writingLO so ahwrite doesn't recurse to here
+        AH.writingLO = false;
+        ahputs(AH, "SELECT pg_catalog.lowrite(0, " + buf.text() + ");\n");
+        AH.writingLO = true;
+    }
+}
+
+pub safe func DropLOIfExists(AH: ArchiveHandle, oid: int): void {
+    ahputs(AH, "SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata WHERE oid = '" +
+        oid.to_string() + "';\n");
+}
+
+## Issue per-blob commands for the large object(s) listed in the TocEntry
+##
+## The TocEntry's defn string is assumed to consist of large object OIDs,
+## one per line.  Wrap these in the given SQL command fragments and issue
+## the commands.  (cmdEnd need not include a semicolon.)
+pub safe func IssueCommandPerBlob(AH0: ArchiveHandle, te: TocEntry, cmdBegin: string, cmdEnd: string): void {
+    var AH = AH0;
+    # Make a writable copy of the command string
+    let ropt: RestoreOptions? = AH.ropt;
+    # Each line has an OID
+    let oids = te.defn.split("\n");
+    for (var i = 0; i < oids.length() - 1; i = i + 1) {
+        ahputs(AH, cmdBegin + oids[i] + cmdEnd + ";\n");
+        # In --transaction-size mode, count each command as an action
+        if (ropt != None and ropt!.txn_size > 0) {
+            AH.txnCount = AH.txnCount + 1;
+            if (AH.txnCount >= ropt!.txn_size) {
+                if (AH.connection != None) {
+                    CommitTransaction(AH);
+                    StartTransaction(AH);
+                } else {
+                    ahputs(AH, "COMMIT;\nBEGIN;\n\n");
+                }
+                AH.txnCount = 0;
+            }
+        }
+    }
+    ahputs(AH, "\n");
+}
+
+## Process a "LARGE OBJECTS" ACL TocEntry.
+##
+## To save space in the dump file, the TocEntry contains only one copy
+## of the required GRANT/REVOKE commands, written to apply to the first
+## blob in the group (although we do not depend on that detail here).
+## We must expand the text to generate commands for all the blobs listed
+## in the associated BLOB METADATA entry.
+pub safe func IssueACLPerBlob(AH: ArchiveHandle, te: TocEntry): void {
+    let blobte: TocEntry? = getTocEntryByDumpId(AH, te.dependencies[0]);
+    if (blobte == None) {
+        throw pgFatal("could not find entry for ID " + te.dependencies[0].to_string());
+    }
+    let buf = textBytes(te.defn);
+    let mark = "LARGE OBJECT ";
+    # We expect commands of the form
+    #   "GRANT/REVOKE/SET ... LARGE OBJECT nnn ... ;\n"
+    var inquotes = false;
+    var st = 0;
+    var before = -1;
+    var after = -1;
+    var en = 0;
+    while (en < buf.length()) {
+        # Ignore double-quoted material
+        if (buf[en] == 34) { inquotes = not inquotes; }
+        if (inquotes) {
+            en = en + 1;
+            continue;
+        }
+        # If we found "LARGE OBJECT", that's the end of cmdBegin
+        if (buf[en] == 76 and bytesText(buf.slice(en, least(en + 13, buf.length()))) == mark) {
+            en = en + 13;
+            if (en >= buf.length() or not isdigit(buf[en])) {
+                throw pgFatal("missing large object OID in ACL entry -- perhaps a corrupt TOC");
+            }
+            before = en;
+            # The OID's digits are not part of cmdEnd
+            while (en < buf.length() and isdigit(buf[en])) { en = en + 1; }
+            after = en;
+        } else if (buf[en] == 59) {
+            # command end
+            IssueCommandPerBlob(AH, blobte!, bytesText(buf.slice(st, before)), bytesText(buf.slice(after, en)));
+            en = en + 1;
+            while (en < buf.length() and isspace(buf[en])) { en = en + 1; }
+            st = en;
+            before = -1;
+            after = -1;
+        } else {
+            en = en + 1;
+        }
+    }
+}
+
+func least(a: int, b: int): int {
+    if (a < b) { return a; }
+    return b;
+}
+
+## Called by dumper via archiver from within a data dump routine
+pub safe func WriteData(AHX: Archive, data: list[int]): void {
+    let AH: ArchiveHandle = AHX as ArchiveHandle;
+    if (AH.currToc == None) {
+        throw pgFatal("internal error -- WriteData cannot be called outside the context of a DataDumper routine");
+    }
+    AH.fmt!.WriteData(AH, data);
+}
+
+## archputs: the same for text.
+pub safe func archputs(s: string, AHX: Archive): void {
+    let AH: ArchiveHandle = AHX as ArchiveHandle;
+    if (AH.currToc == None) {
+        throw pgFatal("internal error -- WriteData cannot be called outside the context of a DataDumper routine");
+    }
+    AH.fmt!.WriteText(AH, s);
+}
+
+## Puts a new entry behind the last one of the circular list.
+safe func linkAtEnd(head0: TocEntry, te0: TocEntry): void {
+    var head = head0;
+    var te = te0;
+    var last: TocEntry = head.prev!;
+    te.prev = Some(last);
+    te.next = Some(head);
+    last.next = Some(te);
+    head.prev = Some(te);
+}
+
+## Public
+pub safe func ArchiveEntry(AHX: Archive, catalogId: CatalogId, dumpId: int, opts: ArchiveOpts): TocEntry {
+    var AH: ArchiveHandle = AHX as ArchiveHandle;
+    var newToc = TocEntry();
+    AH.tocCount = AH.tocCount + 1;
+    if (dumpId > AH.maxDumpId) {
+        AH.maxDumpId = dumpId;
+    }
+    linkAtEnd(AH.toc!, newToc);
+    newToc.catalogId = catalogId;
+    newToc.dumpId = dumpId;
+    newToc.section = opts.section;
+    newToc.tag = opts.tag;
+    newToc.nsp = opts.nsp;
+    newToc.tablespace = opts.tablespace;
+    newToc.tableam = opts.tableam;
+    newToc.relkind = opts.relkind;
+    newToc.owner = opts.owner;
+    newToc.desc = opts.description;
+    newToc.defn = opts.createStmt;
+    newToc.dropStmt = opts.dropStmt;
+    newToc.copyStmt = opts.copyStmt;
+    newToc.dependencies = opts.deps;
+    newToc.nDeps = opts.nDeps;
+    newToc.dataDumper = opts.dumpFn;
+    newToc.dataDumperArg = opts.dumpArg;
+    newToc.hadDumper = opts.dumpFn != 0;
+    newToc.defnDumper = opts.defnFn;
+    newToc.defnDumperArg = opts.defnArg;
+    newToc.dataLength = 0;
+    AH.fmt!.ArchiveEntry(AH, newToc);
+    return newToc;
+}
+
+## Called by a dumper to signal start of a LO
+pub safe func StartLO(AHX: Archive, oid: int): void {
+    let AH: ArchiveHandle = AHX as ArchiveHandle;
+    if (not AH.fmt!.hasLOs()) {
+        throw pgFatal("large-object output not supported in chosen format");
+    }
+    AH.fmt!.StartLO(AH, AH.currToc!, oid);
+}
+
+## Called by a dumper to signal end of a LO
+pub safe func EndLO(AHX: Archive, oid: int): void {
+    let AH: ArchiveHandle = AHX as ArchiveHandle;
+    AH.fmt!.EndLO(AH, AH.currToc!, oid);
+}
+
+## Called by a format handler before a group of LOs is restored
+pub safe func StartRestoreLOs(AH0: ArchiveHandle): void {
+    var AH = AH0;
+    let ropt: RestoreOptions = AH.ropt!;
+    # LOs must be restored within a transaction block, since we need the LO
+    # handle to stay open while we write it.  Establish a transaction unless
+    # there's one being used globally.
+    if (not (ropt.single_txn or ropt.txn_size > 0)) {
+        if (AH.connection != None) {
+            StartTransaction(AH);
+        } else {
+            ahputs(AH, "BEGIN;\n\n");
+        }
+    }
+    AH.loCount = 0;
+}
+
+## Called by a format handler after a group of LOs is restored
+pub safe func EndRestoreLOs(AH: ArchiveHandle): void {
+    let ropt: RestoreOptions = AH.ropt!;
+    if (not (ropt.single_txn or ropt.txn_size > 0)) {
+        if (AH.connection != None) {
+            CommitTransaction(AH);
+        } else {
+            ahputs(AH, "COMMIT;\n\n");
+        }
+    }
+    dumpLog().info("restored " + AH.loCount.to_string() + pick(AH.loCount == 1, " large object", " large objects"));
+}
+
+## Called by a format handler to initiate restoration of a LO
+pub safe func StartRestoreLO(AH0: ArchiveHandle, oid: int, drop: bool): void {
+    var AH = AH0;
+    let old_lo_style = AH.version < K_VERS_1_12;
+    AH.loCount = AH.loCount + 1;
+    AH.lo_buf = [];
+    dumpLog().info("restoring large object with OID " + oid.to_string());
+    # With an old archive we must do drop and create logic here
+    if (old_lo_style and drop) {
+        DropLOIfExists(AH, oid);
+    }
+    var loOid = 0;
+    if (AH.connection != None) {
+        if (old_lo_style) {
+            loOid = connLoCreate(AH.connection!, oid);
+            if (loOid == 0 or loOid != oid) {
+                throw pgFatal("could not create large object " + oid.to_string() + ": " +
+                    PQerrorMessage(AH.connection!));
+            }
+        }
+        AH.loFd = connLoOpen(AH.connection!, oid, INV_WRITE);
+        if (AH.loFd == -1) {
+            throw pgFatal("could not open large object " + oid.to_string() + ": " + PQerrorMessage(AH.connection!));
+        }
+    } else {
+        if (old_lo_style) {
+            ahputs(AH, "SELECT pg_catalog.lo_open(pg_catalog.lo_create('" + oid.to_string() + "'), " +
+                INV_WRITE.to_string() + ");\n");
+        } else {
+            ahputs(AH, "SELECT pg_catalog.lo_open('" + oid.to_string() + "', " + INV_WRITE.to_string() + ");\n");
+        }
+    }
+    AH.writingLO = true;
+}
+
+pub safe func EndRestoreLO(AH0: ArchiveHandle, oid: int): void {
+    var AH = AH0;
+    if (AH.lo_buf.length() > 0) {
+        # Write remaining bytes from the LO buffer
+        dump_lo_buf(AH);
+    }
+    AH.writingLO = false;
+    if (AH.connection != None) {
+        connLoClose(AH.connection!, AH.loFd);
+        AH.loFd = -1;
+    } else {
+        ahputs(AH, "SELECT pg_catalog.lo_close(0);\n\n");
+    }
+}
+
+pub safe func WriteOffset(AH: ArchiveHandle, o0: int, wasSet: int): int {
+    var o = o0;
+    # Save the flag
+    AH.fmt!.WriteByte(AH, wasSet);
+    # Write out pgoff_t smallest byte first, prevents endian mismatch
+    for (var off = 0; off < 8; off = off + 1) {
+        AH.fmt!.WriteByte(AH, o & 255);
+        o = o >> 8;
+    }
+    return 9;
+}
+
+pub safe func ReadOffset(AH: ArchiveHandle, o0: Ref[int]): int {
+    var o = o0;
+    # Initialize to zero
+    o.v = 0;
+    var i = 0;
+    # Check for old version
+    if (AH.version < K_VERS_1_7) {
+        # Prior versions wrote offsets using WriteInt
+        i = ReadInt(AH);
+        # -1 means not set
+        if (i < 0) {
+            return K_OFFSET_POS_NOT_SET;
+        } else if (i == 0) {
+            return K_OFFSET_NO_DATA;
+        }
+        # Cast to pgoff_t because it was written as an int.
+        o.v = i;
+        return K_OFFSET_POS_SET;
+    }
+    # Read the flag indicating the state of the data pointer. Check if valid
+    # and die if not.
+    #
+    # This used to be handled by a negative or zero pointer, now we use an
+    # extra byte specifically for the state.
+    let offsetFlg = AH.fmt!.ReadByte(AH) & 255;
+    if (offsetFlg == K_OFFSET_POS_NOT_SET or offsetFlg == K_OFFSET_NO_DATA or offsetFlg == K_OFFSET_POS_SET) {
+    } else {
+        throw pgFatal("unexpected data offset flag " + offsetFlg.to_string());
+    }
+    # Read the bytes
+    for (var off = 0; off < AH.offSize; off = off + 1) {
+        if (off < 8) {
+            o.v = o.v | ((AH.fmt!.ReadByte(AH) & 255) << (off * 8));
+        } else {
+            if (AH.fmt!.ReadByte(AH) != 0) {
+                throw pgFatal("file offset in dump file is too large");
+            }
+        }
+    }
+    return offsetFlg;
+}
+
+pub safe func WriteInt(AH: ArchiveHandle, i0: int): int {
+    var i = i0;
+    # This is a bit yucky, but I don't want to make the binary format very
+    # dependent on representation, and not knowing much about it, I write out
+    # a sign byte. If you change this, don't forget to change the file
+    # version #, and modify ReadInt to read the new format AS WELL AS the old
+    # formats.
+    # SIGN byte
+    if (i < 0) {
+        AH.fmt!.WriteByte(AH, 1);
+        i = -i;
+    } else {
+        AH.fmt!.WriteByte(AH, 0);
+    }
+    for (var b = 0; b < AH.intSize; b = b + 1) {
+        AH.fmt!.WriteByte(AH, i & 255);
+        i = i >> 8;
+    }
+    return AH.intSize + 1;
+}
+
+pub safe func ReadInt(AH: ArchiveHandle): int {
+    var res = 0;
+    var sign = 0;
+    # Default positive
+    var bitShift = 0;
+    if (AH.version > K_VERS_1_0) {
+        # Read a sign byte
+        sign = AH.fmt!.ReadByte(AH);
+    }
+    var bv = 0;
+    for (var b = 0; b < AH.intSize; b = b + 1) {
+        bv = AH.fmt!.ReadByte(AH) & 255;
+        if (bv != 0) {
+            res = res + (bv << bitShift);
+        }
+        bitShift = bitShift + 8;
+    }
+    if (sign != 0) {
+        res = -res;
+    }
+    return res;
+}
+
+pub safe func WriteStr(AH: ArchiveHandle, c: string): int {
+    var res = 0;
+    if (c != NIL) {
+        let data = textBytes(c);
+        let len = data.length();
+        res = WriteInt(AH, len);
+        AH.fmt!.WriteBuf(AH, data);
+        res = res + len;
+    } else {
+        res = WriteInt(AH, -1);
+    }
+    return res;
+}
+
+pub safe func ReadStr(AH: ArchiveHandle): string {
+    let l = ReadInt(AH);
+    if (l < 0) { return NIL; }
+    return bytesText(AH.fmt!.ReadBuf(AH, l));
+}
+
+pub safe func WriteToc(AH: ArchiveHandle): void {
+    # count entries that will actually be dumped
+    var tocCount = 0;
+    for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+        if ((te.reqs & (((REQ_SCHEMA | REQ_DATA) | REQ_STATS) | REQ_SPECIAL)) != 0) {
+            tocCount = tocCount + 1;
+        }
+    }
+    # printf("%d TOC Entries to save\n", tocCount);
+    WriteInt(AH, tocCount);
+    var workbuf = NIL;
+    for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+        if ((te.reqs & (((REQ_SCHEMA | REQ_DATA) | REQ_STATS) | REQ_SPECIAL)) == 0) {
+            continue;
+        }
+        WriteInt(AH, te.dumpId);
+        WriteInt(AH, boolInt(te.dataDumper != 0));
+        # OID is recorded as a string for historical reasons
+        workbuf = te.catalogId.tableoid.to_string();
+        WriteStr(AH, workbuf);
+        workbuf = te.catalogId.oid.to_string();
+        WriteStr(AH, workbuf);
+        WriteStr(AH, te.tag);
+        WriteStr(AH, te.desc);
+        WriteInt(AH, te.section);
+        if (te.defnLen != 0) {
+            # defnLen should only be set for custom format's second call to
+            # WriteToc(), which rewrites the TOC in place to update data
+            # offsets.  Instead of calling the defnDumper a second time
+            # (which could involve re-executing queries), just skip writing
+            # the entry.  While regenerating the definition should
+            # theoretically produce the same result as before, it's expensive
+            # and feels risky.
+            #
+            # The custom format only calls WriteToc() a second time if
+            # fseeko() is usable (see _CloseArchive() in pg_backup_custom.c),
+            # so we can safely use it without checking.  For other formats,
+            # we fail because one of our assumptions must no longer hold
+            # true.
+            #
+            # XXX This is a layering violation, but the alternative is an
+            # awkward and complicated callback infrastructure for this
+            # special case.  This might be worth revisiting in the future.
+            if (AH.format != archCustom) {
+                throw pgFatal("unexpected TOC entry in WriteToc(): " + te.dumpId.to_string() + " " + te.desc + " " +
+                    te.tag);
+            }
+            AH.fmt!.SkipDefinition(AH, te.defnLen);
+        } else if (te.defnDumper != 0) {
+            let defn = AH.dumpers!.dumpDefn(AH, te.defnDumper, te.defnDumperArg);
+            te.defnLen = WriteStr(AH, defn);
+        } else {
+            WriteStr(AH, te.defn);
+        }
+        WriteStr(AH, te.dropStmt);
+        WriteStr(AH, te.copyStmt);
+        WriteStr(AH, te.nsp);
+        WriteStr(AH, te.tablespace);
+        WriteStr(AH, te.tableam);
+        WriteInt(AH, te.relkind);
+        WriteStr(AH, te.owner);
+        WriteStr(AH, "false");
+        # Dump list of dependencies
+        for (var i = 0; i < te.nDeps; i = i + 1) {
+            workbuf = te.dependencies[i].to_string();
+            WriteStr(AH, workbuf);
+        }
+        WriteStr(AH, NIL);
+        # Terminate List
+        AH.fmt!.WriteExtraToc(AH, te);
+    }
+}
+
+pub safe func ReadToc(AH0: ArchiveHandle): void {
+    var AH = AH0;
+    AH.tocCount = ReadInt(AH);
+    AH.maxDumpId = 0;
+    var tmp = NIL;
+    var is_supported = false;
+    for (var i = 0; i < AH.tocCount; i = i + 1) {
+        var te = TocEntry();
+        te.dumpId = ReadInt(AH);
+        if (te.dumpId > AH.maxDumpId) {
+            AH.maxDumpId = te.dumpId;
+        }
+        # Sanity check
+        if (te.dumpId <= 0) {
+            throw pgFatal("entry ID " + te.dumpId.to_string() + " out of range -- perhaps a corrupt TOC");
+        }
+        te.hadDumper = ReadInt(AH) != 0;
+        if (AH.version >= K_VERS_1_8) {
+            tmp = ReadStr(AH);
+            te.catalogId.tableoid = atooid(tmp);
+        } else {
+            te.catalogId.tableoid = 0;
+        }
+        tmp = ReadStr(AH);
+        te.catalogId.oid = atooid(tmp);
+        te.tag = ReadStr(AH);
+        te.desc = ReadStr(AH);
+        if (AH.version >= K_VERS_1_11) {
+            te.section = ReadInt(AH);
+        } else {
+            # Rules for pre-8.4 archives wherein pg_dump hasn't classified
+            # the entries into sections.  This list need not cover entry
+            # types added later than 8.4.
+            if (te.desc == "COMMENT" or te.desc == "ACL" or te.desc == "ACL LANGUAGE") {
+                te.section = SECTION_NONE;
+            } else if (te.desc == "TABLE DATA" or te.desc == "BLOBS" or te.desc == "BLOB COMMENTS") {
+                te.section = SECTION_DATA;
+            } else if (te.desc == "CONSTRAINT" or te.desc == "CHECK CONSTRAINT" or te.desc == "FK CONSTRAINT" or
+                te.desc == "INDEX" or te.desc == "RULE" or te.desc == "TRIGGER") {
+                te.section = SECTION_POST_DATA;
+            } else {
+                te.section = SECTION_PRE_DATA;
+            }
+        }
+        te.defn = ReadStr(AH);
+        te.dropStmt = ReadStr(AH);
+        if (AH.version >= K_VERS_1_3) {
+            te.copyStmt = ReadStr(AH);
+        }
+        if (AH.version >= K_VERS_1_6) {
+            te.nsp = ReadStr(AH);
+        }
+        if (AH.version >= K_VERS_1_10) {
+            te.tablespace = ReadStr(AH);
+        }
+        if (AH.version >= K_VERS_1_14) {
+            te.tableam = ReadStr(AH);
+        }
+        if (AH.version >= K_VERS_1_16) {
+            te.relkind = ReadInt(AH);
+        }
+        te.owner = ReadStr(AH);
+        is_supported = true;
+        if (AH.version < K_VERS_1_9) {
+            is_supported = false;
+        } else {
+            tmp = ReadStr(AH);
+            if (tmp == "true") {
+                is_supported = false;
+            }
+        }
+        if (not is_supported) {
+            dumpLog().warning("restoring tables WITH OIDS is not supported anymore");
+        }
+        # Read TOC entry dependencies
+        if (AH.version >= K_VERS_1_5) {
+            var deps: list[int] = [];
+            while (true) {
+                tmp = ReadStr(AH);
+                # end of list
+                if (tmp == NIL) {
+                    break;
+                }
+                let dep = atoi(tmp);
+                if (dep <= 0 and AH.version >= K_VERS_1_8) {
+                    throw pgFatal("dependency ID \"" + tmp + "\" out of range -- perhaps a corrupt TOC");
+                }
+                deps.push(dep);
+            }
+            te.dependencies = deps;
+            te.nDeps = deps.length();
+        } else {
+            te.dependencies = [];
+            te.nDeps = 0;
+        }
+        te.dataLength = 0;
+        AH.fmt!.ReadExtraToc(AH, te);
+        dumpLog().debug("read TOC entry " + i.to_string() + " (ID " + te.dumpId.to_string() + ") for " +
+            te.desc + " " + te.tag);
+        # link completed entry into TOC circular list
+        linkAtEnd(AH.toc!, te);
+        # special processing immediately upon read for some items
+        if (te.desc == "ENCODING") {
+            processEncodingEntry(AH, te);
+        } else if (te.desc == "STDSTRINGS") {
+            processStdStringsEntry(AH, te);
+        } else if (te.desc == "SEARCHPATH") {
+            processSearchPathEntry(AH, te);
+        }
+    }
+}
+
+pub safe func processEncodingEntry(AH0: ArchiveHandle, te: TocEntry): void {
+    var AH = AH0;
+    # te->defn should have the form SET client_encoding = 'foo';
+    # te->defn should have the form SET client_encoding = 'foo';
+    let parts = te.defn.split("'");
+    if (parts.length() < 3) { throw pgFatal("invalid ENCODING item: " + te.defn); }
+    let encoding = encodingNumberOf(parts[1]);
+    if (encoding < 0) { throw pgFatal("unrecognized encoding \"" + parts[1] + "\""); }
+    AH.encoding = encoding;
+    setFmtEncoding(encoding);
+}
+
+pub safe func processStdStringsEntry(AH0: ArchiveHandle, te: TocEntry): void {
+    var AH = AH0;
+    # te->defn should have the form SET standard_conforming_strings = 'x';
+    let ptr1 = strchr(te.defn, ch("'"));
+    if (ptr1 != NIL and ptr1.startsWith("'on'")) {
+        AH.std_strings = true;
+    } else if (ptr1 != NIL and ptr1.startsWith("'off'")) {
+        AH.std_strings = false;
+    } else {
+        throw pgFatal("invalid STDSTRINGS item: " + te.defn);
+    }
+}
+
+pub safe func processSearchPathEntry(AH0: ArchiveHandle, te: TocEntry): void {
+    var AH = AH0;
+    # te->defn should contain a command to set search_path.  We just copy it
+    # verbatim for use later.
+    AH.searchpath = te.defn;
+}
+
+## Write the file header for a custom-format archive
+pub safe func WriteHead(AH: ArchiveHandle): void {
+    AH.fmt!.WriteBuf(AH, [80, 71, 68, 77, 80]);
+    # Magic code
+    AH.fmt!.WriteByte(AH, (AH.version >> 16) & 255);
+    AH.fmt!.WriteByte(AH, (AH.version >> 8) & 255);
+    AH.fmt!.WriteByte(AH, AH.version & 255);
+    AH.fmt!.WriteByte(AH, AH.intSize);
+    AH.fmt!.WriteByte(AH, AH.offSize);
+    AH.fmt!.WriteByte(AH, AH.format);
+    AH.fmt!.WriteByte(AH, AH.compression_spec.algorithm);
+    let crtm = localTime(AH.createDate);
+    WriteInt(AH, crtm.tm_sec);
+    WriteInt(AH, crtm.tm_min);
+    WriteInt(AH, crtm.tm_hour);
+    WriteInt(AH, crtm.tm_mday);
+    WriteInt(AH, crtm.tm_mon);
+    WriteInt(AH, crtm.tm_year);
+    WriteInt(AH, crtm.tm_isdst);
+    WriteStr(AH, PQdb(AH.connection!));
+    WriteStr(AH, AH.remoteVersionStr);
+    WriteStr(AH, PG_VERSION);
+}
+
+pub safe func ReadHead(AH0: ArchiveHandle): void {
+    var AH = AH0;
+    # If we haven't already read the header, do so.
+    #
+    # NB: this code must agree with _discoverArchiveFormat().  Maybe find a
+    # way to unify the cases?
+    if (AH.readHeader == 0) {
+        let tmpMag = bytesText(AH.fmt!.ReadBuf(AH, 5));
+        if (not tmpMag.startsWith("PGDMP")) {
+            throw pgFatal("did not find magic string in file header");
+        }
+    }
+    let vmaj = AH.fmt!.ReadByte(AH);
+    let vmin = AH.fmt!.ReadByte(AH);
+    var vrev = 0;
+    if (vmaj > 1 or (vmaj == 1 and vmin > 0)) {
+        # Version > 1.0
+        vrev = AH.fmt!.ReadByte(AH);
+    } else {
+        vrev = 0;
+    }
+    AH.version = (vmaj * 256 + vmin) * 256 + vrev;
+    if (AH.version < K_VERS_1_0 or AH.version > K_VERS_MAX) {
+        throw pgFatal("unsupported version (" + vmaj.to_string() + "." + vmin.to_string() + ") in file header");
+    }
+    AH.intSize = AH.fmt!.ReadByte(AH);
+    if (AH.intSize > 32) {
+        throw pgFatal("sanity check on integer size (" + AH.intSize.to_string() + ") failed");
+    }
+    if (AH.intSize > 4) {
+        dumpLog().warning("archive was made on a machine with larger integers, some operations might fail");
+    }
+    if (AH.version >= K_VERS_1_7) {
+        AH.offSize = AH.fmt!.ReadByte(AH);
+    } else {
+        AH.offSize = AH.intSize;
+    }
+    let fmt = AH.fmt!.ReadByte(AH);
+    if (AH.format != fmt) {
+        throw pgFatal("expected format (" + AH.format.to_string() + ") differs from format found in file (" +
+            fmt.to_string() + ")");
+    }
+    if (AH.version >= K_VERS_1_15) {
+        AH.compression_spec.algorithm = AH.fmt!.ReadByte(AH);
+    } else if (AH.version >= K_VERS_1_2) {
+        # Guess the compression method based on the level
+        if (AH.version < K_VERS_1_4) {
+            AH.compression_spec.level = AH.fmt!.ReadByte(AH);
+        } else {
+            AH.compression_spec.level = ReadInt(AH);
+        }
+        if (AH.compression_spec.level != 0) {
+            AH.compression_spec.algorithm = PG_COMPRESSION_GZIP;
+        }
+    } else {
+        AH.compression_spec.algorithm = PG_COMPRESSION_GZIP;
+    }
+    let errmsg = supports_compression(AH.compression_spec.algorithm);
+    if (errmsg != "") {
+        dumpLog().warning("archive is compressed, but this installation does not support compression (" + errmsg +
+            ") -- no data will be available");
+    }
+    if (AH.version >= K_VERS_1_4) {
+        var crtm = PgTm();
+        crtm.tm_sec = ReadInt(AH);
+        crtm.tm_min = ReadInt(AH);
+        crtm.tm_hour = ReadInt(AH);
+        crtm.tm_mday = ReadInt(AH);
+        crtm.tm_mon = ReadInt(AH);
+        crtm.tm_year = ReadInt(AH);
+        crtm.tm_isdst = ReadInt(AH);
+        # Newer versions of glibc have mktime() report failure if tm_isdst is
+        # inconsistent with the prevailing timezone, e.g. tm_isdst = 1 when
+        # TZ=UTC.  This is problematic when restoring an archive under a
+        # different timezone setting.  If we get a failure, try again with
+        # tm_isdst set to -1 ("don't know").
+        #
+        # XXX with or without this hack, we reconstruct createDate
+        # incorrectly when the prevailing timezone is different from
+        # pg_dump's.  Next time we bump the archive version, we should flush
+        # this representation and store a plain seconds-since-the-Epoch
+        # timestamp instead.
+        AH.createDate = makeTime(crtm);
+        if (AH.createDate == -1) {
+            crtm.tm_isdst = -1;
+            AH.createDate = makeTime(crtm);
+            if (AH.createDate == -1) {
+                dumpLog().warning("invalid creation date in header");
+            }
+        }
+    }
+    if (AH.version >= K_VERS_1_4) {
+        AH.archdbname = ReadStr(AH);
+    }
+    if (AH.version >= K_VERS_1_10) {
+        AH.archiveRemoteVersion = ReadStr(AH);
+        AH.archiveDumpVersion = ReadStr(AH);
+    }
+}
+
+## localtime.
+pub func localTime(at: int): PgTm {
+    match (pg_localtime(at, localZone())) {
+        Some(t) => { return t; }
+        None => { return PgTm(); }
+    }
+}
+
+## strftime("%Y-%m-%d %H:%M:%S %Z", localtime(&at)).
+pub func timeStamp(at: int): string { return pg_strftime("%Y-%m-%d %H:%M:%S %Z", localTime(at)); }
+
+pub func currentTime(): int { return system.time.realtimeNs() / 1000000000; }
+
+func daysFromCivil(year: int, month: int, day: int): int {
+    var y = year;
+    if (month <= 2) { y = y - 1; }
+    let era = y / 400;
+    let yoe = y - era * 400;
+    var m = month - 3;
+    if (month <= 2) { m = month + 9; }
+    let doy = (153 * m + 2) / 5 + day - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+## mktime: the time with this local date and clock.
+func makeTime(t: PgTm): int {
+    let clock = daysFromCivil(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday) * 86400 + t.tm_hour * 3600 + t.tm_min * 60 +
+        t.tm_sec;
+    # The zone's offset at that time; where the clock is turned back tm_isdst decides between two
+    var at = clock - localTime(clock).tm_gmtoff;
+    at = clock - localTime(at).tm_gmtoff;
+    let here = localTime(at);
+    if (here.tm_isdst != t.tm_isdst and t.tm_isdst >= 0) {
+        for (var d = -7200; d <= 7200; d = d + 1800) {
+            let other = localTime(at + d);
+            if (other.tm_isdst == t.tm_isdst and at + d + other.tm_gmtoff == clock) { return at + d; }
+        }
+    }
+    return at;
+}
+
+## WriteDataChunks: writes the data of all entries that have some.
+pub safe func WriteDataChunks(AH: ArchiveHandle, parallel: bool): void {
+    var entries: list[TocEntry] = [];
+    for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+        if (te.dataDumper != 0 and (te.reqs & REQ_DATA) != 0) { entries.push(te); }
+    }
+    # With several jobs upstream sorts the entries so that the largest tables are dumped first. The jobs run one after
+    # the other here.
+    if (parallel and AH.numWorkers > 1) { entries = byDecreasingSize(entries); }
+    for (te in entries) {
+        WriteDataChunksForTocEntry(AH, te);
+        if (parallel and AH.numWorkers > 1) {
+            dumpLog().info("finished item " + te.dumpId.to_string() + " " + te.desc + " " + te.tag);
+        }
+    }
+}
+
+## TocEntrySizeCompareQsort: the larger first, then by dump ID.
+pub func largerEntry(a: TocEntry, b: TocEntry): bool {
+    if (a.dataLength != b.dataLength) { return a.dataLength > b.dataLength; }
+    return a.dumpId < b.dumpId;
+}
+
+func byDecreasingSize(entries: list[TocEntry]): list[TocEntry] {
+    let n = entries.length();
+    if (n < 2) { return entries; }
+    let left = byDecreasingSize(entries.slice(0, n / 2));
+    let right = byDecreasingSize(entries.slice(n / 2, n));
+    var out: list[TocEntry] = [];
+    var i = 0;
+    var j = 0;
+    while (i < left.length() or j < right.length()) {
+        var takeLeft = j >= right.length();
+        if (not takeLeft and i < left.length()) { takeLeft = largerEntry(left[i], right[j]); }
+        if (takeLeft) {
+            out.push(left[i]);
+            i = i + 1;
+        } else {
+            out.push(right[j]);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+safe func WriteDataChunksForTocEntry(AH0: ArchiveHandle, te: TocEntry): void {
+    var AH = AH0;
+    AH.currToc = Some(te);
+    let blobs = te.desc == "BLOBS";
+    if (blobs) { AH.fmt!.StartLOs(AH, te); } else { AH.fmt!.StartData(AH, te); }
+    # The user-provided DataDumper routine needs to call AH->WriteData
+    AH.dumpers!.dumpData(AH, te.dataDumper, te.dataDumperArg);
+    if (blobs) { AH.fmt!.EndLOs(AH, te); } else { AH.fmt!.EndData(AH, te); }
+    AH.currToc = None;
+}

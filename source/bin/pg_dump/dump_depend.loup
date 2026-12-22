@@ -1,0 +1,446 @@
+@mode(host.native)
+
+# Dependencies between objects, and the configuration tables of extensions.
+# Upstream: src/bin/pg_dump/pg_dump.c.
+
+from bin.pg_dump.common import (addObjectDependency, AssignDumpId, findExtensionByOid, findObjectByCatalogId,
+    findObjectByDumpId, findTableByOid, recordExtensionMembership);
+from bin.pg_dump.dump_data_info import (makeTableDataInfo);
+from bin.pg_dump.dump_rt import (atooid, byteAt0, ch, dumpLog, parsePGArrayInto, pgFatal, Ref,
+    simple_oid_list_member);
+from bin.pg_dump.dump_types import (Archive, ArchiveHandle, CatalogId, ConstraintInfo, dg, DO_ACCESS_METHOD, DO_AGG,
+    DO_ATTRDEF, DO_CAST, DO_COLLATION, DO_CONSTRAINT, DO_CONVERSION, DO_DEFAULT_ACL, DO_DUMMY_TYPE, DO_EVENT_TRIGGER,
+    DO_EXTENSION, DO_FDW, DO_FK_CONSTRAINT, DO_FOREIGN_SERVER, DO_FUNC, DO_INDEX, DO_INDEX_ATTACH, DO_LARGE_OBJECT,
+    DO_LARGE_OBJECT_DATA, DO_NAMESPACE, DO_OPCLASS, DO_OPERATOR, DO_OPFAMILY, DO_POLICY, DO_POST_DATA_BOUNDARY,
+    DO_PRE_DATA_BOUNDARY, DO_PROCLANG, DO_PUBLICATION, DO_PUBLICATION_REL, DO_PUBLICATION_TABLE_IN_SCHEMA,
+    DO_REFRESH_MATVIEW, DO_REL_STATS, DO_RULE, DO_SEQUENCE_SET, DO_SHELL_TYPE, DO_STATSEXT, DO_SUBSCRIPTION,
+    DO_SUBSCRIPTION_REL, DO_TABLE, DO_TABLE_ATTACH, DO_TABLE_DATA, DO_TRANSFORM, DO_TRIGGER, DO_TSCONFIG, DO_TSDICT,
+    DO_TSPARSER, DO_TSTEMPLATE, DO_TYPE, DUMP_COMPONENT_DATA, DUMP_COMPONENT_DEFINITION, DumpableObject, DumpOptions,
+    ExtensionInfo, manyDumpableObject, RelStatsInfo, RuleInfo, SECTION_DATA, TableInfo, TocEntry);
+from bin.pg_dump.pg_backup_db import (ExecuteSqlQuery);
+from bin.pg_dump.pg_backup_toc import (TocIDRequired);
+from fe_utils.byte_buf import (ByteBuf);
+from interfaces.libpq.fe_result import (PQfnumber, PQgetvalue, PQntuples);
+from interfaces.libpq.libpq_int import (PGRES_TUPLES_OK, PGresult);
+
+## getExtensionMembership --- obtain extension membership data
+##
+## We need to identify objects that are extension members as soon as they're
+## loaded, so that we can correctly determine whether they need to be dumped.
+## Generally speaking, extension member objects will get marked as *not* to
+## be dumped, as they will be recreated by the single CREATE EXTENSION
+## command.  However, in binary upgrade mode we still need to dump the members
+## individually.
+pub safe func getExtensionMembership(fout: Archive, extinfo: list[ExtensionInfo], numExtensions: int): void {
+    # Nothing to do if no extensions
+    if (numExtensions == 0) {
+        return;
+    }
+    let query = ByteBuf();
+    # refclassid constraint is redundant but may speed the search
+    query.puts("SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid = " +
+        "'pg_extension'::regclass AND deptype = 'e' ORDER BY 3");
+    let res: PGresult = ExecuteSqlQuery(fout, query.text(), PGRES_TUPLES_OK);
+    let ntups = PQntuples(res);
+    let i_classid = PQfnumber(res, "classid");
+    let i_objid = PQfnumber(res, "objid");
+    let i_refobjid = PQfnumber(res, "refobjid");
+    # Since we ordered the SELECT by referenced ID, we can expect that
+    # multiple entries for the same extension will appear together; this
+    # saves on searches.
+    var ext: ExtensionInfo? = None;
+    for (var i = 0; i < ntups; i = i + 1) {
+        var objId = CatalogId();
+        objId.tableoid = atooid(PQgetvalue(res, i, i_classid));
+        objId.oid = atooid(PQgetvalue(res, i, i_objid));
+        let extId = atooid(PQgetvalue(res, i, i_refobjid));
+        if (ext == None or ext!.catId.oid != extId) {
+            ext = findExtensionByOid(extId);
+        }
+        if (ext == None) {
+            # shouldn't happen
+            dumpLog().warning("could not find referenced extension " + extId.to_string());
+            continue;
+        }
+        recordExtensionMembership(objId, ext!);
+    }
+}
+
+## processExtensionTables --- deal with extension configuration tables
+##
+## There are two parts to this process:
+##
+## 1. Identify and create dump records for extension configuration tables.
+##
+##       Extensions can mark tables as "configuration", which means that the user
+##       is able and expected to modify those tables after the extension has been
+##       loaded.  For these tables, we dump out only the data- the structure is
+##       expected to be handled at CREATE EXTENSION time, including any indexes or
+##       foreign keys, which brings us to-
+##
+## 2. Record FK dependencies between configuration tables.
+##
+##       Due to the FKs being created at CREATE EXTENSION time and therefore before
+##       the data is loaded, we have to work out what the best order for reloading
+##       the data is, to avoid FK violations when the tables are restored.  This is
+##       not perfect- we can't handle circular dependencies and if any exist they
+##       will cause an invalid dump to be produced (though at least all of the data
+##       is included for a user to manually restore).  This is currently documented
+##       but perhaps we can provide a better solution in the future.
+pub safe func processExtensionTables(fout: Archive, extinfo: list[ExtensionInfo], numExtensions: int): void {
+    let dopt: DumpOptions = fout.dopt!;
+    # Nothing to do if no extensions
+    if (numExtensions == 0) {
+        return;
+    }
+    # Identify extension configuration tables and create TableDataInfo
+    # objects for them, ensuring their data will be dumped even though the
+    # tables themselves won't be.
+    #
+    # Note that we create TableDataInfo objects even in schema-only mode, ie,
+    # user data in a configuration table is treated like schema data. This
+    # seems appropriate since system data in a config table would get
+    # reloaded by CREATE EXTENSION.  If the extension is not listed in the
+    # list of extensions to be included, none of its data is dumped.
+    for (var i = 0; i < numExtensions; i = i + 1) {
+        let curext: ExtensionInfo = extinfo[i];
+        let extconfig = curext.extconfig;
+        let extcondition = curext.extcondition;
+        let extconfigarray: Ref[list[string]] = Ref([]);
+        let extconditionarray: Ref[list[string]] = Ref([]);
+        let nconfigitems: Ref[int] = Ref(0);
+        let nconditionitems: Ref[int] = Ref(0);
+        # Check if this extension is listed as to include in the dump.  If
+        # not, any table data associated with it is discarded.
+        if (dg().extension_include_oids.vals.length() > 0 and not simple_oid_list_member(dg().extension_include_oids,
+            curext.catId.oid)) {
+            continue;
+        }
+        # Check if this extension is listed as to exclude in the dump.  If
+        # yes, any table data associated with it is discarded.
+        if (dg().extension_exclude_oids.vals.length() > 0 and simple_oid_list_member(dg().extension_exclude_oids,
+            curext.catId.oid)) {
+            continue;
+        }
+        if (extconfig.byteLength() != 0 or extcondition.byteLength() != 0) {
+            if (not parsePGArrayInto(extconfig, extconfigarray, nconfigitems)) {
+                throw pgFatal("could not parse " + "extconfig" + " array");
+            }
+            if (not parsePGArrayInto(extcondition, extconditionarray, nconditionitems)) {
+                throw pgFatal("could not parse " + "extcondition" + " array");
+            }
+            if (nconfigitems.v != nconditionitems.v) {
+                throw pgFatal("mismatched number of configurations and conditions for extension");
+            }
+            for (var j = 0; j < nconfigitems.v; j = j + 1) {
+                let configtbloid = atooid(extconfigarray.v[j]);
+                var dumpobj = (curext.dump & DUMP_COMPONENT_DEFINITION) != 0;
+                let configtbl: TableInfo? = findTableByOid(configtbloid);
+                if (configtbl == None) {
+                    continue;
+                }
+                # Tables of not-to-be-dumped extensions shouldn't be dumped
+                # unless the table or its schema is explicitly included
+                if ((curext.dump & DUMP_COMPONENT_DEFINITION) == 0) {
+                    # check table explicitly requested
+                    if (dg().table_include_oids.vals.length() > 0 and simple_oid_list_member(dg().table_include_oids,
+                        configtbloid)) {
+                        dumpobj = true;
+                    }
+                    # check table's schema explicitly requested
+                    if ((configtbl!.nsp!.dump & DUMP_COMPONENT_DATA) != 0) {
+                        dumpobj = true;
+                    }
+                }
+                # check table excluded by an exclusion switch
+                if (dg().table_exclude_oids.vals.length() > 0 and simple_oid_list_member(dg().table_exclude_oids,
+                    configtbloid)) {
+                    dumpobj = false;
+                }
+                # check schema excluded by an exclusion switch
+                if (simple_oid_list_member(dg().schema_exclude_oids, configtbl!.nsp!.catId.oid)) {
+                    dumpobj = false;
+                }
+                if (dumpobj) {
+                    makeTableDataInfo(dopt, configtbl!);
+                    if (configtbl!.dataObj != None) {
+                        if (extconditionarray.v[j].byteLength() > 0) {
+                            configtbl!.dataObj!.filtercond = extconditionarray.v[j];
+                        }
+                    }
+                }
+            }
+        }
+        if (extconfigarray.v.length() > 0) {
+        }
+        if (extconditionarray.v.length() > 0) {
+        }
+    }
+    # Now that all the TableDataInfo objects have been created for all the
+    # extensions, check their FK dependencies and register them to try and
+    # dump the data out in an order that they can be restored in.
+    #
+    # Note that this is not a problem for user tables as their FKs are
+    # recreated after the data has been loaded.
+    let query = ByteBuf();
+    query.reset();
+    query.puts("SELECT conrelid, confrelid FROM pg_constraint JOIN pg_depend ON (objid = confrelid) " +
+        "WHERE contype = 'f' AND refclassid = 'pg_extension'::regclass AND classid = " + "'pg_class'::regclass;");
+    let res: PGresult = ExecuteSqlQuery(fout, query.text(), PGRES_TUPLES_OK);
+    let ntups = PQntuples(res);
+    let i_conrelid = PQfnumber(res, "conrelid");
+    let i_confrelid = PQfnumber(res, "confrelid");
+    # Now get the dependencies and register them
+    for (var i = 0; i < ntups; i = i + 1) {
+        let conrelid = atooid(PQgetvalue(res, i, i_conrelid));
+        let confrelid = atooid(PQgetvalue(res, i, i_confrelid));
+        let contable: TableInfo? = findTableByOid(conrelid);
+        let reftable: TableInfo? = findTableByOid(confrelid);
+        if (reftable == None or reftable!.dataObj == None or contable == None or contable!.dataObj == None) {
+            continue;
+        }
+        # Make referencing TABLE_DATA object depend on the referenced table's
+        # TABLE_DATA object.
+        addObjectDependency(contable!.dataObj!, reftable!.dataObj!.dumpId);
+    }
+}
+
+## getDependencies --- obtain available dependency data
+pub safe func getDependencies(fout: Archive): void {
+    dumpLog().info("reading dependency data");
+    let query = ByteBuf();
+    # Messy query to collect the dependency data we need.  Note that we
+    # ignore the sub-object column, so that dependencies of or on a column
+    # look the same as dependencies of or on a whole table.
+    #
+    # PIN dependencies aren't interesting, and EXTENSION dependencies were
+    # already processed by getExtensionMembership.
+    query.puts("SELECT classid, objid, refclassid, refobjid, deptype FROM pg_depend WHERE deptype != " +
+        "'p' AND deptype != 'e'\n");
+    # Since we don't treat pg_amop entries as separate DumpableObjects, we
+    # have to translate their dependencies into dependencies of their parent
+    # opfamily.  Ignore internal dependencies though, as those will point to
+    # their parent opclass, which we needn't consider here (and if we did,
+    # it'd just result in circular dependencies).  Also, "loose" opfamily
+    # entries will have dependencies on their parent opfamily, which we
+    # should drop since they'd likewise become useless self-dependencies.
+    # (But be sure to keep deps on *other* opfamilies; see amopsortfamily.)
+    query.puts("UNION ALL\n" +
+        "SELECT 'pg_opfamily'::regclass AS classid, amopfamily AS objid, refclassid, refobjid, " +
+        "deptype FROM pg_depend d, pg_amop o WHERE deptype NOT IN ('p', 'e', 'i') AND classid = " +
+        "'pg_amop'::regclass AND objid = o.oid AND NOT (refclassid = 'pg_opfamily'::regclass AND " +
+        "amopfamily = refobjid)\n");
+    # Likewise for pg_amproc entries
+    query.puts("UNION ALL\n" +
+        "SELECT 'pg_opfamily'::regclass AS classid, amprocfamily AS objid, refclassid, refobjid, " +
+        "deptype FROM pg_depend d, pg_amproc p WHERE deptype NOT IN ('p', 'e', 'i') AND classid " +
+        "= 'pg_amproc'::regclass AND objid = p.oid AND NOT (refclassid = 'pg_opfamily'::regclass " +
+        "AND amprocfamily = refobjid)\n");
+    # Sort the output for efficiency below
+    query.puts("ORDER BY 1,2");
+    let res: PGresult = ExecuteSqlQuery(fout, query.text(), PGRES_TUPLES_OK);
+    let ntups = PQntuples(res);
+    let i_classid = PQfnumber(res, "classid");
+    let i_objid = PQfnumber(res, "objid");
+    let i_refclassid = PQfnumber(res, "refclassid");
+    let i_refobjid = PQfnumber(res, "refobjid");
+    let i_deptype = PQfnumber(res, "deptype");
+    # Since we ordered the SELECT by referencing ID, we can expect that
+    # multiple entries for the same object will appear together; this saves
+    # on searches.
+    var dobj: DumpableObject? = None;
+    var refdobj: DumpableObject? = None;
+    for (var i = 0; i < ntups; i = i + 1) {
+        var objId = CatalogId();
+        objId.tableoid = atooid(PQgetvalue(res, i, i_classid));
+        objId.oid = atooid(PQgetvalue(res, i, i_objid));
+        var refobjId = CatalogId();
+        refobjId.tableoid = atooid(PQgetvalue(res, i, i_refclassid));
+        refobjId.oid = atooid(PQgetvalue(res, i, i_refobjid));
+        let deptype = byteAt0(PQgetvalue(res, i, i_deptype), 0);
+        if (dobj == None or dobj!.catId.tableoid != objId.tableoid or dobj!.catId.oid != objId.oid) {
+            dobj = findObjectByCatalogId(objId);
+        }
+        # Failure to find objects mentioned in pg_depend is not unexpected,
+        # since for example we don't collect info about TOAST tables.
+        if (dobj == None) {
+            continue;
+        }
+        refdobj = findObjectByCatalogId(refobjId);
+        if (refdobj == None) {
+            continue;
+        }
+        # For 'x' dependencies, mark the object for later; we still add the
+        # normal dependency, for possible ordering purposes.  Currently
+        # pg_dump_sort.c knows to put extensions ahead of all object types
+        # that could possibly depend on them, but this is safer.
+        if (deptype == ch("x")) {
+            dobj!.depends_on_ext = true;
+        }
+        # Ordinarily, table rowtypes have implicit dependencies on their
+        # tables.  However, for a composite type the implicit dependency goes
+        # the other way in pg_depend; which is the right thing for DROP but
+        # it doesn't produce the dependency ordering we need. So in that one
+        # case, we reverse the direction of the dependency.
+        if (deptype == ch("i") and dobj!.objType == DO_TABLE and refdobj!.objType == DO_TYPE) {
+            addObjectDependency(refdobj!, dobj!.dumpId);
+        } else {
+            # normal case
+            addObjectDependency(dobj!, refdobj!.dumpId);
+        }
+    }
+}
+
+## createBoundaryObjects - create dummy DumpableObjects to represent
+## dump section boundaries.
+pub safe func createBoundaryObjects(): list[DumpableObject] {
+    var dobjs: list[DumpableObject] = manyDumpableObject(2);
+    dobjs[0].objType = DO_PRE_DATA_BOUNDARY;
+    dobjs[0].catId = CatalogId();
+    AssignDumpId(dobjs[0]);
+    dobjs[0].name = "PRE-DATA BOUNDARY";
+    dobjs[1].objType = DO_POST_DATA_BOUNDARY;
+    dobjs[1].catId = CatalogId();
+    AssignDumpId(dobjs[1]);
+    dobjs[1].name = "POST-DATA BOUNDARY";
+    return dobjs;
+}
+
+## addBoundaryDependencies - add dependencies as needed to enforce the dump
+## section boundaries.
+pub safe func addBoundaryDependencies(dobjs: list[DumpableObject], numObjs: int,
+    boundaryObjs: list[DumpableObject]): void {
+    let preDataBound: DumpableObject = boundaryObjs[0];
+    let postDataBound: DumpableObject = boundaryObjs[1];
+    for (var i = 0; i < numObjs; i = i + 1) {
+        let dobj: DumpableObject = dobjs[i];
+        # The classification of object types here must match the SECTION_xxx
+        # values assigned during subsequent ArchiveEntry calls!
+        if (dobj.objType == DO_NAMESPACE or dobj.objType == DO_EXTENSION or dobj.objType == DO_TYPE or
+            dobj.objType == DO_SHELL_TYPE or dobj.objType == DO_FUNC or dobj.objType == DO_AGG or
+            dobj.objType == DO_OPERATOR or dobj.objType == DO_ACCESS_METHOD or dobj.objType == DO_OPCLASS or
+            dobj.objType == DO_OPFAMILY or dobj.objType == DO_COLLATION or dobj.objType == DO_CONVERSION or
+            dobj.objType == DO_TABLE or dobj.objType == DO_TABLE_ATTACH or dobj.objType == DO_ATTRDEF or
+            dobj.objType == DO_PROCLANG or dobj.objType == DO_CAST or dobj.objType == DO_DUMMY_TYPE or
+            dobj.objType == DO_TSPARSER or dobj.objType == DO_TSDICT or dobj.objType == DO_TSTEMPLATE or
+            dobj.objType == DO_TSCONFIG or dobj.objType == DO_FDW or dobj.objType == DO_FOREIGN_SERVER or
+            dobj.objType == DO_TRANSFORM) {
+            # Pre-data objects: must come before the pre-data boundary
+            addObjectDependency(preDataBound, dobj.dumpId);
+        } else if (dobj.objType == DO_TABLE_DATA or dobj.objType == DO_SEQUENCE_SET or
+            dobj.objType == DO_LARGE_OBJECT or dobj.objType == DO_LARGE_OBJECT_DATA) {
+            # Data objects: must come between the boundaries
+            addObjectDependency(dobj, preDataBound.dumpId);
+            addObjectDependency(postDataBound, dobj.dumpId);
+        } else if (dobj.objType == DO_INDEX or dobj.objType == DO_INDEX_ATTACH or dobj.objType == DO_STATSEXT or
+            dobj.objType == DO_REFRESH_MATVIEW or dobj.objType == DO_TRIGGER or dobj.objType == DO_EVENT_TRIGGER or
+            dobj.objType == DO_DEFAULT_ACL or dobj.objType == DO_POLICY or dobj.objType == DO_PUBLICATION or
+            dobj.objType == DO_PUBLICATION_REL or dobj.objType == DO_PUBLICATION_TABLE_IN_SCHEMA or
+            dobj.objType == DO_SUBSCRIPTION or dobj.objType == DO_SUBSCRIPTION_REL) {
+            # Post-data objects: must come after the post-data boundary
+            addObjectDependency(dobj, postDataBound.dumpId);
+        } else if (dobj.objType == DO_RULE) {
+            # Rules are post-data, but only if dumped separately
+            if ((dobj as RuleInfo).separate) {
+                addObjectDependency(dobj, postDataBound.dumpId);
+            }
+        } else if (dobj.objType == DO_CONSTRAINT or dobj.objType == DO_FK_CONSTRAINT) {
+            # Constraints are post-data, but only if dumped separately
+            if ((dobj as ConstraintInfo).separate) {
+                addObjectDependency(dobj, postDataBound.dumpId);
+            }
+        } else if (dobj.objType == DO_PRE_DATA_BOUNDARY) {
+        } else if (dobj.objType == DO_POST_DATA_BOUNDARY) {
+            # nothing to do
+            # must come after the pre-data boundary
+            addObjectDependency(dobj, preDataBound.dumpId);
+        } else if (dobj.objType == DO_REL_STATS) {
+            # stats section varies by parent object type, DATA or POST
+            if ((dobj as RelStatsInfo).section == SECTION_DATA) {
+                addObjectDependency(dobj, preDataBound.dumpId);
+                addObjectDependency(postDataBound, dobj.dumpId);
+            } else {
+                addObjectDependency(dobj, postDataBound.dumpId);
+            }
+        }
+    }
+}
+
+## BuildArchiveDependencies - create dependency data for archive TOC entries
+##
+## The raw dependency data obtained by getDependencies() is not terribly
+## useful in an archive dump, because in many cases there are dependency
+## chains linking through objects that don't appear explicitly in the dump.
+## For example, a view will depend on its _RETURN rule while the _RETURN rule
+## will depend on other objects --- but the rule will not appear as a separate
+## object in the dump.  We need to adjust the view's dependencies to include
+## whatever the rule depends on that is included in the dump.
+##
+## Just to make things more complicated, there are also "special" dependencies
+## such as the dependency of a TABLE DATA item on its TABLE, which we must
+## not rearrange because pg_restore knows that TABLE DATA only depends on
+## its table.  In these cases we must leave the dependencies strictly as-is
+## even if they refer to not-to-be-dumped objects.
+##
+## To handle this, the convention is that "special" dependencies are created
+## during ArchiveEntry calls, and an archive TOC item that has any such
+## entries will not be touched here.  Otherwise, we recursively search the
+## DumpableObject data structures to build the correct dependencies for each
+## archive TOC item.
+pub safe func BuildArchiveDependencies(fout: Archive): void {
+    let AH: ArchiveHandle = fout as ArchiveHandle;
+    # Scan all TOC entries in the archive
+    for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+        # No need to process entries that will not be dumped
+        if (te.reqs == 0) {
+            continue;
+        }
+        # Ignore entries that already have "special" dependencies
+        if (te.nDeps > 0) {
+            continue;
+        }
+        # Otherwise, look up the item's original DumpableObject, if any
+        let dobj: DumpableObject? = findObjectByDumpId(te.dumpId);
+        if (dobj == None) {
+            continue;
+        }
+        # No work if it has no dependencies
+        if (dobj!.nDeps <= 0) {
+            continue;
+        }
+        # Recursively find all dumpable dependencies
+        let dependencies: Ref[list[int]] = Ref([]);
+        findDumpableDependencies(AH, dobj!, dependencies);
+        # And save 'em ...
+        if (dependencies.v.length() > 0) {
+            te.dependencies = dependencies.v;
+            te.nDeps = dependencies.v.length();
+        }
+    }
+}
+
+## Recursive search subroutine for BuildArchiveDependencies
+pub safe func findDumpableDependencies(AH: ArchiveHandle, dobj: DumpableObject,
+    dependencies0: Ref[list[int]]): void {
+    var dependencies = dependencies0;
+    # Ignore section boundary objects: if we search through them, we'll
+    # report lots of bogus dependencies.
+    if (dobj.objType == DO_PRE_DATA_BOUNDARY or dobj.objType == DO_POST_DATA_BOUNDARY) {
+        return;
+    }
+    for (var i = 0; i < dobj.nDeps; i = i + 1) {
+        let depid = dobj.dependencies[i];
+        if (TocIDRequired(AH, depid) != 0) {
+            # Object will be dumped, so just reference it as a dependency
+            dependencies.v.push(depid);
+        } else {
+            # Object will not be dumped, so recursively consider its deps. We
+            # rely on the assumption that sortDumpableObjects already broke
+            # any dependency loops, else we might recurse infinitely.
+            let otherdobj: DumpableObject? = findObjectByDumpId(depid);
+            if (otherdobj != None) {
+                findDumpableDependencies(AH, otherdobj!, dependencies);
+            }
+        }
+    }
+}

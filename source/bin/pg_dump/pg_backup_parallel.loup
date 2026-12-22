@@ -1,0 +1,430 @@
+@mode(host.native)
+
+# Restoring with several jobs (-j): the entries in the order in which their dependencies allow it.
+# Upstream: src/bin/pg_dump/pg_backup_archiver.c.
+
+from bin.pg_dump.dump_rt import (dumpLog, NIL, pick);
+from bin.pg_dump.dump_types import (ArchiveHandle, K_VERS_1_11, REQ_DATA, REQ_SCHEMA, REQ_STATS, RESTORE_PASS_LAST,
+    RESTORE_PASS_MAIN, RestoreOptions, SECTION_DATA, SECTION_POST_DATA, SECTION_PRE_DATA, TocEntry,
+    WORKER_CREATE_DONE, WORKER_IGNORED_ERRORS, WORKER_INHIBIT_DATA);
+from bin.pg_dump.pg_backup_archiver_io import (largerEntry);
+from bin.pg_dump.pg_backup_db import (CommitTransaction, ConnectDatabaseAhx, DisconnectDatabase);
+from bin.pg_dump.pg_backup_restore import (_doSetFixedOutputState, restore_toc_entry);
+from bin.pg_dump.pg_backup_toc import (_tocEntryRestorePass, inhibit_data_for_failed_table, mark_create_done);
+
+## The entries that can be restored now, the largest first: a binary heap.
+class ReadyHeap {
+    var nodes: list[TocEntry] = [];
+
+    pub func constructor() { }
+
+    pub safe func add(te: TocEntry): void {
+        var me = self;
+        var i = me.nodes.length();
+        me.nodes.push(te);
+        while (i > 0) {
+            let up = (i - 1) / 2;
+            if (not largerEntry(te, me.nodes[up])) { break; }
+            me.nodes[i] = me.nodes[up];
+            i = up;
+        }
+        me.nodes[i] = te;
+    }
+
+    ## Takes the first entry out.
+    pub safe func take(): TocEntry? {
+        var me = self;
+        let n = me.nodes.length() - 1;
+        if (n < 0) { return None; }
+        let first = me.nodes[0];
+        let last = me.nodes[n];
+        me.nodes = me.nodes.slice(0, n);
+        if (n == 0) { return Some(first); }
+        var i = 0;
+        while (true) {
+            var down = 2 * i + 1;
+            if (down >= n) { break; }
+            if (down + 1 < n) { if (largerEntry(me.nodes[down + 1], me.nodes[down])) { down = down + 1; } }
+            if (not largerEntry(me.nodes[down], last)) { break; }
+            me.nodes[i] = me.nodes[down];
+            i = down;
+        }
+        me.nodes[i] = last;
+        return Some(first);
+    }
+}
+
+## Initialize the header of the pending-items list.
+##
+## This is a circular list with a dummy TocEntry as header, just like the
+## main TOC list; but we use separate list links so that an entry can be in
+## the main TOC list as well as in the pending list.
+pub safe func pending_list_header_init(l0: TocEntry): void {
+    var l = l0;
+    l.pending_next = Some(l);
+    l.pending_prev = Some(l);
+}
+
+## Append te to the end of the pending-list headed by l
+pub safe func pending_list_append(l0: TocEntry, te0: TocEntry): void {
+    var l = l0;
+    var te = te0;
+    var last: TocEntry = l.pending_prev!;
+    te.pending_prev = Some(last);
+    last.pending_next = Some(te);
+    l.pending_prev = Some(te);
+    te.pending_next = Some(l);
+}
+
+## Remove te from the pending-list
+pub safe func pending_list_remove(te0: TocEntry): void {
+    var te = te0;
+    var before: TocEntry = te.pending_prev!;
+    var after: TocEntry = te.pending_next!;
+    before.pending_next = Some(after);
+    after.pending_prev = Some(before);
+    te.pending_prev = None;
+    te.pending_next = None;
+}
+
+## Process the dependency information into a form useful for parallel restore.
+##
+## This function takes care of fixing up some missing or badly designed
+## dependencies, and then prepares subsidiary data structures that will be
+## used in the main parallel-restore logic, including:
+## 1. We build the revDeps[] arrays of incoming dependency dumpIds.
+## 2. We set up depCount fields that are the number of as-yet-unprocessed
+## dependencies for each TOC entry.
+##
+## (Upstream also identifies locking dependencies, to avoid running
+## conflicting items at the same time; here no two run at the same time.)
+pub safe func fix_dependencies(AH0: ArchiveHandle): void {
+    var AH = AH0;
+    # Initialize the depCount/revDeps/nRevDeps fields, and make sure the TOC
+    # items are marked as not being in any parallel-processing list.
+    for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+        te.depCount = te.nDeps;
+        te.revDeps = [];
+        te.nRevDeps = 0;
+        te.pending_prev = None;
+        te.pending_next = None;
+    }
+    # POST_DATA items that are shown as depending on a table need to be
+    # re-pointed to depend on that table's data, instead.  This ensures they
+    # won't get scheduled until the data has been loaded.
+    repoint_table_dependencies(AH);
+    # Pre-8.4 versions of pg_dump neglected to set up a dependency from BLOB
+    # COMMENTS to BLOBS.  Cope.  (We assume there's only one BLOBS and only
+    # one BLOB COMMENTS in such files.)
+    if (AH.version < K_VERS_1_11) {
+        for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+            if (te.desc == "BLOB COMMENTS" and te.nDeps == 0) {
+                for (var te2: TocEntry = AH.toc!.next!; Some(te2) != AH.toc; te2 = te2.next!) {
+                    if (te2.desc == "BLOBS") {
+                        te.dependencies = [te2.dumpId];
+                        te.nDeps = te.nDeps + 1;
+                        te.depCount = te.depCount + 1;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    # At this point we start to build the revDeps reverse-dependency arrays,
+    # so all changes of dependencies must be complete.
+    # It is possible that the dependencies list items that are not in the
+    # archive at all (that should not happen in 9.2 and later, but is highly
+    # likely in older archives).  Subtract such items from the depCounts.
+    for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+        for (depid in te.dependencies) {
+            match (archivedEntry(AH, depid)) {
+                Some(other) => { addReverse(other, te.dumpId); }
+                None => { te.depCount = te.depCount - 1; }
+            }
+        }
+    }
+}
+
+func archivedEntry(AH: ArchiveHandle, id: int): TocEntry? {
+    if (id < 0 or id > AH.maxDumpId) { return None; }
+    return AH.tocsByDumpId[id];
+}
+
+safe func addReverse(te0: TocEntry, id: int): void {
+    var te = te0;
+    te.revDeps.push(id);
+    te.nRevDeps = te.nRevDeps + 1;
+}
+
+## Change dependencies on table items to depend on table data items instead,
+## but only in POST_DATA items.
+##
+## Also, for any item having such dependency(s), set its dataLength to the
+## largest dataLength of the table data items it depends on.  This ensures
+## that parallel restore will prioritize larger jobs (index builds, FK
+## constraint checks, etc) over smaller ones, avoiding situations where we
+## end a restore with only one active job working on a large table.
+pub safe func repoint_table_dependencies(AH: ArchiveHandle): void {
+    var olddep = 0;
+    for (var te: TocEntry = AH.toc!.next!; Some(te) != AH.toc; te = te.next!) {
+        if (te.section != SECTION_POST_DATA) {
+            continue;
+        }
+        for (var i = 0; i < te.nDeps; i = i + 1) {
+            olddep = te.dependencies[i];
+            if (olddep <= AH.maxDumpId and AH.tableDataId[olddep] != 0) {
+                let tabledataid = AH.tableDataId[olddep];
+                let tabledatate: TocEntry = AH.tocsByDumpId[tabledataid]!;
+                te.dependencies[i] = tabledataid;
+                te.dataLength = pick(te.dataLength > tabledatate.dataLength, te.dataLength, tabledatate.dataLength);
+                dumpLog().debug("transferring dependency " + te.dumpId.to_string() + " -> " +
+                    olddep.to_string() + " to " + tabledataid.to_string());
+            }
+        }
+    }
+}
+
+## Remove the specified TOC entry from the depCounts of items that depend on
+## it, thereby possibly making them ready-to-run.  Any pending item that
+## becomes ready should be moved to the ready_heap, if that's provided.
+pub safe func reduce_dependencies(AH: ArchiveHandle, te: TocEntry, ready_heap: ReadyHeap?): void {
+    dumpLog().debug("reducing dependencies for " + te.dumpId.to_string());
+    for (var i = 0; i < te.nRevDeps; i = i + 1) {
+        var otherte: TocEntry = AH.tocsByDumpId[te.revDeps[i]]!;
+        otherte.depCount = otherte.depCount - 1;
+        # It's ready if it has no remaining dependencies, and it belongs in
+        # the current restore pass, and it is currently a member of the
+        # pending list (that check is needed to prevent double restore in
+        # some cases where a list-file forces out-of-order restoring).
+        # However, if ready_heap == NULL then caller doesn't want any list
+        # memberships changed.
+        if (otherte.depCount == 0 and _tocEntryRestorePass(otherte) == AH.restorePass and
+            otherte.pending_prev != None and ready_heap != None) {
+            # Remove it from pending list ...
+            pending_list_remove(otherte);
+            # ... and add to ready_heap
+            ready_heap!.add(otherte);
+        }
+    }
+}
+
+## Move all immediately-ready items from pending_list to ready_heap.
+##
+## Items are considered ready if they have no remaining dependencies and
+## they belong in the current restore pass.  (See also reduce_dependencies,
+## which applies the same logic one-at-a-time.)
+pub safe func move_to_ready_heap(pending_list: TocEntry, ready_heap: ReadyHeap, pass: int): void {
+    var next_te: TocEntry? = None;
+    for (var te: TocEntry? = pending_list.pending_next; te != Some(pending_list); te = next_te) {
+        # must save list link before possibly removing te from list
+        next_te = te!.pending_next;
+        if (te!.depCount == 0 and _tocEntryRestorePass(te!) == pass) {
+            # Remove it from pending_list ...
+            pending_list_remove(te!);
+            # ... and add to ready_heap
+            ready_heap.add(te!);
+        }
+    }
+}
+
+## Main engine for parallel restore.
+##
+## Parallel restore is done in three phases.  In this first phase,
+## we'll process all SECTION_PRE_DATA TOC entries that are allowed to be
+## processed in the RESTORE_PASS_MAIN pass.  (In practice, that's all
+## PRE_DATA items other than ACLs.)  Entries we can't process now are
+## added to the pending_list for later phases to deal with.
+pub safe func restore_toc_entries_prefork(AH0: ArchiveHandle, pending_list: TocEntry): void {
+    var AH = AH0;
+    dumpLog().debug("entering restore_toc_entries_prefork");
+    # Adjust dependency information
+    fix_dependencies(AH);
+    # Do all the early stuff in a single connection in the parent. There's no
+    # great point in running it in parallel, in fact it will actually run
+    # faster in a single connection because we avoid all the connection and
+    # setup overhead.  Also, pre-9.2 pg_dump versions were not very good
+    # about showing all the dependencies of SECTION_PRE_DATA items, so we do
+    # not risk trying to process them out-of-order.
+    #
+    # Stuff that we can't do immediately gets added to the pending_list.
+    # Note: we don't yet filter out entries that aren't going to be restored.
+    # They might participate in dependency chains connecting entries that
+    # should be restored, so we treat them as live until we actually process
+    # them.
+    #
+    # Note: as of 9.2, it should be guaranteed that all PRE_DATA items appear
+    # before DATA items, and all DATA items before POST_DATA items.  That is
+    # not certain to be true in older archives, though, and in any case use
+    # of a list file would destroy that ordering (cf. SortTocFromFile).  So
+    # this loop cannot assume that it holds.
+    AH.restorePass = RESTORE_PASS_MAIN;
+    var skipped_some = false;
+    for (var next_work_item: TocEntry = AH.toc!.next!; Some(next_work_item) != AH.toc; next_work_item =
+        next_work_item.next!) {
+        var do_now = true;
+        if (next_work_item.section != SECTION_PRE_DATA) {
+            # DATA and POST_DATA items are just ignored for now
+            if (next_work_item.section == SECTION_DATA or next_work_item.section == SECTION_POST_DATA) {
+                do_now = false;
+                skipped_some = true;
+            } else {
+                # SECTION_NONE items, such as comments, can be processed now
+                # if we are still in the PRE_DATA part of the archive.  Once
+                # we've skipped any items, we have to consider whether the
+                # comment's dependencies are satisfied, so skip it for now.
+                if (skipped_some) {
+                    do_now = false;
+                }
+            }
+        }
+        # Also skip items that need to be forced into later passes.  We need
+        # not set skipped_some in this case, since by assumption no main-pass
+        # items could depend on these.
+        if (_tocEntryRestorePass(next_work_item) != RESTORE_PASS_MAIN) {
+            do_now = false;
+        }
+        if (do_now) {
+            # OK, restore the item and update its dependencies
+            dumpLog().info("processing item " + next_work_item.dumpId.to_string() + " " + next_work_item.desc +
+                " " + next_work_item.tag);
+            restore_toc_entry(AH, next_work_item, false);
+            # Reduce dependencies, but don't move anything to ready_heap
+            reduce_dependencies(AH, next_work_item, None);
+        } else {
+            # Nope, so add it to pending_list
+            pending_list_append(pending_list, next_work_item);
+        }
+    }
+    # In --transaction-size mode, we must commit the open transaction before
+    # dropping the database connection.  This also ensures that child workers
+    # can see the objects we've created so far.
+    if (AH.ropt!.txn_size > 0) {
+        CommitTransaction(AH);
+    }
+    # Now close parent connection in prep for parallel steps.  We do this
+    # mainly to ensure that we don't exceed the specified number of parallel
+    # connections.
+    DisconnectDatabase(AH);
+    # blow away any transient state from the old connection
+    forgetSession(AH);
+}
+
+## Main engine for parallel restore.
+##
+## In this second phase upstream dispatches the entries to parallel workers,
+## each of which connects separately to the database.  Here there is one
+## worker, which is this process with a connection of its own: the entries are
+## restored in the order in which upstream would start them.  When we can no
+## longer make any entries ready to process, we exit.  Normally, there will be
+## nothing left to do; but if there is, the third phase will mop up.
+safe func restore_toc_entries_parallel(AH0: ArchiveHandle, pending_list: TocEntry): void {
+    var AH = AH0;
+    var ropt: RestoreOptions = AH.ropt!;
+    dumpLog().debug("entering restore_toc_entries_parallel");
+    # The pending_list contains all items that we need to restore.  Move all
+    # items that are available to process immediately into the ready_heap.
+    # After this setup, the pending list is everything that needs to be done
+    # but is blocked by one or more dependencies, while the ready heap
+    # contains items that have no remaining dependencies and are OK to
+    # process in the current restore pass.
+    let ready_heap = ReadyHeap();
+    AH.restorePass = RESTORE_PASS_MAIN;
+    move_to_ready_heap(pending_list, ready_heap, AH.restorePass);
+    # A worker's connection. It never works in transactions of several entries
+    let txnSize = ropt.txn_size;
+    ropt.txn_size = 0;
+    ConnectDatabaseAhx(AH, ropt.cparams, true);
+    _doSetFixedOutputState(AH);
+    dumpLog().info("entering main parallel loop");
+    while (true) {
+        # Look for an item ready to be dispatched to a worker
+        let next_work_item = ready_heap.take();
+        if (next_work_item == None) {
+            # Nothing is ready, so we're done with the current pass or maybe
+            # with the whole process.
+            dumpLog().debug("no item ready");
+            if (AH.restorePass == RESTORE_PASS_LAST) { break; }
+            # Advance to next restore pass
+            AH.restorePass = AH.restorePass + 1;
+            # That probably allows some stuff to be made ready
+            move_to_ready_heap(pending_list, ready_heap, AH.restorePass);
+            continue;
+        }
+        let te: TocEntry = next_work_item!;
+        let what = " item " + te.dumpId.to_string() + " " + te.desc + " " + te.tag;
+        # If not to be restored, don't waste time launching a worker
+        if ((te.reqs & (REQ_SCHEMA | REQ_DATA | REQ_STATS)) == 0) {
+            dumpLog().info("skipping" + what);
+            # Update its dependencies as though we'd completed it
+            reduce_dependencies(AH, te, Some(ready_heap));
+            continue;
+        }
+        dumpLog().info("launching" + what);
+        # Count only errors associated with this TOC entry
+        let errors = AH.n_errors;
+        AH.n_errors = 0;
+        let status = restore_toc_entry(AH, te, true);
+        AH.n_errors = errors;
+        dumpLog().info("finished" + what);
+        if (status == WORKER_CREATE_DONE) {
+            mark_create_done(AH, te);
+        } else if (status == WORKER_INHIBIT_DATA) {
+            inhibit_data_for_failed_table(AH, te);
+            AH.n_errors = AH.n_errors + 1;
+        } else if (status == WORKER_IGNORED_ERRORS) {
+            AH.n_errors = AH.n_errors + 1;
+        }
+        reduce_dependencies(AH, te, Some(ready_heap));
+    }
+    dumpLog().info("finished main parallel loop");
+    ropt.txn_size = txnSize;
+    DisconnectDatabase(AH);
+    forgetSession(AH);
+}
+
+## Blows away any transient state from an old connection.
+safe func forgetSession(AH0: ArchiveHandle): void {
+    var AH = AH0;
+    AH.currUser = NIL;
+    AH.currSchema = NIL;
+    AH.currTablespace = NIL;
+    AH.currTableAm = NIL;
+}
+
+## Main engine for parallel restore.
+##
+## Parallel restore is done in three phases.  In this third phase,
+## we mop up any remaining TOC entries by processing them serially.
+## This phase normally should have nothing to do, but if we've somehow
+## gotten stuck due to circular dependencies or some such, this provides
+## at least some chance of completing the restore successfully.
+pub safe func restore_toc_entries_postfork(AH: ArchiveHandle, pending_list: TocEntry): void {
+    let ropt: RestoreOptions = AH.ropt!;
+    dumpLog().debug("entering restore_toc_entries_postfork");
+    # Now reconnect the single parent connection.
+    ConnectDatabaseAhx(AH, ropt.cparams, true);
+    # re-establish fixed state
+    _doSetFixedOutputState(AH);
+    # Make sure there is no work left due to, say, circular dependencies, or
+    # some other pathological condition.  If so, do it in the single parent
+    # connection.  We don't sweat about RestorePass ordering; it's likely we
+    # already violated that.
+    for (var te: TocEntry? = pending_list.pending_next; te != Some(pending_list); te = te!.pending_next) {
+        dumpLog().info("processing missed item " + te!.dumpId.to_string() + " " + te!.desc + " " + te!.tag);
+        restore_toc_entry(AH, te!, false);
+    }
+}
+
+## The restore of an archive with -j.
+pub safe func restoreWithJobs(AH: ArchiveHandle): void {
+    # The archive format module may need some setup for this
+    AH.fmt!.PrepParallelRestore(AH);
+    let pending_list = TocEntry();
+    pending_list_header_init(pending_list);
+    # This runs PRE_DATA items and then disconnects from the database
+    restore_toc_entries_prefork(AH, pending_list);
+    restore_toc_entries_parallel(AH, pending_list);
+    # reconnect the leader and see if we missed something
+    restore_toc_entries_postfork(AH, pending_list);
+}

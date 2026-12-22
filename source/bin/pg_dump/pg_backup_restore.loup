@@ -1,0 +1,709 @@
+@mode(host.native)
+
+# Restoring one entry of an archive: its commands with the owner, schema, tablespace and access method they need, and
+# its data.
+# Upstream: src/bin/pg_dump/pg_backup_archiver.c.
+
+from bin.pg_dump.dump_rt import (dumpLog, NIL, pgFatal, pick);
+from bin.pg_dump.dump_types import (ArchiveHandle, archTar, OUTPUT_COPYDATA, OUTPUT_OTHERDATA, OUTPUT_SQLCMDS,
+    RELKIND_PARTITIONED_TABLE, REQ_DATA, REQ_SCHEMA, REQ_STATS, RestoreOptions, TocEntry, WORKER_CREATE_DONE,
+    WORKER_IGNORED_ERRORS, WORKER_INHIBIT_DATA, WORKER_OK);
+from bin.pg_dump.dumputils import (sanitize_line);
+from bin.pg_dump.pg_backup_archiver_io import (ahputs, IssueACLPerBlob, IssueCommandPerBlob, RestoringToDB);
+from bin.pg_dump.pg_backup_db import (CommitTransaction, EndDBCopyMode, ReconnectToServer, StartTransaction);
+from bin.pg_dump.pg_backup_toc import (_tocEntryIsACL, inhibit_data_for_failed_table, mark_create_done,
+    warn_or_exit_horribly);
+from bin.pg_dump.pq_calls import (connExec);
+from common.encnames import (encodingNameOf);
+from fe_utils.byte_buf import (ByteBuf);
+from fe_utils.string_utils import (appendPsqlMetaConnect, appendStringLiteral, fmtId, fmtQualifiedId);
+from interfaces.libpq.fe_connect import (PQerrorMessage);
+from interfaces.libpq.fe_result import (PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGresult);
+
+## Issue SET commands for parameters that we want to have set the same way
+## at all times during execution of a restore script.
+pub safe func _doSetFixedOutputState(AH0: ArchiveHandle): void {
+    var AH = AH0;
+    let ropt: RestoreOptions? = AH.ropt;
+    # Disable timeouts to allow for slow commands, idle parallel workers, etc
+    ahputs(AH, "SET statement_timeout = 0;\n");
+    ahputs(AH, "SET lock_timeout = 0;\n");
+    ahputs(AH, "SET idle_in_transaction_session_timeout = 0;\n");
+    ahputs(AH, "SET transaction_timeout = 0;\n");
+    # Select the correct character set encoding
+    ahputs(AH, "SET client_encoding = '" + encodingNameOf(AH.encoding) + "';\n");
+    # Select the correct string literal syntax
+    ahputs(AH, "SET standard_conforming_strings = " + pick(AH.std_strings, "on", "off") + ";\n");
+    # Select the role to be used during restore
+    if (ropt != None and ropt!.use_role != NIL) {
+        ahputs(AH, "SET ROLE " + fmtId(ropt!.use_role) + ";\n");
+    }
+    # Select the dump-time search_path
+    if (AH.searchpath != NIL) {
+        ahputs(AH, AH.searchpath);
+    }
+    # Make sure function checking is disabled
+    ahputs(AH, "SET check_function_bodies = false;\n");
+    # Ensure that all valid XML data will be accepted
+    ahputs(AH, "SET xmloption = content;\n");
+    # Avoid annoying notices etc
+    ahputs(AH, "SET client_min_messages = warning;\n");
+    # Adjust row-security state
+    if (ropt != None and ropt!.enable_row_security != 0) {
+        ahputs(AH, "SET row_security = on;\n");
+    } else {
+        ahputs(AH, "SET row_security = off;\n");
+    }
+    # In --transaction-size mode, we should always be in a transaction when
+    # we begin to restore objects.
+    if (ropt != None and ropt!.txn_size > 0) {
+        if (AH.connection != None) {
+            StartTransaction(AH);
+        } else {
+            ahputs(AH, "\nBEGIN;\n");
+        }
+        AH.txnCount = 0;
+    }
+    ahputs(AH, "\n");
+}
+
+## Issue a SET SESSION AUTHORIZATION command.  Caller is responsible
+## for updating state if appropriate.  If user is NULL or an empty string,
+## the specification DEFAULT will be used.
+pub safe func _doSetSessionAuth(AH: ArchiveHandle, user: string): void {
+    let cmd = ByteBuf();
+    cmd.puts("SET SESSION AUTHORIZATION ");
+    # SQL requires a string literal here.  Might as well be correct.
+    if (user != NIL and user != "") {
+        appendStringLiteral(cmd, user, AH.encoding, AH.std_strings);
+    } else {
+        cmd.puts("DEFAULT");
+    }
+    cmd.puts(";");
+    if (RestoringToDB(AH)) {
+        let res: PGresult? = connExec(AH.connection!, cmd.text());
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            # NOT warn_or_exit_horribly... use -O instead to skip this.
+            throw pgFatal("could not set session user to \"" + user + "\": " + PQerrorMessage(AH.connection!));
+        }
+    } else {
+        ahputs(AH, cmd.text() + "\n\n");
+    }
+}
+
+## Issue the commands to connect to the specified database.
+##
+## If we're currently restoring right into a database, this will
+## actually establish a connection. Otherwise it puts a \connect into
+## the script output.
+pub safe func _reconnectToDB(AH0: ArchiveHandle, dbname: string): void {
+    var AH = AH0;
+    if (RestoringToDB(AH)) {
+        ReconnectToServer(AH, dbname);
+    } else {
+        let ropt: RestoreOptions = AH.ropt!;
+        # We must temporarily exit restricted mode for \connect, etc.
+        # Anything added between this line and the following \restrict must
+        # be careful to avoid any possible meta-command injection vectors.
+        if (ropt.restrict_key != NIL) {
+            ahputs(AH, "\\unrestrict " + ropt.restrict_key + "\n");
+        }
+        let connectbuf = ByteBuf();
+        appendPsqlMetaConnect(connectbuf, dbname);
+        ahputs(AH, connectbuf.text());
+        if (ropt.restrict_key != NIL) {
+            ahputs(AH, "\\restrict " + ropt.restrict_key + "\n\n");
+        }
+    }
+    # NOTE: currUser keeps track of what the imaginary session user in our
+    # script is.  It's now effectively reset to the original userID.
+    AH.currUser = NIL;
+    # don't assume we still know the output schema, tablespace, etc either
+    AH.currSchema = NIL;
+    AH.currTableAm = NIL;
+    AH.currTablespace = NIL;
+    # re-establish fixed state
+    _doSetFixedOutputState(AH);
+}
+
+## Become the specified user, and update state to avoid redundant commands
+##
+## NULL or empty argument is taken to mean restoring the session default
+pub safe func _becomeUser(AH0: ArchiveHandle, user0: string): void {
+    var AH = AH0;
+    var user = user0;
+    if (user == NIL) {
+        user = "";
+    }
+    # avoid null pointers
+    if (AH.currUser != NIL and AH.currUser == user) {
+        return;
+    }
+    # no need to do anything
+    _doSetSessionAuth(AH, user);
+    # NOTE: currUser keeps track of what the imaginary session user in our
+    # script is
+    AH.currUser = user;
+}
+
+## Become the owner of the given TOC entry object.  If
+## changes in ownership are not allowed, this doesn't do anything.
+pub safe func _becomeOwner(AH: ArchiveHandle, te: TocEntry): void {
+    let ropt: RestoreOptions? = AH.ropt;
+    if (ropt != None and (ropt!.noOwner != 0 or ropt!.use_setsessauth == 0)) {
+        return;
+    }
+    _becomeUser(AH, te.owner);
+}
+
+## Issue the commands to select the specified schema as the current schema
+## in the target database.
+pub safe func _selectOutputSchema(AH0: ArchiveHandle, schemaName: string): void {
+    var AH = AH0;
+    # If there was a SEARCHPATH TOC entry, we're supposed to just stay with
+    # that search_path rather than switching to entry-specific paths.
+    # Otherwise, it's an old archive that will not restore correctly unless
+    # we set the search_path as it's expecting.
+    if (AH.searchpath != NIL) {
+        return;
+    }
+    if (schemaName == NIL or schemaName == "" or (AH.currSchema != NIL and AH.currSchema == schemaName)) {
+        return;
+    }
+    # no need to do anything
+    let qry = ByteBuf();
+    qry.puts("SET search_path = " + fmtId(schemaName));
+    if (schemaName != "pg_catalog") {
+        qry.puts(", pg_catalog");
+    }
+    if (RestoringToDB(AH)) {
+        let res: PGresult? = connExec(AH.connection!, qry.text());
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            warn_or_exit_horribly(AH, "could not set \"search_path\" to \"" + schemaName + "\": " +
+                PQerrorMessage(AH.connection!));
+        }
+    } else {
+        ahputs(AH, qry.text() + ";\n\n");
+    }
+    AH.currSchema = schemaName;
+}
+
+## Issue the commands to select the specified tablespace as the current one
+## in the target database.
+pub safe func _selectTablespace(AH0: ArchiveHandle, tablespace: string): void {
+    var AH = AH0;
+    let ropt: RestoreOptions = AH.ropt!;
+    # do nothing in --no-tablespaces mode
+    if (ropt.noTablespace != 0) {
+        return;
+    }
+    let have = AH.currTablespace;
+    let want = tablespace;
+    # no need to do anything for non-tablespace object
+    if (want == NIL) {
+        return;
+    }
+    if (have != NIL and want == have) {
+        return;
+    }
+    # no need to do anything
+    let qry = ByteBuf();
+    if (want == "") {
+        # We want the tablespace to be the database's default
+        qry.puts("SET default_tablespace = ''");
+    } else {
+        # We want an explicit tablespace
+        qry.puts("SET default_tablespace = " + fmtId(want));
+    }
+    if (RestoringToDB(AH)) {
+        let res: PGresult? = connExec(AH.connection!, qry.text());
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            warn_or_exit_horribly(AH, "could not set \"default_tablespace\" to " + fmtId(want) + ": " +
+                PQerrorMessage(AH.connection!));
+        }
+    } else {
+        ahputs(AH, qry.text() + ";\n\n");
+    }
+    AH.currTablespace = want;
+}
+
+## Set the proper default_table_access_method value for the table.
+pub safe func _selectTableAccessMethod(AH0: ArchiveHandle, tableam: string): void {
+    var AH = AH0;
+    let ropt: RestoreOptions = AH.ropt!;
+    # do nothing in --no-table-access-method mode
+    if (ropt.noTableAm != 0) {
+        return;
+    }
+    let have = AH.currTableAm;
+    let want = tableam;
+    if (want == NIL) {
+        return;
+    }
+    if (have != NIL and want == have) {
+        return;
+    }
+    let cmd = ByteBuf();
+    cmd.puts("SET default_table_access_method = " + fmtId(want) + ";");
+    if (RestoringToDB(AH)) {
+        let res: PGresult? = connExec(AH.connection!, cmd.text());
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            warn_or_exit_horribly(AH, "could not set \"default_table_access_method\": " +
+                PQerrorMessage(AH.connection!));
+        }
+    } else {
+        ahputs(AH, cmd.text() + "\n\n");
+    }
+    AH.currTableAm = want;
+}
+
+## Set the proper default table access method for a table without storage.
+## Currently, this is required only for partitioned tables with a table AM.
+pub safe func _printTableAccessMethodNoStorage(AH: ArchiveHandle, te: TocEntry): void {
+    let ropt: RestoreOptions = AH.ropt!;
+    let tableam = te.tableam;
+    # do nothing in --no-table-access-method mode
+    if (ropt.noTableAm != 0) {
+        return;
+    }
+    if (tableam == NIL) {
+        return;
+    }
+    let cmd = ByteBuf();
+    cmd.puts("ALTER TABLE ");
+    cmd.puts(fmtQualifiedId(te.nsp, te.tag) + " ");
+    cmd.puts("SET ACCESS METHOD " + fmtId(tableam) + ";");
+    if (RestoringToDB(AH)) {
+        let res: PGresult? = connExec(AH.connection!, cmd.text());
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            warn_or_exit_horribly(AH, "could not alter table access method: " + PQerrorMessage(AH.connection!));
+        }
+    } else {
+        ahputs(AH, cmd.text() + "\n\n");
+    }
+}
+
+## Extract an object description for a TOC entry, and append it to buf.
+##
+## This is used for ALTER ... OWNER TO.
+##
+## If the object type has no owner, do nothing.
+pub safe func _getObjectDescription(buf: ByteBuf, te: TocEntry): void {
+    let type_ = te.desc;
+    # objects that don't require special decoration
+    if (type_ == "COLLATION" or type_ == "CONVERSION" or type_ == "DOMAIN" or type_ == "FOREIGN TABLE" or
+        type_ == "MATERIALIZED VIEW" or type_ == "SEQUENCE" or type_ == "STATISTICS" or type_ == "TABLE" or
+        type_ == "TEXT SEARCH DICTIONARY" or type_ == "TEXT SEARCH CONFIGURATION" or type_ == "TYPE" or
+        type_ == "VIEW" or type_ == "DATABASE" or type_ == "PROCEDURAL LANGUAGE" or type_ == "SCHEMA" or
+        type_ == "EVENT TRIGGER" or type_ == "FOREIGN DATA WRAPPER" or type_ == "SERVER" or
+        type_ == "PUBLICATION" or type_ == "SUBSCRIPTION") {
+        # non-schema-specified objects
+        buf.puts(type_ + " ");
+        if (te.nsp != NIL and te.nsp != "") {
+            buf.puts(fmtId(te.nsp) + ".");
+        }
+        buf.puts(fmtId(te.tag));
+        # LOs just have a name, but it's numeric so must not use fmtId
+    } else if (type_ == "BLOB") {
+        buf.puts("LARGE OBJECT " + te.tag);
+        # These object types require additional decoration.  Fortunately, the
+        # information needed is exactly what's in the DROP command.
+    } else if (type_ == "AGGREGATE" or type_ == "FUNCTION" or type_ == "OPERATOR" or type_ == "OPERATOR CLASS" or
+        type_ == "OPERATOR FAMILY" or type_ == "PROCEDURE") {
+        if (not te.dropStmt.startsWith("DROP ")) {
+            throw pgFatal("unexpected DROP statement for object type \"" + type_ + "\" -- perhaps a corrupt TOC");
+        }
+        # Chop "DROP " off the front
+        var last = te.dropStmt.length();
+        # Strip off any ';' or '\n' at the end
+        while (last > 5 and (te.dropStmt.substring(last - 1, last) == "\n" or
+            te.dropStmt.substring(last - 1, last) == ";")) { last = last - 1; }
+        buf.puts(te.dropStmt.substring(5, last));
+        # these object types don't have separate owners
+    } else if (type_ == "CAST" or type_ == "CHECK CONSTRAINT" or type_ == "CONSTRAINT" or
+        type_ == "DATABASE PROPERTIES" or type_ == "DEFAULT" or type_ == "FK CONSTRAINT" or type_ == "INDEX" or
+        type_ == "RULE" or type_ == "TRIGGER" or type_ == "ROW SECURITY" or type_ == "POLICY" or
+        type_ == "USER MAPPING") {
+        # do nothing
+    } else {
+        throw pgFatal("don't know how to set owner for object type \"" + type_ + "\"");
+    }
+}
+
+## Emit the SQL commands to create the object represented by a TOC entry
+##
+## This now also includes issuing an ALTER OWNER command to restore the
+## object's ownership, if wanted.  But note that the object's permissions
+## will remain at default, until the matching ACL TOC entry is restored.
+pub safe func _printTocEntry(AH0: ArchiveHandle, te0: TocEntry, pfx: string): void {
+    var AH = AH0;
+    var te = te0;
+    let ropt: RestoreOptions = AH.ropt!;
+    # Select owner, schema, tablespace and default AM as necessary. The
+    # default access method for partitioned tables is handled after
+    # generating the object definition, as it requires an ALTER command
+    # rather than SET.
+    _becomeOwner(AH, te);
+    _selectOutputSchema(AH, te.nsp);
+    _selectTablespace(AH, te.tablespace);
+    if (te.relkind != RELKIND_PARTITIONED_TABLE) {
+        _selectTableAccessMethod(AH, te.tableam);
+    }
+    # Emit header comment for item
+    if (AH.noTocComments == 0) {
+        ahputs(AH, "--\n");
+        if (AH.verbose != 0) {
+            ahputs(AH, "-- TOC entry " + te.dumpId.to_string() + " (class " + te.catalogId.tableoid.to_string() +
+                " OID " + te.catalogId.oid.to_string() + ")\n");
+            if (te.nDeps > 0) {
+                ahputs(AH, "-- Dependencies:");
+                for (var i = 0; i < te.nDeps; i = i + 1) {
+                    ahputs(AH, " " + te.dependencies[i].to_string());
+                }
+                ahputs(AH, "\n");
+            }
+        }
+        let sanitized_name = sanitize_line(te.tag, false);
+        let sanitized_schema = sanitize_line(te.nsp, true);
+        let sanitized_owner = sanitize_line(pick(ropt.noOwner != 0, NIL, te.owner), true);
+        ahputs(AH, "-- " + pfx + "Name: " + sanitized_name + "; Type: " + te.desc + "; Schema: " +
+            sanitized_schema + "; Owner: " + sanitized_owner);
+        if (te.tablespace != NIL and te.tablespace.byteLength() > 0 and ropt.noTablespace == 0) {
+            let sanitized_tablespace = sanitize_line(te.tablespace, false);
+            ahputs(AH, "; Tablespace: " + sanitized_tablespace);
+        }
+        ahputs(AH, "\n");
+        AH.fmt!.PrintExtraToc(AH, te);
+        ahputs(AH, "--\n\n");
+    }
+    # Actually print the definition.  Normally we can just print the defn
+    # string if any, but we have four special cases:
+    #
+    # 1. A crude hack for suppressing AUTHORIZATION clause that old pg_dump
+    # versions put into CREATE SCHEMA.  Don't mutate the variant for schema
+    # "public" that is a comment.  We have to do this when --no-owner mode is
+    # selected.  This is ugly, but I see no other good way ...
+    #
+    # 2. BLOB METADATA entries need special processing since their defn
+    # strings are just lists of OIDs, not complete SQL commands.
+    #
+    # 3. ACL LARGE OBJECTS entries need special processing because they
+    # contain only one copy of the ACL GRANT/REVOKE commands, which we must
+    # apply to each large object listed in the associated BLOB METADATA.
+    #
+    # 4. Entries with a defnDumper need to call it to generate the
+    # definition.  This is primarily intended to provide a way to save memory
+    # for objects that would otherwise need a lot of it (e.g., statistics
+    # data).
+    if (ropt.noOwner != 0 and te.desc == "SCHEMA" and not te.defn.startsWith("--")) {
+        ahputs(AH, "CREATE SCHEMA " + fmtId(te.tag) + ";\n\n\n");
+    } else if (te.desc == "BLOB METADATA") {
+        IssueCommandPerBlob(AH, te, "SELECT pg_catalog.lo_create('", "')");
+    } else if (te.desc == "ACL" and te.tag.startsWith("LARGE OBJECTS")) {
+        IssueACLPerBlob(AH, te);
+    } else if (te.defnLen != 0 and AH.format != archTar) {
+        # If defnLen is set, the defnDumper has already been called for this
+        # TOC entry.  We don't normally expect a defnDumper to be called for
+        # a TOC entry a second time in _printTocEntry(), but there's an
+        # exception.  The tar format first calls WriteToc(), which scans the
+        # entire TOC, and then it later calls RestoreArchive() to generate
+        # restore.sql, which scans the TOC again.  There doesn't appear to be
+        # a good way to prevent a second defnDumper call in this case without
+        # storing the definition in memory, which defeats the purpose.  This
+        # second defnDumper invocation should generate the same output as the
+        # first, but even if it doesn't, the worst-case scenario is that
+        # restore.sql might have different statistics data than the archive.
+        #
+        # In all other cases, encountering a TOC entry a second time in
+        # _printTocEntry() is unexpected, so we fail because one of our
+        # assumptions must no longer hold true.
+        #
+        # XXX This is a layering violation, but the alternative is an awkward
+        # and complicated callback infrastructure for this special case. This
+        # might be worth revisiting in the future.
+        throw pgFatal("unexpected TOC entry in _printTocEntry(): " + te.dumpId.to_string() + " " + te.desc + " " +
+            te.tag);
+    } else if (te.defnDumper != 0) {
+        let defn = AH.dumpers!.dumpDefn(AH, te.defnDumper, te.defnDumperArg);
+        ahputs(AH, defn + "\n\n");
+        te.defnLen = defn.byteLength() + 2;
+    } else if (te.defn != NIL and te.defn.byteLength() > 0) {
+        ahputs(AH, te.defn + "\n\n");
+        # If the defn string contains multiple SQL commands, txn_size mode
+        # should count it as N actions not one.  But rather than build a full
+        # SQL parser, approximate this by counting semicolons.  One case
+        # where that tends to be badly fooled is function definitions, so
+        # ignore them.  (restore_toc_entry will count one action anyway.)
+        if (ropt.txn_size > 0 and te.desc != "FUNCTION" and te.desc != "PROCEDURE") {
+            let nsemis = te.defn.split(";").length() - 1;
+            if (nsemis > 1) {
+                AH.txnCount = AH.txnCount + (nsemis - 1);
+            }
+        }
+    }
+    # If we aren't using SET SESSION AUTH to determine ownership, we must
+    # instead issue an ALTER OWNER command.  Schema "public" is special; when
+    # a dump emits a comment in lieu of creating it, we use ALTER OWNER even
+    # when using SET SESSION for all other objects.  We assume that anything
+    # without a DROP command is not a separately ownable object.
+    if (ropt.noOwner == 0 and (ropt.use_setsessauth == 0 or (te.desc == "SCHEMA" and te.defn.startsWith("--"))) and
+        te.owner != NIL and te.owner.byteLength() > 0 and te.dropStmt != NIL and te.dropStmt.byteLength() > 0) {
+        if (te.desc == "BLOB METADATA") {
+            # BLOB METADATA needs special code to handle multiple LOs
+            let cmdEnd = " OWNER TO " + fmtId(te.owner);
+            IssueCommandPerBlob(AH, te, "ALTER LARGE OBJECT ", cmdEnd);
+        } else {
+            # For all other cases, we can use _getObjectDescription
+            let temp = ByteBuf();
+            _getObjectDescription(temp, te);
+            # If _getObjectDescription() didn't fill the buffer, then there
+            # is no owner.
+            if (temp.len() > 0) {
+                ahputs(AH, "ALTER " + temp.text() + " OWNER TO " + fmtId(te.owner) + ";\n\n");
+            }
+        }
+    }
+    # Select a partitioned table's default AM, once the table definition has
+    # been generated.
+    if (te.relkind == RELKIND_PARTITIONED_TABLE) {
+        _printTableAccessMethodNoStorage(AH, te);
+    }
+    # If it's an ACL entry, it might contain SET SESSION AUTHORIZATION
+    # commands, so we can no longer assume we know the current auth setting.
+    if (_tocEntryIsACL(te)) {
+        AH.currUser = NIL;
+    }
+}
+
+pub safe func _disableTriggersIfNecessary(AH: ArchiveHandle, te: TocEntry): void {
+    let ropt: RestoreOptions = AH.ropt!;
+    # This hack is only needed in a data-only restore
+    if (ropt.dumpSchema or ropt.disable_triggers == 0) {
+        return;
+    }
+    dumpLog().info("disabling triggers for " + te.tag);
+    # Become superuser if possible, since they are the only ones who can
+    # disable constraint triggers.  If -S was not given, assume the initial
+    # user identity is a superuser.  (XXX would it be better to become the
+    # table owner?)
+    _becomeUser(AH, ropt.superuser);
+    # Disable them.
+    ahputs(AH, "ALTER TABLE " + fmtQualifiedId(te.nsp, te.tag) + " DISABLE TRIGGER ALL;\n\n");
+}
+
+pub safe func _enableTriggersIfNecessary(AH: ArchiveHandle, te: TocEntry): void {
+    let ropt: RestoreOptions = AH.ropt!;
+    # This hack is only needed in a data-only restore
+    if (ropt.dumpSchema or ropt.disable_triggers == 0) {
+        return;
+    }
+    dumpLog().info("enabling triggers for " + te.tag);
+    # Become superuser if possible, since they are the only ones who can
+    # disable constraint triggers.  If -S was not given, assume the initial
+    # user identity is a superuser.  (XXX would it be better to become the
+    # table owner?)
+    _becomeUser(AH, ropt.superuser);
+    # Enable them.
+    ahputs(AH, "ALTER TABLE " + fmtQualifiedId(te.nsp, te.tag) + " ENABLE TRIGGER ALL;\n\n");
+}
+
+## Detect whether a TABLE DATA TOC item is performing "load via partition
+## root", that is the target table is an ancestor partition rather than the
+## table the TOC item is nominally for.
+##
+## In newer archive files this can be detected by checking for a special
+## comment placed in te->defn.  In older files we have to fall back to seeing
+## if the COPY statement targets the named table or some other one.  This
+## will not work for data dumped as INSERT commands, so we could give a false
+## negative in that case; fortunately, that's a rarely-used option.
+pub safe func is_load_via_partition_root(te: TocEntry): bool {
+    if (te.defn != NIL and te.defn.startsWith("-- load via partition root ")) {
+        return true;
+    }
+    if (te.copyStmt != NIL and te.copyStmt != "") {
+        let copyStmt = ByteBuf();
+        # Build the initial part of the COPY as it would appear if the
+        # nominal target table is the actual target.  If we see anything
+        # else, it must be a load-via-partition-root case.
+        copyStmt.puts("COPY " + fmtQualifiedId(te.nsp, te.tag) + " ");
+        return not te.copyStmt.startsWith(copyStmt.text());
+    }
+    # Assume it's not load-via-partition-root
+    return false;
+}
+
+## Restore a single TOC item.  Used in both parallel and non-parallel restore;
+## is_parallel is true if we are in a worker child process.
+##
+## Returns 0 normally, but WORKER_CREATE_DONE or WORKER_INHIBIT_DATA if
+## the parallel parent has to make the corresponding status update.
+pub safe func restore_toc_entry(AH0: ArchiveHandle, te: TocEntry, is_parallel: bool): int {
+    var AH = AH0;
+    let ropt: RestoreOptions = AH.ropt!;
+    var status = WORKER_OK;
+    AH.currentTE = Some(te);
+    # Dump any relevant dump warnings to stderr
+    if (ropt.suppressDumpWarnings == 0 and te.desc == "WARNING") {
+        if (ropt.dumpSchema and te.defn != NIL and te.defn.byteLength() != 0) {
+            dumpLog().warning("warning from original dump file: " + te.defn);
+        } else if (te.copyStmt != NIL and te.copyStmt.byteLength() != 0) {
+            dumpLog().warning("warning from original dump file: " + te.copyStmt);
+        }
+    }
+    # Work out what, if anything, we want from this entry
+    let reqs = te.reqs;
+    var defnDumped = false;
+    # If it has a schema component that we want, then process that
+    if ((reqs & REQ_SCHEMA) != 0) {
+        var object_is_db = false;
+        # In --transaction-size mode, must exit our transaction block to
+        # create a database or set its properties.
+        if (te.desc == "DATABASE" or te.desc == "DATABASE PROPERTIES") {
+            object_is_db = true;
+            if (ropt.txn_size > 0) {
+                if (AH.connection != None) {
+                    CommitTransaction(AH);
+                } else {
+                    ahputs(AH, "COMMIT;\n\n");
+                }
+            }
+        }
+        # Show namespace in log message if available
+        if (te.nsp != NIL) {
+            dumpLog().info("creating " + te.desc + " \"" + te.nsp + "." + te.tag + "\"");
+        } else {
+            dumpLog().info("creating " + te.desc + " \"" + te.tag + "\"");
+        }
+        _printTocEntry(AH, te, "");
+        defnDumped = true;
+        if (te.desc == "TABLE") {
+            if (AH.lastErrorTE == Some(te)) {
+                # We failed to create the table. If
+                # --no-data-for-failed-tables was given, mark the
+                # corresponding TABLE DATA to be ignored.
+                #
+                # In the parallel case this must be done in the parent, so we
+                # just set the return value.
+                if (ropt.noDataForFailedTables != 0) {
+                    if (is_parallel) {
+                        status = WORKER_INHIBIT_DATA;
+                    } else {
+                        inhibit_data_for_failed_table(AH, te);
+                    }
+                }
+            } else {
+                # We created the table successfully.  Mark the corresponding
+                # TABLE DATA for possible truncation.
+                #
+                # In the parallel case this must be done in the parent, so we
+                # just set the return value.
+                if (is_parallel) {
+                    status = WORKER_CREATE_DONE;
+                } else {
+                    mark_create_done(AH, te);
+                }
+            }
+        }
+        # If we created a DB, connect to it.  Also, if we changed DB
+        # properties, reconnect to ensure that relevant GUC settings are
+        # applied to our session.  (That also restarts the transaction block
+        # in --transaction-size mode.)
+        if (object_is_db) {
+            dumpLog().info("connecting to new database \"" + te.tag + "\"");
+            _reconnectToDB(AH, te.tag);
+        }
+    }
+    # If it has a data component that we want, then process that
+    if ((reqs & REQ_DATA) != 0) {
+        # hadDumper will be set if there is genuine data component for this
+        # node. Otherwise, we need to check the defn field for statements
+        # that need to be executed in data-only restores.
+        if (te.hadDumper) {
+            _printTocEntry(AH, te, "Data for ");
+            if (te.desc == "BLOBS" or te.desc == "BLOB COMMENTS") {
+                dumpLog().info("processing " + te.desc);
+                _selectOutputSchema(AH, "pg_catalog");
+                # Send BLOB COMMENTS data to ExecuteSimpleCommands()
+                if (te.desc == "BLOB COMMENTS") {
+                    AH.outputKind = OUTPUT_OTHERDATA;
+                }
+                AH.fmt!.PrintTocData(AH, te);
+                AH.outputKind = OUTPUT_SQLCMDS;
+            } else {
+                _disableTriggersIfNecessary(AH, te);
+                # Select owner and schema as necessary
+                _becomeOwner(AH, te);
+                _selectOutputSchema(AH, te.nsp);
+                dumpLog().info("processing data for table \"" + te.nsp + "." + te.tag + "\"");
+                # In parallel restore, if we created the table earlier in
+                # this run (so that we know it is empty) and we are not
+                # restoring a load-via-partition-root data item then we
+                # wrap the COPY in a transaction and precede it with a
+                # TRUNCATE.  If wal_level is set to minimal this prevents
+                # WAL-logging the COPY.  This obtains a speedup similar
+                # to that from using single_txn mode in non-parallel
+                # restores.
+                #
+                # We mustn't do this for load-via-partition-root cases
+                # because some data might get moved across partition
+                # boundaries, risking deadlock and/or loss of previously
+                # loaded data.  (We assume that all partitions of a
+                # partitioned table will be treated the same way.)
+                let use_truncate = is_parallel and te.created and not is_load_via_partition_root(te);
+                if (use_truncate) {
+                    # Parallel restore is always talking directly to a
+                    # server, so no need to see if we should issue BEGIN.
+                    StartTransaction(AH);
+                    # Issue TRUNCATE with ONLY so that child tables are
+                    # not wiped.
+                    ahputs(AH, "TRUNCATE TABLE ONLY " + fmtQualifiedId(te.nsp, te.tag) + ";\n\n");
+                }
+                # If we have a copy statement, use it.
+                if (te.copyStmt != NIL and te.copyStmt.byteLength() > 0) {
+                    ahputs(AH, te.copyStmt);
+                    AH.outputKind = OUTPUT_COPYDATA;
+                } else {
+                    AH.outputKind = OUTPUT_OTHERDATA;
+                }
+                AH.fmt!.PrintTocData(AH, te);
+                # Terminate COPY if needed.
+                if (AH.outputKind == OUTPUT_COPYDATA and RestoringToDB(AH)) {
+                    EndDBCopyMode(AH, te.tag);
+                }
+                AH.outputKind = OUTPUT_SQLCMDS;
+                # close out the transaction started above
+                if (use_truncate) {
+                    CommitTransaction(AH);
+                }
+                _enableTriggersIfNecessary(AH, te);
+            }
+        } else if (not defnDumped) {
+            # If we haven't already dumped the defn part, do so now
+            dumpLog().info("executing " + te.desc + " " + te.tag);
+            _printTocEntry(AH, te, "");
+        }
+    }
+    # If it has a statistics component that we want, then process that
+    if ((reqs & REQ_STATS) != 0) {
+        _printTocEntry(AH, te, "Statistics for ");
+    }
+    # If we emitted anything for this TOC entry, that counts as one action
+    # against the transaction-size limit.  Commit if it's time to.
+    if ((reqs & ((REQ_SCHEMA | REQ_DATA) | REQ_STATS)) != 0 and ropt.txn_size > 0) {
+        AH.txnCount = AH.txnCount + 1;
+        if (AH.txnCount >= ropt.txn_size) {
+            if (AH.connection != None) {
+                CommitTransaction(AH);
+                StartTransaction(AH);
+            } else {
+                ahputs(AH, "COMMIT;\nBEGIN;\n\n");
+            }
+            AH.txnCount = 0;
+        }
+    }
+    if (AH.n_errors > 0 and status == WORKER_OK) {
+        status = WORKER_IGNORED_ERRORS;
+    }
+    return status;
+}
