@@ -75,3 +75,8 @@ Differences left:
   `tests/native/scripts.sh REFERENCE_BINDIR LOUP_BINDIR` compares the output of the scripts with that of the C programs.
 - pgbench: a thread of `-j` is a process that reports to the first one through a pipe (`source/bin/pgbench/run.loup`),
   because a Loup program has one thread. Random numbers follow upstream's order, so `--random-seed` gives the same runs.
+
+## pg_ctl and pg_config (E14.3)
+- pg_ctl passes `src/bin/pg_ctl/t` with upstream's server and initdb, and serves the TAP framework itself;
+  `tests/native/pg_ctl.sh REFERENCE_BINDIR LOUP_BINDIR` compares 53 calls. With the Loup server: not run yet.
+- pg_config passes `src/bin/pg_config/t`; compiler and flags are "not recorded".
