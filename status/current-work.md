@@ -1,5 +1,8 @@
 # Current work — 2026-12-08
 
+## Wave 15a (2026-12-22, cloud session, same branch)
+- status/wave15a-notes.md: server log, archiving and recovery, tools; not verified with a native server build yet.
+
 ## Waves 14s, 14t (2026-12-22, cloud session, same branch)
 - status/wave14s-notes.md: what they contain, what to run after a build, and the plan for locks that wait (E04.10).
 

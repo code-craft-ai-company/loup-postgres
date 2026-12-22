@@ -29,7 +29,7 @@ strict_deps = false
 separate = false
 
 [permissions]
-grant = ["fs", "proc"]
+grant = ["fs", "proc", "entropy"]
 M
     if (cd "$p" && loup build --runtime libos -o "$root/build/$tool" > build.log 2>&1); then
         echo "build/$tool"
