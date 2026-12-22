@@ -1,0 +1,205 @@
+@mode(host.dual)
+
+# autoprewarm: the blocks in the buffer pool are listed in autoprewarm.blocks and read back at the next start.
+# Upstream: contrib/pg_prewarm/autoprewarm.c. There are no background workers here: the server reads the list before it
+# accepts connections and writes it when it shuts down. Dumps in between (pg_prewarm.autoprewarm_interval) are not
+# done, so after a crash the list is the one of the last clean shutdown or of autoprewarm_dump_now().
+
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.storage.buffer.bufevict import (sharedBufferValid);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, bufRelFor, bufferPool);
+from backend.storage.smgr.smgr import (INVALID_PROC_NUMBER, RelFileLocator, smgr);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.error.server_log import (logAs);
+from backend.utils.fmgr.datum import (noRef);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, fcSession);
+from backend.utils.time.snapmgr import (MyProc);
+from contrib.relation_storage import (sharedBuffersOf);
+from port.filestore import (FileStore, errnoText);
+
+const AUTOPREWARM_FILE: string = "autoprewarm.blocks";
+const LEADER: string = "autoprewarm leader";
+
+class AutoPrewarmState {
+    ## pg_prewarm.autoprewarm.
+    pub var enabled: bool = true;
+    ## The PID that stands for the leader worker's; 0 while there is none.
+    pub var leader: int = 0;
+
+    pub func constructor() {}
+}
+
+var apw: AutoPrewarmState = AutoPrewarmState();
+
+pub func setAutoprewarm(on: bool): void {
+    var s = apw;
+    safe { s.enabled = on; }
+}
+
+func prewarmError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "autoprewarm.c", line, routine));
+}
+
+## BlockInfoRecord.
+struct BlockInfo {
+    let database: int;
+    let tablespace: int;
+    let filenumber: int;
+    let forknum: int;
+    let blocknum: int;
+}
+
+## The numbers of a line "a,b,c,d,e"; fewer when it is damaged.
+func numbersOf(line: string): list[int] {
+    var out: list[int] = [];
+    var v = 0;
+    var digits = 0;
+    for (var i = 0; i < line.byteLength(); i = i + 1) {
+        let c = line.byteAt(i) as int;
+        if (c >= 48 and c <= 57 and digits < 10) {
+            v = v * 10 + c - 48;
+            digits = digits + 1;
+        } else if (c == 44 and digits > 0) {
+            out.push(v);
+            v = 0;
+            digits = 0;
+        } else {
+            return out;
+        }
+    }
+    if (digits > 0) { out.push(v); }
+    return out;
+}
+
+## The records of the dump file's text.
+func parseBlocks(text: string): list[BlockInfo] {
+    let lines = text.split("\n");
+    let head = lines[0];
+    var n = -1;
+    if (head.startsWith("<<") and head.endsWith(">>")) {
+        let num = numbersOf(head.substring(2, head.length() - 2));
+        if (num.length() == 1) { n = num[0]; }
+    }
+    if (n < 0) {
+        throw prewarmError("could not read from file \"" + AUTOPREWARM_FILE + "\": Success", 340, "apw_load_buffers");
+    }
+    var out: list[BlockInfo] = [];
+    for (var i = 0; i < n; i = i + 1) {
+        var v: list[int] = [];
+        if (i + 1 < lines.length()) { v = numbersOf(lines[i + 1]); }
+        if (v.length() != 5) {
+            throw prewarmError("autoprewarm block dump file is corrupted at line " + (i + 1).to_string(), 357,
+                "apw_load_buffers");
+        }
+        out.push(BlockInfo(database = v[0], tablespace = v[1], filenumber = v[2], forknum = v[3], blocknum = v[4]));
+    }
+    return out;
+}
+
+## apw_load_buffers and the per-database workers: the listed blocks that still exist are read into the pool.
+safe func loadBuffers(store: FileStore, nbuffers: int): void {
+    var files = store;
+    let st = files.stat(AUTOPREWARM_FILE);
+    if (st.length() < 2) { return; }
+    let blocks = parseBlocks(bytesFromInts(files.readBytes(AUTOPREWARM_FILE, 0, st[0])).toString());
+    var total = blocks.length();
+    if (total > nbuffers) {
+        total = nbuffers;
+        logAs(LEADER, "LOG", "autoprewarm capping prewarmed blocks to " + nbuffers.to_string() +
+            " (shared_buffers size)");
+    }
+    var done = 0;
+    let s = smgr();
+    for (var i = 0; i < total; i = i + 1) {
+        let b = blocks[i];
+        let loc = RelFileLocator(b.tablespace, b.database, b.filenumber, INVALID_PROC_NUMBER);
+        if (b.forknum > 3 or not s.exists(loc.key(), b.forknum)) { continue; }
+        let br = bufRelFor(loc, b.forknum);
+        if (b.blocknum >= br.nblocks) { continue; }
+        let buf = ReadBuffer(br, b.blocknum);
+        ReleaseBuffer(buf);
+        done = done + 1;
+    }
+    logAs(LEADER, "LOG", "autoprewarm successfully prewarmed " + done.to_string() + " of " + total.to_string() +
+        " previously-loaded blocks");
+}
+
+## apw_dump_now: the number of blocks listed.
+safe func dumpNow(store: FileStore, nbuffers: int): int {
+    let pool = bufferPool();
+    var lines: list[string] = [];
+    for (var buf = 1; buf <= nbuffers and buf < pool.pages.length(); buf = buf + 1) {
+        if (not sharedBufferValid(pool, buf)) { continue; }
+        let br = pool.owner[buf];
+        let loc = br.loc;
+        lines.push(loc.dbOid.to_string() + "," + loc.spcOid.to_string() + "," + loc.relNumber.to_string() + "," +
+            br.fork.to_string() + "," + pool.blockOf[buf].to_string() + "\n");
+    }
+    let text = "<<" + lines.length().to_string() + ">>\n" + lines.join("");
+    var data: list[int] = [];
+    for (var i = 0; i < text.byteLength(); i = i + 1) { data.push(text.byteAt(i) as int); }
+    var files = store;
+    let tmp = AUTOPREWARM_FILE + ".tmp";
+    let bad = files.writeBytes(tmp, data);
+    if (bad != 0) {
+        throw prewarmError("could not open file \"" + tmp + "\": " + errnoText(bad), 750, "apw_dump_now");
+    }
+    let moved = files.rename(tmp, AUTOPREWARM_FILE);
+    if (moved != 0) {
+        throw prewarmError("could not rename file \"" + tmp + "\" to \"" + AUTOPREWARM_FILE + "\": " +
+            errnoText(moved), 750, "apw_dump_now");
+    }
+    return lines.length();
+}
+
+## autoprewarm_main's first half. An unusable list ends the worker, not the server.
+pub safe func autoprewarmStarts(store: FileStore, nbuffers: int, pid: int): void {
+    var s = apw;
+    if (not s.enabled) { return; }
+    s.leader = pid;
+    try {
+        loadBuffers(store, nbuffers);
+    } catch (PgError as e) {
+        logAs(LEADER, "ERROR", e.edata.message);
+        s.leader = 0;
+    }
+}
+
+## ... and its end: the last dump.
+pub safe func autoprewarmStops(store: FileStore, nbuffers: int): void {
+    if (apw.leader == 0) { return; }
+    try {
+        dumpNow(store, nbuffers);
+    } catch (PgError as e) {
+        logAs(LEADER, "ERROR", e.edata.message);
+    }
+}
+
+func buffersOfSession(fc: FunctionCallInfo): int {
+    let sess = fcSession(fc);
+    return sharedBuffersOf(sess.gucShow("shared_buffers", true) ?? "128MB");
+}
+
+pub func autoprewarm_start_worker(edits fc: FunctionCallInfo): int {
+    if (not apw.enabled) {
+        throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "autoprewarm is disabled", "autoprewarm.c",
+            829, "autoprewarm_start_worker"));
+    }
+    if (apw.leader != 0) {
+        throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "autoprewarm worker is already running under PID " + apw.leader.to_string(), "autoprewarm.c", 839,
+            "autoprewarm_start_worker"));
+    }
+    let n = buffersOfSession(fc);
+    safe {
+        autoprewarmStarts(xlogShared().store, n, MyProc().pid);
+        fc.setResult(noRef());
+    }
+    return 0;
+}
+
+pub func autoprewarm_dump_now(edits fc: FunctionCallInfo): int {
+    let n = buffersOfSession(fc);
+    safe { return dumpNow(xlogShared().store, n); }
+}

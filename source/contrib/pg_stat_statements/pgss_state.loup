@@ -1,0 +1,750 @@
+@mode(host.dual)
+
+# pg_stat_statements: the shared table of statement statistics and the SQL functions that read and reset it.
+# Upstream: contrib/pg_stat_statements/pg_stat_statements.c (pgss_store, entry_alloc, entry_dealloc, entry_reset,
+# pg_stat_statements_internal, pg_stat_statements_info). The sessions share this process, so the "shared memory" is a
+# module variable and the query texts are kept in the entries instead of an external file.
+
+import system.time;
+
+from backend.catalog.generated.pg_authid_d import (ROLE_PG_READ_ALL_STATS);
+from backend.nodes.generated.node_enums import (PLAN_STMT_CACHE_CUSTOM, PLAN_STMT_CACHE_GENERIC);
+from backend.utils.adt.acl_roles import (has_privs_of_role);
+from backend.utils.adt.numeric import (int64_to_numeric);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.datum import (Datum, Float8GetDatum, compositeDatum, noRef);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, InitMaterializedSRF, PGFunction, fcSession);
+from backend.utils.fmgr.funcapi import (get_call_result_type, tupleDescTypes);
+from backend.utils.init.miscinit import (GetUserId);
+from common.bytestr import (byteSub);
+from common.ryu_common import (bits_to_double, double_to_bits);
+from port.filestore import (FileStore);
+from port.libm import (sqrt);
+
+pub const PGSS_PLAN: int = 0;
+pub const PGSS_EXEC: int = 1;
+
+pub const PGSS_TRACK_NONE: int = 0;
+pub const PGSS_TRACK_TOP: int = 1;
+pub const PGSS_TRACK_ALL: int = 2;
+
+const USAGE_INIT: float = 1.0;
+const ASSUMED_MEDIAN_INIT: float = 10.0;
+const USAGE_DECREASE_FACTOR: float = 0.99;
+const STICKY_DECREASE_FACTOR: float = 0.50;
+const USAGE_DEALLOC_PERCENT: int = 5;
+
+const PGSS_DUMP_FILE: string = "pg_stat/pg_stat_statements.stat";
+const PGSS_FILE_HEADER: string = "loup pg_stat_statements 1";
+
+## GetCurrentTimestamp.
+func pgssNow(): int { return system.time.realtimeNs() / 1000 - 946684800000000; }
+
+## One statement's costs (what pgss_store gets from BufferUsage and WalUsage).
+pub struct PgssCost {
+    pub let ms: float = 0.0;
+    pub let rows: int = 0;
+    pub let blksHit: int = 0;
+    pub let blksRead: int = 0;
+    pub let blksDirtied: int = 0;
+    pub let walRecords: int = 0;
+    pub let walBytes: int = 0;
+}
+
+## Counters' times of one kind (planning or execution).
+class PgssTimes {
+    pub var calls: int = 0;
+    pub var total: float = 0.0;
+    pub var min: float = 0.0;
+    pub var max: float = 0.0;
+    pub var mean: float = 0.0;
+    pub var sumVar: float = 0.0;
+
+    pub func constructor() {}
+
+    pub modifier func add(t: float): void {
+        self.calls = self.calls + 1;
+        self.total = self.total + t;
+        if (self.calls == 1) {
+            self.min = t;
+            self.max = t;
+            self.mean = t;
+            return;
+        }
+        # Welford's method for accurately computing variance
+        let oldMean = self.mean;
+        self.mean = oldMean + (t - oldMean) / (self.calls as float);
+        self.sumVar = self.sumVar + (t - oldMean) * (t - self.mean);
+        # min = 0 and max = 0: the min/max statistics were reset
+        if (self.min == 0.0 and self.max == 0.0) {
+            self.min = t;
+            self.max = t;
+            return;
+        }
+        if (self.min > t) { self.min = t; }
+        if (self.max < t) { self.max = t; }
+    }
+
+    pub modifier func resetMinMax(): void {
+        self.min = 0.0;
+        self.max = 0.0;
+    }
+
+    pub func stddev(): float {
+        if (self.calls > 1) { return sqrt(self.sumVar / (self.calls as float)); }
+        return 0.0;
+    }
+}
+
+## pgssEntry.
+class PgssEntry {
+    pub let userid: int;
+    pub let dbid: int;
+    pub let queryid: int;
+    pub let toplevel: bool;
+    pub var text: string;
+    pub var plan: PgssTimes = PgssTimes();
+    pub var exec: PgssTimes = PgssTimes();
+    pub var usage: float = 0.0;
+    pub var rows: int = 0;
+    pub var blksHit: int = 0;
+    pub var blksRead: int = 0;
+    pub var blksDirtied: int = 0;
+    pub var walRecords: int = 0;
+    pub var walBytes: int = 0;
+    pub var genericCalls: int = 0;
+    pub var customCalls: int = 0;
+    pub var statsSince: int = 0;
+    pub var minmaxSince: int = 0;
+
+    pub func constructor(userid: int, dbid: int, queryid: int, toplevel: bool, text: string) {
+        self.userid = userid;
+        self.dbid = dbid;
+        self.queryid = queryid;
+        self.toplevel = toplevel;
+        self.text = text;
+        self.statsSince = pgssNow();
+        self.minmaxSince = self.statsSince;
+    }
+
+    ## IS_STICKY: neither planned nor executed yet.
+    pub func sticky(): bool { return self.plan.calls + self.exec.calls == 0; }
+
+    pub modifier func setUsage(u: float): void { self.usage = u; }
+
+    pub modifier func add(kind: int, c: PgssCost, planOrigin: int): void {
+        if (self.sticky()) { self.usage = USAGE_INIT; }
+        safe {
+            if (kind == PGSS_PLAN) { self.plan.add(c.ms); } else { self.exec.add(c.ms); }
+        }
+        self.usage = self.usage + 1.0;
+        self.rows = self.rows + c.rows;
+        self.blksHit = self.blksHit + c.blksHit;
+        self.blksRead = self.blksRead + c.blksRead;
+        self.blksDirtied = self.blksDirtied + c.blksDirtied;
+        self.walRecords = self.walRecords + c.walRecords;
+        self.walBytes = self.walBytes + c.walBytes;
+        if (planOrigin == PLAN_STMT_CACHE_GENERIC) { self.genericCalls = self.genericCalls + 1; }
+        if (planOrigin == PLAN_STMT_CACHE_CUSTOM) { self.customCalls = self.customCalls + 1; }
+    }
+
+    pub modifier func resetMinMax(now: int): void {
+        safe {
+            self.plan.resetMinMax();
+            self.exec.resetMinMax();
+        }
+        self.minmaxSince = now;
+    }
+
+    pub func key(): string { return pgssKey(self.userid, self.dbid, self.queryid, self.toplevel); }
+}
+
+func pgssKey(userid: int, dbid: int, queryid: int, toplevel: bool): string {
+    var t = "f";
+    if (toplevel) { t = "t"; }
+    return userid.to_string() + "/" + dbid.to_string() + "/" + queryid.to_string() + "/" + t;
+}
+
+## pgssSharedState and pgss_hash.
+class PgssShared {
+    pub var entries: dict[string, PgssEntry] = {};
+    pub var medianUsage: float = ASSUMED_MEDIAN_INIT;
+    pub var dealloc: int = 0;
+    pub var statsReset: int = 0;
+    ## pg_stat_statements.max and pg_stat_statements.save.
+    pub var max: int = 5000;
+    pub var save: bool = true;
+
+    pub func constructor() { self.statsReset = pgssNow(); }
+
+    ## entry_dealloc: the 5% least used entries go.
+    pub modifier func evict(): void {
+        var keys: list[string] = [];
+        var usages: list[float] = [];
+        for (k in self.entries.keys()) {
+            let e: PgssEntry = self.entries[k];
+            var x = e;
+            var factor = USAGE_DECREASE_FACTOR;
+            if (x.sticky()) { factor = STICKY_DECREASE_FACTOR; }
+            let u = x.usage * factor;
+            safe { x.setUsage(u); }
+            keys.push(k);
+            usages.push(u);
+        }
+        let order = usageOrder(usages);
+        let n = order.length();
+        if (n > 0) { self.medianUsage = usages[order[n / 2]]; }
+        var victims = n * USAGE_DEALLOC_PERCENT / 100;
+        if (victims < 10) { victims = 10; }
+        if (victims > n) { victims = n; }
+        for (var i = 0; i < victims; i = i + 1) { self.entries.remove(keys[order[i]]); }
+        # record that entries were removed
+        self.dealloc = self.dealloc + 1;
+    }
+
+    ## entry_alloc.
+    pub modifier func add(e0: PgssEntry, sticky: bool): void {
+        while (self.entries.length() >= self.max) { self.evict(); }
+        var e = e0;
+        var u = USAGE_INIT;
+        if (sticky) { u = self.medianUsage; }
+        safe { e.setUsage(u); }
+        self.entries[e.key()] = e;
+    }
+
+    pub modifier func resetGlobals(now: int): void {
+        self.dealloc = 0;
+        self.statsReset = now;
+    }
+
+    pub modifier func setLimits(max: int, save: bool): void {
+        self.max = max;
+        self.save = save;
+    }
+
+    pub modifier func setGlobals(dealloc: int, statsReset: int): void {
+        self.dealloc = dealloc;
+        self.statsReset = statsReset;
+    }
+
+    pub modifier func forget(key: string): void { self.entries.remove(key); }
+}
+
+## The positions of `xs` in ascending order of value (equal ones keep their order).
+func usageOrder(xs: list[float]): list[int] {
+    var order: list[int] = [];
+    for (var i = 0; i < xs.length(); i = i + 1) { order.push(i); }
+    var width = 1;
+    while (width < xs.length()) {
+        var out: list[int] = [];
+        var lo = 0;
+        while (lo < order.length()) {
+            var mid = lo + width;
+            if (mid > order.length()) { mid = order.length(); }
+            var hi = mid + width;
+            if (hi > order.length()) { hi = order.length(); }
+            var a = lo;
+            var b = mid;
+            while (a < mid or b < hi) {
+                var left = a < mid;
+                if (a < mid and b < hi) { left = xs[order[a]] <= xs[order[b]]; }
+                if (left) {
+                    out.push(order[a]);
+                    a = a + 1;
+                } else {
+                    out.push(order[b]);
+                    b = b + 1;
+                }
+            }
+            lo = hi;
+        }
+        order = out;
+        width = width * 2;
+    }
+    return order;
+}
+
+var pgss: Option[PgssShared] = None;
+
+## _PG_init under shared_preload_libraries.
+pub func pgssCreate(max: int, save: bool): void {
+    var s = PgssShared();
+    safe { s.setLimits(max, save); }
+    pgss = Some(s);
+}
+
+pub func pgssLoaded(): bool { return pgss != None; }
+
+pub func pgssSetSave(save: bool): void {
+    match (pgss) {
+        Some(x) => {
+            var s = x;
+            let m = s.max;
+            safe { s.setLimits(m, save); }
+        }
+        None => {}
+    }
+}
+
+func pgssShared(line: int, routine: string): PgssShared {
+    match (pgss) {
+        Some(s) => { return s; }
+        None => {}
+    }
+    throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "pg_stat_statements must be loaded via \"shared_preload_libraries\"", "pg_stat_statements.c", line, routine));
+}
+
+pub func pgssHasEntry(userid: int, dbid: int, queryid: int, toplevel: bool): bool {
+    match (pgss) {
+        Some(s) => { return s.entries.contains(pgssKey(userid, dbid, queryid, toplevel)); }
+        None => { return false; }
+    }
+}
+
+## pgss_store with a JumbleState: an entry without statistics that holds the normalized text.
+pub func pgssAddSticky(userid: int, dbid: int, queryid: int, toplevel: bool, text: string): void {
+    match (pgss) {
+        Some(x) => {
+            var s = x;
+            safe { s.add(PgssEntry(userid, dbid, queryid, toplevel, text), true); }
+        }
+        None => {}
+    }
+}
+
+## pgss_store of a statement's costs; `text` is used when there is no entry yet.
+pub func pgssCount(userid: int, dbid: int, queryid: int, toplevel: bool, text: string, kind: int, cost: PgssCost,
+        planOrigin: int): void {
+    match (pgss) {
+        Some(x) => {
+            var s = x;
+            let key = pgssKey(userid, dbid, queryid, toplevel);
+            if (not s.entries.contains(key)) {
+                safe { s.add(PgssEntry(userid, dbid, queryid, toplevel, text), false); }
+            }
+            var e = s.entries[key];
+            safe { e.add(kind, cost, planOrigin); }
+        }
+        None => {}
+    }
+}
+
+# ---------------------------------------------------------------- pg_stat_statements()
+
+const PGSS_V1_0: int = 0;
+const PGSS_V1_1: int = 1;
+const PGSS_V1_2: int = 2;
+const PGSS_V1_3: int = 3;
+const PGSS_V1_8: int = 8;
+const PGSS_V1_9: int = 9;
+const PGSS_V1_10: int = 10;
+const PGSS_V1_11: int = 11;
+const PGSS_V1_12: int = 12;
+const PGSS_V1_13: int = 13;
+
+## The number of result columns of an API version.
+func pgssColumns(version: int): int {
+    if (version == PGSS_V1_0) { return 14; }
+    if (version == PGSS_V1_1) { return 18; }
+    if (version == PGSS_V1_2) { return 19; }
+    if (version == PGSS_V1_3) { return 23; }
+    if (version == PGSS_V1_8) { return 32; }
+    if (version == PGSS_V1_9) { return 33; }
+    if (version == PGSS_V1_10) { return 43; }
+    if (version == PGSS_V1_11) { return 49; }
+    if (version == PGSS_V1_12) { return 52; }
+    return 54;
+}
+
+func wrongColumns(line: int): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, "incorrect number of output arguments",
+        "pg_stat_statements.c", line, "pg_stat_statements_internal"));
+}
+
+## The line of the elog of each version's check.
+func wrongColumnsLine(natts: int): int {
+    if (natts == 14) { return 1704; }
+    if (natts == 18) { return 1709; }
+    if (natts == 19) { return 1714; }
+    if (natts == 23) { return 1718; }
+    if (natts == 32) { return 1722; }
+    if (natts == 33) { return 1726; }
+    if (natts == 43) { return 1730; }
+    if (natts == 49) { return 1734; }
+    if (natts == 52) { return 1738; }
+    if (natts == 54) { return 1742; }
+    return 1745;
+}
+
+## One result row being built.
+class PgssRow {
+    pub var words: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var nulls: list[bool] = [];
+
+    pub func constructor() {}
+
+    pub modifier func word(v: int): void {
+        self.words.push(v);
+        self.refs.push(noRef());
+        self.nulls.push(false);
+    }
+
+    pub modifier func number(v: float): void { self.word(Float8GetDatum(v)); }
+
+    pub modifier func zeros(n: int): void { for (var i = 0; i < n; i = i + 1) { self.word(0); } }
+
+    pub modifier func value(d: Datum): void {
+        self.words.push(0);
+        self.refs.push(d);
+        self.nulls.push(false);
+    }
+
+    pub modifier func null_(): void {
+        self.words.push(0);
+        self.refs.push(noRef());
+        self.nulls.push(true);
+    }
+
+    pub modifier func times(t: PgssTimes, version: int, spread: bool): void {
+        self.word(t.calls);
+        self.number(t.total);
+        if (not spread) { return; }
+        self.number(t.min);
+        self.number(t.max);
+        self.number(t.mean);
+        self.number(t.stddev());
+    }
+}
+
+func boolWord(b: bool): int {
+    if (b) { return 1; }
+    return 0;
+}
+
+func pgssRow(e: PgssEntry, version: int, showtext: bool, allowed: bool): PgssRow {
+    var r = PgssRow();
+    safe {
+        r.word(e.userid);
+        r.word(e.dbid);
+        if (version >= PGSS_V1_9) { r.word(boolWord(e.toplevel)); }
+        if (allowed) {
+            if (version >= PGSS_V1_2) { r.word(e.queryid); }
+            if (showtext) { r.value(Datum.Text(e.text)); } else { r.null_(); }
+        } else {
+            if (version >= PGSS_V1_2) { r.null_(); }
+            if (showtext) { r.value(Datum.Text("<insufficient privilege>")); } else { r.null_(); }
+        }
+        if (version >= PGSS_V1_8) { r.times(e.plan, version, true); }
+        r.times(e.exec, version, version >= PGSS_V1_3);
+        r.word(e.rows);
+        r.word(e.blksHit);
+        r.word(e.blksRead);
+        if (version >= PGSS_V1_1) { r.word(e.blksDirtied); }
+        # shared_blks_written, then the local and temporary blocks
+        r.zeros(3);
+        if (version >= PGSS_V1_1) { r.word(0); }
+        r.zeros(3);
+        # I/O times: shared, local (1.11), temporary (1.10)
+        if (version >= PGSS_V1_1) { for (var i = 0; i < 2; i = i + 1) { r.number(0.0); } }
+        if (version >= PGSS_V1_11) { for (var i = 0; i < 2; i = i + 1) { r.number(0.0); } }
+        if (version >= PGSS_V1_10) { for (var i = 0; i < 2; i = i + 1) { r.number(0.0); } }
+        if (version >= PGSS_V1_8) {
+            r.word(e.walRecords);
+            r.word(0);
+            r.value(Datum.Numeric(int64_to_numeric(e.walBytes)));
+        }
+        if (version >= PGSS_V1_12) { r.word(0); }
+        # the JIT counters: nothing is compiled
+        if (version >= PGSS_V1_10) {
+            for (var i = 0; i < 4; i = i + 1) {
+                r.word(0);
+                r.number(0.0);
+            }
+        }
+        if (version >= PGSS_V1_11) {
+            r.word(0);
+            r.number(0.0);
+        }
+        if (version >= PGSS_V1_12) { r.zeros(2); }
+        if (version >= PGSS_V1_13) {
+            r.word(e.genericCalls);
+            r.word(e.customCalls);
+        }
+        if (version >= PGSS_V1_11) {
+            r.word(e.statsSince);
+            r.word(e.minmaxSince);
+        }
+    }
+    return r;
+}
+
+## pg_stat_statements_internal.
+func pgssInternal(edits fc: FunctionCallInfo, version0: int, showtext: bool): int {
+    let sess = fcSession(fc);
+    let userid = GetUserId();
+    var isAllowed = false;
+    var types: list[int] = [];
+    safe {
+        isAllowed = has_privs_of_role(sess.cache, userid, ROLE_PG_READ_ALL_STATS);
+        let shared0 = pgssShared(1689, "pg_stat_statements_internal");
+        let rt = get_call_result_type(fc);
+        match (rt.tupdesc) {
+            Some(d) => { types = tupleDescTypes(d); }
+            None => {}
+        }
+    }
+    let state = pgssShared(1689, "pg_stat_statements_internal");
+    var store = InitMaterializedSRF(edits: fc, 0, types);
+    var version = version0;
+    let natts = types.length();
+    # API version 1.1 is told from 1.0 by its number of columns
+    if (version == PGSS_V1_0 and natts == pgssColumns(PGSS_V1_1)) { version = PGSS_V1_1; }
+    if (natts != pgssColumns(version)) { throw wrongColumns(wrongColumnsLine(natts)); }
+    let entries = state.entries;
+    for (k in entries.keys()) {
+        let e: PgssEntry = entries[k];
+        if (e.sticky()) { continue; }
+        let r = pgssRow(e, version, showtext, isAllowed or e.userid == userid);
+        safe { store.putValues(r.words, r.refs, r.nulls); }
+    }
+    return 0;
+}
+
+func pg_stat_statements(edits fc: FunctionCallInfo): int { return pgssInternal(edits: fc, PGSS_V1_0, true); }
+func pg_stat_statements_1_2(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_2, fc.args[0] != 0);
+}
+func pg_stat_statements_1_3(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_3, fc.args[0] != 0);
+}
+func pg_stat_statements_1_8(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_8, fc.args[0] != 0);
+}
+func pg_stat_statements_1_9(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_9, fc.args[0] != 0);
+}
+func pg_stat_statements_1_10(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_10, fc.args[0] != 0);
+}
+func pg_stat_statements_1_11(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_11, fc.args[0] != 0);
+}
+func pg_stat_statements_1_12(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_12, fc.args[0] != 0);
+}
+func pg_stat_statements_1_13(edits fc: FunctionCallInfo): int {
+    return pgssInternal(edits: fc, PGSS_V1_13, fc.args[0] != 0);
+}
+
+func pg_stat_statements_info(edits fc: FunctionCallInfo): int {
+    let s = pgssShared(2044, "pg_stat_statements_info");
+    let types = [20, 1184];
+    let words = [s.dealloc, s.statsReset];
+    let refs = [noRef(), noRef()];
+    let nulls = [false, false];
+    safe { fc.setResult(compositeDatum(2249, -1, types, words, refs, nulls)); }
+    return 0;
+}
+
+# ---------------------------------------------------------------- reset
+
+## entry_reset: 0 stands for every user, database or query. Returns the time of the reset.
+func entry_reset(userid: int, dbid: int, queryid: int, minmaxOnly: bool): int {
+    var s = pgssShared(2689, "entry_reset");
+    let now = pgssNow();
+    let entries = s.entries;
+    let total = entries.length();
+    var removed = 0;
+    for (k in entries.keys()) {
+        let x: PgssEntry = entries[k];
+        if ((userid != 0 and x.userid != userid) or (dbid != 0 and x.dbid != dbid) or
+                (queryid != 0 and x.queryid != queryid)) {
+            continue;
+        }
+        if (minmaxOnly) {
+            var e = x;
+            safe { e.resetMinMax(now); }
+        } else {
+            safe { s.forget(k); }
+            removed = removed + 1;
+        }
+    }
+    if (total == removed) { safe { s.resetGlobals(now); } }
+    return now;
+}
+
+func pg_stat_statements_reset(edits fc: FunctionCallInfo): int {
+    let t = entry_reset(0, 0, 0, false);
+    return 0;
+}
+
+func pg_stat_statements_reset_1_7(edits fc: FunctionCallInfo): int {
+    let t = entry_reset(fc.args[0], fc.args[1], fc.args[2], false);
+    return 0;
+}
+
+func pg_stat_statements_reset_1_11(edits fc: FunctionCallInfo): int {
+    return entry_reset(fc.args[0], fc.args[1], fc.args[2], fc.args[3] != 0);
+}
+
+pub func pgssFunction(symbol: string): Option[PGFunction] {
+    if (symbol == "pg_stat_statements") { return Some(pg_stat_statements); }
+    if (symbol == "pg_stat_statements_1_2") { return Some(pg_stat_statements_1_2); }
+    if (symbol == "pg_stat_statements_1_3") { return Some(pg_stat_statements_1_3); }
+    if (symbol == "pg_stat_statements_1_8") { return Some(pg_stat_statements_1_8); }
+    if (symbol == "pg_stat_statements_1_9") { return Some(pg_stat_statements_1_9); }
+    if (symbol == "pg_stat_statements_1_10") { return Some(pg_stat_statements_1_10); }
+    if (symbol == "pg_stat_statements_1_11") { return Some(pg_stat_statements_1_11); }
+    if (symbol == "pg_stat_statements_1_12") { return Some(pg_stat_statements_1_12); }
+    if (symbol == "pg_stat_statements_1_13") { return Some(pg_stat_statements_1_13); }
+    if (symbol == "pg_stat_statements_info") { return Some(pg_stat_statements_info); }
+    if (symbol == "pg_stat_statements_reset") { return Some(pg_stat_statements_reset); }
+    if (symbol == "pg_stat_statements_reset_1_7") { return Some(pg_stat_statements_reset_1_7); }
+    if (symbol == "pg_stat_statements_reset_1_11") { return Some(pg_stat_statements_reset_1_11); }
+    return None;
+}
+
+# ---------------------------------------------------------------- the file kept while the server is down
+
+func floatBits(v: float): string { return double_to_bits(v).to_string(); }
+
+func timesText(t: PgssTimes): string {
+    return t.calls.to_string() + " " + floatBits(t.total) + " " + floatBits(t.min) + " " + floatBits(t.max) + " " +
+        floatBits(t.mean) + " " + floatBits(t.sumVar);
+}
+
+## The entries as text: a line of numbers for each, then its query text.
+func pgssDump(s: PgssShared): string {
+    var parts: list[string] = [PGSS_FILE_HEADER + "\n" + s.dealloc.to_string() + " " + s.statsReset.to_string() + "\n"];
+    let entries = s.entries;
+    for (k in entries.keys()) {
+        let e: PgssEntry = entries[k];
+        if (e.sticky()) { continue; }
+        parts.push(e.userid.to_string() + " " + e.dbid.to_string() + " " + e.queryid.to_string() + " " +
+            boolWord(e.toplevel).to_string() + " " + timesText(e.plan) + " " + timesText(e.exec) + " " +
+            floatBits(e.usage) + " " + e.rows.to_string() + " " + e.blksHit.to_string() + " " + e.blksRead.to_string() +
+            " " + e.blksDirtied.to_string() + " " + e.walRecords.to_string() + " " + e.walBytes.to_string() + " " +
+            e.genericCalls.to_string() + " " + e.customCalls.to_string() + " " + e.statsSince.to_string() + " " +
+            e.minmaxSince.to_string() + " " + e.text.byteLength().to_string() + "\n" + e.text + "\n");
+    }
+    return parts.join("");
+}
+
+## Reads the numbers of a line.
+class PgssReader {
+    let text: string;
+    pub var at: int = 0;
+
+    pub func constructor(text: string) { self.text = text; }
+
+    pub func atEnd(): bool { return self.at >= self.text.byteLength(); }
+
+    ## The next number and the character after it.
+    pub modifier func number(): int {
+        var neg = false;
+        if (not self.atEnd() and self.text.byteAt(self.at) == 45) {
+            neg = true;
+            self.at = self.at + 1;
+        }
+        var v = 0;
+        while (not self.atEnd()) {
+            let c = self.text.byteAt(self.at) as int;
+            self.at = self.at + 1;
+            if (c < 48 or c > 57) { break; }
+            # downwards: the lowest int has no positive counterpart
+            v = v * 10 - (c - 48);
+        }
+        if (neg) { return v; }
+        return 0 - v;
+    }
+
+    pub modifier func real(): float { return bits_to_double(self.number()); }
+
+    pub modifier func slice(n: int): string {
+        let s = byteSub(self.text, self.at, self.at + n);
+        self.at = self.at + n;
+        return s;
+    }
+
+    pub modifier func times(): PgssTimes {
+        var t = PgssTimes();
+        safe {
+            t.calls = self.number();
+            t.total = self.real();
+            t.min = self.real();
+            t.max = self.real();
+            t.mean = self.real();
+            t.sumVar = self.real();
+        }
+        return t;
+    }
+}
+
+## pgss_shmem_startup: the entries saved at the last shutdown; the file goes.
+pub safe func pgssRestore(store: FileStore): void {
+    match (pgss) {
+        None => { return; }
+        Some(x) => {
+            var s = x;
+            var files = store;
+            let st = files.stat(PGSS_DUMP_FILE);
+            if (st.length() < 2) { return; }
+            let raw = files.readBytes(PGSS_DUMP_FILE, 0, st[0]);
+            files.unlink(PGSS_DUMP_FILE);
+            if (not s.save) { return; }
+            let text = bytesFromInts(raw).toString();
+            if (not text.startsWith(PGSS_FILE_HEADER + "\n")) { return; }
+            var r = PgssReader(text);
+            r.at = PGSS_FILE_HEADER.byteLength() + 1;
+            let dealloc = r.number();
+            let since = r.number();
+            while (not r.atEnd()) {
+                let userid = r.number();
+                let dbid = r.number();
+                let queryid = r.number();
+                let toplevel = r.number() != 0;
+                var e = PgssEntry(userid, dbid, queryid, toplevel, "");
+                e.plan = r.times();
+                e.exec = r.times();
+                let usage = r.real();
+                e.rows = r.number();
+                e.blksHit = r.number();
+                e.blksRead = r.number();
+                e.blksDirtied = r.number();
+                e.walRecords = r.number();
+                e.walBytes = r.number();
+                e.genericCalls = r.number();
+                e.customCalls = r.number();
+                e.statsSince = r.number();
+                e.minmaxSince = r.number();
+                let n = r.number();
+                e.text = r.slice(n);
+                r.at = r.at + 1;
+                s.add(e, false);
+                e.setUsage(usage);
+            }
+            s.setGlobals(dealloc, since);
+        }
+    }
+}
+
+## pgss_shmem_shutdown.
+pub safe func pgssSave(store: FileStore): void {
+    match (pgss) {
+        None => {}
+        Some(s) => {
+            if (not s.save) { return; }
+            var files = store;
+            let text = pgssDump(s);
+            var data: list[int] = [];
+            for (var i = 0; i < text.byteLength(); i = i + 1) { data.push(text.byteAt(i) as int); }
+            files.mkdir("pg_stat");
+            let bad = files.writeBytes(PGSS_DUMP_FILE + ".tmp", data);
+            if (bad != 0) { return; }
+            files.rename(PGSS_DUMP_FILE + ".tmp", PGSS_DUMP_FILE);
+        }
+    }
+}

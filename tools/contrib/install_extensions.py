@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Install the control and script files of the extensions this server implements (what upstream's "make install" in
+contrib/ copies to share/extension and share/tsearch_data; the libraries themselves are part of the server, source/contrib/libraries.loup).
+
+    python3 -I tools/contrib/install_extensions.py DIR             # the contrib modules into DIR
+    python3 -I tools/contrib/install_extensions.py DIR --tests     # and those of src/test/modules/test_extensions
+    python3 -I tools/contrib/install_extensions.py DIR --upstream PATH   # another copy of the PostgreSQL source
+
+DIR is a share directory, or (without the dictionaries' rules) any directory to be named in extension_control_path.
+"""
+import argparse
+import os
+import re
+import shutil
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+
+
+def upstream_dir():
+    """The PostgreSQL source: the checkout's, or for a git worktree the main checkout's."""
+    for base in (ROOT, os.path.join(ROOT, "..", "..", "..")):
+        path = os.path.join(base, "third_party", "postgresql-19.0")
+        if os.path.isdir(os.path.join(path, "contrib")):
+            return path
+    sys.exit("install_extensions.py: no third_party/postgresql-19.0")
+
+
+def implemented_modules():
+    """moduleLibraries() of source/contrib/libraries.loup."""
+    with open(os.path.join(ROOT, "source", "contrib", "libraries.loup"), encoding="utf-8") as f:
+        text = f.read()
+    body = re.search(r"func moduleLibraries\(\): list\[string\] \{(.*?)\}", text, re.S).group(1)
+    return re.findall(r'"([^"]+)"', body)
+
+
+def install(source, share):
+    dest = os.path.join(share, "extension")
+    rules = os.path.join(share, "tsearch_data")
+    n = 0
+    for name in sorted(os.listdir(source)):
+        if name.endswith(".rules"):  # the dictionaries' files
+            os.makedirs(rules, exist_ok=True)
+            shutil.copyfile(os.path.join(source, name), os.path.join(rules, name))
+            n += 1
+        if name.endswith(".control") or (name.endswith(".sql") and "--" in name):
+            shutil.copyfile(os.path.join(source, name), os.path.join(dest, name))
+            n += 1
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dir")
+    ap.add_argument("--tests", action="store_true")
+    ap.add_argument("--upstream")
+    args = ap.parse_args()
+    upstream = args.upstream or upstream_dir()
+    dest = os.path.join(args.dir, "extension")
+    os.makedirs(dest, exist_ok=True)
+    n = 0
+    for module in implemented_modules():
+        source = os.path.join(upstream, "contrib", module)
+        if os.path.isdir(source):
+            n += install(source, args.dir)
+    if args.tests:
+        n += install(os.path.join(upstream, "src", "test", "modules", "test_extensions"), args.dir)
+    print("%d files in %s" % (n, args.dir))
+
+
+if __name__ == "__main__":
+    main()

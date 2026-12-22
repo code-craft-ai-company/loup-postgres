@@ -34,9 +34,9 @@ python3 -I tools/nodes/gen_node_support.py --verify   # the 11 C outputs byte-id
 | `copyfuncs.c` | `copyfuncs.loup`: `CopyWalker`, `copyObject` (custom: Const, A_Const, List, Bitmapset, ExtensibleNode) |
 | `equalfuncs.c` | `equalfuncs.loup`: `EqualWalker`, `equal` (custom: Const, A_Const, List, Bitmapset, ExtensibleNode) |
 | `common/d2s.c` (outDouble) | `source/common/d2s.loup` (from main's E09.2 Ryu port) |
+| `queryjumblefuncs.c` (generated part) | `queryjumble_fields.loup`: the fields `nodes/queryjumble.loup` hashes |
 
-Not generated: the queryjumble functions (they belong to the query-jumbling work), and node support for the
-types the headers mark `nodetag_only` or `no_copy_equal`/`no_read` (they have tags and classes but no walker
+Not generated: node support for the types the headers mark `nodetag_only` or `no_copy_equal`/`no_read` (they have tags and classes but no walker
 support, as upstream).
 
 ## Representation

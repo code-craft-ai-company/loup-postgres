@@ -31,6 +31,10 @@ REFBUILD_REL = os.path.join('third_party', 'pg-ref-build', 'src', 'backend', 'no
 PKG = 'backend.nodes.generated'
 
 
+# The nodes that carry their source text, a field of ours.
+SOURCE_TEXT_NODES = ('Query', 'PlannedStmt')
+
+
 def main_checkout_root():
     """The main checkout of this repository (third_party/ is gitignored, so a worktree lacks it)."""
     try:
@@ -348,6 +352,70 @@ class LoupEmitter:
                 lines.append('%s = w.%s("%s", %s, %s);' % (name, meth, f, name, ' | '.join(flags) or '0'))
         return lines
 
+    # -- queryjumblefuncs ------------------------------------------------------------------------------
+    def jumble_code(self, n, f):
+        """What queryjumblefuncs.funcs.c does with field f of node n: one JUMBLE_CODES letter."""
+        t = self.m.info[n]['types'][f]
+        attrs = self.m.attrs(n, f)
+        if 'query_jumble_ignore' in attrs:
+            return '-'
+        if 'custom_query_jumble' in attrs:
+            if (n, f) != ('RangeTblEntry', 'eref'):
+                raise nm.NodeGenError('no custom query jumbling for %s.%s' % (n, f))
+            return 'e'
+        if self.m.is_node_type_ref(t):
+            return 'q' if 'query_jumble_squash' in attrs else 'n'
+        if t == 'ParseLoc':
+            return 'l' if 'query_jumble_location' in attrs else '-'
+        if t == 'char*':
+            return 's'
+        if t in ('bool', 'char', 'int8', 'uint8'):
+            return '1'
+        if t in ('int16', 'uint16', 'AttrNumber', 'StrategyNumber'):
+            return '2'
+        if t in FLOAT_TYPES or t in ('int64', 'uint64', 'long', 'AclMode', 'Size', 'XLogRecPtr'):
+            return '8'
+        if t in INT_TYPES or t in self.m.enum_types:
+            return '4'
+        raise nm.NodeGenError('no query jumbling for %s.%s of type %s' % (n, f, t))
+
+    def emit_queryjumble(self):
+        """The fields of each node in the order `walk` hands them over, as JUMBLE_CODES letters."""
+        m = self.m
+        rows = []
+        for n in self.class_nodes():
+            if not self.concrete(n) or n in m.no_query_jumble or n in m.custom_query_jumble or n in m.alias_of:
+                continue
+            if n not in m.info:
+                continue
+            lines = self.walk_lines(n)
+            if lines is None:
+                if n not in ('Const', 'ExtensibleNode'):
+                    raise nm.NodeGenError('%s is jumbled but has no walk' % n)
+                continue
+            walked = [re.search(r' = w\.\w+\("([^"]+)"', x).group(1) for x in lines if ' = w.' in x]
+            if walked != list(m.info[n]['fields']):
+                raise nm.NodeGenError('%s: walk does not visit every field' % n)
+            rows.append((self.tagnum[n], n, ''.join(self.jumble_code(n, f) for f in walked)))
+        rows.sort()
+        out = [HEADER.format(sources='src/include/nodes/*.h (queryjumblefuncs.funcs.c)')]
+        out.append('# What query jumbling does with each field of a node, one letter per field in the order of its `walk`:\n'
+                   '# 1 2 4 8 append that many bytes, s a string, n a node, q a list of elements that may be squashed,\n'
+                   '# l the location of a constant, e the alias name (RangeTblEntry.eref), - ignore the field.\n'
+                   '# One "tag:letters" item per node; the nodes with a custom function are backend/nodes/queryjumble.loup\'s.\n\n')
+        out.append('pub const JUMBLE_FIELDS: string =\n')
+        text = []
+        cur = ''
+        for num, _, codes in rows:
+            item = '%d:%s ' % (num, codes)
+            if len(cur) + len(item) > 104:
+                text.append(cur)
+                cur = ''
+            cur += item
+        text.append(cur.rstrip())
+        out.append(' +\n'.join('    "%s"' % x for x in text) + ';\n')
+        return ''.join(out)
+
     # -- modules --------------------------------------------------------------------------------------
     def emit_nodetags(self):
         out = [HEADER.format(sources='src/include/nodes/*.h (nodetags.h, as gen_node_support.pl numbers it)')]
@@ -403,6 +471,9 @@ class LoupEmitter:
                     elif ltype.startswith('Bitmapset'):
                         uses.add('Bitmapset')
                     body.append('    pub var %s: %s = %s;   # %s\n' % (self.own_name(n, f), ltype, default, t))
+            if n in SOURCE_TEXT_NODES:
+                body.append('    ## The text the statement was parsed from (upstream passes it beside the tree): copied, never written.\n'
+                            '    pub var sourceText: string = "";\n')
             if abstract:
                 body.append('    pub func constructor(tag: int) { super(tag); }\n')
             elif n in self.has_sub:
@@ -414,6 +485,8 @@ class LoupEmitter:
             walk = self.walk_lines(n) if (self.concrete(n) and n not in m.alias_of) else None
             if walk:
                 body.append('    override pub modifier func walk(edits w: NodeWalker): void {\n')
+                if n in SOURCE_TEXT_NODES:
+                    walk = walk + ['self.sourceText = w.sourceF(self.sourceText);']
                 for line in walk:
                     body.append('        %s\n' % line)
                     for fl in re.findall(r'WF_\w+', line):
@@ -486,6 +559,7 @@ class LoupEmitter:
             'nodetags.loup': self.emit_nodetags(),
             'node_enums.loup': self.emit_enums(),
             'nodefactory.loup': self.emit_factory(),
+            'queryjumble_fields.loup': self.emit_queryjumble(),
         }
         for header, mod in MODULE_OF_HEADER.items():
             files[mod + '.loup'] = self.emit_class_module(header, mod)

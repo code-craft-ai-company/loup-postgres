@@ -22,7 +22,7 @@ Upstream: `utils/error/elog.c`, `csvlog.c`, `jsonlog.c`, `postmaster/syslogger.c
 
 Not done: `log_destination = syslog`; `log_parameter_max_length_on_error`; `log_lock_waits`, `log_temp_files`,
 `log_autovacuum_min_duration`, `log_replication_commands`, `log_*_stats`, `log_hostname`; the
-log's `DETAIL: Signal sent by PID ...` of a terminated session; `%P` (no parallel workers) and `%Q` (query ids).
+log's `DETAIL: Signal sent by PID ...` of a terminated session; `%P` (no parallel workers).
 
 Tests: `tests/unit/error/log_format_test.lpscr` (entries a PostgreSQL 19.0 server wrote, in all three formats),
 `tests/unit/tcop/session_log_test.lpscr` (which entries a session's statements produce),
