@@ -1,5 +1,8 @@
 # Current work — 2026-12-08
 
+## Waves 14s, 14t (2026-12-22, cloud session, same branch)
+- status/wave14s-notes.md: what they contain, what to run after a build, and the plan for locks that wait (E04.10).
+
 ## Wave 14r (2026-12-22, cloud session, branch claude/upbeat-fermat-kkbd4s)
 - Started from the last pushed main, so it does not contain waves 14o, 14p and 14q, which are on the lead's machine only.
   Merging them will conflict most in utility.loup, simple_query.loup, fmgrtab*.loup (regenerate) and the *_recv / *_send
