@@ -25,14 +25,16 @@ S
 }
 one() { # DIR NAME ARGS...: runs a program, its answers in $w/out
     local d=$1 p=$2; shift 2
-    (PATH=$d:$PATH; printf '%b' "$INPUT" | timeout 60 "$d/$p" "$@" > "$w/o" 2> "$w/e"; echo "rc $?" >> "$w/o")
+    (PATH=$d:$PATH; printf '%b' "$INPUT" | timeout 60 "$d/$p" "$@" 2> "$w/e" | head -c 100000 > "$w/o"; echo "rc ${PIPESTATUS[1]}" >> "$w/o")
     { cat "$w/o"; echo ---; cat "$w/e"; [ -z "$STATE" ] || q "$STATE"; } > "$w/$( [ "$d" = "$ref" ] && echo r || echo m)"
 }
 c() { # PROGRAM ARGS...: one comparison, each with a fresh start when $FRESH is set
     n=$((n + 1))
     [ -z "$FRESH" ] || setup; one "$ref" "$@"
     [ -z "$FRESH" ] || setup; one "$mine" "$@"
-    sed -i "s/OID [0-9]*/OID N/;s/[0-9.]* s\b/T s/g" "$w/r" "$w/m"
+    sed -i "s#^$ref/##;s#^$mine/##;s/OID [0-9]*/OID N/;s/[0-9.]* s\b/T s/g;s/usage: [0-9]* hits, [0-9]* reads, [0-9]* dirt/usage: N dirt/" "$w/r" "$w/m"
+    # Tables of the same size come in the order that the server happens to find them in
+    if [ "$1" = vacuumdb ] && cmp -s <(sort "$w/r") <(sort "$w/m"); then return; fi
     if ! cmp -s "$w/r" "$w/m"; then bad=$((bad + 1)); echo "== $*"; diff "$w/r" "$w/m" | head -${LINES_MAX:-20}; fi
 }
 for p in createdb dropdb createuser dropuser clusterdb vacuumdb reindexdb pg_isready; do
@@ -54,7 +56,7 @@ c createdb -e --locale-provider=builtin --builtin-locale=C.UTF-8 -T template0 -E
 c createdb -e --locale-provider=icu --icu-locale=en --icu-rules="'" -T template0 scr2; c createdb -e --locale='a'\''b' scr2
 c createdb -e --maintenance-db=nosuch scr2; c createdb -e --maintenance-db=scr1 scr2; c createdb -e postgres
 PGDATABASE=scr2 c createdb -e; c createdb -U nosuch scr2; c createdb -w -h /nosuch scr2; c createdb ''
-c dropdb -e scr1; c dropdb -e nosuch; c dropdb -e --if-exists nosuch; c dropdb; c dropdb -f -e scr1; c dropdb -e postgres
+c dropdb -e scr1; c dropdb -e nosuch; c dropdb -e --if-exists nosuch; c dropdb; c dropdb -f -e scr1; c dropdb -e --maintenance-db=postgres postgres
 INPUT='maybe\ny\n' c dropdb -i -e scr1; INPUT='n\n' c dropdb -i -e scr1; c dropdb --maintenance-db=scr1 scr1
 STATE="select rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls,
  rolconnlimit, rolvaliduntil, rolpassword is null, array(select m.rolname || a.admin_option from pg_auth_members a join

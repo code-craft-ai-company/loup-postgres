@@ -1,0 +1,320 @@
+@mode(host.native)
+
+# pgbench -i: makes and fills the tables. Upstream: src/bin/pgbench/pgbench.c.
+
+from bin.pgbench.options import (BenchOptions, PART_NONE, PART_RANGE, nowUs, seconds);
+from common.escaped_text import (unescapedBytes);
+from fe_utils.cancel import (cancelRequested, resetCancelConn, setCancelConn);
+from interfaces.libpq.fe_connect import (PQerrorMessage, PQfinish, PQserverVersion);
+from interfaces.libpq.fe_escape import (PQescapeIdentifier);
+from interfaces.libpq.fe_exec import (PQParam, PQendcopy, PQexec, PQexecParams, PQputCopyData);
+from interfaces.libpq.fe_result import (PQgetvalue, PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_COPY_IN, PGRES_TUPLES_OK, PGconn);
+from interfaces.libpq.libpq_sys import (writeStderr);
+from port.libm import (ceil);
+from port.process_sys import (collectInterrupts, isTty);
+from port.snprintf import (pg_snprintf_fixed);
+
+pub const ALL_INIT_STEPS: string = "dtgGvpf";
+const NTELLERS: int = 10;
+const NACCOUNTS: int = 100000;
+const SCALE_32BIT_THRESHOLD: int = 20000;
+const LOG_STEP_SECONDS: int = 5;
+## Rows are sent when they fill this many bytes.
+const COPY_CHUNK: int = 16384;
+
+const ALL_TABLES: string = "pgbench_accounts, pgbench_branches, pgbench_history, pgbench_tellers";
+
+## checkInitSteps.
+pub func checkInitSteps(opts: BenchOptions, steps: string): void {
+    if (steps == "") { opts.fatal("no initialization steps specified"); }
+    for (var i = 0; i < steps.length(); i = i + 1) {
+        let c = steps.substring(i, i + 1);
+        if (c != " " and not ALL_INIT_STEPS.contains(c)) {
+            opts.log.error("unrecognized initialization step \"" + c + "\"");
+            opts.log.errorDetail("Allowed step characters are: \"" + ALL_INIT_STEPS + "\".");
+            exit(1);
+        }
+    }
+}
+
+func appendNumber(edits out: list[int], n: int): void {
+    if (n >= 10) { appendNumber(edits: out, n / 10); }
+    out.push(48 + n % 10);
+}
+
+pub class Initializer {
+    let opts: BenchOptions;
+    let conn: PGconn;
+
+    pub func constructor(opts: BenchOptions, conn: PGconn) {
+        self.opts = opts;
+        self.conn = conn;
+    }
+
+    safe func execute(sql: string): void { self.opts.execute(self.conn, sql); }
+
+    ## `clause` and a tablespace, or nothing when it was not given.
+    safe func inTablespace(clause: string, name: string): string {
+        if (name == "") { return ""; }
+        var conn = self.conn;
+        return clause + (PQescapeIdentifier(edits: conn, name) ?? "");
+    }
+
+    func unlogged(on: bool): string {
+        if (on) { return " unlogged"; }
+        return "";
+    }
+
+    ## createPartitions: the partitions of pgbench_accounts.
+    safe func createPartitions(): void {
+        let o = self.opts;
+        let n = o.partitions;
+        writeStderr("creating " + n.to_string() + " partitions...\n");
+        for (var p = 1; p <= n; p = p + 1) {
+            var sql = "create" + self.unlogged(o.unloggedTables) + " table pgbench_accounts_" + p.to_string() +
+                "\n  partition of pgbench_accounts\n  for values ";
+            if (o.partitionMethod == PART_RANGE) {
+                # the first and last partitions are open-ended
+                let size = (NACCOUNTS * o.scale + n - 1) / n;
+                var first = "minvalue";
+                var last = "maxvalue";
+                if (p > 1) { first = ((p - 1) * size + 1).to_string(); }
+                if (p < n) { last = (p * size + 1).to_string(); }
+                sql = sql + "from (" + first + ") to (" + last + ")";
+            } else {
+                sql = sql + "with (modulus " + n.to_string() + ", remainder " + (p - 1).to_string() + ")";
+            }
+            # Per ddlinfo in initCreateTables, fillfactor is needed on table pgbench_accounts.
+            self.execute(sql + " with (fillfactor=" + o.fillfactor.to_string() + ")");
+        }
+    }
+
+    safe func createTable(name: string, columns: string, withFillfactor: bool): void {
+        let o = self.opts;
+        # Construct new create table statement.
+        var sql = "create" + self.unlogged(o.unloggedTables and o.partitionMethod == PART_NONE) + " table " + name +
+            "(" + columns + ")";
+        # Partition pgbench_accounts table
+        if (o.partitionMethod != PART_NONE and name == "pgbench_accounts") {
+            var how = "hash";
+            if (o.partitionMethod == PART_RANGE) { how = "range"; }
+            sql = sql + " partition by " + how + " (aid)";
+        } else if (withFillfactor) {
+            # fillfactor is only expected on actual tables
+            sql = sql + " with (fillfactor=" + o.fillfactor.to_string() + ")";
+        }
+        self.execute(sql + self.inTablespace(" tablespace ", o.tablespace));
+    }
+
+    ## initCreateTables.
+    safe func createTables(): void {
+        writeStderr("creating tables...\n");
+        # Note: TPC-B requires at least 100 bytes per row, and the "filler" fields in these table declarations were
+        # intended to comply with that. (The types of the columns depend on the scale.)
+        var aid = "aid    int";
+        if (self.opts.scale >= SCALE_32BIT_THRESHOLD) { aid = "aid bigint"; }
+        self.createTable("pgbench_history",
+            "tid int,bid int," + aid + ",delta int,mtime timestamp,filler char(22)", false);
+        self.createTable("pgbench_tellers", "tid int not null,bid int,tbalance int,filler char(84)", true);
+        self.createTable("pgbench_accounts", aid + " not null,bid int,abalance int,filler char(84)", true);
+        self.createTable("pgbench_branches", "bid int not null,bbalance int,filler char(88)", true);
+        if (self.opts.partitionMethod != PART_NONE) { self.createPartitions(); }
+    }
+
+    ## get_table_relkind.
+    safe func relkind(table: string): string {
+        var conn = self.conn;
+        let sql = "SELECT relkind FROM pg_catalog.pg_class WHERE oid=$1::pg_catalog.regclass";
+        let res = PQexecParams(edits: conn, sql, [], [PQParam(false, false, table, [])], 0);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            self.opts.log.error("query failed: " + PQerrorMessage(conn));
+            self.opts.log.errorDetail("Query was: " + sql);
+            exit(1);
+        }
+        return PQgetvalue(res!, 0, 0);
+    }
+
+    safe func put(data: list[int]): void {
+        var conn = self.conn;
+        if (PQputCopyData(edits: conn, data) != 1) { self.opts.fatal("PQputline failed"); }
+    }
+
+    ## initPopulateTable: `base` rows for each unit of the scale; the second column has `per` rows for each value (0:
+    ## there is none).
+    safe func populate(table: string, base: int, per: int, lastColumn: string): void {
+        var conn = self.conn;
+        let opts = self.opts;
+        let total = base * opts.scale;
+        var stay = false;
+        if (isTty(2)) { stay = true; }
+        var sql = "copy " + table + " from stdin";
+        # Use COPY with FREEZE on v14 and later for all ordinary tables
+        if (PQserverVersion(conn) >= 140000) {
+            if (self.relkind(table) == "r") { sql = sql + " with (freeze on)"; }
+        }
+        let res = PQexec(edits: conn, sql);
+        if (PQresultStatus(res) != PGRES_COPY_IN) {
+            opts.fatal("unexpected copy in result: " + PQerrorMessage(conn));
+        }
+        let ending = unescapedBytes("\t0\t" + lastColumn + "\n");
+        let start = nowUs();
+        var chars = 0;
+        var logInterval = 1;
+        var chunk: list[int] = [];
+        for (var j = 1; j <= total; j = j + 1) {
+            appendNumber(edits: chunk, j);
+            if (per > 0) {
+                chunk.push(9);
+                appendNumber(edits: chunk, (j - 1) / per + 1);
+            }
+            for (x in ending) { chunk.push(x); }
+            if (chunk.length() >= COPY_CHUNK) {
+                self.put(chunk);
+                chunk = [];
+                if (cancelRequested()) { break; }
+            }
+            # If we want to stick with the original logging, print a message each 100k inserted rows. If quiet, let's
+            # not call the timing for each row, but only each 100 rows
+            if (not opts.useQuiet) {
+                if (j % 100000 != 0) { continue; }
+            } else if (j % 100 != 0) {
+                continue;
+            }
+            let elapsed = seconds(nowUs() - start);
+            if (opts.useQuiet) {
+                # have we reached the next interval (or end)?
+                if (j != total and elapsed < ((logInterval * LOG_STEP_SECONDS) as float)) { continue; }
+                logInterval = ceil(elapsed / (LOG_STEP_SECONDS as float)) as int;
+            }
+            let remaining = ((total - j) as float) * elapsed / (j as float);
+            var line = j.to_string() + " of " + total.to_string() + " tuples (" + (j * 100 / total).to_string() +
+                "%) of " + table + " done (elapsed " + pg_snprintf_fixed(2, elapsed) + " s, remaining " +
+                pg_snprintf_fixed(2, remaining) + " s)";
+            let now = line.byteLength();
+            # If the previous progress message is longer than the current one, add spaces to the current line to fully
+            # overwrite any remaining characters from the previous message.
+            for (var k = now; k < chars; k = k + 1) { line = line + " "; }
+            if (stay) { line = line + "\r"; } else { line = line + "\n"; }
+            writeStderr(line);
+            chars = now;
+        }
+        # clear the current progress message
+        if (chars != 0 and stay) {
+            var blank = "";
+            for (var k = 0; k < chars; k = k + 1) { blank = blank + " "; }
+            writeStderr(blank + "\r");
+        }
+        if (chunk.length() > 0) { self.put(chunk); }
+        if (PQputCopyData(edits: conn, [92, 46, 10]) != 1) { opts.fatal("very last PQputline failed"); }
+        if (PQendcopy(edits: conn) != 0) { opts.fatal("PQendcopy failed"); }
+    }
+
+    ## initGenerateDataClientSide: fill the standard tables with some data generated and sent from the client.
+    safe func generateHere(): void {
+        writeStderr("generating data (client-side)...\n");
+        # we do all of this in one transaction to enable the backend's data-loading optimizations
+        self.execute("begin");
+        # truncate away any old data
+        self.execute("truncate table " + ALL_TABLES);
+        # fill branches, tellers, accounts in that order in case foreign keys already exist
+        self.populate("pgbench_branches", 1, 0, "\\N");
+        self.populate("pgbench_tellers", NTELLERS, NTELLERS, "\\N");
+        self.populate("pgbench_accounts", NACCOUNTS, NACCOUNTS, "");
+        self.execute("commit");
+    }
+
+    ## initGenerateDataServerSide.
+    safe func generateThere(): void {
+        let scale = self.opts.scale;
+        writeStderr("generating data (server-side)...\n");
+        self.execute("begin");
+        self.execute("truncate table " + ALL_TABLES);
+        self.execute("insert into pgbench_branches(bid,bbalance) select bid, 0 from generate_series(1, " +
+            scale.to_string() + ") as bid");
+        self.execute("insert into pgbench_tellers(tid,bid,tbalance) select tid, (tid - 1) / 10 + 1, 0 " +
+            "from generate_series(1, " + (NTELLERS * scale).to_string() + ") as tid");
+        self.execute("insert into pgbench_accounts(aid,bid,abalance,filler) select aid, " +
+            "(aid - 1) / 100000 + 1, 0, '' from generate_series(1, " + (NACCOUNTS * scale).to_string() + ") as aid");
+        self.execute("commit");
+    }
+
+    ## initVacuum.
+    safe func vacuum(): void {
+        writeStderr("vacuuming...\n");
+        for (t in ["branches", "tellers", "accounts", "history"]) { self.execute("vacuum analyze pgbench_" + t); }
+    }
+
+    ## initCreatePKeys.
+    safe func primaryKeys(): void {
+        writeStderr("creating primary keys...\n");
+        let place = self.inTablespace(" using index tablespace ", self.opts.indexTablespace);
+        for (t in ["branches add primary key (bid)", "tellers add primary key (tid)",
+                "accounts add primary key (aid)"]) {
+            self.execute("alter table pgbench_" + t + place);
+        }
+    }
+
+    safe func foreignKey(table: string, column: string, target: string): void {
+        self.execute("alter table pgbench_" + table + " add constraint pgbench_" + table + "_" + column +
+            "_fkey foreign key (" + column + ") references pgbench_" + target);
+    }
+
+    ## initCreateFKeys.
+    safe func foreignKeys(): void {
+        writeStderr("creating foreign keys...\n");
+        self.foreignKey("tellers", "bid", "branches");
+        self.foreignKey("accounts", "bid", "branches");
+        self.foreignKey("history", "bid", "branches");
+        self.foreignKey("history", "tid", "tellers");
+        self.foreignKey("history", "aid", "accounts");
+    }
+
+    ## Does one step; its name for the summary, "" for a blank.
+    safe func step(c: string): string {
+        match (c) {
+            "d" => {
+                writeStderr("dropping old tables...\n");
+                # We drop all the tables in one command, so that whether there are foreign key dependencies or not
+                # doesn't matter.
+                self.execute("drop table if exists " + ALL_TABLES);
+                return "drop tables";
+            }
+            "t" => { self.createTables(); return "create tables"; }
+            "g" => { self.generateHere(); return "client-side generate"; }
+            "G" => { self.generateThere(); return "server-side generate"; }
+            "v" => { self.vacuum(); return "vacuum"; }
+            "p" => { self.primaryKeys(); return "primary keys"; }
+            "f" => { self.foreignKeys(); return "foreign keys"; }
+            _ => { return ""; }
+        }
+    }
+
+    ## The steps, and how long each took.
+    pub safe func run(steps: string): void {
+        var stats = "";
+        var total = 0.0;
+        for (var i = 0; i < steps.length(); i = i + 1) {
+            let start = nowUs();
+            let op = self.step(steps.substring(i, i + 1));
+            if (op == "") { continue; }
+            let elapsed = seconds(nowUs() - start);
+            if (stats != "") { stats = stats + ", "; }
+            stats = stats + op + " " + pg_snprintf_fixed(2, elapsed) + " s";
+            total = total + elapsed;
+        }
+        writeStderr("done in " + pg_snprintf_fixed(2, total) + " s (" + stats + ").\n");
+    }
+}
+
+## runInitSteps.
+pub safe func runInitSteps(opts: BenchOptions, steps: string): void {
+    let c = opts.connect();
+    if (c == None) { opts.fatal("could not create connection for initialization"); }
+    var conn: PGconn = c!;
+    collectInterrupts();
+    setCancelConn(conn);
+    Initializer(opts, conn).run(steps);
+    resetCancelConn();
+    PQfinish(edits: conn);
+}

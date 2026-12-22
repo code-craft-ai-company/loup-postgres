@@ -1,0 +1,1147 @@
+@mode(host.native)
+
+# A client of pgbench: the state machine that runs scripts on a connection, and the threads that clients belong to.
+# Upstream: src/bin/pgbench/pgbench.c.
+
+from bin.pgbench.evaluate import (EvalContext, copySequence, poissonRand, valueTruth);
+from bin.pgbench.expr import (BenchValue, PGBT_FAILED, intValue);
+from bin.pgbench.options import (BenchOptions, nowUs, seconds);
+from bin.pgbench.script import (BenchCommand, META_ASET, META_ELIF, META_ELSE, META_ENDIF, META_ENDPIPELINE,
+    META_GSET, META_IF, META_SET, META_SETSHELL, META_SHELL, META_SLEEP, META_STARTPIPELINE, META_SYNCPIPELINE,
+    QUERY_PREPARED, QUERY_SIMPLE);
+from bin.pgbench.stats import (BenchStats, ESTATUS_CONN_ERROR, ESTATUS_DEADLOCK_ERROR, ESTATUS_META_COMMAND_ERROR,
+    ESTATUS_NO_ERROR, ESTATUS_OTHER_SQL_ERROR, ESTATUS_SERIALIZATION_ERROR);
+from bin.pgbench.transaction_log import (TransactionLog);
+from bin.pgbench.variables import (BenchVariables);
+from common.escaped_text import (escapedText);
+from common.logging import (PG_LOG_DEBUG, ToolLog);
+from common.pg_prng import (PgPrngState);
+from fe_utils.conditional import (ConditionalStack, IFSTATE_ELSE_FALSE, IFSTATE_ELSE_TRUE, IFSTATE_FALSE,
+    IFSTATE_IGNORED, IFSTATE_TRUE);
+from interfaces.libpq.fe_connect import (PQerrorMessage, PQfinish, PQpipelineStatus, PQstatus, PQtransactionStatus);
+from interfaces.libpq.fe_exec import (PQParam, PQconsumeInput, PQendcopy, PQenterPipelineMode, PQexitPipelineMode,
+    PQgetResult, PQisBusy, PQpipelineSync, PQprepare, PQsendPipelineSync, PQsendQuery, PQsendQueryParams,
+    PQsendQueryPrepared);
+from interfaces.libpq.fe_result import (PG_DIAG_SQLSTATE, PQfname, PQgetvalue, PQnfields, PQntuples,
+    PQresultErrorField, PQresultErrorMessage, PQresultStatus);
+from interfaces.libpq.libpq_int import (CONNECTION_BAD, PGRES_COMMAND_OK, PGRES_COPY_BOTH, PGRES_COPY_IN,
+    PGRES_COPY_OUT, PGRES_EMPTY_QUERY, PGRES_FATAL_ERROR, PGRES_NONFATAL_ERROR, PGRES_PIPELINE_SYNC, PGRES_TUPLES_OK,
+    PGconn, PGresult, PQTRANS_IDLE, PQTRANS_INERROR, PQTRANS_INTRANS, PQTRANS_UNKNOWN, PQ_PIPELINE_ABORTED,
+    PQ_PIPELINE_OFF, PQ_PIPELINE_ON);
+from port.process_sys import (closeFd, pipeCommand, readFd, systemCommand, waitCommand);
+from port.snprintf import (pg_snprintf_fixed);
+
+# ConnectionStateEnum
+pub const CSTATE_CHOOSE_SCRIPT: int = 0;
+pub const CSTATE_START_TX: int = 1;
+pub const CSTATE_PREPARE_THROTTLE: int = 2;
+pub const CSTATE_THROTTLE: int = 3;
+pub const CSTATE_START_COMMAND: int = 4;
+pub const CSTATE_WAIT_RESULT: int = 5;
+pub const CSTATE_SLEEP: int = 6;
+pub const CSTATE_END_COMMAND: int = 7;
+pub const CSTATE_SKIP_COMMAND: int = 8;
+pub const CSTATE_ERROR: int = 9;
+pub const CSTATE_WAIT_ROLLBACK_RESULT: int = 10;
+pub const CSTATE_RETRY: int = 11;
+pub const CSTATE_FAILURE: int = 12;
+pub const CSTATE_END_TX: int = 13;
+pub const CSTATE_ABORTED: int = 14;
+pub const CSTATE_FINISHED: int = 15;
+
+# TStatus
+const TSTATUS_IDLE: int = 0;
+const TSTATUS_IN_BLOCK: int = 1;
+const TSTATUS_CONN_ERROR: int = 2;
+const TSTATUS_OTHER_ERROR: int = 3;
+
+const SHELL_COMMAND_SIZE: int = 256;
+
+## What the clients of one thread share: the part of TState that they change.
+pub class BenchThread {
+    pub let opts: BenchOptions;
+    pub let id: int;
+    ## Random numbers to choose scripts, for throttling and to sample the log.
+    pub let chooseRng: PgPrngState;
+    pub let throttleRng: PgPrngState;
+    pub let transactionLog: TransactionLog;
+    ## Previous/next throttling (us).
+    pub var throttleTrigger: int = 0;
+    ## When the clients began, and the time that connections took.
+    pub var benchStart: int = 0;
+    pub var connDuration: int = 0;
+    pub var stats: BenchStats = BenchStats(0);
+    ## Executed but late transactions.
+    pub var latencyLate: int = 0;
+
+    pub func constructor(opts: BenchOptions, id: int, chooseRng: PgPrngState, throttleRng: PgPrngState,
+            transactionLog: TransactionLog) {
+        self.opts = opts;
+        self.id = id;
+        self.chooseRng = chooseRng;
+        self.throttleRng = throttleRng;
+        self.transactionLog = transactionLog;
+    }
+}
+
+func isRetryable(estatus: int): bool {
+    return estatus == ESTATUS_SERIALIZATION_ERROR or estatus == ESTATUS_DEADLOCK_ERROR;
+}
+
+## The leading integer of a text as atoi() reads it.
+pub func leadingInt(s: string): int {
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n) {
+        let c = s.byteAt(i) as int;
+        if (c != 32 and (c < 9 or c > 13)) { break; }
+        i = i + 1;
+    }
+    var negative = false;
+    if (i < n) {
+        let c = s.byteAt(i) as int;
+        negative = c == 45;
+        if (c == 43 or c == 45) { i = i + 1; }
+    }
+    var v = 0;
+    while (i < n) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) { break; }
+        if (v < 100000000000000) { v = v * 10 + c - 48; }
+        i = i + 1;
+    }
+    v = v & 4294967295;
+    if (negative) { v = (4294967296 - v) & 4294967295; }
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return v;
+}
+
+## CState.
+pub class BenchClient {
+    let opts: BenchOptions;
+    let log: ToolLog;
+    pub let id: int;
+    pub let thread: BenchThread;
+    pub let context: EvalContext;
+    let variables: BenchVariables;
+    pub var conn: PGconn? = None;
+    pub var state: int = CSTATE_CHOOSE_SCRIPT;
+    ## The nesting of \if.
+    let conditions: ConditionalStack = ConditionalStack();
+    ## The commands of the script that runs.
+    var commands: list[BenchCommand] = [];
+    ## Pipeline syncs whose answer is outstanding.
+    var numSyncs: int = 0;
+    ## Times in microseconds: when the transaction was to begin and began, when the statement did, and the end of
+    ## \sleep.
+    pub var txnScheduled: int = 0;
+    var txnBegin: int = 0;
+    var stmtBegin: int = 0;
+    pub var sleepUntil: int = 0;
+    ## The time, 0 when it must be asked for.
+    var now: int = 0;
+    ## The commands that are prepared on the connection, as script * 1000000 + command.
+    var prepared: dict[int, bool] = {};
+    var estatus: int = ESTATUS_NO_ERROR;
+    ## The random numbers at the start of the transaction, for its repetition, and how often it was tried.
+    let savedRng: PgPrngState = PgPrngState();
+    var tries: int = 0;
+    ## The transactions of this client.
+    var cnt: int = 0;
+
+    pub func constructor(opts: BenchOptions, id: int, thread: BenchThread, context: EvalContext) {
+        self.opts = opts;
+        self.log = opts.log;
+        self.id = id;
+        self.thread = thread;
+        self.context = context;
+        self.variables = context.variables;
+    }
+
+    func name(): string { return "client " + self.id.to_string(); }
+
+    ## pg_time_now_lazy.
+    safe func time(): int {
+        var me = self;
+        if (self.now == 0) { me.now = nowUs(); }
+        return self.now;
+    }
+
+    ## finishCon.
+    pub safe func closeConnection(): void {
+        var me = self;
+        match (self.conn) {
+            Some(c) => {
+                var x = c;
+                PQfinish(edits: x);
+            }
+            None => { }
+        }
+        me.conn = None;
+    }
+
+    func debugging(): bool { return self.log.level <= PG_LOG_DEBUG; }
+
+    func command(): BenchCommand { return self.commands[self.context.command]; }
+
+    safe func setCommand(n: int): void {
+        var c = self.context;
+        c.command = n;
+    }
+
+    ## Goes on to a state after a transaction that may have been the last.
+    func unlessOver(state: int): int {
+        if (self.opts.timerExceeded()) { return CSTATE_FINISHED; }
+        return state;
+    }
+
+    ## commandFailed: reports the abort of the client in a command.
+    func commandFailed(cmd: string, message: string): void {
+        self.log.error(self.name() + " aborted in command " + self.context.command.to_string() + " (" + cmd +
+            ") of script " + self.context.script.to_string() + "; " + message);
+    }
+
+    ## chooseScript.
+    safe func chooseScript(): int {
+        let scripts = self.opts.scripts.scripts;
+        if (scripts.length() == 1) { return 0; }
+        var rng = self.thread.chooseRng;
+        var w = rng.int64Range(0, self.opts.totalWeight - 1);
+        for (var i = 0; i < scripts.length(); i = i + 1) {
+            w = w - scripts[i].weight;
+            if (w < 0) { return i; }
+        }
+        return 0;
+    }
+
+    ## advanceConnectionState: goes on until there is something to wait for, or the transaction is done.
+    pub safe func advance(): void {
+        var me = self;
+        me.now = 0;
+        # Loop in the state machine, until we have to wait for a result from the server or have to sleep for throttling
+        # or \sleep.
+        while (self.step()) { }
+    }
+
+    ## One step of the state machine; false when the client must wait or yields to the others.
+    safe func step(): bool {
+        var me = self;
+        let st = self.state;
+        if (st == CSTATE_START_COMMAND) {
+            me.state = self.startCommand();
+        } else if (st == CSTATE_END_COMMAND) {
+            # command completed: accumulate per-command execution times in thread-local data structure, if per-command
+            # latencies are requested.
+            if (self.opts.reportPerCommand) {
+                let c = self.command();
+                c.stats.add(seconds(self.time() - self.stmtBegin));
+            }
+            # Go ahead with next command, to be executed or skipped
+            self.setCommand(self.context.command + 1);
+            me.state = CSTATE_SKIP_COMMAND;
+            if (self.conditions.active()) { me.state = CSTATE_START_COMMAND; }
+        } else if (st == CSTATE_WAIT_RESULT) {
+            return self.waitResult();
+        } else if (st == CSTATE_CHOOSE_SCRIPT) {
+            self.begin();
+        } else if (st == CSTATE_START_TX) {
+            self.startTransaction();
+        } else if (st == CSTATE_PREPARE_THROTTLE) {
+            self.throttle();
+        } else if (st == CSTATE_THROTTLE) {
+            # Wait until it's time to start next transaction.
+            if (self.time() < self.txnScheduled) { return false; }
+            # done sleeping, but don't start transaction if we're done
+            me.state = self.unlessOver(CSTATE_START_TX);
+        } else if (st == CSTATE_SKIP_COMMAND) {
+            self.skipCommands();
+        } else if (st == CSTATE_SLEEP) {
+            if (self.time() < self.sleepUntil) { return false; }
+            me.state = CSTATE_END_COMMAND;
+        } else if (st == CSTATE_ERROR) {
+            me.state = self.cleanUpError();
+        } else if (st == CSTATE_WAIT_ROLLBACK_RESULT) {
+            return self.waitRollback();
+        } else if (st == CSTATE_RETRY) {
+            self.repeat();
+        } else if (st == CSTATE_FAILURE) {
+            # Accumulate failure for the command
+            var c = self.command();
+            c.failures = c.failures + 1;
+            # Inform that the failed transaction will not be retried.
+            if (self.opts.verboseErrors) { self.sayRetry(false); }
+            # End the failed transaction.
+            me.state = CSTATE_END_TX;
+        } else if (st == CSTATE_END_TX) {
+            return self.endTransaction();
+        } else {
+            # Final states. Close the connection if it's still open.
+            self.closeConnection();
+            return false;
+        }
+        return true;
+    }
+
+    ## Select transaction (script) to run.
+    safe func begin(): void {
+        var me = self;
+        var c = self.context;
+        c.script = self.chooseScript();
+        let script = self.opts.scripts.scripts[c.script];
+        me.commands = script.commands;
+        # reset transaction variables to default values
+        me.estatus = ESTATUS_NO_ERROR;
+        me.tries = 1;
+        if (self.debugging()) { self.log.debug(self.name() + " executing script \"" + script.desc + "\""); }
+        # If time is over, we're done; otherwise, get ready to start a new transaction, or to get throttled if that's
+        # requested.
+        me.state = CSTATE_START_TX;
+        if (self.opts.throttleDelay > 0.0) { me.state = CSTATE_PREPARE_THROTTLE; }
+        me.state = self.unlessOver(self.state);
+    }
+
+    ## Start new transaction (script).
+    safe func startTransaction(): void {
+        var me = self;
+        self.time();
+        # establish connection if needed, i.e. under --connect
+        if (self.conn == None) {
+            let start = self.now;
+            let c = self.opts.connect();
+            if (c == None) {
+                # as the bench is already running, we do not abort the process
+                self.log.error(self.name() + " aborted while establishing connection");
+                me.state = CSTATE_ABORTED;
+                return;
+            }
+            me.conn = c;
+            # reset now after connection
+            me.now = nowUs();
+            var t = self.thread;
+            t.connDuration = t.connDuration + self.now - start;
+            # Reset session-local state
+            me.prepared = {};
+        }
+        # It is the first try to run this transaction. Remember the random state: maybe it will get an error and we
+        # will need to run it again.
+        copySequence(self.context.rng, self.savedRng);
+        # record transaction start time
+        me.txnBegin = self.now;
+        # When not throttling, this is also the transaction's scheduled start time.
+        if (self.opts.throttleDelay == 0.0) { me.txnScheduled = self.now; }
+        # Begin with the first command
+        me.state = CSTATE_START_COMMAND;
+        self.setCommand(0);
+    }
+
+    ## Handle throttling once per transaction by sleeping.
+    safe func throttle(): void {
+        var me = self;
+        let opts = self.opts;
+        var t = self.thread;
+        # Generate a delay such that the series of delays will approximate a Poisson distribution centered on the
+        # throttle_delay time.
+        t.throttleTrigger = t.throttleTrigger + poissonRand(t.throttleRng, opts.throttleDelay);
+        me.txnScheduled = t.throttleTrigger;
+        # If --latency-limit is used, and this slot is already late so that the transaction will miss the latency limit
+        # even if it completed immediately, skip this time slot and loop to reschedule.
+        if (opts.latencyLimit > 0) {
+            if (t.throttleTrigger < self.time() - opts.latencyLimit) {
+                self.countTransaction(true);
+                # Finish client if -T or -t was exceeded. Stop skipping -t transactions
+                if (opts.timerExceeded() or (opts.nxacts > 0 and self.cnt >= opts.nxacts)) {
+                    me.state = CSTATE_FINISHED;
+                }
+                # Go back to top of loop with CSTATE_PREPARE_THROTTLE
+                return;
+            }
+        }
+        # stop client if next transaction is beyond pgbench end of execution; otherwise, throttle it.
+        me.state = CSTATE_THROTTLE;
+        if (opts.endTime > 0 and self.txnScheduled > opts.endTime) { me.state = CSTATE_FINISHED; }
+    }
+
+    ## Send a command to server (or execute a meta-command); the next state.
+    safe func startCommand(): int {
+        var me = self;
+        let conn: PGconn = self.conn!;
+        # Transition to script end processing if done, but close up shop if a pipeline is open at this point
+        if (self.context.command >= self.commands.length()) {
+            if (PQpipelineStatus(conn) == PQ_PIPELINE_OFF) { return CSTATE_END_TX; }
+            self.log.error(self.name() + " aborted: end of script reached with pipeline open");
+            return CSTATE_ABORTED;
+        }
+        let command = self.command();
+        # Record begin time of next command, and initiate it
+        if (self.opts.reportPerCommand) { me.stmtBegin = self.time(); }
+        if (not command.isSql) {
+            # Process meta command
+            let next = self.metaCommand(command);
+            if (next == CSTATE_ABORTED) { me.estatus = ESTATUS_META_COMMAND_ERROR; }
+            return next;
+        }
+        # Execute the command
+        let inPipeline = PQpipelineStatus(conn) != PQ_PIPELINE_OFF;
+        if (inPipeline and command.meta == META_GSET) {
+            self.commandFailed("gset", "\\gset is not allowed in pipeline mode");
+            return CSTATE_ABORTED;
+        }
+        if (inPipeline and command.meta == META_ASET) {
+            self.commandFailed("aset", "\\aset is not allowed in pipeline mode");
+            return CSTATE_ABORTED;
+        }
+        if (not self.sendCommand(command)) {
+            self.commandFailed("SQL", "SQL command send failed");
+            return CSTATE_ABORTED;
+        }
+        # Wait for results, unless in pipeline mode
+        if (inPipeline) { return CSTATE_END_COMMAND; }
+        return CSTATE_WAIT_RESULT;
+    }
+
+    ## Non executed conditional branch: passes over the commands up to the next one to run.
+    safe func skipCommands(): void {
+        var me = self;
+        let cs = self.conditions;
+        # quickly skip commands until something to do...
+        while (self.state == CSTATE_SKIP_COMMAND) {
+            let meta = self.command().meta;
+            let next = self.context.command + 1;
+            if (meta < META_IF or meta > META_ENDIF) {
+                # skip and consider next
+                self.setCommand(next);
+                continue;
+            }
+            # cannot be here: IFSTATE_NONE, IFSTATE_TRUE, IFSTATE_ELSE_TRUE
+            let inFalse = cs.peek() == IFSTATE_FALSE;
+            if (meta == META_ELIF and inFalse) {
+                # we must evaluate the condition
+                me.state = CSTATE_START_COMMAND;
+                return;
+            }
+            if (meta == META_IF) { cs.push(IFSTATE_IGNORED); }
+            if (meta == META_ELSE and inFalse) {
+                # switch to next command
+                cs.poke(IFSTATE_ELSE_TRUE);
+                me.state = CSTATE_START_COMMAND;
+            }
+            if (meta == META_ENDIF) {
+                cs.pop();
+                if (cs.active()) { me.state = CSTATE_START_COMMAND; }
+            }
+            self.setCommand(next);
+        }
+    }
+
+    ## Wait for the current SQL command to complete.
+    safe func waitResult(): bool {
+        var me = self;
+        var conn: PGconn = self.conn!;
+        if (self.debugging()) { self.log.debug(self.name() + " receiving"); }
+        # Only check for new network data if we processed all data fetched prior. Otherwise we end up doing a syscall
+        # for each individual pipelined query, which has a measurable performance impact.
+        if (PQisBusy(edits: conn)) {
+            if (not PQconsumeInput(edits: conn)) {
+                # there's something wrong
+                self.commandFailed("SQL", "perhaps the backend died while processing");
+                me.state = CSTATE_ABORTED;
+                return true;
+            }
+            # don't have the whole result yet
+            if (PQisBusy(edits: conn)) { return false; }
+        }
+        # store or discard the query results
+        if (self.readResponse(self.command())) {
+            # outside of pipeline mode: stop reading results. pipeline mode: continue reading results until an
+            # end-of-pipeline response.
+            if (PQpipelineStatus(conn) != PQ_PIPELINE_ON) { me.state = CSTATE_END_COMMAND; }
+        } else if (isRetryable(self.estatus) or self.mayContinue()) {
+            me.state = CSTATE_ERROR;
+        } else {
+            me.state = CSTATE_ABORTED;
+        }
+        return true;
+    }
+
+    ## canContinueOnError.
+    func mayContinue(): bool { return self.opts.continueOnError and self.estatus == ESTATUS_OTHER_SQL_ERROR; }
+
+    ## Clean up after an error; the next state.
+    safe func cleanUpError(): int {
+        var conn: PGconn = self.conn!;
+        # Clear the conditional stack
+        self.conditions.reset();
+        # Read and discard until a sync point in pipeline mode
+        if (PQpipelineStatus(conn) != PQ_PIPELINE_OFF) {
+            if (not self.discardUntilSync()) { return CSTATE_ABORTED; }
+        }
+        # Check if we have a (failed) transaction block or not, and roll it back if any.
+        let t = self.transactionStatus();
+        if (t == TSTATUS_IN_BLOCK) {
+            # Try to rollback a (failed) transaction block.
+            if (PQsendQuery(edits: conn, "ROLLBACK")) { return CSTATE_WAIT_ROLLBACK_RESULT; }
+            self.log.error(self.name() +
+                " aborted: failed to send sql command for rolling back the failed transaction");
+            return CSTATE_ABORTED;
+        }
+        # If time is over, we're done; otherwise, check if we can retry the error.
+        if (t == TSTATUS_IDLE) { return self.afterError(); }
+        return self.statusTrouble(t);
+    }
+
+    func statusTrouble(t: int): int {
+        if (t == TSTATUS_CONN_ERROR) { self.log.error("perhaps the backend died while processing"); }
+        self.log.error(self.name() + " aborted while receiving the transaction status");
+        return CSTATE_ABORTED;
+    }
+
+    safe func afterError(): int {
+        if (self.opts.timerExceeded()) { return CSTATE_FINISHED; }
+        if (self.mayRetry()) { return CSTATE_RETRY; }
+        return CSTATE_FAILURE;
+    }
+
+    ## Wait for the rollback command to complete.
+    safe func waitRollback(): bool {
+        var me = self;
+        var conn: PGconn = self.conn!;
+        let aborted = self.name() + " aborted while rolling back the transaction after an error; ";
+        if (self.debugging()) { self.log.debug(self.name() + " receiving"); }
+        if (not PQconsumeInput(edits: conn)) {
+            self.log.error(aborted + "perhaps the backend died while processing");
+            me.state = CSTATE_ABORTED;
+            return true;
+        }
+        # don't have the whole result yet
+        if (PQisBusy(edits: conn)) { return false; }
+        # Read and discard the query result; if time is over, we're done; otherwise, check if we can retry the error.
+        let res = PQgetResult(edits: conn);
+        if (PQresultStatus(res) == PGRES_COMMAND_OK) {
+            PQgetResult(edits: conn);
+            me.state = self.afterError();
+        } else {
+            self.log.error(aborted + PQerrorMessage(conn));
+            me.state = CSTATE_ABORTED;
+        }
+        return true;
+    }
+
+    ## Retry the transaction after an error.
+    safe func repeat(): void {
+        var me = self;
+        # Inform that the transaction will be retried after the error.
+        if (self.opts.verboseErrors) { self.sayRetry(true); }
+        # Count tries and retries
+        me.tries = self.tries + 1;
+        var c = self.command();
+        c.retries = c.retries + 1;
+        # Reset the random state as they were at the beginning of the transaction.
+        copySequence(self.savedRng, self.context.rng);
+        # Process the first transaction command.
+        self.setCommand(0);
+        me.estatus = ESTATUS_NO_ERROR;
+        me.state = CSTATE_START_COMMAND;
+    }
+
+    ## End of transaction (end of script, really). False: yields to the other clients.
+    safe func endTransaction(): bool {
+        var me = self;
+        let opts = self.opts;
+        # transaction finished: calculate latency and do log
+        self.countTransaction(false);
+        let t = self.transactionStatus();
+        if (t == TSTATUS_IN_BLOCK) {
+            self.log.error(self.name() +
+                " aborted: end of script reached without completing the last transaction");
+            me.state = CSTATE_ABORTED;
+            return true;
+        }
+        if (t != TSTATUS_IDLE) {
+            me.state = self.statusTrouble(t);
+            return true;
+        }
+        if (opts.isConnect) {
+            let start = self.time();
+            self.closeConnection();
+            me.now = nowUs();
+            var thread = self.thread;
+            thread.connDuration = thread.connDuration + self.now - start;
+        }
+        if ((self.cnt >= opts.nxacts and opts.duration <= 0) or opts.timerExceeded()) {
+            # script completed
+            me.state = CSTATE_FINISHED;
+            return true;
+        }
+        # next transaction (script). Ensure that we always return on this point, so as to avoid an infinite loop if the
+        # script only contains meta commands.
+        me.state = CSTATE_CHOOSE_SCRIPT;
+        return false;
+    }
+
+    ## processXactStats: accumulate and report statistics at end of a transaction, or of a skipped one.
+    safe func countTransaction(skipped: bool): void {
+        var me = self;
+        let opts = self.opts;
+        var latency = 0.0;
+        var lag = 0.0;
+        let throttled = opts.throttleDelay > 0.0;
+        let detailed = opts.progress > 0 or throttled or opts.latencyLimit > 0 or opts.useLog or opts.perScriptStats;
+        if (detailed and not skipped and self.estatus == ESTATUS_NO_ERROR) {
+            # compute latency & lag
+            latency = (self.time() - self.txnScheduled) as float;
+            lag = (self.txnBegin - self.txnScheduled) as float;
+        }
+        # keep detailed thread stats
+        var t = self.thread;
+        t.stats.add(skipped, latency, lag, throttled, self.estatus, self.tries);
+        # count transactions over the latency limit, if needed
+        if (opts.latencyLimit > 0 and latency > (opts.latencyLimit as float)) { t.latencyLate = t.latencyLate + 1; }
+        # client stat is just counting
+        me.cnt = self.cnt + 1;
+        if (opts.useLog) {
+            t.transactionLog.add(self.id, self.cnt, self.context.script, skipped, latency, lag, self.estatus,
+                self.tries);
+        }
+        # XXX could use a mutex here, but we choose not to
+        if (opts.perScriptStats) {
+            let s = opts.scripts.scripts[self.context.script];
+            s.stats.add(skipped, latency, lag, throttled, self.estatus, self.tries);
+        }
+    }
+
+    # ------------------------------------------------------------ SQL commands
+
+    ## getQueryParams.
+    safe func parameters(c: BenchCommand): list[PQParam] {
+        var out: list[PQParam] = [];
+        for (name in c.names) {
+            match (self.variables.textOf(name)) {
+                Some(v) => { out.push(PQParam(false, false, v, [])); }
+                None => { out.push(PQParam(true, false, "", [])); }
+            }
+        }
+        return out;
+    }
+
+    ## assignVariables: a command with the values of its variables; unknown ones stay as they are.
+    safe func withValues(c: BenchCommand): string {
+        var sql = c.pieces[0];
+        for (var i = 0; i < c.names.length(); i = i + 1) {
+            let name = c.names[i];
+            match (self.variables.textOf(name)) {
+                Some(v) => { sql = sql + v; }
+                None => { sql = sql + ":" + name; }
+            }
+            sql = sql + c.pieces[i + 1];
+        }
+        return sql;
+    }
+
+    ## prepareCommand.
+    safe func prepare(at: int): void {
+        var me = self;
+        let c = self.commands[at];
+        if (not c.isSql) { return; }
+        let key = self.context.script * 1000000 + at;
+        if (self.prepared.contains(key)) { return; }
+        var conn: PGconn = self.conn!;
+        self.log.debug(self.name() + " preparing " + c.prepname);
+        let res = PQprepare(edits: conn, c.prepname, c.parameterized, []);
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) { self.log.error(PQerrorMessage(conn)); }
+        me.prepared[key] = true;
+    }
+
+    ## prepareCommandsInPipeline: prepares all SQL commands up to \endpipeline.
+    safe func preparePipeline(): void {
+        var me = self;
+        let first = self.context.command;
+        let key = self.context.script * 1000000 + first;
+        # We set the 'prepared' flag on the \startpipeline itself to flag that we don't need to do this next time
+        # without calling prepareCommand(), even though we don't actually prepare this command.
+        if (self.prepared.contains(key)) { return; }
+        for (var i = first + 1; i < self.commands.length(); i = i + 1) {
+            if (self.commands[i].meta == META_ENDPIPELINE) { break; }
+            self.prepare(i);
+        }
+        me.prepared[key] = true;
+    }
+
+    ## sendCommand: send a SQL command, using the chosen querymode.
+    safe func sendCommand(c: BenchCommand): bool {
+        var conn: PGconn = self.conn!;
+        let mode = self.opts.queryMode;
+        var ok = false;
+        if (mode == QUERY_SIMPLE) {
+            let sql = self.withValues(c);
+            if (self.debugging()) { self.log.debug(self.name() + " sending " + sql); }
+            ok = PQsendQuery(edits: conn, sql);
+        } else if (mode == QUERY_PREPARED) {
+            self.prepare(self.context.command);
+            let params = self.parameters(c);
+            if (self.debugging()) { self.log.debug(self.name() + " sending " + c.prepname); }
+            ok = PQsendQueryPrepared(edits: conn, c.prepname, params, 0);
+        } else {
+            let params = self.parameters(c);
+            if (self.debugging()) { self.log.debug(self.name() + " sending " + c.parameterized); }
+            ok = PQsendQueryParams(edits: conn, c.parameterized, [], params, 0);
+        }
+        if (not ok and self.debugging()) {
+            var sql = c.parameterized;
+            if (mode == QUERY_SIMPLE) { sql = c.text; }
+            self.log.debug(self.name() + " could not send " + sql);
+        }
+        return ok;
+    }
+
+    ## discardAvailableResults: read and discard all available results from the connection.
+    safe func discardResults(): void {
+        var conn: PGconn = self.conn!;
+        while (true) {
+            let res = PQgetResult(edits: conn);
+            # Read and discard results until PQgetResult() returns NULL (no more results) or a connection failure is
+            # detected. If the pipeline status is PQ_PIPELINE_ABORTED, more results may still be available even after
+            # PQgetResult() returns NULL, so continue reading in that case.
+            if (res == None and PQpipelineStatus(conn) != PQ_PIPELINE_ABORTED) { break; }
+            if (PQstatus(conn) == CONNECTION_BAD) { break; }
+        }
+    }
+
+    ## getSQLErrorStatus.
+    safe func errorStatus(sqlstate: string): int {
+        # Read and discard all available results
+        self.discardResults();
+        if (PQstatus(self.conn!) == CONNECTION_BAD) { return ESTATUS_CONN_ERROR; }
+        if (sqlstate == "40001") { return ESTATUS_SERIALIZATION_ERROR; }
+        if (sqlstate == "40P01") { return ESTATUS_DEADLOCK_ERROR; }
+        return ESTATUS_OTHER_SQL_ERROR;
+    }
+
+    ## Where a complaint about a result is.
+    func place(query: int): string {
+        return self.name() + " script " + self.context.script.to_string() + " command " +
+            self.context.command.to_string() + " query " + query.to_string() + ": ";
+    }
+
+    ## readCommandResponse: process query response from the backend. False on an error.
+    safe func readResponse(c: BenchCommand): bool {
+        var conn: PGconn = self.conn!;
+        var query = 0;
+        var res = PQgetResult(edits: conn);
+        while (res != None) {
+            # peek at the next result to know whether the current is last
+            let next = PQgetResult(edits: conn);
+            let r: PGresult = res!;
+            if (not self.takeResult(c, r, query, next == None)) {
+                self.discardResults();
+                return false;
+            }
+            query = query + 1;
+            res = next;
+        }
+        if (query == 0) {
+            self.log.error(self.name() + " command " + self.context.command.to_string() + ": no results");
+            return false;
+        }
+        return true;
+    }
+
+    safe func takeResult(c: BenchCommand, res: PGresult, query: int, isLast: bool): bool {
+        var me = self;
+        var conn: PGconn = self.conn!;
+        let status = PQresultStatus(Some(res));
+        if (status == PGRES_COMMAND_OK or status == PGRES_EMPTY_QUERY) {
+            # non-SELECT commands and empty queries
+            if (not isLast or c.meta != META_GSET) { return true; }
+            self.log.error(self.place(query) + "expected one row, got 0");
+            me.estatus = ESTATUS_META_COMMAND_ERROR;
+            return false;
+        }
+        if (status == PGRES_TUPLES_OK) {
+            if (c.meta != META_ASET and not (isLast and c.meta == META_GSET)) { return true; }
+            return self.storeRow(c, res, query);
+        }
+        if (status == PGRES_PIPELINE_SYNC) {
+            self.log.debug(self.name() + " pipeline ending, ongoing syncs: " + self.numSyncs.to_string());
+            me.numSyncs = self.numSyncs - 1;
+            if (self.numSyncs == 0) {
+                if (not PQexitPipelineMode(edits: conn)) {
+                    self.log.error(self.name() + " failed to exit pipeline mode: " + PQresultErrorMessage(Some(res)));
+                }
+            }
+            return true;
+        }
+        if (status == PGRES_COPY_IN or status == PGRES_COPY_OUT or status == PGRES_COPY_BOTH) {
+            self.log.error("COPY is not supported in pgbench, aborting");
+            # We need to exit the copy state. Otherwise, PQgetResult() will always return an empty PGresult as an effect
+            # of getCopyResult(), leading to an infinite loop in the error cleanup done below.
+            PQendcopy(edits: conn);
+            return false;
+        }
+        if (status == PGRES_NONFATAL_ERROR or status == PGRES_FATAL_ERROR) {
+            me.estatus = self.errorStatus(PQresultErrorField(res, PG_DIAG_SQLSTATE) ?? "");
+            if (isRetryable(self.estatus) or self.mayContinue()) {
+                if (self.opts.verboseErrors) {
+                    self.log.info(self.name() + " got an error in command " + self.context.command.to_string() +
+                        " (SQL) of script " + self.context.script.to_string() + "; " +
+                        PQresultErrorMessage(Some(res)));
+                }
+                return false;
+            }
+        }
+        # anything else is unexpected
+        self.log.error(self.name() + " script " + self.context.script.to_string() + " aborted in command " +
+            self.context.command.to_string() + " query " + query.to_string() + ": " + PQresultErrorMessage(Some(res)));
+        return false;
+    }
+
+    ## \gset and \aset: store the last row into variables.
+    safe func storeRow(c: BenchCommand, res: PGresult, query: int): bool {
+        var me = self;
+        let n = PQntuples(res);
+        var context = "aset";
+        if (c.meta == META_GSET) {
+            context = "gset";
+            if (n != 1) {
+                # under \gset, report the error
+                self.log.error(self.place(query) + "expected one row, got " + n.to_string());
+                me.estatus = ESTATUS_META_COMMAND_ERROR;
+                return false;
+            }
+        }
+        # under \aset, coldly skip empty result
+        if (n == 0) { return true; }
+        for (var i = 0; i < PQnfields(res); i = i + 1) {
+            # allocate varname only if necessary, eval column
+            let name = c.varprefix + (PQfname(res, i) ?? "");
+            # store last row result as a string
+            if (not self.variables.putText(context, name, PQgetvalue(res, n - 1, i))) {
+                # internal error
+                self.log.error(self.place(query) + "error storing into variable " + name);
+                me.estatus = ESTATUS_META_COMMAND_ERROR;
+                return false;
+            }
+        }
+        # otherwise the result is simply thrown away
+        return true;
+    }
+
+    ## doRetry: returns true if the error can be retried.
+    safe func mayRetry(): bool {
+        let opts = self.opts;
+        # We can only retry serialization or deadlock errors.
+        if (not isRetryable(self.estatus)) { return false; }
+        # We cannot retry the error if we have reached the maximum number of tries.
+        if (opts.maxTries > 0 and self.tries >= opts.maxTries) { return false; }
+        # We cannot retry the error if we spent too much time on this transaction.
+        if (opts.latencyLimit > 0) {
+            if (self.time() - self.txnScheduled > opts.latencyLimit) { return false; }
+        }
+        # We cannot retry the error if the benchmark duration is over.
+        return not opts.timerExceeded();
+    }
+
+    ## discardUntilSync: read results and discard it until a sync point.
+    safe func discardUntilSync(): bool {
+        var me = self;
+        var conn: PGconn = self.conn!;
+        var received = false;
+        # Send a sync, since the pipeline may have none behind the error
+        if (not PQpipelineSync(edits: conn)) {
+            self.log.error(self.name() + " aborted: failed to send a pipeline sync");
+            return false;
+        }
+        # Continue reading results until the last sync point, i.e., until reaching null just after PGRES_PIPELINE_SYNC.
+        while (true) {
+            let res = PQgetResult(edits: conn);
+            if (PQstatus(conn) == CONNECTION_BAD) {
+                self.log.error(self.name() + " aborted while rolling back the transaction after an error; " +
+                    "perhaps the backend died while processing");
+                return false;
+            }
+            if (PQresultStatus(res) == PGRES_PIPELINE_SYNC) {
+                received = true;
+            } else if (received and res == None) {
+                # Reset ongoing sync count to 0 since all PGRES_PIPELINE_SYNC results have been discarded.
+                me.numSyncs = 0;
+                break;
+            } else {
+                # If a PGRES_PIPELINE_SYNC is followed by something other than PGRES_PIPELINE_SYNC or NULL, another
+                # PGRES_PIPELINE_SYNC will appear later.
+                received = false;
+            }
+        }
+        # exit pipeline
+        if (not PQexitPipelineMode(edits: conn)) {
+            self.log.error(self.name() +
+                " aborted: failed to exit pipeline mode for rolling back the failed transaction");
+            return false;
+        }
+        return true;
+    }
+
+    ## getTransactionStatus.
+    func transactionStatus(): int {
+        let conn: PGconn = self.conn!;
+        let t = PQtransactionStatus(conn);
+        if (t == PQTRANS_IDLE) { return TSTATUS_IDLE; }
+        if (t == PQTRANS_INTRANS or t == PQTRANS_INERROR) { return TSTATUS_IN_BLOCK; }
+        # PQTRANS_UNKNOWN is expected given a broken connection
+        if (t == PQTRANS_UNKNOWN) { if (PQstatus(conn) == CONNECTION_BAD) { return TSTATUS_CONN_ERROR; } }
+        # PQTRANS_ACTIVE: we cannot find out whether we are in a transaction block or not.
+        self.log.error("unexpected transaction status " + t.to_string());
+        return TSTATUS_OTHER_ERROR;
+    }
+
+    ## printVerboseErrorMessages: print an error message about the retry or the end of a transaction.
+    safe func sayRetry(isRetry: bool): void {
+        let opts = self.opts;
+        var m = self.name() + " ends the failed transaction";
+        if (isRetry) { m = self.name() + " repeats the transaction after the error"; }
+        m = m + " (try " + self.tries.to_string();
+        # Print max_tries if it is not unlimitted.
+        if (opts.maxTries > 0) { m = m + "/" + opts.maxTries.to_string(); }
+        # If the latency limit is used, print a percentage of the current transaction latency from the latency limit.
+        if (opts.latencyLimit > 0) {
+            let used = 100.0 * ((self.time() - self.txnScheduled) as float) / (opts.latencyLimit as float);
+            m = m + ", " + pg_snprintf_fixed(3, used) + "% of the maximum time of tries was used";
+        }
+        self.log.info(m + ")");
+    }
+
+    # ------------------------------------------------------------ Backslash commands
+
+    ## executeMetaCommand: subroutine for advanceConnectionState -- initiate or execute the current meta command, and
+    ## return the next state to set.
+    safe func metaCommand(c: BenchCommand): int {
+        var me = self;
+        let cs = self.conditions;
+        let head = c.argv[0];
+        if (self.debugging()) { self.log.debug(self.name() + " executing \\" + c.argv.join(" ")); }
+        if (c.meta == META_SLEEP) {
+            # A \sleep doesn't execute anything, we just get the delay from the argument, and enter the CSTATE_SLEEP
+            # state.
+            let us = self.sleepTime(c);
+            if (us == None) {
+                self.commandFailed("sleep", "execution of meta-command failed");
+                return CSTATE_ABORTED;
+            }
+            me.sleepUntil = self.time() + us!;
+            return CSTATE_SLEEP;
+        }
+        if (c.meta == META_ELIF and cs.peek() == IFSTATE_TRUE) {
+            # elif after executed block, skip eval and wait for endif.
+            cs.poke(IFSTATE_IGNORED);
+            return CSTATE_END_COMMAND;
+        }
+        if (c.meta == META_SET or c.meta == META_IF or c.meta == META_ELIF) {
+            let v = self.context.evaluate(c.expr!);
+            if (v.kind == PGBT_FAILED) {
+                self.commandFailed(head, "evaluation of meta-command failed");
+                return CSTATE_ABORTED;
+            }
+            if (c.meta == META_SET) {
+                if (not self.variables.putValue(head, c.argv[1], v)) {
+                    self.commandFailed("set", "assignment of meta-command failed");
+                    return CSTATE_ABORTED;
+                }
+            } else {
+                var branch = IFSTATE_FALSE;
+                if (valueTruth(v)) { branch = IFSTATE_TRUE; }
+                if (c.meta == META_IF) { cs.push(branch); } else { cs.poke(branch); }
+            }
+        } else if (c.meta == META_ELSE) {
+            # Only after a true branch: a false one is left by skipCommands
+            cs.poke(IFSTATE_ELSE_FALSE);
+        } else if (c.meta == META_ENDIF) {
+            cs.pop();
+        } else if (c.meta == META_SETSHELL or c.meta == META_SHELL) {
+            var name = "";
+            var words = c.argv.slice(1, c.argv.length());
+            if (c.meta == META_SETSHELL) {
+                name = words[0];
+                words = words.slice(1, words.length());
+            }
+            if (not self.runShell(name, words)) {
+                self.commandFailed(head.toLowerCase(), "execution of meta-command failed");
+                return CSTATE_ABORTED;
+            }
+        } else {
+            let next = self.pipelineCommand(c.meta);
+            if (next != CSTATE_END_COMMAND) { return next; }
+        }
+        # executing the expression or shell command might have taken a non-negligible amount of time, so reset 'now'
+        me.now = 0;
+        return CSTATE_END_COMMAND;
+    }
+
+    func pipelineFailed(cmd: string, m: string): int {
+        self.commandFailed(cmd, m);
+        return CSTATE_ABORTED;
+    }
+
+    safe func pipelineCommand(meta: int): int {
+        var me = self;
+        var conn: PGconn = self.conn!;
+        let status = PQpipelineStatus(conn);
+        if (meta == META_STARTPIPELINE) {
+            # In pipeline mode, we use a workflow based on libpq pipeline functions.
+            let cmd = "startpipeline";
+            if (self.opts.queryMode == QUERY_SIMPLE) {
+                return self.pipelineFailed(cmd, "cannot use pipeline mode with the simple query protocol");
+            }
+            # If we're in prepared-query mode, we need to prepare all the commands that are inside the pipeline before
+            # we actually start the pipeline itself.
+            if (self.opts.queryMode == QUERY_PREPARED) { self.preparePipeline(); }
+            if (PQpipelineStatus(conn) != PQ_PIPELINE_OFF) {
+                return self.pipelineFailed(cmd, "already in pipeline mode");
+            }
+            if (not PQenterPipelineMode(edits: conn)) {
+                return self.pipelineFailed(cmd, "failed to enter pipeline mode");
+            }
+            return CSTATE_END_COMMAND;
+        }
+        if (meta == META_SYNCPIPELINE) {
+            let cmd = "syncpipeline";
+            if (status != PQ_PIPELINE_ON) { return self.pipelineFailed(cmd, "not in pipeline mode"); }
+            if (not PQsendPipelineSync(edits: conn)) {
+                return self.pipelineFailed(cmd, "failed to send a pipeline sync");
+            }
+            me.numSyncs = self.numSyncs + 1;
+            return CSTATE_END_COMMAND;
+        }
+        let cmd = "endpipeline";
+        if (status != PQ_PIPELINE_ON) { return self.pipelineFailed(cmd, "not in pipeline mode"); }
+        if (not PQpipelineSync(edits: conn)) { return self.pipelineFailed(cmd, "failed to send a pipeline sync"); }
+        me.numSyncs = self.numSyncs + 1;
+        # Now wait for the PGRES_PIPELINE_SYNC and exit pipeline mode there; collect pending results before getting out
+        # of pipeline mode
+        return CSTATE_WAIT_RESULT;
+    }
+
+    ## evaluateSleep: parse the argument to a \sleep command, and return the requested amount of delay, in microseconds.
+    safe func sleepTime(c: BenchCommand): Option[int] {
+        let arg = c.argv[1];
+        var n = 0;
+        if (arg.startsWith(":")) {
+            let name = arg.substring(1, arg.length());
+            let v = self.variables.textOf(name);
+            if (v == None) {
+                self.log.error(c.argv[0] + ": undefined variable \"" + name + "\"");
+                return None;
+            }
+            let text = v ?? "";
+            n = leadingInt(text);
+            # Raise an error if the value of a variable is not a number
+            var digit = false;
+            if (text != "") {
+                let first = text.byteAt(0) as int;
+                digit = first >= 48 and first <= 57;
+            }
+            if (n == 0 and not digit) {
+                self.log.error(c.argv[0] + ": invalid sleep time \"" + text + "\" for variable \"" + name + "\"");
+                return None;
+            }
+        } else {
+            n = leadingInt(arg);
+        }
+        var factor = 1000000;
+        if (c.argv.length() > 2) {
+            match (c.argv[2].toLowerCase()) {
+                "ms" => { factor = 1000; }
+                "us" => { factor = 1; }
+                _ => { }
+            }
+        }
+        let us = n * factor;
+        return Some(us);
+    }
+
+    ## runShellCommand: run a shell command. The result is assigned to the variable if not "". Return true if succeeded,
+    ## or false on error.
+    safe func runShell(variable: string, words: list[string]): bool {
+        let opts = self.opts;
+        # Join arguments with whitespace separators. Arguments starting with exactly one colon are treated as variables,
+        # and with two the first is dropped.
+        let head = words[0];
+        var command = "";
+        for (var i = 0; i < words.length(); i = i + 1) {
+            var arg = words[i];
+            if (arg.startsWith("::")) {
+                arg = arg.substring(1, arg.length());
+            } else if (arg.startsWith(":")) {
+                let v = self.variables.textOf(arg.substring(1, arg.length()));
+                if (v == None) {
+                    self.log.error(head + ": undefined variable \"" + arg + "\"");
+                    return false;
+                }
+                arg = v ?? "";
+            }
+            if (i > 0) { command = command + " "; }
+            command = command + arg;
+            if (command.byteLength() >= SHELL_COMMAND_SIZE - 1) {
+                self.log.error(head + ": shell command is too long");
+                return false;
+            }
+        }
+        # Fast path for non-assignment case
+        if (variable == "") {
+            if (systemCommand(command) != 0) {
+                if (not opts.timerExceeded()) { self.log.error(head + ": could not launch shell command"); }
+                return false;
+            }
+            return true;
+        }
+        # Execute the command with pipe and read the standard output.
+        let p = pipeCommand(command, false);
+        if (p[0] < 0) {
+            self.log.error(head + ": could not launch shell command");
+            return false;
+        }
+        var data: list[int] = [];
+        while (true) { if (readFd(p[0], edits: data, 4096) <= 0) { break; } }
+        closeFd(p[0]);
+        waitCommand(p[1]);
+        # The first line, of 63 bytes at most
+        var end = 0;
+        while (end < data.length() and end < 63) {
+            end = end + 1;
+            if (data[end - 1] == 10) { break; }
+        }
+        if (end == 0) {
+            if (not opts.timerExceeded()) { self.log.error(head + ": could not read result of shell command"); }
+            return false;
+        }
+        # Check whether the result is an integer and assign it to the variable
+        let text = escapedText(data.slice(0, end));
+        if (not isWholeNumber(data, end)) {
+            self.log.error(head + ": shell command must return an integer (not \"" + text + "\")");
+            return false;
+        }
+        if (not self.variables.putValue("setshell", variable, intValue(leadingInt(text)))) { return false; }
+        if (self.debugging() and words.length() > 0) {
+            var second = "(null)";
+            if (words.length() > 1) { second = words[1]; }
+            self.log.debug(head + ": shell parameter name: \"" + second + "\", value: \"" + text + "\"");
+        }
+        return true;
+    }
+}
+
+func isSpaceAt(b: list[int], i: int): bool {
+    let c = b[i];
+    return c == 32 or (c >= 9 and c <= 13);
+}
+
+## Whether strtol() reads the first `n` bytes to their end, but for white space.
+func isWholeNumber(b: list[int], n: int): bool {
+    var i = 0;
+    while (i < n) { if (not isSpaceAt(b, i)) { break; } i = i + 1; }
+    let blank = i == n;
+    if (i < n) { if (b[i] == 43 or b[i] == 45) { i = i + 1; } }
+    let digits = i;
+    while (i < n) { if (b[i] < 48 or b[i] > 57) { break; } i = i + 1; }
+    # Without a number strtol() stays at the start: white space alone is then passed over
+    if (i == digits) { return blank; }
+    while (i < n) { if (not isSpaceAt(b, i)) { return false; } i = i + 1; }
+    return true;
+}

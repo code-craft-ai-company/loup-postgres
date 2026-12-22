@@ -68,3 +68,10 @@ Differences left:
   (`tests/native/standby_tools.sh`); `src/bin/pg_rewind/t` needs a native server build. One design difference: recovery
   begins at the source's newest checkpoint, not at the last common one, because the state of the catalogs is kept for
   no older checkpoint; the pages that the source changed in between are therefore copied too.
+
+## Scripts, pg_amcheck and pgbench (E14.8)
+- createdb, dropdb, createuser, dropuser, clusterdb, vacuumdb, reindexdb, pg_isready, pg_amcheck and pgbench pass their
+  upstream TAP suites (`src/bin/{scripts,pg_amcheck,pgbench}/t`) against upstream's server;
+  `tests/native/scripts.sh REFERENCE_BINDIR LOUP_BINDIR` compares the output of the scripts with that of the C programs.
+- pgbench: a thread of `-j` is a process that reports to the first one through a pipe (`source/bin/pgbench/run.loup`),
+  because a Loup program has one thread. Random numbers follow upstream's order, so `--random-seed` gives the same runs.

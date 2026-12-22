@@ -1,0 +1,455 @@
+@mode(host.native)
+
+# Runs the clients of pgbench. Upstream: src/bin/pgbench/pgbench.c (threadRun and the end of main).
+#
+# A thread of upstream is a process here, for a Loup program has one thread: the first runs in pgbench itself, each
+# other one in a child that tells the parent of its progress and results by a pipe, as frames of 64-bit numbers.
+
+from bin.pgbench.client import (BenchClient, BenchThread, CSTATE_ABORTED, CSTATE_FINISHED,
+    CSTATE_SLEEP, CSTATE_THROTTLE, CSTATE_WAIT_RESULT, CSTATE_WAIT_ROLLBACK_RESULT);
+from bin.pgbench.options import (BenchOptions, nowUs);
+from bin.pgbench.report import (ProgressReport, printResults);
+from bin.pgbench.stats import (BenchStats, IntReader, readBenchStats, readSimpleStats);
+from interfaces.libpq.fe_connect import (PQerrorMessage, PQsocket);
+from interfaces.libpq.libpq_int import (PGconn);
+from port.filestore import (errnoText);
+from port.process_sys import (closeFd, endWithParent, forkProcess, leaveProcess, makePipe, readFd, signalProcess,
+    waitCommand, waitManyUs, writeFdAll);
+
+# What a frame tells
+const FRAME_CONNECTED: int = 1;
+const FRAME_PROGRESS: int = 2;
+const FRAME_RESULTS: int = 3;
+
+## How often a child tells of its progress, in microseconds.
+const PROGRESS_PERIOD: int = 100000;
+const FOREVER: int = 9223372036854775807;
+const POLLIN: int = 1;
+
+## A thread's results.
+class ThreadResults {
+    pub var stats: BenchStats = BenchStats(0);
+    pub var finished: bool = true;
+    pub var latencyLate: int = 0;
+    pub var connDuration: int = 0;
+    pub var benchStart: int = 0;
+
+    pub func constructor() { }
+}
+
+func putFrameInt(edits out: list[int], v: int): void {
+    var x = v;
+    for (var i = 0; i < 8; i = i + 1) {
+        out.push(x & 255);
+        x = x >> 8;
+    }
+}
+
+func sendFrame(fd: int, kind: int, body: list[int]): void {
+    var out: list[int] = [];
+    putFrameInt(edits: out, kind);
+    putFrameInt(edits: out, body.length());
+    for (x in body) { putFrameInt(edits: out, x); }
+    # Nobody listens any more: the run is over
+    if (writeFdAll(fd, out) < 0) { leaveProcess(1); }
+}
+
+func frameInt(b: list[int], at: int): int {
+    var v = b[at + 7];
+    if (v >= 128) { v = v - 256; }
+    for (var i = 6; i >= 0; i = i - 1) { v = (v << 8) | b[at + i]; }
+    return v;
+}
+
+## A child, as the parent sees it.
+class BenchChild {
+    pub let pid: int;
+    ## The pipe from the child, -1 at its end, and the one to it.
+    pub var input: int;
+    pub let output: int;
+    var buffer: list[int] = [];
+    pub var connected: bool = false;
+    ## What it counted when it last told.
+    pub var progress: BenchStats = BenchStats(0);
+    pub var results: ThreadResults? = None;
+
+    pub func constructor(pid: int, input: int, output: int) {
+        self.pid = pid;
+        self.input = input;
+        self.output = output;
+    }
+
+    ## Reads what has arrived; false when the child ended before its results.
+    pub safe func receive(opts: BenchOptions): bool {
+        var me = self;
+        var b = self.buffer;
+        let r = readFd(self.input, edits: b, 65536);
+        if (r <= 0) {
+            closeFd(self.input);
+            me.input = -1;
+            return self.results != None;
+        }
+        var at = 0;
+        while (at + 16 <= b.length()) {
+            let n = frameInt(b, at + 8);
+            if (at + 16 + 8 * n > b.length()) { break; }
+            var body: list[int] = [];
+            for (var i = 0; i < n; i = i + 1) { body.push(frameInt(b, at + 16 + 8 * i)); }
+            self.take(opts, frameInt(b, at), body);
+            at = at + 16 + 8 * n;
+        }
+        let rest = b.slice(at, b.length());
+        me.buffer = rest;
+        return true;
+    }
+
+    safe func take(opts: BenchOptions, kind: int, body: list[int]): void {
+        var me = self;
+        if (kind == FRAME_CONNECTED) {
+            me.connected = true;
+            return;
+        }
+        var r = IntReader(body, 0);
+        let stats = readBenchStats(r);
+        me.progress = stats;
+        if (kind == FRAME_PROGRESS) { return; }
+        var t = ThreadResults();
+        t.stats = stats;
+        t.finished = r.next() != 0;
+        t.latencyLate = r.next();
+        t.connDuration = r.next();
+        t.benchStart = r.next();
+        me.results = Some(t);
+        for (s in opts.scripts.scripts) {
+            s.stats.merge(readBenchStats(r));
+            for (c0 in s.commands) {
+                var c = c0;
+                c.stats.merge(readSimpleStats(r));
+                c.retries = c.retries + r.next();
+                c.failures = c.failures + r.next();
+            }
+        }
+    }
+}
+
+## TState: a thread with its clients.
+class ThreadRunner {
+    let opts: BenchOptions;
+    let thread: BenchThread;
+    let clients: list[BenchClient];
+    ## The other threads, for the first; else the pipe to the parent.
+    pub var children: list[BenchChild] = [];
+    pub var parentPipe: int = -1;
+    var report: ProgressReport? = None;
+    var nextReport: int = FOREVER;
+
+    pub func constructor(opts: BenchOptions, thread: BenchThread, clients: list[BenchClient]) {
+        self.opts = opts;
+        self.thread = thread;
+        self.clients = clients;
+    }
+
+    ## A child is gone too early: so the whole program ends, as it does upstream when a thread calls exit().
+    pub safe func childFailed(child: BenchChild): void {
+        let status = waitCommand(child.pid);
+        self.stopChildren();
+        var code = 1;
+        if (status > 0) { if ((status >> 8) & 255 != 0) { code = (status >> 8) & 255; } }
+        exit(code);
+    }
+
+    safe func stopChildren(): void { for (c in self.children) { signalProcess(c.pid, 9); } }
+
+    ## Reads from the children that have something to say, `us` as in waitManyUs().
+    safe func hearChildren(us: int): void {
+        var fds: list[int] = [];
+        var events: list[int] = [];
+        for (c in self.children) {
+            fds.push(c.input);
+            events.push(POLLIN);
+        }
+        let r = waitManyUs(fds, events, us);
+        if (r[0] == 1) { self.hear(r, 1); }
+    }
+
+    ## `ready` has the children's answers from `first` on.
+    safe func hear(ready: list[int], first: int): void {
+        for (var i = 0; i < self.children.length(); i = i + 1) {
+            if (ready[first + i] == 0) { continue; }
+            let c = self.children[i];
+            if (not c.receive(self.opts)) { self.childFailed(c); }
+        }
+    }
+
+    ## Waits until all threads have their connections: THREAD_BARRIER_WAIT.
+    safe func meet(): void {
+        if (self.parentPipe >= 0) {
+            sendFrame(self.parentPipe, FRAME_CONNECTED, []);
+            return;
+        }
+        for (c in self.children) { while (not c.connected) { self.hearChildren(-1); } }
+        for (c in self.children) { writeFdAll(c.output, [1]); }
+    }
+
+    ## threadRun: `go` is the pipe that tells a child to begin, -1 in the parent.
+    pub safe func run(go: int): void {
+        var me = self;
+        let opts = self.opts;
+        var t = self.thread;
+        t.transactionLog.open(t.id);
+        let threadStart = nowUs();
+        if (not opts.isConnect) {
+            # make connections to the database before starting
+            for (c0 in self.clients) {
+                var c = c0;
+                let conn = opts.connect();
+                if (conn == None) {
+                    self.fail("could not create connection for client " + c.id.to_string());
+                }
+                c.conn = conn;
+            }
+        }
+        self.meet();
+        if (go >= 0) {
+            var b: list[int] = [];
+            if (readFd(go, edits: b, 1) != 1) { leaveProcess(1); }
+        }
+        let start = nowUs();
+        t.benchStart = start;
+        t.throttleTrigger = start;
+        t.transactionLog.start(start);
+        if (opts.progress > 0) {
+            if (self.parentPipe >= 0) {
+                me.nextReport = start + PROGRESS_PERIOD;
+            } else {
+                let r = ProgressReport(opts, threadStart, t.transactionLog.shift);
+                me.report = Some(r);
+                me.nextReport = threadStart + 1000000 * opts.progress;
+            }
+        }
+        while (self.round()) { }
+        if (opts.exitOnAbort) {
+            # Abort if any client is not finished, meaning some error occurred.
+            for (c in self.clients) {
+                if (c.state == CSTATE_FINISHED) { continue; }
+                opts.log.error("Run was aborted due to an error in thread " + t.id.to_string());
+                self.stopChildren();
+                if (self.parentPipe >= 0) { leaveProcess(2); }
+                exit(2);
+            }
+        }
+        for (c in self.clients) { c.closeConnection(); }
+        t.transactionLog.close();
+    }
+
+    safe func fail(m: string): void {
+        self.opts.log.error(m);
+        self.stopChildren();
+        if (self.parentPipe >= 0) { leaveProcess(1); }
+        exit(1);
+    }
+
+    ## Waits until a client can go on and lets those that can do so; false when all are done.
+    safe func round(): bool {
+        let opts = self.opts;
+        # identify which client sockets should be checked for input, and compute the nearest time (if any) at which we
+        # need to wake up
+        var fds: list[int] = [];
+        var events: list[int] = [];
+        var wait = FOREVER;
+        var now = 0;
+        var running = false;
+        for (c in self.clients) {
+            let st = c.state;
+            var fd = -1;
+            if (st == CSTATE_WAIT_RESULT or st == CSTATE_WAIT_ROLLBACK_RESULT) {
+                # waiting for result from server - nothing to do unless the socket is readable
+                let conn: PGconn = c.conn!;
+                fd = PQsocket(conn);
+                running = true;
+                if (fd < 0) {
+                    opts.log.error("invalid socket: " + PQerrorMessage(conn));
+                    return false;
+                }
+            } else if (st == CSTATE_SLEEP or st == CSTATE_THROTTLE) {
+                # a nap from the script, or under throttling
+                running = true;
+                if (now == 0) { now = nowUs(); }
+                var until = c.sleepUntil;
+                if (st == CSTATE_THROTTLE) { until = c.txnScheduled; }
+                if (until - now < wait) { wait = until - now; }
+            } else if (st != CSTATE_ABORTED and st != CSTATE_FINISHED) {
+                # advance_connection_state may exit in this state only at the start of a transaction
+                running = true;
+                wait = 0;
+            }
+            fds.push(fd);
+            events.push(POLLIN);
+        }
+        if (not running) { return false; }
+        # also wake up to print the next progress report on time
+        if (self.nextReport != FOREVER and wait > 0) {
+            if (now == 0) { now = nowUs(); }
+            if (self.nextReport - now < wait) { wait = self.nextReport - now; }
+        }
+        let first = fds.length() + 1;
+        for (c in self.children) {
+            fds.push(c.input);
+            events.push(POLLIN);
+        }
+        var ready: list[int] = [0];
+        if (wait == FOREVER) { ready = waitManyUs(fds, events, -1); }
+        if (wait > 0 and wait != FOREVER) { ready = waitManyUs(fds, events, wait); }
+        if (ready[0] < 0) {
+            # EINTR: continue the loop, for the signal may have ended the run
+            if (ready[0] == -4) { return true; }
+            opts.log.error("ppoll() failed: " + errnoText(ready[0]));
+            return false;
+        }
+        if (ready[0] == 1) { self.hear(ready, first); }
+        # ok, advance the state machine of each connection
+        for (var i = 0; i < self.clients.length(); i = i + 1) {
+            let c = self.clients[i];
+            if (c.state == CSTATE_FINISHED or c.state == CSTATE_ABORTED) { continue; }
+            if (c.state == CSTATE_WAIT_RESULT or c.state == CSTATE_WAIT_ROLLBACK_RESULT) {
+                # don't call advanceConnectionState unless data is available
+                if (ready[0] != 1) { continue; }
+                if (ready[i + 1] == 0) { continue; }
+            }
+            c.advance();
+            # If --exit-on-abort is used, abort the benchmark immediately when any client is aborted
+            if (opts.exitOnAbort and c.state == CSTATE_ABORTED) { return false; }
+        }
+        if (self.nextReport != FOREVER) { self.tellProgress(); }
+        return true;
+    }
+
+    ## progress report is made by thread 0 for all threads
+    safe func tellProgress(): void {
+        var me = self;
+        let now = nowUs();
+        if (now < self.nextReport) { return; }
+        if (self.parentPipe >= 0) {
+            var body: list[int] = [];
+            self.thread.stats.write(edits: body);
+            sendFrame(self.parentPipe, FRAME_PROGRESS, body);
+            me.nextReport = now + PROGRESS_PERIOD;
+            return;
+        }
+        if (self.children.length() > 0) { self.hearChildren(0); }
+        let cur = BenchStats(0);
+        cur.merge(self.thread.stats);
+        for (c in self.children) { cur.merge(c.progress); }
+        self.report!.print(cur, now);
+        # Ensure that the next report is in the future, in case pgbench/postgres got stuck somewhere.
+        while (now >= self.nextReport) { me.nextReport = self.nextReport + 1000000 * self.opts.progress; }
+    }
+
+    ## This thread's own results.
+    pub safe func results(): ThreadResults {
+        let t = self.thread;
+        var r = ThreadResults();
+        r.stats = t.stats;
+        for (c in self.clients) { if (c.state != CSTATE_FINISHED) { r.finished = false; } }
+        r.latencyLate = t.latencyLate;
+        r.connDuration = t.connDuration;
+        r.benchStart = t.benchStart;
+        return r;
+    }
+
+    ## A child's results for the parent.
+    pub safe func sendResults(): void {
+        let r = self.results();
+        var body: list[int] = [];
+        r.stats.write(edits: body);
+        if (r.finished) { body.push(1); } else { body.push(0); }
+        body.push(r.latencyLate);
+        body.push(r.connDuration);
+        body.push(r.benchStart);
+        for (s in self.opts.scripts.scripts) {
+            s.stats.write(edits: body);
+            for (c in s.commands) {
+                c.stats.write(edits: body);
+                body.push(c.retries);
+                body.push(c.failures);
+            }
+        }
+        sendFrame(self.parentPipe, FRAME_RESULTS, body);
+    }
+
+    ## Waits for the children's results.
+    pub safe func join(): void {
+        for (c in self.children) {
+            while (c.results == None) { self.hearChildren(-1); }
+            waitCommand(c.pid);
+        }
+    }
+}
+
+## Starts a child for one thread.
+safe func startThread(opts: BenchOptions, runner0: ThreadRunner, others: list[BenchChild]): BenchChild {
+    var runner = runner0;
+    let up = makePipe();
+    let down = makePipe();
+    if (up[0] < 0 or down[0] < 0) { opts.fatal("could not create thread: " + errnoText(up[0])); }
+    let pid = forkProcess();
+    if (pid < 0) { opts.fatal("could not create thread: " + errnoText(pid)); }
+    if (pid == 0) {
+        endWithParent();
+        # The pipes of the threads before belong to the parent
+        for (c in others) {
+            closeFd(c.input);
+            closeFd(c.output);
+        }
+        closeFd(up[0]);
+        closeFd(down[1]);
+        runner.parentPipe = up[1];
+        runner.run(down[0]);
+        runner.sendResults();
+        leaveProcess(0);
+    }
+    closeFd(up[1]);
+    closeFd(down[0]);
+    return BenchChild(pid, up[0], down[1]);
+}
+
+## Runs all threads and prints the results; the exit code.
+pub safe func runBenchmark(opts0: BenchOptions, threads: list[BenchThread], clients: list[list[BenchClient]]): int {
+    var opts = opts0;
+    let startTime = nowUs();
+    # set alarm if duration is specified; compute when to stop
+    if (opts.duration > 0) {
+        opts.alarmTime = startTime + 1000000 * opts.duration;
+        opts.endTime = opts.alarmTime;
+    }
+    var children: list[BenchChild] = [];
+    for (var i = 1; i < threads.length(); i = i + 1) {
+        let runner = ThreadRunner(opts, threads[i], clients[i]);
+        let child = startThread(opts, runner, children);
+        children.push(child);
+    }
+    var mainRunner = ThreadRunner(opts, threads[0], clients[0]);
+    mainRunner.children = children;
+    mainRunner.run(-1);
+    mainRunner.join();
+    # wait for other threads and accumulate results
+    var all = [mainRunner.results()];
+    for (c in children) { all.push(c.results!); }
+    let stats = BenchStats(0);
+    var finished = true;
+    var latencyLate = 0;
+    var connTotal = 0;
+    var benchStart = 0;
+    for (r in all) {
+        stats.merge(r.stats);
+        if (not r.finished) { finished = false; }
+        latencyLate = latencyLate + r.latencyLate;
+        connTotal = connTotal + r.connDuration;
+        # first recorded benchmarking start time
+        if (benchStart == 0 or r.benchStart < benchStart) { benchStart = r.benchStart; }
+    }
+    printResults(opts, stats, nowUs() - benchStart, connTotal, benchStart - startTime, latencyLate);
+    if (finished) { return 0; }
+    opts.log.error("Run was aborted; the above results are incomplete.");
+    return 2;
+}
