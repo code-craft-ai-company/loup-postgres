@@ -25,7 +25,7 @@ So one physical record format serves every access method: no resource manager ne
 | `global/pg_control` | system identifier, state, last checkpoint and its redo LSN, counters, CRC; replaced by write-temporary, fsync, rename |
 | `base/<db>/<relfilenode>[_fsm\|_vm\|_init][.N]`, `global/...` | relation pages, 1 GB segments |
 | `pg_catalog/<database>-<version>` | one database's catalog version (`catalog/catcodec.loup`), written when it changed |
-| `pg_catalog/state-<redo LSN>` | the rest of a checkpoint: which catalog files belong to it, commit status, multixacts, prepared transactions, relation lengths |
+| `pg_catalog/state-<redo LSN>` | the rest of a checkpoint: which catalog files belong to it, commit status, multixacts, prepared transactions, relation lengths, progress of the replication origins |
 | `pg_wal/<timeline><log><seg>` | segments (16 MB, or `initdb --wal-segsize`) with upstream's names |
 
 ## WAL
@@ -43,6 +43,8 @@ replayed whole or not at all, so everything in one record is atomic.
 | `COUNTERS` | next XID, OID, multixact and its members, catalog tuple id |
 | `CHECKPOINT` | redo LSN and counters |
 | `NOOP` | `pg_switch_wal()` (fills the segment), restore points |
+| `STANDBY` | what a standby needs besides the page changes: running transactions, exclusive relation locks |
+| `LOGICAL` | with `wal_level = logical`: the rows changed, truncations, messages, relation descriptions, and the replication origins with their progress; crash recovery only uses the origins |
 
 **Page changes.** `MarkBufferDirty` puts the buffer on the pool's *unlogged* list. `XLogDirtyPages()` turns that list
 into a `PAGES` record. The first record of a page after a checkpoint is its full image (upstream's full-page write,

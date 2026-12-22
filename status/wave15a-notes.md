@@ -36,3 +36,25 @@ Done against an upstream server: `tests/native/pg_dump.sh` 134 cases identical, 
 - An interrupted dump leaves its partial output (upstream's on_exit_close_archive is not done).
 Command-line arguments, paths and messages of the client programs now keep bytes that are not UTF-8
 (`port/process_sys.loup` `commandArguments`, `common/escaped_text.loup`).
+
+## E13: replication; E15.6: dblink and postgres_fdw
+
+Written, type-checked in parts, and covered by unit tests only where named. None of it has run in a native server yet.
+- Walsender and physical slots (`replication/walsender.loup`, `slot.loup`; unit tests walsender, slot).
+- Standby (`postmaster/standby_tasks.loup`, `access/transam/standby_source.loup`, `storage/ipc/standby.loup`,
+  `replication/walreceiver.loup`): replay beside read-only sessions, conflicts, pause, promotion, `WAIT FOR LSN`.
+- Synchronous replication (`replication/syncrep.loup`, `syncrep_gram.loup`; unit test syncrep).
+- Logical decoding (`replication/logical/`): changes are logged as `XLR_LOGICAL` records next to the page changes;
+  test_decoding and pgoutput; origins; exported snapshots; `synchronized_standby_slots`.
+- Subscriptions: a worker is a session without a client (`postmaster/worker_session.loup`, `logical_workers.loup`);
+  `launcher_main`, `worker`, `apply_change`, `tablesync`, `sequencesync`, `syncutils` follow the upstream files of those
+  names.
+- dblink, foreign tables, postgres_fdw with asynchronous scans.
+
+Differences left:
+- No parallel apply workers: with `streaming = parallel` a transaction is kept until its commit, as with `on`.
+- Commit timestamps are not recorded, so `*_origin_differs` and `update_deleted` conflicts are never reported, and the
+  xmin of `pg_conflict_detection` does not advance.
+- Table synchronization copies in the text format also with `binary = true`, and inserts after the last row has come.
+- pgoutput uses the current catalogs, not those at the time of the change.
+- No cascading walsender from a standby, no restartpoint log lines, no spill and stream counters.
