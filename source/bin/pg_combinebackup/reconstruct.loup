@@ -1,0 +1,347 @@
+@mode(host.native)
+
+# Puts a full relation file together from incremental ones and an older full one. Upstream:
+# src/bin/pg_combinebackup/reconstruct.c.
+
+from bin.pg_combinebackup.copy_file import (COPY_METHOD_COPY_FILE_RANGE, copyBackupFile);
+from bin.pg_combinebackup.manifests import (BackupContents);
+from common.checksum_helper import (CHECKSUM_TYPE_NONE, ChecksumContext, pg_checksum_type_name);
+from common.logging import (PG_LOG_DEBUG, ToolLog);
+from fe_utils.data_dirs import (toolFatal);
+from port.filestore import (ENOENT, errnoText);
+from port.process_sys import (closeFd, copyFileRange, createNewFile, openToRead, readFd, seekFd, sizeAndTime,
+    writeFdAll);
+
+const INCREMENTAL_MAGIC: int = 3551403789;
+const RELSEG_SIZE: int = 131072;
+const BLOCK_SIZE: int = 8192;
+
+## rfile.
+class SourceFile {
+    pub let name: string;
+    pub let fd: int;
+    pub let size: int;
+    ## 0 for a full file.
+    pub var headerLength: int = 0;
+    pub var blocks: list[int] = [];
+    pub var truncationLength: int = 0;
+    pub var blocksRead: int = 0;
+    pub var highestRead: int = 0;
+    var at: int = 0;
+
+    pub func constructor(name: string, fd: int, size: int) {
+        self.name = name;
+        self.fd = fd;
+        self.size = size;
+    }
+
+    ## read_bytes for `n` 32-bit numbers of the header.
+    pub modifier func words(log: ToolLog, n: int): list[int] {
+        var data: list[int] = [];
+        while (data.length() < n * 4) {
+            let r = readFd(self.fd, edits: data, n * 4 - data.length());
+            if (r < 0) { toolFatal(log, "could not read file \"" + self.name + "\": " + errnoText(r)); }
+            if (r == 0) {
+                toolFatal(log, "could not read file \"" + self.name + "\": read " + data.length().to_string() + " of " +
+                    (n * 4).to_string());
+            }
+        }
+        var out: list[int] = [];
+        for (var i = 0; i < n * 4; i = i + 4) {
+            out.push(data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24));
+        }
+        return out;
+    }
+
+    ## read_block.
+    pub modifier func block(log: ToolLog, offset: int): list[int] {
+        if (self.at != offset) { seekFd(self.fd, offset, 0); }
+        var data: list[int] = [];
+        while (data.length() < BLOCK_SIZE) {
+            let r = readFd(self.fd, edits: data, BLOCK_SIZE - data.length());
+            if (r < 0) { toolFatal(log, "could not read from file \"" + self.name + "\": " + errnoText(r)); }
+            if (r == 0) {
+                toolFatal(log, "could not read from file \"" + self.name + "\", offset " + offset.to_string() +
+                    ": read " + data.length().to_string() + " of 8192");
+            }
+        }
+        self.at = offset + BLOCK_SIZE;
+        return data;
+    }
+
+    pub modifier func noteRead(offset: int): void {
+        self.blocksRead = self.blocksRead + 1;
+        if (offset + BLOCK_SIZE > self.highestRead) { self.highestRead = offset + BLOCK_SIZE; }
+    }
+}
+
+## make_rfile: [] when the file may be missing and is.
+func openSourceFile(log: ToolLog, name: string, missingOk: bool): list[SourceFile] {
+    let h = openToRead(name);
+    if (h == ENOENT and missingOk) { return []; }
+    if (h < 0) { toolFatal(log, "could not open file \"" + name + "\": " + errnoText(h)); }
+    return [SourceFile(name, h, sizeAndTime(name)[0])];
+}
+
+func hexWord(v: int): string {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var x = v;
+    while (x > 0 or out == "") {
+        out = digits.substring(x & 15, (x & 15) + 1) + out;
+        x = x >> 4;
+    }
+    return out;
+}
+
+## make_incremental_rfile.
+safe func openIncrementalFile(log: ToolLog, name: string): SourceFile {
+    let opened = openSourceFile(log, name, false);
+    var f = opened[0];
+    let magic = f.words(log, 1)[0];
+    if (magic != INCREMENTAL_MAGIC) {
+        toolFatal(log, "file \"" + name + "\" has bad incremental magic number (0x" + hexWord(magic) + ", expected 0x" +
+            hexWord(INCREMENTAL_MAGIC) + ")");
+    }
+    let excess = " in excess of segment size " + RELSEG_SIZE.to_string();
+    let n = f.words(log, 1)[0];
+    if (n > RELSEG_SIZE) { toolFatal(log, "file \"" + name + "\" has block count " + n.to_string() + excess); }
+    f.truncationLength = f.words(log, 1)[0];
+    if (f.truncationLength > RELSEG_SIZE) {
+        toolFatal(log, "file \"" + name + "\" has truncation block length " + f.truncationLength.to_string() + excess);
+    }
+    if (n > 0) {
+        let blocks = f.words(log, n);
+        for (b in blocks) {
+            if (b >= RELSEG_SIZE) {
+                toolFatal(log, "file \"" + name + "\" has block number " + b.to_string() + excess);
+            }
+        }
+        f.blocks = blocks;
+    }
+    f.headerLength = 12 + 4 * n;
+    if (n > 0 and f.headerLength % BLOCK_SIZE != 0) {
+        f.headerLength = f.headerLength + BLOCK_SIZE - f.headerLength % BLOCK_SIZE;
+    }
+    return f;
+}
+
+## What the reconstruction needs to know of the run.
+pub class ReconstructionContext {
+    pub let log: ToolLog;
+    ## The backups before the last one, the full one first; and all manifests, [] for a missing one.
+    pub let priorDirs: list[string];
+    pub let manifests: list[list[BackupContents]];
+    pub let method: int;
+    pub let dryRun: bool;
+    pub let fileMode: int;
+
+    pub func constructor(log: ToolLog, priorDirs: list[string], manifests: list[list[BackupContents]], method: int,
+            dryRun: bool, fileMode: int) {
+        self.log = log;
+        self.priorDirs = priorDirs;
+        self.manifests = manifests;
+        self.method = method;
+        self.dryRun = dryRun;
+        self.fileMode = fileMode;
+    }
+}
+
+## Where each block of the result comes from: a source (-1: none, zeros) and an offset.
+class BlockPlan {
+    pub var from_: list[int] = [];
+    pub var offsets: list[int] = [];
+
+    pub func constructor(n: int) {
+        for (var i = 0; i < n; i = i + 1) {
+            self.from_.push(-1);
+            self.offsets.push(0);
+        }
+    }
+
+    pub modifier func take(b: int, source: int, offset: int): void {
+        self.from_[b] = source;
+        self.offsets[b] = offset;
+    }
+}
+
+## reconstruct_from_incremental_file: the checksum of the result, [] for none. `relative` ends in a slash.
+pub safe func reconstructFile(cx: ReconstructionContext, input: string, output: string, relative: string, bare: string,
+        manifestPath: string, checksumType: int): list[int] {
+    let log = cx.log;
+    let latest = openIncrementalFile(log, input);
+    var sources: list[SourceFile] = [latest];
+    var length = latest.truncationLength;
+    for (b in latest.blocks) { if (b >= length) { length = b + 1; } }
+    var plan = BlockPlan(length);
+    for ((i, b) in latest.blocks.enumerate()) { plan.take(b, 0, latest.headerLength + i * BLOCK_SIZE); }
+    var fullCopy = latest.blocks.length() == 0;
+    var copyFrom = -1;
+    var copyName = "";
+    var k = cx.priorDirs.length();
+    while (k > 0) {
+        k = k - 1;
+        let dir = cx.priorDirs[k] + "/" + relative;
+        let whole = openSourceFile(log, dir + bare, true);
+        let at = sources.length();
+        if (whole.length() > 0) {
+            let s = whole[0];
+            sources.push(s);
+            let have = s.size / BLOCK_SIZE;
+            for (var b = 0; b < latest.truncationLength and b < have; b = b + 1) {
+                if (plan.from_[b] < 0) { plan.take(b, at, b * BLOCK_SIZE); }
+            }
+            if (fullCopy and latest.truncationLength * BLOCK_SIZE == s.size) {
+                copyFrom = k;
+                copyName = s.name;
+            }
+            break;
+        }
+        let s = openIncrementalFile(log, dir + "INCREMENTAL." + bare);
+        sources.push(s);
+        for ((i, b) in s.blocks.enumerate()) {
+            if (b < latest.truncationLength) {
+                if (plan.from_[b] < 0) {
+                    plan.take(b, at, s.headerLength + i * BLOCK_SIZE);
+                    fullCopy = false;
+                }
+            }
+        }
+    }
+    var kind = checksumType;
+    var result: list[int] = [];
+    if (copyFrom >= 0 and kind != CHECKSUM_TYPE_NONE) {
+        for (m in cx.manifests[copyFrom]) {
+            let found = m.find(manifestPath);
+            if (found.length() == 0) {
+                log.warning("manifest file \"" + cx.priorDirs[copyFrom] +
+                    "/backup_manifest\" contains no entry for file \"" + manifestPath + "\"");
+            } else if (found[0].checksumType == kind) {
+                result = found[0].checksum;
+                kind = CHECKSUM_TYPE_NONE;
+            }
+        }
+    }
+    var sum = ChecksumContext(kind);
+    let oldest = sources[sources.length() - 1];
+    if (copyFrom >= 0) {
+        copyBackupFile(log, copyName, output, sum, cx.method, cx.dryRun, cx.fileMode);
+    } else if (k == 0 and oldest.headerLength != 0) {
+        toolFatal(log, "full backup contains unexpected incremental file \"" + oldest.name + "\"");
+    } else {
+        writeReconstructed(cx, input, output, plan, sources, sum);
+        reportSources(cx, sources);
+    }
+    if (kind != CHECKSUM_TYPE_NONE) { result = sum.result(); }
+    for (s in sources) { closeFd(s.fd); }
+    return result;
+}
+
+## debug_reconstruction; the oldest first.
+func reportSources(cx: ReconstructionContext, sources: list[SourceFile]): void {
+    let log = cx.log;
+    for (var i = sources.length() - 1; i >= 0; i = i - 1) {
+        let s = sources[i];
+        if (s.blocksRead == 0) { continue; }
+        let what = s.blocksRead.to_string() + " blocks from \"" + s.name + "\"";
+        if (not cx.dryRun) {
+            log.debug("read " + what);
+            continue;
+        }
+        log.debug("would have read " + what);
+        if (s.size < s.highestRead) {
+            toolFatal(log, "file \"" + s.name + "\" is too short: expected " + s.highestRead.to_string() + ", found " +
+                s.size.to_string());
+        }
+    }
+}
+
+## The --debug lines of write_reconstructed_file.
+func reportPlan(cx: ReconstructionContext, output: string, plan: BlockPlan, sources: list[SourceFile],
+        kind: int): void {
+    let log = cx.log;
+    let n = plan.from_.length();
+    var verb = "reconstructing";
+    if (cx.dryRun) { verb = "would reconstruct"; }
+    log.debug(verb + " \"" + output + "\" (" + n.to_string() + " blocks, checksum " + pg_checksum_type_name(kind) +
+        ")");
+    var line = "";
+    var start = 0;
+    for (var b = 0; b < n; b = b + 1) {
+        if (b + 1 < n) { if (plan.from_[b] == plan.from_[b + 1]) { continue; } }
+        line = line + " " + start.to_string();
+        if (b != start) { line = line + "-" + b.to_string(); }
+        if (plan.from_[b] < 0) {
+            line = line + ":zero";
+        } else {
+            line = line + ":" + sources[plan.from_[b]].name + "@" + plan.offsets[b].to_string();
+        }
+        start = b + 1;
+        if (start == n or line.byteLength() > 1024) {
+            log.debug("reconstruction plan:" + line);
+            line = "";
+        }
+    }
+}
+
+## write_reconstructed_file.
+safe func writeReconstructed(cx: ReconstructionContext, input: string, output: string, plan: BlockPlan,
+        sources: list[SourceFile], sum0: ChecksumContext): void {
+    let log = cx.log;
+    var sum = sum0;
+    if (log.level <= PG_LOG_DEBUG) { reportPlan(cx, output, plan, sources, sum.kind); }
+    var out = -1;
+    if (not cx.dryRun) {
+        out = createNewFile(output, cx.fileMode);
+        if (out < 0) { toolFatal(log, "could not open file \"" + output + "\": " + errnoText(out)); }
+    }
+    var zeroBlocks = 0;
+    var zeros: list[int] = [];
+    for (var i = 0; i < BLOCK_SIZE; i = i + 1) { zeros.push(0); }
+    let n = plan.from_.length();
+    for (var b = 0; b < n; b = b + 1) {
+        let which = plan.from_[b];
+        let offset = plan.offsets[b];
+        if (which < 0) {
+            zeroBlocks = zeroBlocks + 1;
+            if (not cx.dryRun) { writeBlock(log, out, output, zeros, sum); }
+            continue;
+        }
+        var s = sources[which];
+        s.noteRead(offset);
+        if (cx.dryRun) { continue; }
+        if (cx.method == COPY_METHOD_COPY_FILE_RANGE) {
+            copyRange(log, s.fd, offset, out, input, output);
+            if (sum.kind != CHECKSUM_TYPE_NONE) { sum.update(s.block(log, offset)); }
+        } else {
+            let data = s.block(log, offset);
+            writeBlock(log, out, output, data, sum);
+        }
+    }
+    if (zeroBlocks > 0) {
+        var verb = "zero-filled ";
+        if (cx.dryRun) { verb = "would have zero-filled "; }
+        log.debug(verb + zeroBlocks.to_string() + " blocks");
+    }
+    if (out >= 0) { closeFd(out); }
+}
+
+func copyRange(log: ToolLog, fd: int, offset: int, out: int, input: string, output: string): void {
+    var done = 0;
+    while (done < BLOCK_SIZE) {
+        let r = copyFileRange(fd, offset + done, out, BLOCK_SIZE - done);
+        let between = "\"" + input + "\" to \"" + output + "\"";
+        if (r < 0) { toolFatal(log, "error while copying file range from " + between + ": " + errnoText(r)); }
+        if (r == 0) { toolFatal(log, "unexpected end of file while copying file range from " + between); }
+        done = done + r;
+    }
+}
+
+## write_block.
+safe func writeBlock(log: ToolLog, fd: int, output: string, data: list[int], sum0: ChecksumContext): void {
+    let r = writeFdAll(fd, data);
+    if (r < 0) { toolFatal(log, "could not write file \"" + output + "\": " + errnoText(r)); }
+    if (sum0.kind == CHECKSUM_TYPE_NONE) { return; }
+    var sum = sum0;
+    sum.update(data);
+}

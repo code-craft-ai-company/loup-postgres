@@ -1,0 +1,423 @@
+@mode(host.native)
+
+# pg_receivewal: receives streamed WAL into files. Upstream: src/bin/pg_basebackup/pg_receivewal.c.
+
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from bin.pg_basebackup.receivelog import (StopWatch, WalStream);
+from bin.pg_basebackup.streamutil import (ReplicationClient, replFinish);
+from bin.pg_basebackup.walmethods import (WalDirectory);
+from common.compression import (PG_COMPRESSION_GZIP, PG_COMPRESSION_LZ4, PG_COMPRESSION_NONE, PG_COMPRESSION_ZSTD,
+    parse_compress_algorithm, parse_compress_options, parse_compress_specification, validate_compress_specification);
+from common.logging import (ToolLog, reportBugs, toolVersion);
+from fe_utils.data_dirs import (toolFatal);
+from fe_utils.lsn_text import (scanLsn);
+from fe_utils.option_utils import (option_parse_int);
+from interfaces.libpq.fe_connect import (PQserverVersion);
+from interfaces.libpq.libpq_int import (PGconn);
+from port.filestore import (errnoText);
+from port.getopt_long import (GetOpt, LongOption);
+from port.process_sys import (closeFd, directoryNames, leaveProcess, openToRead, readFd, seekFd, sizeAndTime,
+    waitEither);
+from port.signals_sys import (SIGINT, SIGTERM, nextSignal, openSignals);
+
+const RECONNECT_SLEEP_TIME: int = 5;
+const XLOG_FNAME_LEN: int = 24;
+
+func usage(progname: string): string {
+    return progname + " receives PostgreSQL streaming write-ahead logs.\n\nUsage:\n  " + progname +
+        " [OPTION]...\n\nOptions:\n" +
+        "  -D, --directory=DIR    receive write-ahead log files into this directory\n" +
+        "  -E, --endpos=LSN       exit after receiving the specified LSN\n" +
+        "      --if-not-exists    do not error if slot already exists when creating a slot\n" +
+        "  -n, --no-loop          do not loop on connection lost\n" +
+        "      --no-sync          do not wait for changes to be written safely to disk\n" +
+        "  -s, --status-interval=SECS\n" +
+        "                         time between status packets sent to server (default: 10)\n" +
+        "  -S, --slot=SLOTNAME    replication slot to use\n" +
+        "      --synchronous      flush write-ahead log immediately after writing\n" +
+        "  -v, --verbose          output verbose messages\n" +
+        "  -V, --version          output version information, then exit\n" +
+        "  -Z, --compress=METHOD[:DETAIL]\n" +
+        "                         compress as specified\n" +
+        "  -?, --help             show this help, then exit\n" +
+        "\nConnection options:\n" +
+        "  -d, --dbname=CONNSTR   connection string\n" +
+        "  -h, --host=HOSTNAME    database server host or socket directory\n" +
+        "  -p, --port=PORT        database server port number\n" +
+        "  -U, --username=NAME    connect as specified database user\n" +
+        "  -w, --no-password      never prompt for password\n" +
+        "  -W, --password         force password prompt (should happen automatically)\n" +
+        "\nOptional actions:\n" +
+        "      --create-slot      create a new replication slot (for the slot's name see --slot)\n" +
+        "      --drop-slot        drop the replication slot (for the slot's name see --slot)\n" + reportBugs();
+}
+
+func badUsage(log: ToolLog, m: string): void {
+    log.error(m);
+    log.moreHelp();
+    exit(1);
+}
+
+## stop_streaming.
+class ReceiveWatch : StopWatch {
+    let log: ToolLog;
+    let verbose: bool;
+    let endpos: int;
+    let signals: int;
+    var timeToStop: bool = false;
+    var prevTimeline: int = 0;
+    var prevPosition: int = 0;
+
+    pub func constructor(log: ToolLog, verbose: bool, endpos: int, signals: int) {
+        super();
+        self.log = log;
+        self.verbose = verbose;
+        self.endpos = endpos;
+        self.signals = signals;
+    }
+
+    override pub func descriptor(): int { return self.signals; }
+
+    ## Whether to stop, after a look at the signals that came.
+    pub modifier func stopping(): bool {
+        while (true) {
+            let s = nextSignal(self.signals);
+            if (s <= 0) { break; }
+            if (s == SIGINT or s == SIGTERM) { self.timeToStop = true; } else { leaveProcess(128 + s); }
+        }
+        return self.timeToStop;
+    }
+
+    override pub safe modifier func stop(position: int, timeline: int, segmentFinished: bool): bool {
+        let place = pg_lsn_out(position) + " (timeline " + timeline.to_string() + ")";
+        if (self.verbose and segmentFinished) { self.log.info("finished segment at " + place); }
+        if (self.endpos != 0 and self.endpos < position) {
+            if (self.verbose) { self.log.info("stopped log streaming at " + place); }
+            self.timeToStop = true;
+            return true;
+        }
+        if (self.verbose and self.prevTimeline != 0 and self.prevTimeline != timeline) {
+            self.log.info("switched to timeline " + timeline.to_string() + " at " + pg_lsn_out(self.prevPosition));
+        }
+        self.prevTimeline = timeline;
+        self.prevPosition = position;
+        if (self.stopping()) {
+            if (self.verbose) { self.log.info("received interrupt signal, exiting"); }
+            return true;
+        }
+        return false;
+    }
+}
+
+func hexField(s: string, at: int): int {
+    var v = 0;
+    for (var i = at; i < at + 8; i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c >= 65) { v = v * 16 + c - 55; } else { v = v * 16 + c - 48; }
+    }
+    return v;
+}
+
+## A segment file of the directory: is_xlogfilename and XLogFromFileName.
+struct SegmentName {
+    pub let segno: int;
+    pub let timeline: int;
+    pub let partial: bool;
+    pub let algorithm: int;
+}
+
+func segmentNames(name: string, segSize: int): list[SegmentName] {
+    if (name.byteLength() < XLOG_FNAME_LEN) { return []; }
+    for (var i = 0; i < XLOG_FNAME_LEN; i = i + 1) {
+        let c = name.byteAt(i) as int;
+        if (not ((c >= 48 and c <= 57) or (c >= 65 and c <= 70))) { return []; }
+    }
+    var rest = name.substring(XLOG_FNAME_LEN, name.length());
+    let partial = rest.endsWith(".partial");
+    if (partial) { rest = rest.substring(0, rest.length() - 8); }
+    var algorithm = PG_COMPRESSION_NONE;
+    if (rest == ".gz") { algorithm = PG_COMPRESSION_GZIP; }
+    if (rest == ".lz4") { algorithm = PG_COMPRESSION_LZ4; }
+    if (rest != "" and algorithm == PG_COMPRESSION_NONE) { return []; }
+    let segno = hexField(name, 8) * (4294967296 / segSize) + hexField(name, 16);
+    return [SegmentName(segno = segno, timeline = hexField(name, 0), partial = partial, algorithm = algorithm)];
+}
+
+class Receiver {
+    let log: ToolLog;
+    let client: ReplicationClient;
+    var basedir: string = "";
+    var verbose: bool = false;
+    var endpos: int = 0;
+    var noLoop: bool = false;
+    var statusTimeoutMs: int = 10000;
+    var slot: string = "";
+    var hasSlot: bool = false;
+    var synchronous: bool = false;
+    var doSync: bool = true;
+    var algorithm: int = PG_COMPRESSION_NONE;
+    var level: int = 0;
+    var createSlot: bool = false;
+    var dropSlot: bool = false;
+    var existsOk: bool = false;
+
+    pub func constructor(log: ToolLog) {
+        self.log = log;
+        self.client = ReplicationClient(log);
+    }
+
+    func checkDirectory(): void {
+        let h = openToRead(self.basedir + "/.");
+        if (h < 0) { toolFatal(self.log, "could not open directory \"" + self.basedir + "\": " + errnoText(h)); }
+        closeFd(h);
+    }
+
+    ## The size that a gzip file says it has uncompressed.
+    func gzipSize(path: string): int {
+        let what = "compressed file \"" + path + "\": ";
+        let fd = openToRead(path);
+        if (fd < 0) { toolFatal(self.log, "could not open " + what + errnoText(fd)); }
+        let at = seekFd(fd, -4, 2);
+        if (at < 0) { toolFatal(self.log, "could not seek in " + what + errnoText(at)); }
+        var b: list[int] = [];
+        let r = readFd(fd, edits: b, 4);
+        if (r < 0) { toolFatal(self.log, "could not read " + what + errnoText(r)); }
+        if (r != 4) { toolFatal(self.log, "could not read " + what + "read " + r.to_string() + " of 4"); }
+        closeFd(fd);
+        return b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
+    }
+
+    ## FindStreamingStart: [the position, the timeline], or [] when the directory has no segments.
+    func findStart(): list[int] {
+        self.checkDirectory();
+        let size = self.client.walSegSize;
+        var best: list[SegmentName] = [];
+        for (name in directoryNames(self.basedir)) {
+            let parsed = segmentNames(name, size);
+            if (parsed.length() == 0) { continue; }
+            let seg = parsed[0];
+            let path = self.basedir + "/" + name;
+            if (not seg.partial) {
+                if (seg.algorithm == PG_COMPRESSION_NONE) {
+                    let st = sizeAndTime(path);
+                    if (st.length() < 2) {
+                        toolFatal(self.log, "could not stat file \"" + path + "\": " + errnoText(-2));
+                    }
+                    if (st[0] != size) {
+                        self.log.warning("segment file \"" + name + "\" has incorrect size " + st[0].to_string() +
+                            ", skipping");
+                        continue;
+                    }
+                } else if (seg.algorithm == PG_COMPRESSION_GZIP) {
+                    let has = self.gzipSize(path);
+                    if (has != size) {
+                        self.log.warning("compressed segment file \"" + name + "\" has incorrect uncompressed size " +
+                            has.to_string() + ", skipping");
+                        continue;
+                    }
+                } else {
+                    self.log.error("cannot check file \"" + name + "\": compression with LZ4 not supported by this build");
+                    exit(1);
+                }
+            }
+            var better = best.length() == 0 and seg.segno > 0;
+            if (best.length() > 0) {
+                let b = best[0];
+                better = seg.segno > b.segno or (seg.segno == b.segno and seg.timeline > b.timeline) or
+                    (seg.segno == b.segno and seg.timeline == b.timeline and b.partial and not seg.partial);
+            }
+            if (better) { best = [seg]; }
+        }
+        if (best.length() == 0) { return []; }
+        let b = best[0];
+        var segno = b.segno;
+        if (not b.partial) { segno = segno + 1; }
+        return [segno * size, b.timeline];
+    }
+
+    ## StreamLog, with the connection to use if there is one.
+    safe func streamOnce(had: list[PGconn], watch: ReceiveWatch): void {
+        var client = self.client;
+        var conns = had;
+        if (conns.length() == 0) { conns = client.connect(); }
+        if (conns.length() == 0) { return; }
+        let conn: PGconn = conns[0];
+        if (not client.streamingSupported(conn)) { exit(1); }
+        let id = client.identify(conn);
+        if (id.length() == 0) { exit(1); }
+        var start = self.findStart();
+        if (start.length() == 0) {
+            start = [0, 0];
+            if (self.hasSlot and PQserverVersion(conn) >= 150000) {
+                start = client.slotStart(conn, self.slot);
+                if (start.length() == 0) { return; }
+            }
+            if (start[0] == 0) { start = [id[0].position, id[0].timeline]; }
+        }
+        let from_ = start[0] - start[0] % client.walSegSize;
+        if (self.verbose) {
+            self.log.info("starting log streaming at " + pg_lsn_out(from_) + " (timeline " + start[1].to_string() + ")");
+        }
+        var writer = WalDirectory(self.log, self.basedir, self.algorithm, self.level, self.doSync, client.fileMode);
+        var s = WalStream(client, conn, writer, watch);
+        s.startpos = from_;
+        s.timeline = start[1];
+        s.statusTimeoutMs = self.statusTimeoutMs;
+        s.synchronous = self.synchronous;
+        s.partialSuffix = ".partial";
+        s.slot = self.slot;
+        s.sysidentifier = id[0].identifier;
+        s.run();
+        if (not writer.finish()) {
+            self.log.info("could not finish writing WAL files: " + writer.failure);
+            return;
+        }
+        replFinish(conn);
+    }
+
+    safe modifier func options(argv: list[string]): void {
+        let log = self.log;
+        let longs = [LongOption("help", false, "?"), LongOption("version", false, "V"),
+            LongOption("directory", true, "D"), LongOption("dbname", true, "d"), LongOption("endpos", true, "E"),
+            LongOption("host", true, "h"), LongOption("port", true, "p"), LongOption("username", true, "U"),
+            LongOption("no-loop", false, "n"), LongOption("no-password", false, "w"),
+            LongOption("password", false, "W"), LongOption("status-interval", true, "s"),
+            LongOption("slot", true, "S"), LongOption("verbose", false, "v"), LongOption("compress", true, "Z"),
+            LongOption("create-slot", false, "create"), LongOption("drop-slot", false, "drop"),
+            LongOption("if-not-exists", false, "exists"), LongOption("synchronous", false, "synchronous"),
+            LongOption("no-sync", false, "nosync")];
+        var g = GetOpt(log.argv0, argv, "d:D:E:h:np:s:S:U:vwWZ:", longs);
+        var hasDir = false;
+        var compress = ["none"];
+        var client = self.client;
+        while (true) {
+            let c = g.next();
+            if (c == "") { break; }
+            let arg = g.optarg;
+            if (client.takeOption(c, arg, false)) { continue; }
+            if (c == "D") {
+                self.basedir = arg;
+                hasDir = true;
+            } else if (c == "E") {
+                let lsn = scanLsn(arg);
+                if (lsn.length() == 0) { toolFatal(log, "could not parse end position \"" + arg + "\""); }
+                self.endpos = lsn[0];
+            } else if (c == "n") {
+                self.noLoop = true;
+            } else if (c == "s") {
+                let v = option_parse_int(arg, "-s/--status-interval", 0, 2147483);
+                if (v.problem != "") { toolFatal(log, v.problem); }
+                self.statusTimeoutMs = v.value * 1000;
+            } else if (c == "S") {
+                self.slot = arg;
+                self.hasSlot = true;
+            } else if (c == "v") {
+                self.verbose = true;
+            } else if (c == "Z") {
+                compress = parse_compress_options(arg);
+            } else if (c == "create") {
+                self.createSlot = true;
+            } else if (c == "drop") {
+                self.dropSlot = true;
+            } else if (c == "exists") {
+                self.existsOk = true;
+            } else if (c == "synchronous") {
+                self.synchronous = true;
+            } else if (c == "nosync") {
+                self.doSync = false;
+            } else {
+                printErr(g.complaint);
+                log.moreHelp();
+                exit(1);
+            }
+        }
+        let rest = g.rest;
+        if (rest.length() > 0) { badUsage(log, "too many command-line arguments (first is \"" + rest[0] + "\")"); }
+        if (self.dropSlot and self.createSlot) { badUsage(log, "cannot use --create-slot together with --drop-slot"); }
+        if (not self.hasSlot and self.dropSlot) {
+            badUsage(log, "--drop-slot needs a slot to be specified using --slot");
+        }
+        if (not self.hasSlot and self.createSlot) {
+            badUsage(log, "--create-slot needs a slot to be specified using --slot");
+        }
+        if (self.synchronous and not self.doSync) { badUsage(log, "cannot use --synchronous together with --no-sync"); }
+        if (not hasDir and not self.dropSlot and not self.createSlot) { badUsage(log, "no target directory specified"); }
+        self.algorithm = parse_compress_algorithm(compress[0]);
+        if (self.algorithm < 0) { toolFatal(log, "unrecognized compression algorithm: \"" + compress[0] + "\""); }
+        var detail: Option[string] = None;
+        if (compress.length() > 1) {
+            let d = compress[1];
+            detail = Some(d);
+        }
+        let spec = parse_compress_specification(self.algorithm, detail);
+        let problem = validate_compress_specification(spec);
+        if (problem != "") { toolFatal(log, "invalid compression specification: " + problem); }
+        self.level = spec.level;
+        if (self.algorithm == PG_COMPRESSION_ZSTD) {
+            toolFatal(log, "compression with ZSTD is not yet supported");
+        }
+    }
+
+    pub safe modifier func run(argv: list[string]): int {
+        let log = self.log;
+        self.options(argv);
+        if (not self.dropSlot and not self.createSlot) { self.checkDirectory(); }
+        var client = self.client;
+        var conns = client.connect();
+        if (conns.length() == 0) { return 1; }
+        let conn: PGconn = conns[0];
+        let signals = openSignals();
+        let id = client.identify(conn);
+        if (id.length() == 0) { return 1; }
+        if (id[0].database != "") {
+            var name = "(null)";
+            if (self.hasSlot) { name = self.slot; }
+            toolFatal(log, "replication connection using slot \"" + name + "\" is unexpectedly database specific");
+        }
+        client.applyUmask();
+        if (self.dropSlot) {
+            if (self.verbose) { log.info("dropping replication slot \"" + self.slot + "\""); }
+            if (not client.dropSlot(conn, self.slot)) { return 1; }
+            replFinish(conn);
+            return 0;
+        }
+        if (self.createSlot) {
+            if (self.verbose) { log.info("creating replication slot \"" + self.slot + "\""); }
+            if (not client.createSlot(conn, self.slot, "", false, false, self.existsOk, false, false)) { return 1; }
+            replFinish(conn);
+            return 0;
+        }
+        if (not client.takeWalSegSize(conn)) { return 1; }
+        var watch = ReceiveWatch(log, self.verbose, self.endpos, signals);
+        while (true) {
+            self.streamOnce(conns, watch);
+            conns = [];
+            if (watch.stopping()) { return 0; }
+            if (self.noLoop) { toolFatal(log, "disconnected"); }
+            log.info("disconnected; waiting " + RECONNECT_SLEEP_TIME.to_string() + " seconds to try again");
+            waitEither(signals, -1, RECONNECT_SLEEP_TIME * 1000);
+        }
+        return 0;
+    }
+}
+
+func main(): int {
+    let log = ToolLog("pg_receivewal");
+    let argv = args();
+    if (argv.length() > 0) {
+        if (argv[0] == "--help" or argv[0] == "-?") {
+            print(usage(log.progname));
+            return 0;
+        }
+        if (argv[0] == "--version" or argv[0] == "-V") {
+            println(toolVersion("pg_receivewal"));
+            return 0;
+        }
+    }
+    var r = 0;
+    safe {
+        var receiver = Receiver(log);
+        r = receiver.run(argv);
+    }
+    return r;
+}

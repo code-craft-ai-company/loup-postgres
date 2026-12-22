@@ -1,0 +1,527 @@
+@mode(host.native)
+
+# pg_recvlogical: writes the output of logical decoding to a file. Upstream: src/bin/pg_basebackup/pg_recvlogical.c.
+
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from bin.pg_basebackup.receivelog import (atLeastOneSecond, headerCharacter, replConsume, replGetData, replWaitData);
+from bin.pg_basebackup.streamutil import (ReplicationClient, int64At, quotedName, quotedText, replExec, replFinish,
+    replGetResult, replPutData, replPutEnd, statusUpdate, streamTimestamp);
+from common.logging import (ToolLog, reportBugs, toolVersion);
+from fe_utils.data_dirs import (toolFatal);
+from fe_utils.lsn_text import (scanLsn);
+from fe_utils.option_utils import (option_parse_int);
+from interfaces.libpq.fe_connect import (PQerrorMessage, PQsocket);
+from interfaces.libpq.fe_result import (PQresultErrorMessage, PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_COPY_BOTH, PGRES_COPY_OUT, PGconn);
+from port.filestore import (errnoText);
+from port.getopt_long import (GetOpt, LongOption);
+from port.process_sys import (closeFd, isTty, leaveProcess, openForAppending, pathMode, syncFd, waitEither, writeFdAll);
+from port.signals_sys import (SIGHUP, SIGINT, SIGTERM, nextSignal, openSignals);
+
+const RECONNECT_SLEEP_TIME: int = 5;
+const EINTR: int = -4;
+const KEEPALIVE: int = 107;
+const WAL_DATA: int = 119;
+
+# StreamStopReason
+const STOP_NONE: int = 0;
+const STOP_END_OF_WAL: int = 1;
+const STOP_KEEPALIVE: int = 2;
+const STOP_SIGNAL: int = 3;
+
+func usage(progname: string): string {
+    return progname + " controls PostgreSQL logical decoding streams.\n\nUsage:\n  " + progname + " [OPTION]...\n" +
+        "\nAction to be performed:\n" +
+        "      --create-slot      create a new replication slot (for the slot's name see --slot)\n" +
+        "      --drop-slot        drop the replication slot (for the slot's name see --slot)\n" +
+        "      --start            start streaming in a replication slot (for the slot's name see --slot)\n" +
+        "\nOptions:\n" +
+        "      --enable-failover  enable replication slot synchronization to standby servers when\n" +
+        "                         creating a replication slot\n" +
+        "  -E, --endpos=LSN       exit after receiving the specified LSN\n" +
+        "  -f, --file=FILE        receive log into this file, - for stdout\n" +
+        "  -F  --fsync-interval=SECS\n" +
+        "                         time between fsyncs to the output file (default: 10)\n" +
+        "      --if-not-exists    do not error if slot already exists when creating a slot\n" +
+        "  -I, --startpos=LSN     where in an existing slot should the streaming start\n" +
+        "  -n, --no-loop          do not loop on connection lost\n" +
+        "  -o, --option=NAME[=VALUE]\n" +
+        "                         pass option NAME with optional value VALUE to the\n" +
+        "                         output plugin\n" +
+        "  -P, --plugin=PLUGIN    use output plugin PLUGIN (default: test_decoding)\n" +
+        "  -s, --status-interval=SECS\n" +
+        "                         time between status packets sent to server (default: 10)\n" +
+        "  -S, --slot=SLOTNAME    name of the logical replication slot\n" +
+        "  -t, --enable-two-phase enable decoding of prepared transactions when creating a slot\n" +
+        "      --two-phase        (same as --enable-two-phase, deprecated)\n" +
+        "  -v, --verbose          output verbose messages\n" +
+        "  -V, --version          output version information, then exit\n" +
+        "  -?, --help             show this help, then exit\n" +
+        "\nConnection options:\n" +
+        "  -d, --dbname=DBNAME    database to connect to\n" +
+        "  -h, --host=HOSTNAME    database server host or socket directory\n" +
+        "  -p, --port=PORT        database server port number\n" +
+        "  -U, --username=NAME    connect as specified database user\n" +
+        "  -w, --no-password      never prompt for password\n" +
+        "  -W, --password         force password prompt (should happen automatically)\n" + reportBugs();
+}
+
+func badUsage(log: ToolLog, m: string): void {
+    log.error(m);
+    log.moreHelp();
+    exit(1);
+}
+
+func laterOf(a: int, b: int): int {
+    if (a > b) { return a; }
+    return b;
+}
+
+class LogicalReceiver {
+    let log: ToolLog;
+    let client: ReplicationClient;
+    var outfile: string = "";
+    var hasFile: bool = false;
+    var verbose: bool = false;
+    var twoPhase: bool = false;
+    var failover: bool = false;
+    var noLoop: bool = false;
+    var statusMs: int = 10000;
+    var fsyncMs: int = 10000;
+    var startpos: int = 0;
+    var endpos: int = 0;
+    var createSlot: bool = false;
+    var existsOk: bool = false;
+    var startSlot: bool = false;
+    var dropSlot: bool = false;
+    var slot: string = "";
+    var hasSlot: bool = false;
+    var optionNames: list[string] = [];
+    var optionValues: list[Option[string]] = [];
+    var plugin: string = "test_decoding";
+    var signals: int = -1;
+    var timeToAbort: bool = false;
+    var stopReason: int = STOP_NONE;
+    var reopen: bool = false;
+    var outfd: int = -1;
+    var isFile: bool = false;
+    var lastFsync: int = -1;
+    var needsFsync: bool = false;
+    var written: int = 0;
+    var fsynced: int = 0;
+    var lastStatus: int = -1;
+    var recordLsn: int = 0;
+
+    pub func constructor(log: ToolLog) {
+        self.log = log;
+        self.client = ReplicationClient(log);
+    }
+
+    ## The signal handlers' work.
+    modifier func takeSignals(): void {
+        while (true) {
+            let s = nextSignal(self.signals);
+            if (s <= 0) { break; }
+            if (s == SIGHUP) {
+                self.reopen = true;
+            } else if (s == SIGINT or s == SIGTERM) {
+                self.stopReason = STOP_SIGNAL;
+                self.timeToAbort = true;
+            } else {
+                leaveProcess(128 + s);
+            }
+        }
+    }
+
+    func complain(m: string): bool {
+        self.log.error(m);
+        return false;
+    }
+
+    ## sendFeedback.
+    safe modifier func sendFeedback(conn: PGconn, now: int): bool {
+        if (self.verbose) {
+            self.log.info("confirming write up to " + pg_lsn_out(self.written) + ", flush to " +
+                pg_lsn_out(self.fsynced) + " (slot " + self.slot + ")");
+        }
+        self.startpos = self.written;
+        if (not replPutData(conn, statusUpdate(self.written, self.fsynced, now))) {
+            return self.complain("could not send feedback packet: " + PQerrorMessage(conn));
+        }
+        self.lastStatus = now;
+        return true;
+    }
+
+    ## OutputFsync.
+    safe modifier func syncOutput(now: int): void {
+        self.lastFsync = now;
+        self.fsynced = self.written;
+        self.startpos = self.fsynced;
+        if (self.fsyncMs <= 0 or not self.needsFsync) { return; }
+        self.needsFsync = false;
+        if (not self.isFile) { return; }
+        let r = syncFd(self.outfd);
+        if (r < 0) { toolFatal(self.log, "could not fsync file \"" + self.outfile + "\": " + errnoText(r)); }
+    }
+
+    safe modifier func flushAndSendFeedback(conn: PGconn): bool {
+        self.syncOutput(streamTimestamp());
+        return self.sendFeedback(conn, streamTimestamp());
+    }
+
+    safe modifier func openOutput(): bool {
+        if (self.outfile == "-") {
+            self.outfd = 1;
+            self.isFile = (pathMode("/dev/fd/1") & 61440) == 32768;
+        } else {
+            let fd = openForAppending(self.outfile, self.client.fileMode);
+            if (fd < 0) { return self.complain("could not open log file \"" + self.outfile + "\": " + errnoText(fd)); }
+            self.outfd = fd;
+            self.isFile = (pathMode(self.outfile) & 61440) == 32768;
+        }
+        if (isTty(self.outfd)) { self.isFile = false; }
+        return true;
+    }
+
+    safe modifier func closeOutput(): int {
+        let fd = self.outfd;
+        self.outfd = -1;
+        if (fd == 1) { return 0; }
+        return closeFd(fd);
+    }
+
+    ## Waits for data or until something is to be done; false after a message.
+    safe func waitForData(conn: PGconn, now: int): bool {
+        let sock = PQsocket(conn);
+        if (sock < 0) { return self.complain("invalid socket: " + PQerrorMessage(conn)); }
+        var ms = -1;
+        if (self.statusMs > 0) { ms = atLeastOneSecond(now, self.lastStatus, self.statusMs); }
+        if (self.fsyncMs > 0 and self.needsFsync and ms >= 0) {
+            let f = atLeastOneSecond(now, self.lastFsync, self.fsyncMs);
+            if (f < ms) { ms = f; }
+        }
+        let r = waitEither(sock, self.signals, ms);
+        if (r < 0 and r != EINTR) { return self.complain("select() failed: " + errnoText(r)); }
+        if (r <= 0) { return true; }
+        if ((r & 1) != 0) {
+            if (not replConsume(conn)) {
+                return self.complain("could not receive data from WAL stream: " + PQerrorMessage(conn));
+            }
+        }
+        return true;
+    }
+
+    safe modifier func stopAt(conn: PGconn, reason: int): bool {
+        if (not self.flushAndSendFeedback(conn)) { return false; }
+        self.stopReason = reason;
+        self.timeToAbort = true;
+        return true;
+    }
+
+    ## A message with decoded output, or a keepalive; false after an error's message.
+    safe modifier func message(conn: PGconn, data0: list[int]): bool {
+        let data = data0;
+        let n = data.length();
+        let small = "streaming header too small: " + n.to_string();
+        if (data[0] == KEEPALIVE) {
+            if (n < 9) { return self.complain(small); }
+            let walEnd = int64At(data, 1);
+            self.written = laterOf(walEnd, self.written);
+            if (n < 18) { return self.complain(small); }
+            if (self.endpos != 0 and walEnd >= self.endpos) { return self.stopAt(conn, STOP_KEEPALIVE); }
+            if (data[17] != 0) { return self.flushAndSendFeedback(conn); }
+            return true;
+        }
+        if (data[0] != WAL_DATA) {
+            return self.complain("unrecognized streaming header: \"" + headerCharacter(data[0]) + "\"");
+        }
+        if (n < 26) { return self.complain(small); }
+        let lsn = int64At(data, 1);
+        self.recordLsn = lsn;
+        if (self.endpos != 0 and lsn > self.endpos) { return self.stopAt(conn, STOP_END_OF_WAL); }
+        self.written = laterOf(lsn, self.written);
+        self.needsFsync = true;
+        var r = writeFdAll(self.outfd, data.slice(25, n));
+        if (r < 0) {
+            return self.complain("could not write " + (n - 25).to_string() + " bytes to log file \"" + self.outfile +
+                "\": " + errnoText(r));
+        }
+        let newline = [10];
+        r = writeFdAll(self.outfd, newline);
+        if (r < 0) {
+            return self.complain("could not write 1 bytes to log file \"" + self.outfile + "\": " + errnoText(r));
+        }
+        if (self.endpos != 0 and lsn == self.endpos) { return self.stopAt(conn, STOP_END_OF_WAL); }
+        return true;
+    }
+
+    ## prepareToTerminate.
+    safe func terminate(conn: PGconn): void {
+        replPutEnd(conn);
+        if (not self.verbose) { return; }
+        let end = "end position " + pg_lsn_out(self.endpos) + " reached by ";
+        if (self.stopReason == STOP_SIGNAL) {
+            self.log.info("received interrupt signal, exiting");
+        } else if (self.stopReason == STOP_KEEPALIVE) {
+            self.log.info(end + "keepalive");
+        } else {
+            self.log.info(end + "WAL record at " + pg_lsn_out(self.recordLsn));
+        }
+    }
+
+    ## StreamLogicalLog.
+    safe modifier func streamOnce(had: list[PGconn]): void {
+        var conns = had;
+        var client = self.client;
+        if (conns.length() == 0) { conns = client.connect(); }
+        if (conns.length() == 0) { return; }
+        let conn: PGconn = conns[0];
+        self.stream(conn);
+        replFinish(conn);
+    }
+
+    safe modifier func stream(conn: PGconn): bool {
+        if (self.verbose) {
+            self.log.info("starting log streaming at " + pg_lsn_out(self.startpos) + " (slot " + self.slot + ")");
+        }
+        var q = "START_REPLICATION SLOT " + quotedName(self.slot) + " LOGICAL " + pg_lsn_out(self.startpos);
+        for (var i = 0; i < self.optionNames.length(); i = i + 1) {
+            if (i == 0) { q = q + " ("; } else { q = q + ", "; }
+            q = q + quotedName(self.optionNames[i]);
+            match (self.optionValues[i]) {
+                Some(v) => { q = q + " " + quotedText(v); }
+                None => {}
+            }
+        }
+        if (self.optionNames.length() > 0) { q = q + ")"; }
+        let begun = replExec(conn, q);
+        if (PQresultStatus(begun) != PGRES_COPY_BOTH) {
+            return self.complain("could not send replication command \"" + q + "\": " + PQresultErrorMessage(begun));
+        }
+        if (self.verbose) { self.log.info("streaming initiated"); }
+        self.lastStatus = -1;
+        while (true) {
+            self.takeSignals();
+            if (self.timeToAbort) { break; }
+            self.recordLsn = 0;
+            let now = streamTimestamp();
+            if (self.outfd != -1 and now - self.lastFsync >= self.fsyncMs * 1000) { self.syncOutput(now); }
+            if (self.statusMs > 0 and now - self.lastStatus >= self.statusMs * 1000) {
+                if (not self.sendFeedback(conn, now)) { return false; }
+            }
+            if (self.outfd != -1 and self.reopen and self.outfile != "-") {
+                self.syncOutput(streamTimestamp());
+                self.closeOutput();
+            }
+            self.reopen = false;
+            if (self.outfd == -1) { if (not self.openOutput()) { return false; } }
+            let c = replGetData(conn);
+            if (c.status == 0) {
+                if (not self.waitForData(conn, now)) { return false; }
+                continue;
+            }
+            if (c.status == -1) { break; }
+            if (c.status == -2) { return self.complain("could not read COPY data: " + PQerrorMessage(conn)); }
+            let data = c.data;
+            if (not self.message(conn, data)) { return false; }
+            if (self.timeToAbort) { break; }
+        }
+        if (self.timeToAbort) { self.terminate(conn); }
+        var res = replGetResult(conn);
+        if (PQresultStatus(res) == PGRES_COPY_OUT) {
+            # what was on its way when we ended the copy
+            while (true) {
+                let c = replWaitData(conn);
+                if (c.status == -1) { break; }
+                if (c.status == -2) {
+                    self.timeToAbort = false;
+                    return self.complain("could not read COPY data: " + PQerrorMessage(conn));
+                }
+            }
+            res = replGetResult(conn);
+        }
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            return self.complain("unexpected termination of replication stream: " + PQresultErrorMessage(res));
+        }
+        if (self.outfd != -1 and self.outfile != "-") {
+            self.syncOutput(streamTimestamp());
+            let r = self.closeOutput();
+            if (r < 0) { self.complain("could not close file \"" + self.outfile + "\": " + errnoText(r)); }
+        }
+        self.outfd = -1;
+        return true;
+    }
+
+    safe modifier func seconds(arg: string, name: string): int {
+        let v = option_parse_int(arg, name, 0, 2147483);
+        if (v.problem != "") { toolFatal(self.log, v.problem); }
+        return v.value * 1000;
+    }
+
+    safe modifier func options(argv: list[string]): void {
+        let log = self.log;
+        let longs = [LongOption("file", true, "f"), LongOption("fsync-interval", true, "F"),
+            LongOption("no-loop", false, "n"), LongOption("enable-failover", false, "failover"),
+            LongOption("enable-two-phase", false, "t"), LongOption("two-phase", false, "t"),
+            LongOption("verbose", false, "v"), LongOption("version", false, "V"), LongOption("help", false, "?"),
+            LongOption("dbname", true, "d"), LongOption("host", true, "h"), LongOption("port", true, "p"),
+            LongOption("username", true, "U"), LongOption("no-password", false, "w"),
+            LongOption("password", false, "W"), LongOption("startpos", true, "I"), LongOption("endpos", true, "E"),
+            LongOption("option", true, "o"), LongOption("plugin", true, "P"), LongOption("status-interval", true, "s"),
+            LongOption("slot", true, "S"), LongOption("create-slot", false, "create"),
+            LongOption("start", false, "start"), LongOption("drop-slot", false, "drop"),
+            LongOption("if-not-exists", false, "exists")];
+        var g = GetOpt(log.argv0, argv, "E:f:F:ntvd:h:p:U:wWI:o:P:s:S:", longs);
+        var client = self.client;
+        var hasDatabase = false;
+        while (true) {
+            let c = g.next();
+            if (c == "") { break; }
+            let arg = g.optarg;
+            if (client.takeOption(c, arg, true)) {
+                if (c == "d") { hasDatabase = true; }
+                continue;
+            }
+            if (c == "f") {
+                self.outfile = arg;
+                self.hasFile = true;
+            } else if (c == "F") {
+                self.fsyncMs = self.seconds(arg, "-F/--fsync-interval");
+            } else if (c == "n") {
+                self.noLoop = true;
+            } else if (c == "t") {
+                self.twoPhase = true;
+            } else if (c == "v") {
+                self.verbose = true;
+            } else if (c == "failover") {
+                self.failover = true;
+            } else if (c == "I") {
+                let lsn = scanLsn(arg);
+                if (lsn.length() == 0) { toolFatal(log, "could not parse start position \"" + arg + "\""); }
+                self.startpos = lsn[0];
+            } else if (c == "E") {
+                let lsn = scanLsn(arg);
+                if (lsn.length() == 0) { toolFatal(log, "could not parse end position \"" + arg + "\""); }
+                self.endpos = lsn[0];
+            } else if (c == "o") {
+                let at = arg.indexOf("=");
+                if (at < 0) {
+                    self.optionNames.push(arg);
+                    self.optionValues.push(None);
+                } else {
+                    let v = arg.substring(at + 1, arg.length());
+                    self.optionNames.push(arg.substring(0, at));
+                    self.optionValues.push(Some(v));
+                }
+            } else if (c == "P") {
+                self.plugin = arg;
+            } else if (c == "s") {
+                self.statusMs = self.seconds(arg, "-s/--status-interval");
+            } else if (c == "S") {
+                self.slot = arg;
+                self.hasSlot = true;
+            } else if (c == "create") {
+                self.createSlot = true;
+            } else if (c == "start") {
+                self.startSlot = true;
+            } else if (c == "drop") {
+                self.dropSlot = true;
+            } else if (c == "exists") {
+                self.existsOk = true;
+            } else {
+                printErr(g.complaint);
+                log.moreHelp();
+                exit(1);
+            }
+        }
+        let rest = g.rest;
+        if (rest.length() > 0) { badUsage(log, "too many command-line arguments (first is \"" + rest[0] + "\")"); }
+        self.checkOptions(hasDatabase);
+    }
+
+    func checkOptions(hasDatabase: bool): void {
+        let log = self.log;
+        if (not self.hasSlot) { badUsage(log, "no slot specified"); }
+        if (self.startSlot and not self.hasFile) { badUsage(log, "no target file specified"); }
+        if (not self.dropSlot and not hasDatabase) { badUsage(log, "no database specified"); }
+        if (not self.dropSlot and not self.createSlot and not self.startSlot) {
+            badUsage(log, "at least one action needs to be specified");
+        }
+        if (self.dropSlot and (self.createSlot or self.startSlot)) {
+            badUsage(log, "cannot use --create-slot or --start together with --drop-slot");
+        }
+        if (self.startpos != 0 and (self.createSlot or self.dropSlot)) {
+            badUsage(log, "cannot use --create-slot or --drop-slot together with --startpos");
+        }
+        if (self.endpos != 0 and not self.startSlot) { badUsage(log, "--endpos may only be specified with --start"); }
+        if (not self.createSlot) {
+            if (self.twoPhase) { badUsage(log, "--enable-two-phase may only be specified with --create-slot"); }
+            if (self.failover) { badUsage(log, "--enable-failover may only be specified with --create-slot"); }
+        }
+    }
+
+    pub safe modifier func run(argv: list[string]): int {
+        let log = self.log;
+        self.options(argv);
+        var client = self.client;
+        var conns = client.connect();
+        if (conns.length() == 0) { return 1; }
+        let conn: PGconn = conns[0];
+        self.signals = openSignals();
+        let id = client.identify(conn);
+        if (id.length() == 0) { return 1; }
+        if (not self.dropSlot and id[0].database == "") {
+            toolFatal(log, "could not establish database-specific replication connection");
+        }
+        client.applyUmask();
+        if (self.dropSlot) {
+            if (self.verbose) { log.info("dropping replication slot \"" + self.slot + "\""); }
+            if (not client.dropSlot(conn, self.slot)) { return 1; }
+        }
+        if (self.createSlot) {
+            if (self.verbose) { log.info("creating replication slot \"" + self.slot + "\""); }
+            if (not client.createSlot(conn, self.slot, self.plugin, false, false, self.existsOk, self.twoPhase,
+                    self.failover)) {
+                return 1;
+            }
+            self.startpos = 0;
+        }
+        if (not self.startSlot) {
+            replFinish(conn);
+            return 0;
+        }
+        while (true) {
+            self.streamOnce(conns);
+            conns = [];
+            self.takeSignals();
+            if (self.timeToAbort) { return 0; }
+            # what was received is on disk before we ask for the rest
+            if (self.outfd != -1) { self.syncOutput(streamTimestamp()); }
+            if (self.noLoop) { toolFatal(log, "disconnected"); }
+            log.info("disconnected; waiting " + RECONNECT_SLEEP_TIME.to_string() + " seconds to try again");
+            waitEither(self.signals, -1, RECONNECT_SLEEP_TIME * 1000);
+        }
+        return 0;
+    }
+}
+
+func main(): int {
+    let log = ToolLog("pg_recvlogical");
+    let argv = args();
+    if (argv.length() > 0) {
+        if (argv[0] == "--help" or argv[0] == "-?") {
+            print(usage(log.progname));
+            return 0;
+        }
+        if (argv[0] == "--version" or argv[0] == "-V") {
+            println(toolVersion("pg_recvlogical"));
+            return 0;
+        }
+    }
+    var r = 0;
+    safe {
+        var receiver = LogicalReceiver(log);
+        r = receiver.run(argv);
+    }
+    return r;
+}

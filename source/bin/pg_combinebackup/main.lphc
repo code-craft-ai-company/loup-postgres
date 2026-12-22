@@ -1,0 +1,677 @@
+@mode(host.native)
+
+# pg_combinebackup: makes a full backup from a full one and the incremental ones after it.
+# Upstream: src/bin/pg_combinebackup/pg_combinebackup.c and backup_label.c.
+
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.adt.varlena import (textBytes);
+from bin.pg_combinebackup.copy_file import (COPY_METHOD_CLONE, COPY_METHOD_COPY, COPY_METHOD_COPY_FILE_RANGE,
+    COPY_METHOD_LINK, copyBackupFile);
+from bin.pg_combinebackup.manifests import (BackupContents, ManifestWriter, loadManifest);
+from bin.pg_combinebackup.reconstruct import (ReconstructionContext, reconstructFile);
+from common.checksum_helper import (CHECKSUM_TYPE_CRC32C, CHECKSUM_TYPE_NONE, ChecksumContext, pg_checksum_parse_type);
+from common.controldata_utils import (CONTROL_DATA_SIZE, CONTROL_FILE, PG_CONTROL_VERSION, controlCrcOk, controlU32);
+from common.logging import (PG_LOG_DEBUG, ToolLog, reportBugs, toolVersion);
+from fe_utils.data_dirs import (MODE_DIRECTORY, MODE_KIND, MODE_LINK, MODE_REGULAR, SYNC_BY_FSYNC, absoluteLinkTarget,
+    FailureCleanup, checkDirectoryState, cleanUpOnFailure, dataDirectoryVersion, keepOutput, makeDirectories, parseSyncMethod, removeOutput,
+    slurpFile, syncDataDirectory, toolFatal);
+from fe_utils.lsn_text import (scanLsn);
+from port.filestore import (errnoText);
+from port.getopt_long import (GetOpt, LongOption);
+from port.path import (canonicalize_path);
+from port.process_sys import (closeFd, createNewFile, directoryNames, linkMode, makeDirectory, makeSymbolicLink,
+    openToRead, pathMode, sizeAndTime, writeFdAll);
+
+const INCREMENTAL_PREFIX: string = "INCREMENTAL.";
+const MAXPGPATH: int = 1024;
+const LABEL_START: string = "START WAL LOCATION";
+const LABEL_TIMELINE: string = "START TIMELINE";
+const LABEL_FROM_LSN: string = "INCREMENTAL FROM LSN";
+const LABEL_FROM_TLI: string = "INCREMENTAL FROM TLI";
+
+func usage(progname: string): string {
+    return progname + " reconstructs full backups from incrementals.\n\nUsage:\n  " + progname +
+        " [OPTION]... DIRECTORY...\n\nOptions:\n" +
+        "  -d, --debug               generate lots of debugging output\n" +
+        "  -k, --link                link files instead of copying\n" +
+        "  -n, --dry-run             do not actually do anything\n" +
+        "  -N, --no-sync             do not wait for changes to be written safely to disk\n" +
+        "  -o, --output=DIRECTORY    output directory\n" +
+        "  -T, --tablespace-mapping=OLDDIR=NEWDIR\n" +
+        "                            relocate tablespace in OLDDIR to NEWDIR\n" +
+        "      --clone               clone (reflink) files instead of copying\n" +
+        "      --copy                copy files (default)\n" +
+        "      --copy-file-range     copy using copy_file_range() system call\n" +
+        "      --manifest-checksums=SHA{224,256,384,512}|CRC32C|NONE\n" +
+        "                            use algorithm for manifest checksums\n" +
+        "      --no-manifest         suppress generation of backup manifest\n" +
+        "      --sync-method=METHOD  set method for syncing files to disk\n" +
+        "  -V, --version             output version information, then exit\n" +
+        "  -?, --help                show this help, then exit\n" + reportBugs();
+}
+
+## cb_tablespace.
+struct InputTablespace {
+    let oid: int;
+    let inPlace: bool;
+    let oldDir: string;
+    let newDir: string;
+}
+
+struct TablespaceMapping {
+    let oldDir: string;
+    let newDir: string;
+}
+
+## What a backup_label says; 0 for what it does not.
+struct LabelFacts {
+    let startLsn: int;
+    let startTli: int;
+    let previousLsn: int;
+    let previousTli: int;
+}
+
+## parse_tli of a whole line: -1 when it is no number.
+func labelTimeline(line: string): int {
+    if (not line.endsWith("\n") or line.byteLength() < 2) { return -1; }
+    var v = 0;
+    for (var i = 0; i < line.byteLength() - 1; i = i + 1) {
+        let c = line.byteAt(i) as int;
+        if (c < 48 or c > 57) { return -1; }
+        v = v * 10 + c - 48;
+        if (v > 4294967295) { return -1; }
+    }
+    return v;
+}
+
+## The lines of a text, each with its newline.
+func linesWithEnds(text: string): list[string] {
+    var out: list[string] = [];
+    let parts = text.split("\n");
+    for ((i, p) in parts.enumerate()) {
+        if (i < parts.length() - 1) { out.push(p + "\n"); } else if (p != "") { out.push(p); }
+    }
+    return out;
+}
+
+## The rest of a line behind "NAME: ", as a list; [] when it is another one.
+func labelValue(line: string, name: string): list[string] {
+    let head = name + ": ";
+    if (not line.startsWith(head)) { return []; }
+    return [line.substring(head.length(), line.length())];
+}
+
+## parse_oid: 0 for no OID.
+func directoryOid(name: string): int {
+    let n = name.byteLength();
+    if (n == 0 or n > 10) { return 0; }
+    var v = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        let c = name.byteAt(i) as int;
+        if (c < 48 or c > 57) { return 0; }
+        v = v * 10 + c - 48;
+    }
+    if (v > 4294967295) { return 0; }
+    return v;
+}
+
+func wordsOfBytes(data: list[int], n: int): list[int] {
+    var out: list[int] = [];
+    for (var i = 0; i + 8 <= n; i = i + 8) {
+        var v = 0;
+        for (var k = 7; k >= 0; k = k - 1) { v = (v << 8) | data[i + k]; }
+        out.push(v);
+    }
+    return out;
+}
+
+## cleanup_directories_atexit: the directory made last goes first.
+class CombineCleanup : FailureCleanup {
+    var dirs: list[string] = [];
+    var tops: list[bool] = [];
+
+    pub func constructor() { super(); }
+
+    pub modifier func add(path: string, top: bool): void {
+        self.dirs.push(path);
+        self.tops.push(top);
+    }
+
+    override pub safe func run(log: ToolLog): void {
+        for (var i = self.dirs.length() - 1; i >= 0; i = i - 1) {
+            removeOutput(log, "output directory", self.dirs[i], self.tops[i]);
+        }
+    }
+}
+
+## The run: its options and what it found out.
+class Combiner {
+    pub let log: ToolLog;
+    pub var dryRun: bool = false;
+    pub var noSync: bool = false;
+    pub var noManifest: bool = false;
+    pub var output: string = "";
+    pub var hasOutput: bool = false;
+    pub var checksums: int = CHECKSUM_TYPE_CRC32C;
+    pub var syncMethod: int = SYNC_BY_FSYNC;
+    pub var method: int = COPY_METHOD_COPY;
+    pub var mappings: list[TablespaceMapping] = [];
+    pub var dirs: list[string] = [];
+    var dirMode: int = 448;
+    var fileMode: int = 384;
+    ## The last backup's label, and the manifests ([] for a missing one).
+    var label: string = "";
+    var manifests: list[list[BackupContents]] = [];
+    var writer: list[ManifestWriter] = [];
+    let cleared: CombineCleanup;
+
+    pub func constructor(log: ToolLog) {
+        self.log = log;
+        self.cleared = CombineCleanup();
+    }
+
+    func fatal(m: string): void { toolFatal(self.log, m); }
+
+    ## The first words of a debug line for what is done, or would be.
+    func act(verb: string, wouldVerb: string, rest: string): void {
+        if (self.dryRun) {
+            self.log.debug("would " + wouldVerb + " " + rest);
+        } else {
+            self.log.debug(verb + " " + rest);
+        }
+    }
+
+    ## add_tablespace_mapping.
+    pub modifier func addMapping(arg: string): void {
+        var parts = ["", ""];
+        var at = 0;
+        let n = arg.length();
+        for (var i = 0; i < n; i = i + 1) {
+            let c = arg.substring(i, i + 1);
+            if (c == "\\" and i + 1 < n) { if (arg.substring(i + 1, i + 2) == "=") { continue; } }
+            if (c == "=") {
+                var escaped = false;
+                if (i > 0) { escaped = arg.substring(i - 1, i) == "\\"; }
+                if (not escaped) {
+                    if (parts[1] != "") { self.fatal("multiple \"=\" signs in tablespace mapping"); }
+                    at = 1;
+                    continue;
+                }
+            }
+            if (parts[at].byteLength() >= MAXPGPATH) { self.fatal("directory name too long"); }
+            parts[at] = parts[at] + c;
+        }
+        if (parts[0] == "" or parts[1] == "") {
+            self.fatal("invalid tablespace mapping format \"" + arg + "\", must be \"OLDDIR=NEWDIR\"");
+        }
+        if (not parts[0].startsWith("/")) {
+            self.fatal("old directory is not an absolute path in tablespace mapping: " + parts[0]);
+        }
+        if (not parts[1].startsWith("/")) {
+            self.fatal("new directory is not an absolute path in tablespace mapping: " + parts[1]);
+        }
+        let old = canonicalize_path(parts[0]);
+        let new_ = canonicalize_path(parts[1]);
+        self.mappings.push(TablespaceMapping(oldDir: old, newDir: new_));
+    }
+
+    ## check_control_files: the system identifier.
+    func checkControlFiles(): int {
+        let log = self.log;
+        let last = self.dirs.length() - 1;
+        var identifier = 0;
+        var version = 0;
+        var mismatch = false;
+        for (var i = last; i >= 0; i = i - 1) {
+            let path = self.dirs[i] + "/" + CONTROL_FILE;
+            log.debug("reading \"" + path + "\"");
+            let h = openToRead(path);
+            if (h < 0) { self.fatal("could not open file \"" + path + "\" for reading: " + errnoText(h)); }
+            closeFd(h);
+            let data = slurpFile(log, path, 0);
+            if (data.length() < CONTROL_DATA_SIZE) {
+                self.fatal("could not read file \"" + path + "\": read " + data.length().to_string() + " of " +
+                    CONTROL_DATA_SIZE.to_string());
+            }
+            let w = wordsOfBytes(data, CONTROL_DATA_SIZE);
+            if (not controlCrcOk(w)) { self.fatal(path + ": CRC is incorrect"); }
+            if (controlU32(w, 8) != PG_CONTROL_VERSION) { self.fatal(path + ": unexpected control file version"); }
+            if (i == last) {
+                identifier = w[0];
+                version = controlU32(w, 268);
+            } else {
+                if (identifier != w[0]) {
+                    self.fatal(path + ": expected system identifier " + identifier.to_string() + ", but found " +
+                        w[0].to_string());
+                }
+                if (version != 0 and version != controlU32(w, 268)) { mismatch = true; }
+            }
+        }
+        log.debug("system identifier is " + identifier.to_string());
+        if (mismatch) {
+            log.warning("only some backups have checksums enabled");
+            log.warningHint("Disable, and optionally reenable, checksums on the output directory to avoid failures.");
+        }
+        return identifier;
+    }
+
+    ## parse_backup_label.
+    func labelFacts(path: string, text: string): LabelFacts {
+        var startLsn = 0;
+        var startTli = 0;
+        var previousLsn = 0;
+        var previousTli = 0;
+        var found = 0;
+        for (line in linesWithEnds(text)) {
+            for (v in labelValue(line, LABEL_START)) {
+                startLsn = self.labelLsnOf(path, v, LABEL_START, " ");
+                found = found | 1;
+            }
+            for (v in labelValue(line, LABEL_TIMELINE)) {
+                startTli = self.labelTimelineOf(path, v, "TLI for " + LABEL_TIMELINE);
+                found = found | 2;
+            }
+            for (v in labelValue(line, LABEL_FROM_LSN)) {
+                previousLsn = self.labelLsnOf(path, v, LABEL_FROM_LSN, "\n");
+                found = found | 4;
+            }
+            for (v in labelValue(line, LABEL_FROM_TLI)) {
+                previousTli = self.labelTimelineOf(path, v, LABEL_FROM_TLI);
+                found = found | 8;
+            }
+        }
+        if ((found & 1) == 0) { self.fatal(path + ": could not find " + LABEL_START); }
+        if ((found & 2) == 0) { self.fatal(path + ": could not find " + LABEL_TIMELINE); }
+        if ((found & 12) == 4) { self.fatal(path + ": " + LABEL_FROM_LSN + " requires " + LABEL_FROM_TLI); }
+        if ((found & 12) == 8) { self.fatal(path + ": " + LABEL_FROM_TLI + " requires " + LABEL_FROM_LSN); }
+        return LabelFacts(startLsn: startLsn, startTli: startTli, previousLsn: previousLsn, previousTli: previousTli);
+    }
+
+    func labelLsnOf(path: string, v: string, name: string, end: string): int {
+        let r = scanLsn(v);
+        if (r.length() == 0) { self.fatal(path + ": could not parse " + name); }
+        if (v.substring(r[1], r[1] + 1) != end) { self.fatal(path + ": improper terminator for " + name); }
+        return r[0];
+    }
+
+    func labelTimelineOf(path: string, v: string, what: string): int {
+        let t = labelTimeline(v);
+        if (t < 0) { self.fatal(path + ": could not parse " + what); }
+        if (t == 0) { self.fatal(path + ": invalid TLI"); }
+        return t;
+    }
+
+    ## check_backup_label_files.
+    modifier func checkLabels(): void {
+        let last = self.dirs.length() - 1;
+        var wantTli = 0;
+        var wantLsn = 0;
+        for (var i = last; i >= 0; i = i - 1) {
+            let path = self.dirs[i] + "/backup_label";
+            self.log.debug("reading \"" + path + "\"");
+            let text = bytesFromInts(slurpFile(self.log, path, 10000 + MAXPGPATH)).toString();
+            if (i == last) { self.label = text; }
+            let l = self.labelFacts(path, text);
+            let what = "backup at \"" + self.dirs[i] + "\"";
+            if (i > 0 and l.previousTli == 0) {
+                self.fatal(what + " is a full backup, but only the first backup should be a full backup");
+            }
+            if (i == 0 and l.previousTli != 0) {
+                self.fatal(what + " is an incremental backup, but the first backup should be a full backup");
+            }
+            if (i < last and l.startTli != wantTli) {
+                self.fatal(what + " starts on timeline " + l.startTli.to_string() + ", but expected " +
+                    wantTli.to_string());
+            }
+            if (i < last and l.startLsn != wantLsn) {
+                self.fatal(what + " starts at LSN " + pg_lsn_out(l.startLsn) + ", but expected " + pg_lsn_out(wantLsn));
+            }
+            wantTli = l.previousTli;
+            wantLsn = l.previousLsn;
+        }
+    }
+
+    ## check_input_dir_permissions, SetDataDirectoryCreatePerm.
+    modifier func takePermissions(dir: string): void {
+        let mode = pathMode(dir);
+        if (mode < 0) { self.fatal("could not stat file \"" + dir + "\": " + errnoText(mode)); }
+        if ((mode & 40) == 40) {
+            self.dirMode = 488;
+            self.fileMode = 416;
+        }
+    }
+
+    ## scan_for_existing_tablespaces.
+    func scanTablespaces(dir: string): list[InputTablespace] {
+        let log = self.log;
+        let top = dir + "/pg_tblspc";
+        log.debug("scanning \"" + top + "\"");
+        let h = openToRead(top);
+        if (h < 0) { self.fatal("could not open directory \"" + top + "\": " + errnoText(h)); }
+        closeFd(h);
+        var out: list[InputTablespace] = [];
+        for (name in directoryNames(top)) {
+            let path = top + "/" + name;
+            let oid = directoryOid(name);
+            if (oid == 0) {
+                log.debug("skipping \"" + path + "\" because the filename is not a legal tablespace OID");
+                continue;
+            }
+            let mode = linkMode(path);
+            if (mode < 0) { self.fatal("could not stat file \"" + path + "\": " + errnoText(mode)); }
+            let kind = mode & MODE_KIND;
+            if (kind != MODE_LINK and kind != MODE_DIRECTORY) {
+                log.debug("skipping \"" + path + "\" because it is neither a symbolic link nor a directory");
+                continue;
+            }
+            var old = path;
+            var new_ = self.output + "/pg_tblspc/" + name;
+            if (kind == MODE_LINK) {
+                old = canonicalize_path(absoluteLinkTarget(log, path));
+                new_ = self.mappedDirectory(old);
+            }
+            for (t in out) {
+                if (t.newDir == new_) {
+                    self.fatal("tablespaces with OIDs " + t.oid.to_string() + " and " + oid.to_string() +
+                        " both point at directory \"" + new_ + "\"");
+                }
+            }
+            # (upstream's list has the one found last in front)
+            out = [InputTablespace(oid: oid, inPlace: kind == MODE_DIRECTORY, oldDir: old, newDir: new_)] + out;
+        }
+        return out;
+    }
+
+    ## Of several mappings of a directory the last one counts.
+    func mappedDirectory(old: string): string {
+        for (var i = self.mappings.length() - 1; i >= 0; i = i - 1) {
+            let m = self.mappings[i];
+            if (m.oldDir == old) { return m.newDir; }
+        }
+        self.fatal("tablespace at \"" + old + "\" has no tablespace mapping");
+        return "";
+    }
+
+    ## create_output_directory.
+    safe func createOutput(dir: string): void {
+        let state = checkDirectoryState(dir);
+        if (state < 0) { self.fatal("could not access directory \"" + dir + "\": " + errnoText(state)); }
+        if (state == 0) {
+            self.act("creating", "create", "directory \"" + dir + "\"");
+            if (self.dryRun) { return; }
+            self.makeTree(dir);
+            self.cleared.add(dir, true);
+        } else if (state == 1) {
+            self.log.debug("using existing directory \"" + dir + "\"");
+            self.cleared.add(dir, false);
+        } else {
+            self.fatal("directory \"" + dir + "\" exists but is not empty");
+        }
+    }
+
+    func makeTree(dir: string): void {
+        let r = makeDirectories(dir, self.dirMode);
+        if (r < 0) { self.fatal("could not create directory \"" + dir + "\": " + errnoText(r)); }
+    }
+
+    ## write_backup_label: the last backup's without what makes it incremental.
+    safe modifier func writeLabel(): void {
+        let path = self.output + "/backup_label";
+        let h = createNewFile(path, self.fileMode);
+        if (h < 0) { self.fatal("could not open file \"" + path + "\": " + errnoText(h)); }
+        var out = "";
+        for (line in linesWithEnds(self.label)) {
+            if (line.startsWith(LABEL_FROM_LSN + ": ") or line.startsWith(LABEL_FROM_TLI + ": ")) { continue; }
+            out = out + line;
+        }
+        let data = textBytes(out);
+        let r = writeFdAll(h, data);
+        if (r < 0) { self.fatal("could not write file \"" + path + "\": " + errnoText(r)); }
+        closeFd(h);
+        var sum = ChecksumContext(self.checksums);
+        if (self.checksums != CHECKSUM_TYPE_NONE) { sum.update(data); }
+        self.noteFile(path, "backup_label", self.checksums, sum.result());
+    }
+
+    ## Adds a file of the output to the new manifest.
+    safe func noteFile(path: string, name: string, kind: int, sum: list[int]): void {
+        for (w0 in self.writer) {
+            var w = w0;
+            let s = sizeAndTime(path);
+            if (s[0] < 0) { self.fatal("could not stat file \"" + path + "\": " + errnoText(s[0])); }
+            w.addFile(name, s[0], s[1], kind, sum);
+        }
+    }
+
+    ## process_directory_recursively; `oid` is 0 for the data directory, `relative` empty at the top.
+    safe func processDirectory(cx: ReconstructionContext, oid: int, input: string, output: string,
+            relative: string): void {
+        let isTblspc = oid == 0 and relative == "pg_tblspc";
+        var incremental = oid != 0;
+        var kind = self.checksums;
+        if (oid == 0) {
+            if (relative == "pg_wal" or relative.startsWith("pg_wal/")) { kind = CHECKSUM_TYPE_NONE; }
+            incremental = relative.startsWith("base/") or relative == "global" or relative.startsWith("pg_tblspc/");
+        }
+        var inDir = input;
+        var outDir = output;
+        var prefix = "";
+        if (oid != 0) { prefix = "pg_tblspc/" + oid.to_string() + "/"; }
+        if (relative != "") {
+            inDir = input + "/" + relative;
+            outDir = output + "/" + relative;
+            prefix = prefix + relative + "/";
+            self.act("creating", "create", "directory \"" + outDir + "\"");
+            if (not self.dryRun) {
+                let r = makeDirectory(outDir, self.dirMode);
+                if (r < 0) { self.fatal("could not create directory \"" + outDir + "\": " + errnoText(r)); }
+            }
+        }
+        let h = openToRead(inDir);
+        if (h < 0) { self.fatal("could not open directory \"" + inDir + "\": " + errnoText(h)); }
+        closeFd(h);
+        for (name in directoryNames(inDir)) {
+            let full = inDir + "/" + name;
+            let mode = linkMode(full);
+            if (mode < 0) { self.fatal("could not stat file \"" + full + "\": " + errnoText(mode)); }
+            let type_ = mode & MODE_KIND;
+            if (isTblspc and (type_ == MODE_LINK or type_ == MODE_DIRECTORY)) {
+                if (directoryOid(name) != 0) { continue; }
+            }
+            if (type_ == MODE_DIRECTORY) {
+                var below = name;
+                if (relative != "") { below = relative + "/" + name; }
+                self.processDirectory(cx, oid, input, output, below);
+                continue;
+            }
+            if (type_ == MODE_LINK) {
+                self.log.warning("skipping symbolic link \"" + full + "\"");
+                continue;
+            }
+            if (type_ != MODE_REGULAR) {
+                self.log.warning("skipping special file \"" + full + "\"");
+                continue;
+            }
+            if (relative == "" and (name == "backup_label" or name == "backup_manifest")) { continue; }
+            if (incremental and name.startsWith(INCREMENTAL_PREFIX)) {
+                let bare = name.substring(INCREMENTAL_PREFIX.length(), name.length());
+                let to = outDir + "/" + bare;
+                let sum = reconstructFile(cx, full, to, prefix, bare, prefix + bare, kind);
+                self.noteFile(to, prefix + bare, kind, sum);
+                continue;
+            }
+            let to = outDir + "/" + name;
+            let sum = self.copyWhole(input, full, to, prefix + name, kind);
+            self.noteFile(to, prefix + name, kind, sum);
+        }
+    }
+
+    ## Copies a file that is no incremental one; its checksum comes from the manifest when that has it.
+    safe func copyWhole(input: string, full: string, to: string, name: string, kind: int): list[int] {
+        var known: list[int] = [];
+        if (kind != CHECKSUM_TYPE_NONE) {
+            for (m in self.manifests[self.manifests.length() - 1]) {
+                let found = m.find(name);
+                if (found.length() == 0) {
+                    self.log.warning("manifest file \"" + input + "/backup_manifest\" contains no entry for file \"" +
+                        name + "\"");
+                } else if (found[0].checksumType == kind) {
+                    known = found[0].checksum;
+                }
+            }
+        }
+        var type_ = kind;
+        if (known.length() > 0) { type_ = CHECKSUM_TYPE_NONE; }
+        var sum = ChecksumContext(type_);
+        copyBackupFile(self.log, full, to, sum, self.method, self.dryRun, self.fileMode);
+        if (type_ != CHECKSUM_TYPE_NONE and not self.dryRun) { known = sum.result(); }
+        return known;
+    }
+
+    ## The main part of main().
+    pub safe modifier func run(): void {
+        let log = self.log;
+        let last = self.dirs.length() - 1;
+        let input = self.dirs[last];
+        let version = dataDirectoryVersion(log, input);
+        if (version < 10) { self.fatal("server version too old"); }
+        log.debug("read server version " + version.to_string() + " from file \"" + input + "/PG_VERSION\"");
+        let identifier = self.checkControlFiles();
+        self.checkLabels();
+        for (d in self.dirs) {
+            let m = loadManifest(log, d);
+            self.manifests.push(m);
+        }
+        for ((i, have) in self.manifests.enumerate()) {
+            for (m in have) {
+                if (m.identifier != identifier) {
+                    self.fatal(self.dirs[i] + "/" + CONTROL_FILE + ": manifest system identifier is " +
+                        m.identifier.to_string() + ", but control file has " + identifier.to_string());
+                }
+            }
+        }
+        self.takePermissions(input);
+        let spaces = self.scanTablespaces(input);
+        cleanUpOnFailure(self.cleared);
+        self.createOutput(self.output);
+        for (t in spaces) { if (not t.inPlace) { self.createOutput(t.newDir); } }
+        if (not self.dryRun and not self.noManifest) {
+            let w = ManifestWriter(log, self.output, identifier, self.fileMode);
+            self.writer = [w];
+            if (self.manifests[last].length() == 0) {
+                self.fatal("cannot generate a manifest because no manifest is available for the final input backup");
+            }
+        }
+        self.act("generating", "generate", "\"" + self.output + "/backup_label\"");
+        if (not self.dryRun) { self.writeLabel(); }
+        log.debug("processing backup directory \"" + input + "\"");
+        let prior = self.dirs.slice(0, last);
+        let manifests = self.manifests;
+        let cx = ReconstructionContext(log, prior, manifests, self.method, self.dryRun, self.fileMode);
+        self.processDirectory(cx, 0, input, self.output, "");
+        for (t in spaces) {
+            log.debug("processing tablespace directory \"" + t.oldDir + "\"");
+            if (t.inPlace) {
+                self.act("creating", "create", "directory \"" + t.newDir + "\"");
+                if (not self.dryRun) { self.makeTree(t.newDir); }
+            } else {
+                let link = self.output + "/pg_tblspc/" + t.oid.to_string();
+                let between = "symbolic link from \"" + link + "\" to \"" + t.newDir + "\"";
+                self.act("creating", "create", between);
+                if (not self.dryRun) {
+                    let r = makeSymbolicLink(t.newDir, link);
+                    if (r < 0) { self.fatal("could not create " + between + ": " + errnoText(r)); }
+                }
+            }
+            self.processDirectory(cx, t.oid, t.oldDir, t.newDir, "");
+        }
+        for (w0 in self.writer) {
+            var w = w0;
+            for (m in self.manifests[last]) { w.finish(m.walRanges); }
+        }
+        if (not self.noSync) {
+            self.act("recursively fsyncing", "recursively fsync", "\"" + self.output + "\"");
+            if (not self.dryRun) { syncDataDirectory(log, self.output, self.syncMethod); }
+        }
+        if (self.method == COPY_METHOD_LINK) {
+            log.warning("--link mode was used; any modifications to the output directory might destructively modify " +
+                "input directories");
+        }
+        keepOutput();
+    }
+}
+
+safe func combine(log0: ToolLog, argv: list[string]): void {
+    var log = log0;
+    var c = Combiner(log);
+    let longs = [LongOption("debug", false, "d"), LongOption("dry-run", false, "n"), LongOption("no-sync", false, "N"),
+        LongOption("output", true, "o"), LongOption("tablespace-mapping", true, "T"), LongOption("link", false, "k"),
+        LongOption("manifest-checksums", true, "checksums"), LongOption("no-manifest", false, "no-manifest"),
+        LongOption("sync-method", true, "sync"), LongOption("clone", false, "clone"),
+        LongOption("copy", false, "copy"), LongOption("copy-file-range", false, "range")];
+    var g = GetOpt(log.argv0, argv, "dknNo:T:", longs);
+    while (true) {
+        let o = g.next();
+        if (o == "") { break; }
+        let arg = g.optarg;
+        match (o) {
+            "d" => { log.level = PG_LOG_DEBUG; }
+            "k" => { c.method = COPY_METHOD_LINK; }
+            "n" => { c.dryRun = true; }
+            "N" => { c.noSync = true; }
+            "o" => {
+                c.output = arg;
+                c.hasOutput = true;
+            }
+            "T" => { c.addMapping(arg); }
+            "checksums" => {
+                c.checksums = pg_checksum_parse_type(arg);
+                if (c.checksums < 0) { toolFatal(log, "unrecognized checksum algorithm: \"" + arg + "\""); }
+            }
+            "no-manifest" => { c.noManifest = true; }
+            "sync" => { c.syncMethod = parseSyncMethod(log, arg); }
+            "clone" => { c.method = COPY_METHOD_CLONE; }
+            "copy" => { c.method = COPY_METHOD_COPY; }
+            "range" => { c.method = COPY_METHOD_COPY_FILE_RANGE; }
+            _ => {
+                writeFdAll(2, textBytes(g.complaint + "\n"));
+                log.moreHelp();
+                exit(1);
+            }
+        }
+    }
+    c.dirs = g.rest;
+    if (c.dirs.length() == 0) {
+        log.error("no input directories specified");
+        log.moreHelp();
+        exit(1);
+    }
+    if (not c.hasOutput) { toolFatal(log, "no output directory specified"); }
+    if (c.noManifest) { c.checksums = CHECKSUM_TYPE_NONE; }
+    if (c.dryRun) {
+        log.info("executing in dry-run mode");
+        log.infoDetail("The target directory will not be modified.");
+    }
+    var verb = "will";
+    if (c.dryRun) { verb = "would"; }
+    if (c.method == COPY_METHOD_CLONE) { log.debug(verb + " use cloning to copy files"); }
+    if (c.method == COPY_METHOD_COPY_FILE_RANGE) { log.debug(verb + " use copy_file_range to copy blocks"); }
+    c.run();
+}
+
+func main(): int {
+    var log = ToolLog("pg_combinebackup");
+    let argv = args();
+    if (argv.length() > 0) {
+        if (argv[0] == "--help" or argv[0] == "-?") {
+            writeFdAll(1, textBytes(usage(log.progname)));
+            return 0;
+        }
+        if (argv[0] == "--version" or argv[0] == "-V") {
+            writeFdAll(1, textBytes(toolVersion("pg_combinebackup") + "\n"));
+            return 0;
+        }
+    }
+    combine(log, argv);
+    return 0;
+}

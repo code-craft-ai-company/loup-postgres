@@ -1,0 +1,659 @@
+@mode(host.native)
+
+# pg_verifybackup: checks a base backup against its manifest.
+# Upstream: src/bin/pg_verifybackup/pg_verifybackup.c and astreamer_verify.c.
+
+import system.time;
+
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from common.checksum_helper import (CHECKSUM_TYPE_NONE, ChecksumContext);
+from common.controldata_utils import (CONTROL_DATA_SIZE, CONTROL_FILE, PG_CONTROL_VERSION, controlCrcOk, controlU32);
+from common.logging import (ToolLog, reportBugs, toolVersion);
+from common.parse_manifest import (ManifestFile, ManifestReader, json_parse_manifest);
+from fe_utils.astreamer import (ArchiveReaderStream, TarMember, TarVisitor, parseTarName);
+from port.fd_sys import (SysFileStore);
+from port.filestore import (ENOENT, errnoText);
+from port.getopt_long import (GetOpt, LongOption);
+from port.path import (canonicalize_path);
+from port.process_sys import (closeFd, directoryNames, isTty, openToRead, pathMode, pipeCommand, readFd, systemCommand,
+    waitCommand, writeFdAll);
+
+const READ_CHUNK_SIZE: int = 131072;
+const CONTROL_FILE_BYTES: int = 8192;
+const KIND_MASK: int = 61440;
+const KIND_DIRECTORY: int = 16384;
+const KIND_REGULAR: int = 32768;
+
+func usage(progname: string): string {
+    return progname + " verifies a backup against the backup manifest.\n\nUsage:\n  " + progname +
+        " [OPTION]... BACKUPDIR\n\nOptions:\n" +
+        "  -e, --exit-on-error         exit immediately on error\n" +
+        "  -F, --format=p|t            backup format (plain, tar)\n" +
+        "  -i, --ignore=RELATIVE_PATH  ignore indicated path\n" +
+        "  -m, --manifest-path=PATH    use specified path for manifest\n" +
+        "  -n, --no-parse-wal          do not try to parse WAL files\n" +
+        "  -P, --progress              show progress information\n" +
+        "  -q, --quiet                 do not print any output, except for errors\n" +
+        "  -s, --skip-checksums        skip checksum verification\n" +
+        "  -w, --wal-path=PATH         use specified path for WAL files\n" +
+        "      --wal-directory=PATH    (same as --wal-path, deprecated)\n" +
+        "  -V, --version               output version information, then exit\n" +
+        "  -?, --help                  show this help, then exit\n" + reportBugs();
+}
+
+## A file of the manifest, and what was found out about it.
+class CheckedFile {
+    pub let f: ManifestFile;
+    pub var matched: bool = false;
+    pub var bad: bool = false;
+
+    pub func constructor(f: ManifestFile) { self.f = f; }
+
+    ## should_verify_checksum.
+    pub func wantsChecksum(): bool {
+        return self.matched and not self.bad and self.f.checksumType != CHECKSUM_TYPE_NONE;
+    }
+}
+
+## The manifest's system identifier is looked at with the control file only.
+class PlainManifestReader : ManifestReader {
+    pub var identifier: int = 0;
+
+    pub func constructor() { super(); }
+
+    override pub modifier func seenIdentifier(identifier: int): void { self.identifier = identifier; }
+}
+
+## verifier_context.
+class Verifier {
+    pub let log: ToolLog;
+    pub var directory: string = "";
+    pub var format: string = "";
+    pub var skipChecksums: bool = false;
+    pub var exitOnError: bool = false;
+    pub var progress: bool = false;
+    pub var sawError: bool = false;
+    pub var ignored: list[string] = ["backup_manifest", "pg_wal", "postgresql.auto.conf", "recovery.signal",
+        "standby.signal"];
+    pub var files: list[CheckedFile] = [];
+    pub var byPath: dict[string, int] = {};
+    pub var manifest: PlainManifestReader = PlainManifestReader();
+    pub var baseArchive: string = "";
+    pub var walArchive: string = "";
+    var totalSize: int = 0;
+    var doneSize: int = 0;
+    var lastReport: int = 0;
+
+    pub func constructor(log: ToolLog) { self.log = log; }
+
+    ## report_backup_error.
+    pub modifier func error(m: string): void {
+        self.log.error(m);
+        self.sawError = true;
+        if (self.exitOnError) { exit(1); }
+    }
+
+    ## report_fatal_error, pg_fatal.
+    pub func fatal(m: string): void {
+        self.log.error(m);
+        exit(1);
+    }
+
+    ## should_ignore_relpath.
+    pub func ignores(path: string): bool {
+        for (v in self.ignored) { if (path == v or path.startsWith(v + "/")) { return true; } }
+        return false;
+    }
+
+    pub func find(path: string): list[CheckedFile] {
+        if (not self.byPath.contains(path)) { return []; }
+        return [self.files[self.byPath[path]]];
+    }
+
+    ## progress_report.
+    pub safe modifier func report(finished: bool): void {
+        if (not self.progress) { return; }
+        let now = system.time.realtimeNs() / 1000000000;
+        if (now == self.lastReport and not finished) { return; }
+        self.lastReport = now;
+        var percent = 0;
+        if (self.totalSize > 0) { percent = self.doneSize * 100 / self.totalSize; }
+        let total = (self.totalSize / 1024).to_string();
+        var done = (self.doneSize / 1024).to_string();
+        while (done.length() < total.length()) { done = " " + done; }
+        var line = done + "/" + total + " kB (" + percent.to_string() + "%) verified";
+        if (not finished and isTty(2)) { line = line + "\r"; } else { line = line + "\n"; }
+        var out: list[int] = [];
+        for (var i = 0; i < line.byteLength(); i = i + 1) { out.push(line.byteAt(i) as int); }
+        writeFdAll(2, out);
+    }
+
+    pub safe modifier func progressed(n: int): void {
+        self.doneSize = self.doneSize + n;
+        self.report(false);
+    }
+
+    ## parse_manifest_file.
+    pub safe modifier func readManifest(path: string): void {
+        let h = openToRead(path);
+        if (h < 0) { self.fatal("could not open file \"" + path + "\": " + errnoText(h)); }
+        var data: list[int] = [];
+        while (true) {
+            let r = readFd(h, edits: data, READ_CHUNK_SIZE);
+            if (r < 0) { self.fatal("could not read file \"" + path + "\": " + errnoText(r)); }
+            if (r == 0) { break; }
+        }
+        closeFd(h);
+        var m = self.manifest;
+        let good = json_parse_manifest(edits: m, data);
+        for (f in m.files) {
+            if (self.byPath.contains(f.path)) {
+                self.fatal("duplicate path name in backup manifest: \"" + f.path + "\"");
+            }
+            self.byPath[f.path] = self.files.length();
+            self.files.push(CheckedFile(f));
+        }
+        if (not good) { self.fatal(m.problem); }
+    }
+
+    ## verify_plain_backup_directory; `rel` is empty at the top.
+    pub safe modifier func checkDirectory(rel: string, full: string): void {
+        for (name in directoryNames(full)) {
+            if (name == "." or name == "..") { continue; }
+            var path = name;
+            if (rel != "") { path = rel + "/" + name; }
+            if (not self.ignores(path)) { self.checkFile(path, full + "/" + name); }
+        }
+    }
+
+    ## Whether the directory can be read; an error otherwise.
+    safe modifier func canOpen(rel: string, full: string): bool {
+        let h = openToRead(full);
+        if (h >= 0) {
+            closeFd(h);
+            return true;
+        }
+        self.error("could not open directory \"" + full + "\": " + errnoText(h));
+        self.ignored.push(rel);
+        return false;
+    }
+
+    ## verify_plain_backup_file.
+    safe modifier func checkFile(rel: string, full: string): void {
+        var st = SysFileStore("");
+        let mode = pathMode(full);
+        if (mode < 0) {
+            self.error("could not stat file or directory \"" + rel + "\": " + errnoText(mode));
+            self.ignored.push(rel);
+            return;
+        }
+        if ((mode & KIND_MASK) == KIND_DIRECTORY) {
+            if (self.canOpen(rel, full)) { self.checkDirectory(rel, full); }
+            return;
+        }
+        if ((mode & KIND_MASK) != KIND_REGULAR) {
+            self.error("\"" + rel + "\" is not a regular file or directory");
+            return;
+        }
+        let found = self.find(rel);
+        if (found.length() == 0) {
+            self.error("\"" + rel + "\" is present on disk but not in the manifest");
+            return;
+        }
+        var c = found[0];
+        c.matched = true;
+        let size = fileSize(full);
+        if (c.f.size != size) {
+            self.error("\"" + rel + "\" has size " + size.to_string() + " on disk but size " + c.f.size.to_string() +
+                " in the manifest");
+            c.bad = true;
+        }
+        if (self.manifest.version != 1 and rel == CONTROL_FILE) { self.checkControlFile(full); }
+        if (self.progress and not self.skipChecksums and c.wantsChecksum()) {
+            self.totalSize = self.totalSize + c.f.size;
+        }
+    }
+
+    ## verify_control_file.
+    safe modifier func checkControlFile(path: string): void {
+        let h = openToRead(path);
+        if (h < 0) { self.fatal("could not open file \"" + path + "\" for reading: " + errnoText(h)); }
+        var data: list[int] = [];
+        while (data.length() < CONTROL_DATA_SIZE) {
+            if (readFd(h, edits: data, CONTROL_DATA_SIZE - data.length()) <= 0) { break; }
+        }
+        closeFd(h);
+        if (data.length() < CONTROL_DATA_SIZE) {
+            self.fatal("could not read file \"" + path + "\": read " + data.length().to_string() + " of " +
+                CONTROL_DATA_SIZE.to_string());
+        }
+        self.checkControlData(path, data);
+    }
+
+    pub func checkControlData(what: string, data: list[int]): void {
+        let w = wordsOf(data, CONTROL_DATA_SIZE);
+        if (not controlCrcOk(w)) { self.fatal(what + ": CRC is incorrect"); }
+        if (controlU32(w, 8) != PG_CONTROL_VERSION) { self.fatal(what + ": unexpected control file version"); }
+        if (self.manifest.identifier != w[0]) {
+            self.fatal(what + ": manifest system identifier is " + self.manifest.identifier.to_string() +
+                ", but control file has " + w[0].to_string());
+        }
+    }
+
+    ## report_extra_backup_files.
+    pub modifier func checkMissing(): void {
+        for (c in self.files) {
+            if (not c.matched and not self.ignores(c.f.path)) {
+                self.error("\"" + c.f.path + "\" is present in the manifest but not on disk");
+            }
+        }
+    }
+
+    ## verify_backup_checksums.
+    pub safe modifier func checkSums(): void {
+        self.report(false);
+        for (c in self.files) {
+            if (c.wantsChecksum() and not self.ignores(c.f.path)) {
+                self.checkSum(c.f, self.directory + "/" + c.f.path);
+            }
+        }
+        self.report(true);
+    }
+
+    ## verify_file_checksum.
+    safe modifier func checkSum(f: ManifestFile, full: string): void {
+        let h = openToRead(full);
+        if (h < 0) {
+            self.error("could not open file \"" + f.path + "\": " + errnoText(h));
+            return;
+        }
+        var sum = ChecksumContext(f.checksumType);
+        var got = 0;
+        while (true) {
+            var data: list[int] = [];
+            let r = readFd(h, edits: data, READ_CHUNK_SIZE);
+            if (r < 0) {
+                self.error("could not read file \"" + f.path + "\": " + errnoText(r));
+                closeFd(h);
+                return;
+            }
+            if (r == 0) { break; }
+            got = got + r;
+            sum.update(data);
+            self.progressed(r);
+        }
+        closeFd(h);
+        if (got != f.size) {
+            self.error("file \"" + f.path + "\" should contain " + f.size.to_string() + " bytes, but read " +
+                got.to_string());
+            return;
+        }
+        let have = sum.result();
+        if (have.length() != f.checksum.length()) {
+            self.error("file \"" + f.path + "\" has checksum of length " + f.checksum.length().to_string() +
+                ", but expected " + have.length().to_string());
+        } else if (not sameBytes(have, f.checksum)) {
+            self.error("checksum mismatch for file \"" + f.path + "\"");
+        }
+    }
+
+    ## verify_tar_backup.
+    pub safe modifier func checkTar(): void {
+        self.report(false);
+        var archives: list[TarArchive] = [];
+        for (name in directoryNames(self.directory)) {
+            if (name == "." or name == ".." or self.ignores(name)) { continue; }
+            for (a in self.precheckTar(name, self.directory + "/" + name)) { archives.push(a); }
+        }
+        for (a in archives) { self.readTar(a); }
+        self.report(true);
+    }
+
+    ## precheck_tar_backup_file.
+    safe modifier func precheckTar(name: string, full: string): list[TarArchive] {
+        let mode = pathMode(full);
+        if (mode < 0) {
+            self.error("could not stat file or directory \"" + name + "\": " + errnoText(mode));
+            return [];
+        }
+        if ((mode & KIND_MASK) != KIND_REGULAR) {
+            self.error("file \"" + name + "\" is not a regular file");
+            return [];
+        }
+        var stem = 0;
+        var tablespace = 0;
+        if (name.startsWith("base")) {
+            stem = 4;
+        } else if (name.startsWith("pg_wal")) {
+            stem = 6;
+        } else {
+            while (stem < name.byteLength()) {
+                let c = name.byteAt(stem) as int;
+                if (c < 48 or c > 57 or tablespace > 4294967295) { break; }
+                tablespace = tablespace * 10 + c - 48;
+                stem = stem + 1;
+            }
+            if (tablespace <= 0 or tablespace > 4294967295) { stem = -1; }
+        }
+        let parsed = parseTarName(name);
+        var known = parsed.length() > 0;
+        if (known) { known = parsed[0].stem == stem; }
+        if (not known) {
+            self.error("file \"" + name + "\" is not expected in a tar format backup");
+            return [];
+        }
+        if (name.startsWith("pg_wal")) {
+            self.walArchive = full;
+            return [];
+        }
+        if (name.startsWith("base")) { self.baseArchive = full; }
+        if (self.progress) { self.totalSize = self.totalSize + fileSize(full); }
+        return [TarArchive(name = name, full = full, tablespace = tablespace, algorithm = parsed[0].algorithm)];
+    }
+
+    ## verify_tar_file.
+    safe modifier func readTar(a: TarArchive): void {
+        if (a.algorithm != "none" and a.algorithm != "gzip") {
+            self.fatal("this build does not support compression with " + a.algorithm);
+        }
+        let visitor = TarChecker(self, a);
+        var stream = ArchiveReaderStream(visitor, a.algorithm == "gzip");
+        let h = openToRead(a.full);
+        if (h < 0) {
+            self.error("could not open file \"" + a.name + "\": " + errnoText(h));
+            return;
+        }
+        while (true) {
+            var data: list[int] = [];
+            let r = readFd(h, edits: data, READ_CHUNK_SIZE);
+            if (r < 0) { self.error("could not read file \"" + a.name + "\": " + errnoText(r)); }
+            if (r <= 0) { break; }
+            stream.write(data);
+            if (stream.problem != "") { self.fatal(stream.problem); }
+            self.progressed(r);
+        }
+        closeFd(h);
+        stream.finish();
+        if (stream.problem != "") { self.fatal(stream.problem); }
+    }
+
+    ## parse_required_wal.
+    pub safe modifier func checkWal(waldump: string, path: string): void {
+        for (r in self.manifest.walRanges) {
+            let command = "\"" + waldump + "\" --quiet --path=\"" + path + "\" --timeline=" + r.tli.to_string() +
+                " --start=" + pg_lsn_out(r.startLsn) + " --end=" + pg_lsn_out(r.endLsn) + "\n";
+            if (systemCommand(command) != 0) {
+                self.error("WAL parsing failed for timeline " + r.tli.to_string());
+            }
+        }
+    }
+}
+
+struct TarArchive {
+    let name: string;
+    let full: string;
+    let tablespace: int;
+    let algorithm: string;
+}
+
+## astreamer_verify.
+class TarChecker : TarVisitor {
+    let v: Verifier;
+    let a: TarArchive;
+    var file: list[CheckedFile] = [];
+    var sums: list[ChecksumContext] = [];
+    var bytesSeen: int = 0;
+    var wantsControl: bool = false;
+    var control: list[int] = [];
+
+    pub func constructor(v: Verifier, a: TarArchive) {
+        super();
+        self.v = v;
+        self.a = a;
+    }
+
+    ## member_verify_header.
+    override pub safe modifier func header(m: TarMember): void {
+        self.file = [];
+        self.sums = [];
+        self.bytesSeen = 0;
+        self.wantsControl = false;
+        self.control = [];
+        if (not m.isRegular) { return; }
+        var path = "./" + m.pathname;
+        if (self.a.tablespace != 0) { path = "pg_tblspc/" + self.a.tablespace.to_string() + "/" + m.pathname; }
+        path = canonicalize_path(path);
+        var v = self.v;
+        if (v.ignores(path)) { return; }
+        let found = v.find(path);
+        if (found.length() == 0) {
+            v.error("file \"" + m.pathname + "\" is present in archive \"" + self.a.name +
+                "\" but not in the manifest");
+            return;
+        }
+        var c = found[0];
+        self.file = [c];
+        c.matched = true;
+        if (c.f.size != m.size) {
+            v.error("file \"" + m.pathname + "\" has size " + m.size.to_string() + " in archive \"" + self.a.name +
+                "\" but size " + c.f.size.to_string() + " in the manifest");
+            c.bad = true;
+            return;
+        }
+        if (not v.skipChecksums and c.wantsChecksum()) {
+            let s = ChecksumContext(c.f.checksumType);
+            self.sums = [s];
+        }
+        self.wantsControl = v.manifest.version != 1 and not c.bad and path == CONTROL_FILE;
+    }
+
+    override pub safe modifier func contents(m: TarMember, data: list[int]): void {
+        for (s0 in self.sums) {
+            var s = s0;
+            s.update(data);
+            self.bytesSeen = self.bytesSeen + data.length();
+        }
+        if (self.wantsControl) { for (b in data) { self.control.push(b); } }
+    }
+
+    override pub safe modifier func trailer(m: TarMember): void {
+        for (s in self.sums) { self.checkSum(s); }
+        if (self.wantsControl) {
+            if (self.control.length() != CONTROL_FILE_BYTES) {
+                self.v.fatal("unexpected control file size " + self.control.length().to_string() + ", expected " +
+                    CONTROL_FILE_BYTES.to_string());
+            }
+            self.v.checkControlData(self.a.name + ": " + CONTROL_FILE, self.control);
+        }
+        self.sums = [];
+        self.wantsControl = false;
+    }
+
+    ## member_verify_checksum.
+    safe modifier func checkSum(s0: ChecksumContext): void {
+        var s = s0;
+        var v = self.v;
+        let c = self.file[0];
+        let where_ = "file \"" + c.f.path + "\" in archive \"" + self.a.name + "\"";
+        if (self.bytesSeen != c.f.size) {
+            v.error(where_ + " should contain " + c.f.size.to_string() + " bytes, but " + self.bytesSeen.to_string() +
+                " bytes were read");
+            return;
+        }
+        let have = s.result();
+        if (have.length() != c.f.checksum.length()) {
+            v.error(where_ + " has checksum of length " + c.f.checksum.length().to_string() + ", but expected " +
+                have.length().to_string());
+        } else if (not sameBytes(have, c.f.checksum)) {
+            v.error("checksum mismatch for " + where_);
+        }
+    }
+}
+
+func sameBytes(a: list[int], b: list[int]): bool {
+    for (var i = 0; i < a.length(); i = i + 1) { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
+func wordsOf(data: list[int], n: int): list[int] {
+    var out: list[int] = [];
+    for (var i = 0; i + 8 <= n; i = i + 8) {
+        var v = 0;
+        for (var k = 7; k >= 0; k = k - 1) { v = (v << 8) | data[i + k]; }
+        out.push(v);
+    }
+    return out;
+}
+
+safe func fileSize(path: string): int {
+    var st = SysFileStore("");
+    let s = st.stat(path);
+    if (s.length() < 2) { return 0; }
+    return s[0];
+}
+
+## find_other_exec for pg_waldump.
+func findWaldump(log: ToolLog): string {
+    let full = executablePath();
+    let path = full.substring(0, full.lastIndexOf("/") + 1) + "pg_waldump";
+    var said = "";
+    if (pathMode(path) >= 0) {
+        let made = pipeCommand("\"" + path + "\" -V", false);
+        if (made.length() == 2) {
+            var data: list[int] = [];
+            while (readFd(made[0], edits: data, 4096) > 0) { }
+            closeFd(made[0]);
+            waitCommand(made[1]);
+            said = bytesFromInts(data).toString();
+        }
+    }
+    if (said == "") {
+        log.error("program \"pg_waldump\" is needed by pg_verifybackup but was not found in the same directory as \"" +
+            full + "\"");
+        exit(1);
+    }
+    if (said != toolVersion("pg_waldump") + "\n") {
+        log.error("program \"pg_waldump\" was found by \"" + full + "\" but was not the same version as " +
+            "pg_verifybackup");
+        exit(1);
+    }
+    return path;
+}
+
+func badUsage(log: ToolLog, m: string): void {
+    log.error(m);
+    log.moreHelp();
+    exit(1);
+}
+
+safe func verify(log: ToolLog, argv: list[string]): int {
+    var v = Verifier(log);
+    let longs = [LongOption("exit-on-error", false, "e"), LongOption("ignore", true, "i"),
+        LongOption("manifest-path", true, "m"), LongOption("format", true, "F"),
+        LongOption("no-parse-wal", false, "n"), LongOption("progress", false, "P"), LongOption("quiet", false, "q"),
+        LongOption("skip-checksums", false, "s"), LongOption("wal-path", true, "w"),
+        LongOption("wal-directory", true, "w")];
+    var g = GetOpt(log.argv0, argv, "eF:i:m:nPqsw:", longs);
+    var manifest = "";
+    var noParseWal = false;
+    var quiet = false;
+    var walPath = "";
+    while (true) {
+        let c = g.next();
+        if (c == "") { break; }
+        let arg = g.optarg;
+        if (c == "e") {
+            v.exitOnError = true;
+        } else if (c == "i") {
+            v.ignored.push(canonicalize_path(arg));
+        } else if (c == "m") {
+            manifest = canonicalize_path(arg);
+        } else if (c == "F") {
+            if (arg == "p" or arg == "plain") {
+                v.format = "p";
+            } else if (arg == "t" or arg == "tar") {
+                v.format = "t";
+            } else {
+                v.fatal("invalid backup format \"" + arg + "\", must be \"plain\" or \"tar\"");
+            }
+        } else if (c == "n") {
+            noParseWal = true;
+        } else if (c == "P") {
+            v.progress = true;
+        } else if (c == "q") {
+            quiet = true;
+        } else if (c == "s") {
+            v.skipChecksums = true;
+        } else if (c == "w") {
+            walPath = canonicalize_path(arg);
+        } else {
+            printErr(g.complaint);
+            log.moreHelp();
+            return 1;
+        }
+    }
+    let rest = g.rest;
+    if (rest.length() == 0) { badUsage(log, "no backup directory specified"); }
+    if (rest.length() > 1) {
+        badUsage(log, "too many command-line arguments (first is \"" + rest[1] + "\")");
+    }
+    v.directory = canonicalize_path(rest[0]);
+    if (v.progress and quiet) { v.fatal("cannot specify both -P/--progress and -q/--quiet"); }
+    var waldump = "";
+    if (not noParseWal) { waldump = findWaldump(log); }
+    if (manifest == "") { manifest = v.directory + "/backup_manifest"; }
+    v.readManifest(manifest);
+    let h = openToRead(v.directory);
+    if (h < 0) { v.fatal("could not open directory \"" + v.directory + "\": " + errnoText(h)); }
+    closeFd(h);
+    if (v.format == "") {
+        let path = v.directory + "/PG_VERSION";
+        let mode = pathMode(path);
+        if (mode >= 0) {
+            v.format = "p";
+        } else if (mode == ENOENT) {
+            v.format = "t";
+        } else {
+            v.fatal("could not stat file \"" + path + "\": " + errnoText(mode));
+        }
+    }
+    if (v.format == "p") { v.checkDirectory("", v.directory); } else { v.checkTar(); }
+    v.checkMissing();
+    if (v.format == "p" and not v.skipChecksums) { v.checkSums(); }
+    if (walPath == "") {
+        if (v.format == "p") {
+            walPath = v.directory + "/pg_wal";
+        } else if (v.walArchive != "") {
+            walPath = v.walArchive;
+        } else if (v.baseArchive != "") {
+            walPath = v.baseArchive;
+        } else {
+            log.error("WAL archive not found");
+            log.errorHint("Specify the correct path using the option -w/--wal-path.  " +
+                "Or you must use -n/--no-parse-wal when verifying a tar-format backup.");
+            return 1;
+        }
+    }
+    if (not noParseWal) { v.checkWal(waldump, walPath); }
+    if (v.sawError) { return 1; }
+    if (not quiet) { println("backup successfully verified"); }
+    return 0;
+}
+
+func main(): int {
+    let log = ToolLog("pg_verifybackup");
+    let argv = args();
+    if (argv.length() > 0) {
+        if (argv[0] == "--help" or argv[0] == "-?") {
+            print(usage(log.progname));
+            return 0;
+        }
+        if (argv[0] == "--version" or argv[0] == "-V") {
+            println(toolVersion("pg_verifybackup"));
+            return 0;
+        }
+    }
+    var r = 0;
+    safe { r = verify(log, argv); }
+    return r;
+}

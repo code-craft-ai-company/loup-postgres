@@ -1,0 +1,353 @@
+@mode(host.native)
+
+# What becomes of a backup's archives on the client: files of a directory, or tar files again, with what pg_basebackup
+# adds to them. Upstream: src/fe_utils/astreamer_file.c, astreamer_gzip.c, the archiver of astreamer_tar.c and
+# src/bin/pg_basebackup/astreamer_inject.c.
+
+import system.time;
+
+from backend.utils.adt.varlena import (textBytes);
+from common.deflate import (DEFLATE_GZIP, Deflater);
+from common.logging import (ToolLog);
+from fe_utils.astreamer import (TarMember, TarVisitor, pathIsSafeForExtraction);
+from fe_utils.data_dirs import (toolFatal);
+from port.filestore import (EEXIST, errnoText);
+from port.path import (canonicalize_path);
+from port.process_sys import (changeMode, closeFd, makeDirectory, makeSymbolicLink, openToWrite, writeFdAll);
+from port.tar import (tarFileHeader, tarPaddingBytesRequired);
+
+## TablespaceList.
+pub class TablespaceMap {
+    let log: ToolLog;
+    var old: list[string] = [];
+    var new_: list[string] = [];
+
+    pub func constructor(log: ToolLog) { self.log = log; }
+
+    ## tablespace_list_append: OLDDIR=NEWDIR, where a backslash makes a = part of the name.
+    pub safe modifier func add(arg: string): void {
+        var parts = ["", ""];
+        var at = 0;
+        let n = arg.length();
+        for (var i = 0; i < n; i = i + 1) {
+            let c = arg.substring(i, i + 1);
+            if (c == "\\" and i + 1 < n) { if (arg.substring(i + 1, i + 2) == "=") { continue; } }
+            if (c == "=") {
+                var escaped = false;
+                if (i > 0) { escaped = arg.substring(i - 1, i) == "\\"; }
+                if (not escaped) {
+                    if (parts[1] != "") { toolFatal(self.log, "multiple \"=\" signs in tablespace mapping"); }
+                    at = 1;
+                    parts[1] = "";
+                    continue;
+                }
+            }
+            parts[at] = parts[at] + c;
+        }
+        if (parts[0] == "" or parts[1] == "") {
+            toolFatal(self.log, "invalid tablespace mapping format \"" + arg + "\", must be \"OLDDIR=NEWDIR\"");
+        }
+        if (not anyAbsolutePath(parts[0])) {
+            toolFatal(self.log, "old directory is not an absolute path in tablespace mapping: " + parts[0]);
+        }
+        if (not parts[1].startsWith("/")) {
+            toolFatal(self.log, "new directory is not an absolute path in tablespace mapping: " + parts[1]);
+        }
+        self.old.push(canonicalize_path(parts[0]));
+        self.new_.push(canonicalize_path(parts[1]));
+    }
+
+    ## get_tablespace_mapping.
+    pub func lookup(dir: string): string {
+        let d = canonicalize_path(dir);
+        for (var i = 0; i < self.old.length(); i = i + 1) { if (self.old[i] == d) { return self.new_[i]; } }
+        return dir;
+    }
+}
+
+## is_nonwindows_absolute_path or is_windows_absolute_path.
+func anyAbsolutePath(p: string): bool {
+    if (p.startsWith("/") or p.startsWith("\\")) { return true; }
+    if (p.byteLength() < 3) { return false; }
+    let c = (p.byteAt(0) as int) | 32;
+    let s = p.byteAt(2) as int;
+    return c >= 97 and c <= 122 and p.byteAt(1) as int == 58 and (s == 47 or s == 92);
+}
+
+## Tells which file is being written, for the progress report.
+pub class ProgressName {
+    pub var known: bool = false;
+    pub var name: string = "";
+    pub func constructor() { }
+    pub modifier func update(name: string): void {
+        self.known = true;
+        self.name = name;
+    }
+}
+
+func tellName(p0: ProgressName, name: string): void {
+    var p = p0;
+    safe { p.update(name); }
+}
+
+## astreamer_plain_writer and astreamer_gzip_writer: a file, or stdout for "-".
+pub class ArchiveFile {
+    let log: ToolLog;
+    let path: string;
+    var fd: int;
+    var packer: list[Deflater] = [];
+
+    pub safe func constructor(log: ToolLog, path: string, gzip: bool, level: int) {
+        self.log = log;
+        self.path = path;
+        self.fd = 1;
+        if (path != "-" and path != "-.gz") {
+            let h = openToWrite(path, false);
+            if (h < 0) { toolFatal(log, "could not create file \"" + path + "\": " + errnoText(h)); }
+            self.fd = h;
+        }
+        if (gzip) {
+            let z = Deflater(level, DEFLATE_GZIP);
+            self.packer = [z];
+        }
+    }
+
+    safe func put(data: list[int]): void {
+        let r = writeFdAll(self.fd, data);
+        if (r < 0) {
+            var what = "file";
+            if (self.packer.length() > 0) { what = "compressed file"; }
+            toolFatal(self.log, "could not write to " + what + " \"" + self.path + "\": " + errnoText(r));
+        }
+    }
+
+    pub safe func write(data: list[int]): void {
+        if (self.packer.length() == 0) {
+            self.put(data);
+            return;
+        }
+        var z: Deflater = self.packer[0];
+        z.write(data);
+        let packed = z.take();
+        self.put(packed);
+    }
+
+    pub safe func finish(): void {
+        if (self.packer.length() > 0) {
+            var z: Deflater = self.packer[0];
+            z.finish();
+            let packed = z.take();
+            self.put(packed);
+        }
+        if (self.fd == 1) { return; }
+        let r = closeFd(self.fd);
+        if (r < 0) { toolFatal(self.log, "could not close file \"" + self.path + "\": " + errnoText(r)); }
+    }
+}
+
+func zeroBytes(n: int): list[int] {
+    var z: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { z.push(0); }
+    return z;
+}
+
+## astreamer_tar_archiver.
+pub class ArchiveMaker : TarVisitor {
+    let out: ArchiveFile;
+
+    pub func constructor(out: ArchiveFile) {
+        super();
+        self.out = out;
+    }
+
+    override pub safe modifier func header(m: TarMember): void {
+        let raw = m.raw;
+        if (raw.length() > 0) {
+            self.out.write(raw);
+            return;
+        }
+        let now = system.time.realtimeNs() / 1000000000;
+        self.out.write(tarFileHeader(textBytes(m.pathname), m.size, m.mode, m.uid, m.gid, now));
+    }
+
+    override pub safe modifier func contents(m: TarMember, data: list[int]): void { self.out.write(data); }
+
+    override pub safe modifier func trailer(m: TarMember): void {
+        let n = tarPaddingBytesRequired(m.size);
+        if (n > 0) { self.out.write(zeroBytes(n)); }
+    }
+
+    override pub safe modifier func archiveTrailer(data: list[int]): void { self.out.write(zeroBytes(1024)); }
+}
+
+## should_allow_existing_directory.
+func mayExistAlready(path: string): bool {
+    let name = path.substring(path.lastIndexOf("/") + 1, path.length());
+    if (name == "pg_wal" or name == "pg_xlog" or name == "archive_status" or name == "summaries" or
+            name == "pg_tblspc") {
+        return true;
+    }
+    for (var i = 0; i < name.byteLength(); i = i + 1) {
+        let c = name.byteAt(i) as int;
+        if (c < 48 or c > 57) { return false; }
+    }
+    return path.endsWith("/pg_tblspc/" + name);
+}
+
+## astreamer_extractor.
+pub class DirectoryExtractor : TarVisitor {
+    let log: ToolLog;
+    let base: string;
+    let map: TablespaceMap;
+    let progress: ProgressName;
+    let dirMode: int;
+    var path: string = "";
+    var fd: int = -1;
+
+    pub func constructor(log: ToolLog, base: string, map: TablespaceMap, progress: ProgressName, dirMode: int) {
+        super();
+        self.log = log;
+        self.base = base;
+        self.map = map;
+        self.progress = progress;
+        self.dirMode = dirMode;
+    }
+
+    override pub safe modifier func header(m: TarMember): void {
+        let log = self.log;
+        var path = self.base + "/" + m.pathname;
+        if (path.endsWith("/")) { path = path.substring(0, path.length() - 1); }
+        self.path = path;
+        if (m.isRegular) {
+            let h = openToWrite(path, false);
+            if (h < 0) { toolFatal(log, "could not create file \"" + path + "\": " + errnoText(h)); }
+            self.fd = h;
+            let r = changeMode(path, m.mode);
+            if (r < 0) {
+                toolFatal(log, "could not set permissions on file \"" + path + "\": " + errnoText(r));
+            }
+        } else if (m.isDirectory) {
+            let r = makeDirectory(path, self.dirMode);
+            if (r < 0) {
+                if (r != EEXIST or not mayExistAlready(path)) {
+                    toolFatal(log, "could not create directory \"" + path + "\": " + errnoText(r));
+                }
+            }
+            let c = changeMode(path, m.mode);
+            if (c < 0) {
+                toolFatal(log, "could not set permissions on directory \"" + path + "\": " + errnoText(c));
+            }
+        } else if (m.isSymlink) {
+            let target = self.map.lookup(m.linktarget);
+            if (not target.startsWith("/") and not pathIsSafeForExtraction(m.linktarget)) {
+                toolFatal(log, "link target has unsafe path name: \"" + m.linktarget + "\"");
+            }
+            let r = makeSymbolicLink(target, path);
+            if (r < 0) {
+                toolFatal(log, "could not create symbolic link from \"" + path + "\" to \"" + target + "\": " +
+                    errnoText(r));
+            }
+        }
+        tellName(self.progress, path);
+    }
+
+    override pub safe modifier func contents(m: TarMember, data: list[int]): void {
+        if (self.fd < 0) { return; }
+        let r = writeFdAll(self.fd, data);
+        if (r < 0) { toolFatal(self.log, "could not write to file \"" + self.path + "\": " + errnoText(r)); }
+    }
+
+    override pub safe modifier func trailer(m: TarMember): void {
+        if (self.fd < 0) { return; }
+        let r = closeFd(self.fd);
+        self.fd = -1;
+        if (r < 0) { toolFatal(self.log, "could not close file \"" + self.path + "\": " + errnoText(r)); }
+    }
+}
+
+## astreamer_inject_file.
+pub safe func injectFile(to: TarVisitor, name: string, data: list[int], mode: int): void {
+    var v = to;
+    var m = TarMember(name, data.length());
+    m.mode = mode;
+    m.isRegular = true;
+    m.uid = 2048;
+    m.gid = 1024;
+    v.header(m);
+    v.contents(m, data);
+    v.trailer(m);
+}
+
+## astreamer_recovery_injector: the settings go into postgresql.auto.conf, or into a recovery.conf.
+pub class RecoveryInjector : TarVisitor {
+    let next: TarVisitor;
+    let hasSettings: bool;
+    let config: list[int];
+    let fileMode: int;
+    var skip: bool = false;
+    var found: bool = false;
+    ## The member that the settings are added to, with its new size.
+    var grown: list[TarMember] = [];
+
+    pub func constructor(next: TarVisitor, hasSettings: bool, config: list[int], fileMode: int) {
+        super();
+        self.next = next;
+        self.hasSettings = hasSettings;
+        self.config = config;
+        self.fileMode = fileMode;
+    }
+
+    override pub safe modifier func header(m: TarMember): void {
+        var v = self.next;
+        self.grown = [];
+        if (not self.hasSettings) {
+            self.skip = m.pathname == "recovery.conf";
+        } else {
+            self.skip = m.pathname == "standby.signal";
+            if (m.pathname == "postgresql.auto.conf") {
+                self.found = true;
+                var g = TarMember(m.pathname, m.size + self.config.length());
+                g.mode = m.mode;
+                g.uid = m.uid;
+                g.gid = m.gid;
+                g.isRegular = m.isRegular;
+                self.grown = [g];
+                v.header(g);
+                return;
+            }
+        }
+        if (not self.skip) { v.header(m); }
+    }
+
+    override pub safe modifier func contents(m: TarMember, data: list[int]): void {
+        if (self.skip) { return; }
+        var v = self.next;
+        v.contents(m, data);
+    }
+
+    override pub safe modifier func trailer(m: TarMember): void {
+        if (self.skip) { return; }
+        var v = self.next;
+        if (self.grown.length() > 0) {
+            let g: TarMember = self.grown[0];
+            let config = self.config;
+            v.contents(g, config);
+            v.trailer(g);
+            return;
+        }
+        v.trailer(m);
+    }
+
+    override pub safe modifier func archiveTrailer(data: list[int]): void {
+        var v = self.next;
+        let config = self.config;
+        let none: list[int] = [];
+        if (self.hasSettings) {
+            if (not self.found) { injectFile(v, "postgresql.auto.conf", config, self.fileMode); }
+            injectFile(v, "standby.signal", none, self.fileMode);
+        } else {
+            injectFile(v, "recovery.conf", config, self.fileMode);
+        }
+        v.archiveTrailer(data);
+    }
+}

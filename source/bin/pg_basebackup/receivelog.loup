@@ -1,0 +1,477 @@
+@mode(host.native)
+
+# Receives streamed WAL and writes it with a WalWriter. Upstream: src/bin/pg_basebackup/receivelog.c.
+
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.adt.varlena import (textBytes);
+from bin.pg_basebackup.streamutil import (ReplicationClient, hex8, int64At, quotedName, replExec, replGetResult,
+    replPutData, replPutEnd, statusUpdate, streamTimestamp, walSegmentName);
+from bin.pg_basebackup.walmethods import (CLOSE_NORMAL, CLOSE_NO_RENAME, CLOSE_UNLINK, WalFile, WalWriter);
+from common.compression import (PG_COMPRESSION_NONE);
+from common.logging import (ToolLog);
+from fe_utils.data_dirs import (failExit, toolFatal);
+from fe_utils.lsn_text import (scanLsn);
+from interfaces.libpq.fe_connect import (PQerrorMessage, PQsocket);
+from interfaces.libpq.fe_exec import (PQconsumeInput, PQgetCopyData);
+from interfaces.libpq.fe_protocol3 import (CopyChunk);
+from interfaces.libpq.fe_result import (PQgetvalue, PQnfields, PQntuples, PQresultErrorMessage, PQresultStatus, pqAtoi);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_COPY_BOTH, PGRES_COPY_IN, PGRES_TUPLES_OK, PGconn,
+    PGresult);
+from port.filestore import (errnoText);
+from port.process_sys import (waitEither);
+
+const EINTR: int = -4;
+const KEEPALIVE: int = 107;
+const WAL_DATA: int = 119;
+
+## stream_stop and stop_socket: when the stream is to end, and a descriptor that tells when to look (-1: none).
+pub class StopWatch {
+    pub func constructor() { }
+    pub func descriptor(): int { return -1; }
+    pub safe modifier func stop(position: int, timeline: int, segmentFinished: bool): bool { return false; }
+}
+
+pub func atLeastOneSecond(now: int, last: int, timeoutMs: int): int {
+    let us = last + (timeoutMs - 1) * 1000 - now;
+    if (us < 1000000) { return 1000; }
+    return us / 1000;
+}
+
+pub func headerCharacter(c: int): string {
+    let b = [c];
+    return bytesFromInts(b).toString();
+}
+
+## One pass of polling: PQgetCopyData without waiting, after what there is has been read.
+pub safe func replGetData(conn0: PGconn): CopyChunk {
+    var conn = conn0;
+    return PQgetCopyData(edits: conn, true);
+}
+
+pub safe func replWaitData(conn0: PGconn): CopyChunk {
+    var conn = conn0;
+    return PQgetCopyData(edits: conn, false);
+}
+
+pub safe func replConsume(conn0: PGconn): bool {
+    var conn = conn0;
+    return PQconsumeInput(edits: conn);
+}
+
+## StreamCtl with ReceiveXlogStream and its parts.
+pub class WalStream {
+    let client: ReplicationClient;
+    let log: ToolLog;
+    let conn: PGconn;
+    let writer: WalWriter;
+    let watch: StopWatch;
+    pub var startpos: int = 0;
+    pub var timeline: int = 0;
+    ## Checked against the server's when not empty.
+    pub var sysidentifier: string = "";
+    pub var slot: string = "";
+    pub var statusTimeoutMs: int = 0;
+    pub var synchronous: bool = false;
+    pub var markDone: bool = false;
+    pub var partialSuffix: string = "";
+    var file: list[WalFile] = [];
+    var reportFlush: bool = false;
+    var flushed: int = 0;
+    var sending: bool = true;
+    var lastStatus: int = -1;
+    var position: int = 0;
+
+    pub func constructor(client: ReplicationClient, conn: PGconn, writer: WalWriter, watch: StopWatch) {
+        self.client = client;
+        self.log = client.log;
+        self.conn = conn;
+        self.writer = writer;
+        self.watch = watch;
+    }
+
+    func complain(m: string): bool {
+        self.log.error(m);
+        return false;
+    }
+
+    func complainWriter(m: string): bool {
+        let w = self.writer;
+        self.log.error(m + ": " + w.failure);
+        return false;
+    }
+
+    safe func markArchived(name: string): bool {
+        var w = self.writer;
+        let path = "archive_status/" + name + ".done";
+        let f = w.openFile(path, "", 0);
+        if (f.length() == 0) { return self.complainWriter("could not create archive status file \"" + path + "\""); }
+        let file: WalFile = f[0];
+        if (not w.close(file, CLOSE_NORMAL)) {
+            return self.complainWriter("could not close archive status file \"" + path + "\"");
+        }
+        return true;
+    }
+
+    ## open_walfile.
+    safe modifier func openSegment(at: int): bool {
+        var w = self.writer;
+        let size = self.client.walSegSize;
+        let name = walSegmentName(self.timeline, at / size, size);
+        let full = w.fileName(name, self.partialSuffix);
+        if (w.algorithm == PG_COMPRESSION_NONE) {
+            if (w.exists(full)) {
+                let has = w.fileSize(full);
+                if (has < 0) {
+                    return self.complainWriter("could not get size of write-ahead log file \"" + full + "\"");
+                }
+                if (has == size) {
+                    let f = w.openFile(name, self.partialSuffix, 0);
+                    if (f.length() == 0) {
+                        return self.complainWriter("could not open existing write-ahead log file \"" + full + "\"");
+                    }
+                    let file: WalFile = f[0];
+                    if (not w.sync(file)) {
+                        self.complainWriter("could not fsync existing write-ahead log file \"" + full + "\"");
+                        w.close(file, CLOSE_UNLINK);
+                        failExit(self.log);
+                    }
+                    self.file = [file];
+                    return true;
+                }
+                if (has != 0) {
+                    var unit = " bytes";
+                    if (has == 1) { unit = " byte"; }
+                    return self.complain("write-ahead log file \"" + full + "\" has " + has.to_string() + unit +
+                        ", should be 0 or " + size.to_string());
+                }
+            }
+        }
+        let f = w.openFile(name, self.partialSuffix, size);
+        if (f.length() == 0) { return self.complainWriter("could not open write-ahead log file \"" + full + "\""); }
+        self.file = f;
+        return true;
+    }
+
+    ## close_walfile.
+    safe modifier func closeSegment(at: int): bool {
+        if (self.file.length() == 0) { return true; }
+        var w = self.writer;
+        let f: WalFile = self.file[0];
+        self.file = [];
+        let whole = f.currpos == self.client.walSegSize;
+        let full = w.fileName(f.pathname, self.partialSuffix);
+        var how = CLOSE_NORMAL;
+        if (self.partialSuffix != "" and not whole) {
+            self.log.info("not renaming \"" + full + "\", segment is not complete");
+            how = CLOSE_NO_RENAME;
+        }
+        if (not w.close(f, how)) { return self.complainWriter("could not close file \"" + full + "\""); }
+        if (whole and self.markDone) { if (not self.markArchived(f.pathname)) { return false; } }
+        self.flushed = at;
+        return true;
+    }
+
+    ## writeTimeLineHistoryFile.
+    safe func writeHistory(name: string, content: list[int]): bool {
+        let expected = hex8(self.timeline) + ".history";
+        if (name != expected) {
+            return self.complain("server reported unexpected history file name for timeline " +
+                self.timeline.to_string() + ": " + name);
+        }
+        var w = self.writer;
+        let f = w.openFile(expected, ".tmp", 0);
+        if (f.length() == 0) {
+            return self.complainWriter("could not create timeline history file \"" + expected + "\"");
+        }
+        let file: WalFile = f[0];
+        if (not w.write(file, content)) {
+            self.complainWriter("could not write timeline history file \"" + expected + "\"");
+            w.close(file, CLOSE_UNLINK);
+            return false;
+        }
+        if (not w.close(file, CLOSE_NORMAL)) {
+            return self.complainWriter("could not close file \"" + expected + "\"");
+        }
+        if (self.markDone) { return self.markArchived(expected); }
+        return true;
+    }
+
+    safe modifier func sendFeedback(now: int): bool {
+        var f = 0;
+        if (self.reportFlush) { f = self.flushed; }
+        if (not replPutData(self.conn, statusUpdate(self.position, f, now))) {
+            return self.complain("could not send feedback packet: " + PQerrorMessage(self.conn));
+        }
+        self.lastStatus = now;
+        return true;
+    }
+
+    safe modifier func syncSegment(): void {
+        var w = self.writer;
+        let f: WalFile = self.file[0];
+        if (not w.sync(f)) {
+            toolFatal(self.log, "could not fsync file \"" + f.pathname + "\": " + w.failure);
+        }
+        self.flushed = self.position;
+    }
+
+    safe modifier func endCopy(): bool {
+        if (not replPutEnd(self.conn)) {
+            return self.complain("could not send copy-end packet: " + PQerrorMessage(self.conn));
+        }
+        self.sending = false;
+        return true;
+    }
+
+    ## CheckCopyStreamStop.
+    safe modifier func checkStop(): bool {
+        if (not self.sending) { return true; }
+        var s = self.watch;
+        if (not s.stop(self.position, self.timeline, false)) { return true; }
+        if (not self.closeSegment(self.position)) { return false; }
+        return self.endCopy();
+    }
+
+    ## CopyStreamReceive: status 0 when there is nothing, -1 at the end and -2 after an error's message.
+    safe func receive(timeoutMs: int): CopyChunk {
+        let none: list[int] = [];
+        let first = replGetData(self.conn);
+        if (first.status != 0) { return self.received(first); }
+        let sock = PQsocket(self.conn);
+        if (sock < 0) {
+            self.log.error("invalid socket: " + PQerrorMessage(self.conn));
+            return CopyChunk(-2, none);
+        }
+        let s = self.watch;
+        let r = waitEither(sock, s.descriptor(), timeoutMs);
+        if (r < 0 and r != EINTR) {
+            self.log.error("select() failed: " + errnoText(r));
+            return CopyChunk(-2, none);
+        }
+        if (r <= 0) { return first; }
+        if ((r & 1) == 0) { return first; }
+        if (not replConsume(self.conn)) {
+            self.log.error("could not receive data from WAL stream: " + PQerrorMessage(self.conn));
+            return CopyChunk(-2, none);
+        }
+        return self.received(replGetData(self.conn));
+    }
+
+    func received(c: CopyChunk): CopyChunk {
+        if (c.status == -2) { self.log.error("could not read COPY data: " + PQerrorMessage(self.conn)); }
+        return c;
+    }
+
+    ## ProcessKeepaliveMsg.
+    safe modifier func keepalive(data: list[int]): bool {
+        if (data.length() < 18) { return self.complain("streaming header too small: " + data.length().to_string()); }
+        if (data[17] == 0 or not self.sending) { return true; }
+        if (self.reportFlush and self.flushed < self.position and self.file.length() > 0) { self.syncSegment(); }
+        return self.sendFeedback(streamTimestamp());
+    }
+
+    ## ProcessWALDataMsg.
+    safe modifier func walData(data0: list[int]): bool {
+        if (not self.sending) { return true; }
+        let data = data0;
+        let n = data.length();
+        if (n < 25) { return self.complain("streaming header too small: " + n.to_string()); }
+        self.position = int64At(data, 1);
+        let size = self.client.walSegSize;
+        var offset = self.position % size;
+        if (self.file.length() == 0) {
+            if (offset != 0) {
+                return self.complain("received write-ahead log record for offset " + offset.to_string() +
+                    " with no file open");
+            }
+        } else {
+            let f: WalFile = self.file[0];
+            if (f.currpos != offset) {
+                return self.complain("got WAL data offset " + hex8(offset).toLowerCase() + ", expected " +
+                    hex8(f.currpos).toLowerCase());
+            }
+        }
+        var at = 25;
+        var w = self.writer;
+        while (at < n) {
+            var k = n - at;
+            if (offset + k > size) { k = size - offset; }
+            if (self.file.length() == 0) { if (not self.openSegment(self.position)) { return false; } }
+            let f: WalFile = self.file[0];
+            if (not w.write(f, data.slice(at, at + k))) {
+                return self.complainWriter("could not write " + k.to_string() + " bytes to WAL file \"" + f.pathname +
+                    "\"");
+            }
+            at = at + k;
+            self.position = self.position + k;
+            offset = offset + k;
+            if (self.position % size == 0) {
+                if (not self.closeSegment(self.position)) { return false; }
+                offset = 0;
+                var s = self.watch;
+                if (self.sending) {
+                    if (s.stop(self.position, self.timeline, true)) { return self.endCopy(); }
+                }
+            }
+        }
+        return true;
+    }
+
+    ## HandleEndOfCopyStream.
+    safe modifier func endOfCopy(): list[PGresult?] {
+        var res = replGetResult(self.conn);
+        if (self.sending) {
+            if (not self.closeSegment(self.position)) { return []; }
+            if (PQresultStatus(res) == PGRES_COPY_IN) {
+                if (not self.endCopy()) { return []; }
+                res = replGetResult(self.conn);
+            }
+            self.sending = false;
+        }
+        return [res];
+    }
+
+    ## HandleCopyStream: the result after the stream, or [] after a message.
+    safe modifier func copyStream(): list[PGresult?] {
+        self.lastStatus = -1;
+        self.position = self.startpos;
+        self.sending = true;
+        while (true) {
+            if (not self.checkStop()) { return []; }
+            let now = streamTimestamp();
+            if (self.synchronous and self.flushed < self.position and self.file.length() > 0) {
+                self.syncSegment();
+                if (not self.sendFeedback(now)) { return []; }
+            }
+            let every = self.statusTimeoutMs;
+            if (self.sending and every > 0 and now - self.lastStatus >= every * 1000) {
+                if (not self.sendFeedback(now)) { return []; }
+            }
+            var sleep = -1;
+            if (every > 0 and self.sending) { sleep = atLeastOneSecond(now, self.lastStatus, every); }
+            var chunk = self.receive(sleep);
+            while (chunk.status != 0) {
+                if (chunk.status == -2) { return []; }
+                if (chunk.status == -1) { return self.endOfCopy(); }
+                let data = chunk.data;
+                let kind = data[0];
+                if (kind == KEEPALIVE) {
+                    if (not self.keepalive(data)) { return []; }
+                } else if (kind == WAL_DATA) {
+                    if (not self.walData(data)) { return []; }
+                    if (not self.checkStop()) { return []; }
+                } else {
+                    self.log.error("unrecognized streaming header: \"" + headerCharacter(kind) + "\"");
+                    return [];
+                }
+                chunk = self.receive(0);
+            }
+        }
+        return [];
+    }
+
+    ## ReceiveXlogStream: whether it ended as it should.
+    pub safe modifier func run(): bool {
+        if (self.stream()) { return true; }
+        if (self.file.length() > 0) {
+            var w = self.writer;
+            let f: WalFile = self.file[0];
+            if (not w.close(f, CLOSE_NO_RENAME)) { self.complainWriter("could not close file \"" + f.pathname + "\""); }
+            self.file = [];
+        }
+        return false;
+    }
+
+    safe modifier func stream(): bool {
+        let log = self.log;
+        if (not self.client.streamingSupported(self.conn)) { return false; }
+        self.reportFlush = self.slot != "" or self.synchronous;
+        if (self.sysidentifier != "") {
+            let id = self.client.identify(self.conn);
+            if (id.length() == 0) { return false; }
+            if (id[0].identifier != self.sysidentifier) {
+                return self.complain("system identifier does not match between base backup and streaming connection");
+            }
+            if (self.timeline > id[0].timeline) {
+                return self.complain("starting timeline " + self.timeline.to_string() +
+                    " is not present in the server");
+            }
+        }
+        self.flushed = self.startpos;
+        var watch = self.watch;
+        while (true) {
+            if (not self.takeHistory()) { return false; }
+            if (watch.stop(self.startpos, self.timeline, false)) { return true; }
+            var q = "START_REPLICATION";
+            if (self.slot != "") { q = q + " SLOT " + quotedName(self.slot); }
+            q = q + " " + pg_lsn_out(self.startpos) + " TIMELINE " + self.timeline.to_string();
+            let begun = replExec(self.conn, q);
+            if (PQresultStatus(begun) != PGRES_COPY_BOTH) {
+                return self.complain("could not send replication command \"START_REPLICATION\": " +
+                    PQresultErrorMessage(begun));
+            }
+            let ended = self.copyStream();
+            if (ended.length() == 0) { return false; }
+            let res = ended[0];
+            let status = PQresultStatus(res);
+            if (status == PGRES_TUPLES_OK) {
+                if (not self.switchTimeline(res!)) { return false; }
+                continue;
+            }
+            if (status == PGRES_COMMAND_OK) {
+                if (watch.stop(self.position, self.timeline, false)) { return true; }
+                return self.complain("replication stream was terminated before stop point");
+            }
+            return self.complain("unexpected termination of replication stream: " + PQresultErrorMessage(res));
+        }
+        return false;
+    }
+
+    safe func takeHistory(): bool {
+        if (self.timeline == 1) { return true; }
+        var w = self.writer;
+        if (w.exists(hex8(self.timeline) + ".history")) { return true; }
+        let res = replExec(self.conn, "TIMELINE_HISTORY " + self.timeline.to_string());
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            return self.complain("could not send replication command \"TIMELINE_HISTORY\": " +
+                PQresultErrorMessage(res));
+        }
+        let r: PGresult = res!;
+        if (PQnfields(r) != 2 or PQntuples(r) != 1) {
+            self.log.warning("unexpected response to TIMELINE_HISTORY command: got " + PQntuples(r).to_string() +
+                " rows and " + PQnfields(r).to_string() + " fields, expected 1 rows and 2 fields");
+        }
+        self.writeHistory(PQgetvalue(r, 0, 0), textBytes(PQgetvalue(r, 0, 1)));
+        return true;
+    }
+
+    ## The server's timeline ended: goes on with the next one.
+    safe modifier func switchTimeline(r: PGresult): bool {
+        if (PQnfields(r) < 2 or PQntuples(r) != 1) {
+            return self.complain("unexpected result set after end-of-timeline: got " + PQntuples(r).to_string() +
+                " rows and " + PQnfields(r).to_string() + " fields, expected 1 rows and 2 fields");
+        }
+        let next = pqAtoi(PQgetvalue(r, 0, 0));
+        let text = PQgetvalue(r, 0, 1);
+        let lsn = scanLsn(text);
+        if (lsn.length() == 0) {
+            return self.complain("could not parse next timeline's starting point \"" + text + "\"");
+        }
+        let tli = self.timeline.to_string();
+        if (next <= self.timeline) {
+            return self.complain("server reported unexpected next timeline " + next.to_string() +
+                ", following timeline " + tli);
+        }
+        if (lsn[0] > self.position) {
+            return self.complain("server stopped streaming timeline " + tli + " at " + pg_lsn_out(self.position) +
+                ", but reported next timeline " + next.to_string() + " to begin at " + pg_lsn_out(lsn[0]));
+        }
+        let last = replGetResult(self.conn);
+        if (PQresultStatus(last) != PGRES_COMMAND_OK) {
+            return self.complain("unexpected termination of replication stream: " + PQresultErrorMessage(last));
+        }
+        self.timeline = next;
+        self.startpos = lsn[0] - lsn[0] % self.client.walSegSize;
+        return true;
+    }
+}
