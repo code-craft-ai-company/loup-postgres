@@ -1,0 +1,938 @@
+@mode(host.dual)
+
+# pgoutput, the output plugin of the built-in logical replication: which changes the publications send, and as what.
+# Upstream: src/backend/replication/pgoutput/pgoutput.c.
+#
+# The publications are those of now, not of the time of the change (upstream reads the catalogs as they were then).
+
+from backend.catalog.catstore import (CatalogVersion, Datum as CDatum);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relispartition, Anum_pg_class_relkind,
+    Anum_pg_class_relnamespace, Anum_pg_class_relreplident);
+from backend.catalog.generated.pg_publication_rel_d import (Anum_pg_publication_rel_prattrs,
+    Anum_pg_publication_rel_prqual);
+from backend.catalog.namespaces import (get_namespace_oid);
+from backend.catalog.pg_inherits import (get_partition_ancestors);
+from backend.catalog.pg_publication import (GetPublicationByName, GetSchemaPublications,
+    GetTopMostAncestorInPublication, PubInfo, PUBLISH_GENCOLS_NONE,
+    get_relation_publications, is_publishable_table);
+from backend.executor.execExpr import (ExecInitQual, ExprBuildContext);
+from backend.executor.execExprInterp import (ExecQual);
+from backend.executor.execnodes import (EState, ExprContext, ExprState, TupleTableSlot);
+from backend.nodes.list import (makeList);
+from backend.nodes.makefuncs import (make_orclause);
+from backend.nodes.nodes import (Node);
+from backend.nodes.readfuncs import (stringToNode);
+from backend.optimizer.util.clauses import (eval_const_expressions, fix_opfuncids);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.parser.gram_support import (pg_strcasecmp);
+from backend.executor.execReplication import (identityKeyAttrs);
+from backend.replication.logical.logical_wal import (DecodedRelation, LogicalChange, LOGICAL_DELETE, LOGICAL_INSERT,
+    LOGICAL_UPDATE, deformDecoded);
+from backend.replication.logical.origin import (replorigin_name);
+from backend.replication.logical.output_plugin import (DecodedXact, LogicalDecodingContext, OutputPlugin,
+    PluginOption);
+from backend.replication.logical.proto import (PublishedColumns, logicalrep_write_begin,
+    logicalrep_write_begin_prepare, logicalrep_write_commit, logicalrep_write_commit_prepared, logicalrep_write_delete,
+    logicalrep_write_insert, logicalrep_write_message, logicalrep_write_origin, logicalrep_write_prepare,
+    logicalrep_write_rel, logicalrep_write_rollback_prepared, logicalrep_write_stream_abort,
+    logicalrep_write_stream_commit, logicalrep_write_stream_start, logicalrep_write_stream_stop,
+    logicalrep_write_truncate, logicalrep_write_typ, logicalrep_write_update);
+from backend.rewrite.rewriteGenerated import (expand_generated_columns_in_expr);
+from backend.utils.adt.regproc import (SplitIdentifierString);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.relcache import (RelationIdGetRelation);
+from backend.utils.cache.syscache import (SearchSysCache1, SearchSysCache2, SearchSysCacheExists2, SysCache);
+from backend.catalog.generated.syscache_ids import (PUBLICATIONNAMESPACEMAP, PUBLICATIONRELMAP, RELOID);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_NAME,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_SYNTAX_ERROR);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.utils.misc.guc import (parseBool);
+
+const LOGICALREP_PROTO_MIN_VERSION_NUM: int = 1;
+const LOGICALREP_PROTO_STREAM_VERSION_NUM: int = 2;
+const LOGICALREP_PROTO_TWOPHASE_VERSION_NUM: int = 3;
+const LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM: int = 4;
+const LOGICALREP_PROTO_MAX_VERSION_NUM: int = 4;
+const FirstGenbkiObjectId: int = 10000;
+
+const STREAM_OFF: int = 0;
+const STREAM_ON: int = 1;
+const STREAM_PARALLEL: int = 2;
+
+const PUBACTION_INSERT: int = 0;
+const PUBACTION_UPDATE: int = 1;
+const PUBACTION_DELETE: int = 2;
+
+func pgoutputError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "pgoutput.c", line, routine));
+}
+
+func optionProblem(message: string, line: int): PgError {
+    return pgoutputError(ERRCODE_INVALID_PARAMETER_VALUE, message, line, "parse_output_parameters");
+}
+
+## defGetBoolean of an option.
+func optionBool(o: PluginOption): bool {
+    if (not o.hasValue) { return true; }
+    let v = parseBool(o.value);
+    if (v < 0) {
+        throw PgError(makeError(ERRCODE_SYNTAX_ERROR, o.name + " requires a Boolean value", "define.c", 137,
+            "defGetBoolean"));
+    }
+    return v == 1;
+}
+
+## defGetString of an option.
+func optionText(o: PluginOption): string {
+    if (not o.hasValue) {
+        throw PgError(makeError(ERRCODE_SYNTAX_ERROR, o.name + " requires a parameter", "define.c", 37,
+            "defGetString"));
+    }
+    return o.value;
+}
+
+func streamingOf(o: PluginOption): int {
+    if (not o.hasValue) { return STREAM_ON; }
+    let v = Some(o.value);
+    if (pg_strcasecmp(v, Some("false")) == 0 or pg_strcasecmp(v, Some("off")) == 0) { return STREAM_OFF; }
+    if (pg_strcasecmp(v, Some("true")) == 0 or pg_strcasecmp(v, Some("on")) == 0) { return STREAM_ON; }
+    if (pg_strcasecmp(v, Some("parallel")) == 0) { return STREAM_PARALLEL; }
+    throw PgError(makeError(ERRCODE_SYNTAX_ERROR, o.name + " requires a Boolean value or \"parallel\"",
+        "subscriptioncmds.c", 3668, "defGetStreamingMode"));
+}
+
+## strtoul(value, &end, 10) that must take all of it: -1 when it does not, else at most 2^32 (out of range).
+func protocolNumber(s: string): int {
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n and (s.byteAt(i) == 32 or (s.byteAt(i) >= 9 and s.byteAt(i) <= 13))) { i = i + 1; }
+    var minus = false;
+    if (i < n and (s.byteAt(i) == 43 or s.byteAt(i) == 45)) {
+        minus = s.byteAt(i) == 45;
+        i = i + 1;
+    }
+    if (i >= n) { return -1; }
+    var v = 0;
+    while (i < n) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) { return -1; }
+        if (v < 4294967296) { v = v * 10 + c - 48; }
+        i = i + 1;
+    }
+    # (a negative number wraps around to a huge one)
+    if (v > 4294967295 or (minus and v > 0)) { return 4294967296; }
+    return v;
+}
+
+## RelationSyncEntry: what is published of a relation, and what the subscriber knows of it.
+class RelationSyncEntry {
+    pub let relid: int;
+    pub var valid: bool = false;
+    ## The description this entry was built for.
+    pub var rel: DecodedRelation = DecodedRelation();
+    pub var schemaSent: bool = false;
+    pub var streamedXids: list[int] = [];
+    pub var pubinsert: bool = false;
+    pub var pubupdate: bool = false;
+    pub var pubdelete: bool = false;
+    pub var pubtruncate: bool = false;
+    ## The relation the changes are published as: this one, or an ancestor.
+    pub var publishAs: DecodedRelation = DecodedRelation();
+    ## Of each attribute of the ancestor: this relation's, from 0 ([]: the same layout).
+    pub var attrmap: list[int] = [];
+    ## One row filter per PUBACTION_*, or none.
+    pub var filters: list[list[ExprState]] = [[], [], []];
+    pub var econtext: list[ExprContext] = [];
+    pub var cols: PublishedColumns = PublishedColumns();
+
+    pub func constructor(relid: int) { self.relid = relid; }
+
+    pub func viaAncestor(): bool { return self.publishAs.relid != self.relid; }
+}
+
+## Whether two descriptions of a relation look the same to a subscriber.
+func sameSchema(a: DecodedRelation, b: DecodedRelation): bool {
+    if (a.relid != b.relid or a.nspname != b.nspname or a.relname != b.relname or a.replident != b.replident) {
+        return false;
+    }
+    let x = a.desc;
+    let y = b.desc;
+    if (x.natts != y.natts) { return false; }
+    for (var i = 0; i < x.natts; i = i + 1) {
+        if (x.attname[i] != y.attname[i] or x.typid[i] != y.typid[i] or x.typmod[i] != y.typmod[i]) { return false; }
+        if (x.attisdropped[i] != y.attisdropped[i] or a.isKey[i] != b.isKey[i]) { return false; }
+        if (x.generatedOf(i) != y.generatedOf(i)) { return false; }
+    }
+    return true;
+}
+
+func sameColumns(a: list[int], b: list[int]): bool {
+    if (a.length() != b.length()) { return false; }
+    for (var i = 0; i < a.length(); i = i + 1) { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
+## A relation of the catalogs, described as a decoded one.
+safe func describeCurrent(cache: SysCache, relid: int): DecodedRelation {
+    let r = RelationIdGetRelation(cache, relid);
+    var out = DecodedRelation();
+    out.relid = relid;
+    out.relname = r.relname;
+    out.nspname = get_namespace_name(cache, r.relnamespace) ?? "";
+    out.desc = r.desc;
+    out.replident = "d";
+    let key = CDatum.Int(relid);
+    match (SearchSysCache1(cache, RELOID, key)) {
+        Some(t) => { out.replident = t.getText(Anum_pg_class_relreplident); }
+        None => {}
+    }
+    let keys = identityKeyAttrs(cache, relid, out.replident);
+    for (var i = 0; i < r.desc.natts; i = i + 1) { out.isKey.push(keys.contains(i + 1)); }
+    return out;
+}
+
+## build_attrmap_by_name_if_req, for rows of `child` sent as `parent`'s; [] when nothing moves.
+func attributeMap(child: DecodedRelation, parent: DecodedRelation): list[int] {
+    let c = child.desc;
+    let p = parent.desc;
+    var out: list[int] = [];
+    var same = c.natts == p.natts;
+    for (var i = 0; i < p.natts; i = i + 1) {
+        var at = -1;
+        if (not p.attisdropped[i]) {
+            for (var j = 0; j < c.natts; j = j + 1) {
+                if (not c.attisdropped[j] and c.attname[j] == p.attname[i]) { at = j; }
+            }
+        }
+        if (at != i and not (p.attisdropped[i] and i < c.natts and c.attisdropped[i])) { same = false; }
+        out.push(at);
+    }
+    if (same) { return []; }
+    return out;
+}
+
+## A row to send: its lanes, and the attributes whose value the WAL does not repeat.
+class SentRow {
+    pub var slot: TupleTableSlot;
+    pub var unchanged: list[int] = [];
+
+    pub func constructor(slot: TupleTableSlot) { self.slot = slot; }
+}
+
+safe func sentRow(rel: DecodedRelation, words: list[int], unchanged: list[int], entry: RelationSyncEntry): SentRow {
+    var described = rel;
+    var slot = TupleTableSlot(described.rowType());
+    deformDecoded(rel, words, edits: slot);
+    if (entry.attrmap.length() == 0) {
+        var r = SentRow(slot);
+        r.unchanged = unchanged;
+        return r;
+    }
+    # execute_attr_map_slot
+    var target = entry.publishAs;
+    var moved = TupleTableSlot(target.rowType());
+    var out = SentRow(moved);
+    let map = entry.attrmap;
+    for (var i = 0; i < map.length(); i = i + 1) {
+        let from_ = map[i];
+        if (from_ < 0) { continue; }
+        moved.values[i] = slot.values[from_];
+        moved.refs[i] = slot.refs[from_];
+        moved.isnull[i] = slot.isnull[from_];
+        if (unchanged.contains(from_ + 1)) { out.unchanged.push(i + 1); }
+    }
+    moved.storeVirtual();
+    return out;
+}
+
+pub class PgOutput : OutputPlugin {
+    var protocolVersion: int = 0;
+    var publicationNames: list[string] = [];
+    var binary: bool = false;
+    var streaming: int = STREAM_OFF;
+    var messages: bool = false;
+    var twoPhase: bool = false;
+    var publishNoOrigin: bool = false;
+    ## Between STREAM START and STREAM STOP.
+    var inStreaming: bool = false;
+    var publications: list[PubInfo] = [];
+    ## The publications whose absence was reported.
+    var missing: list[string] = [];
+    var entries: dict[int, RelationSyncEntry] = {};
+    ## The catalogs the entries are valid for.
+    var version: list[CatalogVersion] = [];
+
+    pub func constructor() { super(); }
+
+    override pub func hasTwoPhase(): bool { return true; }
+    override pub func hasStreaming(): bool { return true; }
+
+    ## parse_output_parameters.
+    safe modifier func parseOptions(options: list[PluginOption]): void {
+        var given: list[string] = [];
+        for (o in options) {
+            let again = given.contains(o.name);
+            given.push(o.name);
+            if (o.name == "proto_version") {
+                let v = optionText(o);
+                if (again) { throw self.redundant(322); }
+                let n = protocolNumber(v);
+                if (n < 0) { throw optionProblem("invalid proto_version", 330); }
+                if (n > 4294967295) { throw optionProblem("proto_version \"" + v + "\" out of range", 335); }
+                self.protocolVersion = n;
+            } else if (o.name == "publication_names") {
+                if (again) { throw self.redundant(344); }
+                match (SplitIdentifierString(optionText(o), 44)) {
+                    Some(names) => { self.publicationNames = names; }
+                    None => {
+                        throw pgoutputError(ERRCODE_INVALID_NAME, "invalid publication_names syntax", 355,
+                            "parse_output_parameters");
+                    }
+                }
+            } else if (o.name == "binary") {
+                if (again) { throw self.redundant(362); }
+                self.binary = optionBool(o);
+            } else if (o.name == "messages") {
+                if (again) { throw self.redundant(372); }
+                self.messages = optionBool(o);
+            } else if (o.name == "streaming") {
+                if (again) { throw self.redundant(382); }
+                self.streaming = streamingOf(o);
+            } else if (o.name == "two_phase") {
+                if (again) { throw self.redundant(392); }
+                self.twoPhase = optionBool(o);
+            } else if (o.name == "origin") {
+                if (again) { throw self.redundant(404); }
+                let origin = optionText(o);
+                if (pg_strcasecmp(Some(origin), Some("none")) == 0) {
+                    self.publishNoOrigin = true;
+                } else if (pg_strcasecmp(Some(origin), Some("any")) == 0) {
+                    self.publishNoOrigin = false;
+                } else {
+                    throw optionProblem("unrecognized origin value: \"" + origin + "\"", 415);
+                }
+            } else {
+                throw pgoutputError(ERRCODE_INTERNAL_ERROR, "unrecognized pgoutput option: " + o.name, 420,
+                    "parse_output_parameters");
+            }
+        }
+        if (not given.contains("proto_version")) { throw optionProblem("option \"proto_version\" missing", 425); }
+        if (not given.contains("publication_names")) {
+            throw optionProblem("option \"publication_names\" missing", 429);
+        }
+    }
+
+    func redundant(line: int): PgError {
+        return pgoutputError(ERRCODE_SYNTAX_ERROR, "conflicting or redundant options", line, "parse_output_parameters");
+    }
+
+    func startupError(sqlstate: string, message: string, line: int): PgError {
+        return pgoutputError(sqlstate, message, line, "pgoutput_startup");
+    }
+
+    override pub safe modifier func startup(ctx: LogicalDecodingContext, isInit: bool): void {
+        var c = ctx;
+        c.textual = false;
+        if (isInit) {
+            c.streaming = false;
+            c.twophase = false;
+            return;
+        }
+        self.parseOptions(c.options);
+        let v = self.protocolVersion;
+        let shown = v.to_string();
+        if (v > LOGICALREP_PROTO_MAX_VERSION_NUM) {
+            throw self.startupError(ERRCODE_FEATURE_NOT_SUPPORTED, "client sent proto_version=" + shown +
+                " but server only supports protocol 4 or lower", 496);
+        }
+        if (v < LOGICALREP_PROTO_MIN_VERSION_NUM) {
+            throw self.startupError(ERRCODE_FEATURE_NOT_SUPPORTED, "client sent proto_version=" + shown +
+                " but server only supports protocol 1 or higher", 502);
+        }
+        if (self.streaming == STREAM_OFF) {
+            c.streaming = false;
+        } else if (self.streaming == STREAM_ON and v < LOGICALREP_PROTO_STREAM_VERSION_NUM) {
+            throw self.startupError(ERRCODE_INVALID_PARAMETER_VALUE, "requested proto_version=" + shown +
+                " does not support streaming, need 2 or higher", 517);
+        } else if (self.streaming == STREAM_PARALLEL and v < LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM) {
+            throw self.startupError(ERRCODE_INVALID_PARAMETER_VALUE, "requested proto_version=" + shown +
+                " does not support parallel streaming, need 4 or higher", 523);
+        }
+        if (not self.twoPhase) {
+            c.twophaseOptGiven = false;
+        } else if (v < LOGICALREP_PROTO_TWOPHASE_VERSION_NUM) {
+            throw self.startupError(ERRCODE_INVALID_PARAMETER_VALUE, "requested proto_version=" + shown +
+                " does not support two-phase commit, need 3 or higher", 542);
+        } else {
+            c.twophaseOptGiven = true;
+        }
+    }
+
+    override pub safe modifier func shutdown(ctx: LogicalDecodingContext): void { self.entries = {}; }
+
+    # ------------------------------------------------------------ messages
+
+    safe func send(ctx: LogicalDecodingContext, msg: list[int], last: bool): void {
+        var c = ctx;
+        c.prepareWrite(last);
+        c.outBytes = msg;
+        c.write(last);
+    }
+
+    ## A message that send_repl_origin follows (send_origin: the transaction came from an origin).
+    safe func sendWithOrigin(ctx: LogicalDecodingContext, msg: list[int], origin: int, lsn: int): void {
+        self.send(ctx, msg, origin == 0);
+        if (origin == 0) { return; }
+        let name = replorigin_name(ctx.cache, origin);
+        if (name != "") { self.send(ctx, logicalrep_write_origin(name, lsn), true); }
+    }
+
+    ## BEGIN waits for the first change that is sent.
+    override pub safe modifier func begin(ctx: LogicalDecodingContext, txn: DecodedXact): void {
+        var t = txn;
+        t.hasPluginData = true;
+        t.wroteChanges = false;
+    }
+
+    safe func beginOnce(ctx: LogicalDecodingContext, txn: DecodedXact): void {
+        if (not txn.hasPluginData or txn.wroteChanges) { return; }
+        var t = txn;
+        t.wroteChanges = true;
+        self.sendWithOrigin(ctx, logicalrep_write_begin(txn), t.originId, t.originLsn);
+    }
+
+    override pub safe modifier func commit(ctx: LogicalDecodingContext, txn: DecodedXact, lsn: int): void {
+        var t = txn;
+        let sent = t.wroteChanges;
+        self.moved(ctx, not sent);
+        t.hasPluginData = false;
+        if (sent) { self.send(ctx, logicalrep_write_commit(txn, lsn), true); }
+    }
+
+    safe func moved(ctx: LogicalDecodingContext, skipped: bool): void {
+        var c = ctx;
+        c.updateProgress(skipped);
+    }
+
+    override pub safe modifier func beginPrepare(ctx: LogicalDecodingContext, txn: DecodedXact): void {
+        self.sendWithOrigin(ctx, logicalrep_write_begin_prepare(txn), txn.originId, txn.originLsn);
+    }
+
+    override pub safe modifier func prepare(ctx: LogicalDecodingContext, txn: DecodedXact, lsn: int): void {
+        self.moved(ctx, false);
+        self.send(ctx, logicalrep_write_prepare(txn, lsn, false), true);
+    }
+
+    override pub safe modifier func commitPrepared(ctx: LogicalDecodingContext, txn: DecodedXact, lsn: int): void {
+        self.moved(ctx, false);
+        self.send(ctx, logicalrep_write_commit_prepared(txn, lsn), true);
+    }
+
+    override pub safe modifier func rollbackPrepared(ctx: LogicalDecodingContext, txn: DecodedXact, prepareEnd: int,
+            prepareTime: int): void {
+        self.moved(ctx, false);
+        self.send(ctx, logicalrep_write_rollback_prepared(txn, prepareEnd, prepareTime), true);
+    }
+
+    override pub safe modifier func filterOrigin(ctx: LogicalDecodingContext, origin: int): bool {
+        return self.publishNoOrigin and origin != 0;
+    }
+
+    override pub safe modifier func streamStart(ctx: LogicalDecodingContext, txn: DecodedXact): void {
+        var origin = txn.originId;
+        if (txn.streamed) { origin = 0; }
+        self.sendWithOrigin(ctx, logicalrep_write_stream_start(txn.xid, not txn.streamed), origin, 0);
+        self.inStreaming = true;
+    }
+
+    override pub safe modifier func streamStop(ctx: LogicalDecodingContext, txn: DecodedXact): void {
+        self.send(ctx, logicalrep_write_stream_stop(), true);
+        self.inStreaming = false;
+    }
+
+    override pub safe modifier func streamAbort(ctx: LogicalDecodingContext, txn: DecodedXact, xid: int,
+            lsn: int): void {
+        self.send(ctx, logicalrep_write_stream_abort(txn.xid, xid, lsn, txn.abortTime,
+            self.streaming == STREAM_PARALLEL), true);
+        self.streamOver(txn.xid, false);
+    }
+
+    override pub safe modifier func streamCommit(ctx: LogicalDecodingContext, txn: DecodedXact, lsn: int): void {
+        self.moved(ctx, false);
+        self.send(ctx, logicalrep_write_stream_commit(txn, lsn), true);
+        self.streamOver(txn.xid, true);
+    }
+
+    override pub safe modifier func streamPrepare(ctx: LogicalDecodingContext, txn: DecodedXact, lsn: int): void {
+        self.moved(ctx, false);
+        self.send(ctx, logicalrep_write_prepare(txn, lsn, true), true);
+        self.streamOver(txn.xid, true);
+    }
+
+    ## cleanup_rel_sync_cache.
+    safe func streamOver(xid: int, applied: bool): void {
+        for (k in self.entries.keys()) {
+            match (self.entries.get(k)) {
+                Some(entry) => {
+                    if (entry.streamedXids.contains(xid)) {
+                        var e = entry;
+                        var kept: list[int] = [];
+                        for (x in e.streamedXids) { if (x != xid) { kept.push(x); } }
+                        e.streamedXids = kept;
+                        if (applied) { e.schemaSent = true; }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    override pub safe modifier func message(ctx: LogicalDecodingContext, txn: DecodedXact?, c: LogicalChange): void {
+        if (not self.messages) { return; }
+        if (c.transactional) {
+            match (txn) {
+                Some(t) => { self.beginOnce(ctx, t); }
+                None => {}
+            }
+        }
+        var xid = 0;
+        if (self.inStreaming) { xid = c.xid; }
+        self.send(ctx, logicalrep_write_message(xid, c.lsn, c.transactional, c.prefix, c.content), true);
+    }
+
+    override pub safe modifier func streamMessage(ctx: LogicalDecodingContext, txn: DecodedXact?,
+            c: LogicalChange): void {
+        self.message(ctx, txn, c);
+    }
+
+    # ------------------------------------------------------------ changes
+
+    override pub safe modifier func change(ctx: LogicalDecodingContext, txn: DecodedXact, c: LogicalChange): void {
+        let rel = c.rel;
+        let entry = self.entryOf(ctx, rel);
+        if (not entry.valid) { return; }
+        var action = c.kind;
+        if (action == LOGICAL_INSERT and not entry.pubinsert) { return; }
+        if (action == LOGICAL_UPDATE and not entry.pubupdate) { return; }
+        if (action == LOGICAL_DELETE and (not entry.pubdelete or c.oldRow.length() == 0)) { return; }
+        let none: list[int] = [];
+        var old: list[SentRow] = [];
+        var row: list[SentRow] = [];
+        if (c.oldRow.length() > 0) { old.push(sentRow(rel, c.oldRow, none, entry)); }
+        if (c.newRow.length() > 0) { row.push(sentRow(rel, c.newRow, c.unchanged, entry)); }
+        action = self.rowFilter(entry, action, old, row);
+        if (action == 0) { return; }
+        self.beginOnce(ctx, txn);
+        self.sendSchema(ctx, txn, entry, c.xid);
+        var xid = 0;
+        if (self.inStreaming) { xid = c.xid; }
+        let target = entry.publishAs;
+        var msg: list[int] = [];
+        if (action == LOGICAL_INSERT) {
+            msg = logicalrep_write_insert(xid, target, row[0].slot, row[0].unchanged, self.binary, entry.cols);
+        } else if (action == LOGICAL_UPDATE) {
+            var before: list[TupleTableSlot] = [];
+            for (o in old) { before.push(o.slot); }
+            msg = logicalrep_write_update(xid, target, before, row[0].slot, row[0].unchanged, self.binary, entry.cols);
+        } else {
+            msg = logicalrep_write_delete(xid, target, old[0].slot, self.binary, entry.cols);
+        }
+        self.send(ctx, msg, true);
+    }
+
+    override pub safe modifier func streamChange(ctx: LogicalDecodingContext, txn: DecodedXact,
+            c: LogicalChange): void {
+        self.change(ctx, txn, c);
+    }
+
+    override pub safe modifier func truncate(ctx: LogicalDecodingContext, txn: DecodedXact, c: LogicalChange): void {
+        var relids: list[int] = [];
+        for (rel in c.rels) {
+            let entry = self.entryOf(ctx, rel);
+            if (not entry.valid or not entry.pubtruncate) { continue; }
+            # (only the root is truncated when the publication sends through it)
+            if (entry.viaAncestor()) { continue; }
+            relids.push(rel.relid);
+            self.beginOnce(ctx, txn);
+            self.sendSchema(ctx, txn, entry, c.xid);
+        }
+        if (relids.length() == 0) { return; }
+        var xid = 0;
+        if (self.inStreaming) { xid = c.xid; }
+        self.send(ctx, logicalrep_write_truncate(xid, relids, c.cascade, c.restartSeqs), true);
+    }
+
+    override pub safe modifier func streamTruncate(ctx: LogicalDecodingContext, txn: DecodedXact,
+            c: LogicalChange): void {
+        self.truncate(ctx, txn, c);
+    }
+
+    ## maybe_send_schema.
+    safe func sendSchema(ctx: LogicalDecodingContext, txn: DecodedXact, entry: RelationSyncEntry, subxid: int): void {
+        var e = entry;
+        var xid = 0;
+        if (self.inStreaming) {
+            if (e.streamedXids.contains(txn.xid)) { return; }
+            xid = subxid;
+        } else if (e.schemaSent) {
+            return;
+        }
+        if (e.viaAncestor()) { self.sendRelation(ctx, e.publishAs, xid, e.cols); }
+        self.sendRelation(ctx, e.rel, xid, e.cols);
+        if (self.inStreaming) { e.streamedXids.push(txn.xid); } else { e.schemaSent = true; }
+    }
+
+    ## send_relation_and_attrs.
+    safe func sendRelation(ctx: LogicalDecodingContext, rel: DecodedRelation, xid: int, cols: PublishedColumns): void {
+        let d = rel.desc;
+        for (var i = 0; i < d.natts; i = i + 1) {
+            if (not cols.sends(rel, i) or d.typid[i] < FirstGenbkiObjectId) { continue; }
+            self.send(ctx, logicalrep_write_typ(ctx.cache, xid, d.typid[i]), false);
+        }
+        self.send(ctx, logicalrep_write_rel(xid, rel, cols), false);
+    }
+
+    ## pgoutput_row_filter: what to send of the change, 0 for nothing.
+    safe func rowFilter(entry: RelationSyncEntry, action: int, old: list[SentRow], row: list[SentRow]): int {
+        var which = PUBACTION_INSERT;
+        if (action == LOGICAL_UPDATE) { which = PUBACTION_UPDATE; }
+        if (action == LOGICAL_DELETE) { which = PUBACTION_DELETE; }
+        if (entry.filters[which].length() == 0) { return action; }
+        if (old.length() == 0) {
+            if (self.passes(entry, which, row[0].slot)) { return action; }
+            return 0;
+        }
+        if (row.length() == 0) {
+            if (self.passes(entry, which, old[0].slot)) { return action; }
+            return 0;
+        }
+        # An out-of-line value of the replica identity that did not change is only in the old row
+        let before = old[0].slot;
+        var filled = TupleTableSlot(row[0].slot.tts_tupleDescriptor);
+        var left: list[int] = [];
+        for (var i = 0; i < filled.natts; i = i + 1) {
+            var source = row[0].slot;
+            if (row[0].unchanged.contains(i + 1)) {
+                if (before.isnull[i]) { left.push(i + 1); } else { source = before; }
+            }
+            filled.values[i] = source.values[i];
+            filled.refs[i] = source.refs[i];
+            filled.isnull[i] = source.isnull[i];
+        }
+        filled.storeVirtual();
+        let oldMatched = self.passes(entry, which, before);
+        let newMatched = self.passes(entry, which, filled);
+        if (not oldMatched and not newMatched) { return 0; }
+        if (not oldMatched) {
+            var r = row[0];
+            r.slot = filled;
+            r.unchanged = left;
+            return LOGICAL_INSERT;
+        }
+        if (not newMatched) { return LOGICAL_DELETE; }
+        return action;
+    }
+
+    safe func passes(entry: RelationSyncEntry, which: int, slot: TupleTableSlot): bool {
+        var ec = entry.econtext[0];
+        ec.ecxt_scantuple = slot;
+        var st = entry.filters[which][0];
+        return ExecQual(edits: st, edits: ec);
+    }
+
+    # ------------------------------------------------------------ what is published
+
+    ## LoadPublications.
+    safe modifier func loadPublications(cache: SysCache): void {
+        self.publications = [];
+        for (name in self.publicationNames) {
+            match (GetPublicationByName(cache, name, true)) {
+                Some(p) => {
+                    self.publications.push(p);
+                    var kept: list[string] = [];
+                    for (m in self.missing) { if (m != name) { kept.push(m); } }
+                    self.missing = kept;
+                }
+                None => {
+                    if (self.missing.contains(name)) { continue; }
+                    self.missing.push(name);
+                    match (runningFmgrSession()) {
+                        Some(s) => {
+                            s.emitNotice(ErrorData(severity = "WARNING",
+                                sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                                message = "skipped loading publication \"" + name + "\"",
+                                detail = "The publication does not exist at this point in the WAL.",
+                                hint = "Create the publication if it does not exist.", file = "pgoutput.c", line = 1815,
+                                routine = "LoadPublications"));
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    ## get_rel_sync_entry. Upstream drops an entry when an invalidation message names its relation; here every change
+    ## of the catalogs makes it look again. The subscriber hears of the relation again only if it changed.
+    safe modifier func entryOf(ctx: LogicalDecodingContext, rel: DecodedRelation): RelationSyncEntry {
+        let cache = ctx.cache;
+        let current = cache.version();
+        var stale = self.version.length() == 0;
+        if (not stale) { stale = self.version[0] != current; }
+        if (stale) {
+            self.version = [current];
+            self.loadPublications(cache);
+            for (k in self.entries.keys()) {
+                match (self.entries.get(k)) {
+                    Some(e) => {
+                        var old = e;
+                        old.valid = false;
+                    }
+                    None => {}
+                }
+            }
+        }
+        match (self.entries.get(rel.relid)) {
+            Some(e) => {
+                if (e.valid and e.rel == rel) { return e; }
+                let made = self.buildEntry(cache, rel);
+                var m = made;
+                if (sameSchema(e.rel, rel) and sameSchema(e.publishAs, m.publishAs) and
+                        sameColumns(e.cols.columns, m.cols.columns) and e.cols.gencols == m.cols.gencols) {
+                    m.schemaSent = e.schemaSent;
+                    m.streamedXids = e.streamedXids;
+                }
+                self.entries[rel.relid] = made;
+                return made;
+            }
+            None => {
+                let made = self.buildEntry(cache, rel);
+                self.entries[rel.relid] = made;
+                return made;
+            }
+        }
+    }
+
+    safe func buildEntry(cache: SysCache, rel: DecodedRelation): RelationSyncEntry {
+        let made = RelationSyncEntry(rel.relid);
+        var e = made;
+        e.rel = rel;
+        e.publishAs = rel;
+        var relkind = "r";
+        var schemaId = 0;
+        var isPartition = false;
+        var exists = false;
+        let relKey = CDatum.Int(rel.relid);
+        match (SearchSysCache1(cache, RELOID, relKey)) {
+            Some(t) => {
+                if (not is_publishable_table(cache, rel.relid)) { return made; }
+                relkind = t.getText(Anum_pg_class_relkind);
+                schemaId = t.getOid(Anum_pg_class_relnamespace);
+                isPartition = t.getBool(Anum_pg_class_relispartition);
+                exists = true;
+            }
+            None => {
+                match (get_namespace_oid(cache, rel.nspname, true)) {
+                    Ok(id) => { schemaId = id; }
+                    Err(e2) => {}
+                }
+            }
+        }
+        var ancestors: list[int] = [];
+        if (isPartition) { ancestors = get_partition_ancestors(cache, rel.relid); }
+        let pubids = get_relation_publications(cache, rel.relid, false);
+        let schemaPubids = GetSchemaPublications(cache, schemaId);
+        var publishAs = rel.relid;
+        var topLevel = 0;
+        var pubs: list[PubInfo] = [];
+        for (pub_ in self.publications) {
+            var publish = false;
+            var asRelid = rel.relid;
+            var level = 0;
+            if (pub_.alltables) {
+                var asked = rel.relid;
+                if (ancestors.length() > 0) {
+                    asked = ancestors[ancestors.length() - 1];
+                    if (pub_.pubviaroot) {
+                        asRelid = asked;
+                        level = ancestors.length();
+                    }
+                }
+                if (get_relation_publications(cache, asked, true).contains(pub_.oid)) { continue; }
+                publish = true;
+            } else {
+                if (ancestors.length() > 0) {
+                    let top = GetTopMostAncestorInPublication(cache, pub_.oid, ancestors);
+                    if (top != 0) {
+                        publish = true;
+                        if (pub_.pubviaroot) {
+                            asRelid = top;
+                            for (var i = 0; i < ancestors.length(); i = i + 1) {
+                                if (ancestors[i] == top) { level = i + 1; }
+                            }
+                        }
+                    }
+                }
+                if (pubids.contains(pub_.oid) or schemaPubids.contains(pub_.oid)) { publish = true; }
+            }
+            if (not publish or (relkind == "p" and not pub_.pubviaroot)) { continue; }
+            e.pubinsert = e.pubinsert or pub_.pubinsert;
+            e.pubupdate = e.pubupdate or pub_.pubupdate;
+            e.pubdelete = e.pubdelete or pub_.pubdelete;
+            e.pubtruncate = e.pubtruncate or pub_.pubtruncate;
+            # The top-most ancestor of all publications, with the publications that send through it
+            if (topLevel > level) { continue; }
+            if (topLevel < level) {
+                publishAs = asRelid;
+                topLevel = level;
+                pubs = [];
+            }
+            pubs.push(pub_);
+        }
+        if (publishAs != rel.relid) {
+            let target = describeCurrent(cache, publishAs);
+            e.publishAs = target;
+            e.attrmap = attributeMap(rel, target);
+        }
+        if (exists and (e.pubinsert or e.pubupdate or e.pubdelete)) {
+            self.initRowFilter(cache, pubs, made);
+            self.initGeneratedColumns(cache, pubs, made);
+            self.initColumnList(cache, pubs, made);
+        }
+        e.valid = true;
+        return made;
+    }
+
+    ## pgoutput_row_filter_init.
+    safe func initRowFilter(cache: SysCache, pubs: list[PubInfo], entry: RelationSyncEntry): void {
+        let relid = entry.publishAs.relid;
+        var texts: list[list[string]] = [[], [], []];
+        var open = [false, false, false];
+        for (p in pubs) {
+            let qual = publicationFilter(cache, relid, p);
+            let does = [p.pubinsert, p.pubupdate, p.pubdelete];
+            for (var k = 0; k < 3; k = k + 1) {
+                if (not does[k]) { continue; }
+                if (qual == "") {
+                    open[k] = true;
+                } else if (not open[k]) {
+                    var more = texts[k];
+                    more.push(qual);
+                    texts[k] = more;
+                }
+            }
+            if (open[0] and open[1] and open[2]) { return; }
+        }
+        var e = entry;
+        let estate = EState(cache);
+        e.econtext = [ExprContext(estate)];
+        let build = ExprBuildContext(estate, false);
+        let penv = PlannerEnv(cache);
+        for (var k = 0; k < 3; k = k + 1) {
+            if (open[k] or texts[k].length() == 0) { continue; }
+            var filters: list[Node?] = [];
+            for (t in texts[k]) {
+                filters.push(expand_generated_columns_in_expr(cache, stringToNode(t), relid, 1));
+            }
+            var whole = filters[0];
+            if (filters.length() > 1) {
+                let either: Node = make_orclause(makeList(filters));
+                whole = Some(either);
+            }
+            let folded = eval_const_expressions(penv, None, whole);
+            fix_opfuncids(penv, folded);
+            let st = ExecInitQual(makeList([folded]), build);
+            e.filters[k] = [st];
+        }
+    }
+
+    ## check_and_init_gencol.
+    safe func initGeneratedColumns(cache: SysCache, pubs: list[PubInfo], entry: RelationSyncEntry): void {
+        let rel = entry.publishAs;
+        var present = false;
+        for (var i = 0; i < rel.desc.natts; i = i + 1) { if (rel.desc.generatedOf(i) != "") { present = true; } }
+        var c = entry.cols;
+        c.gencols = PUBLISH_GENCOLS_NONE;
+        if (not present) { return; }
+        var first = true;
+        for (p in pubs) {
+            if (self.columnList(cache, rel.relid, p).length() > 0) { continue; }
+            if (first) {
+                c.gencols = p.pubgencols;
+                first = false;
+            } else if (c.gencols != p.pubgencols) {
+                throw pgoutputError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "cannot use different values of publish_generated_columns for table \"" + rel.nspname + "." +
+                    rel.relname + "\" in different publications", 1112, "check_and_init_gencol");
+            }
+        }
+    }
+
+    ## check_and_fetch_column_list, sorted ([]: none).
+    safe func columnList(cache: SysCache, relid: int, p: PubInfo): list[int] {
+        if (p.alltables) { return []; }
+        let key1 = CDatum.Int(relid);
+        let key2 = CDatum.Int(p.oid);
+        match (SearchSysCache2(cache, PUBLICATIONRELMAP, key1, key2)) {
+            Some(t) => {
+                if (t.isNull(Anum_pg_publication_rel_prattrs)) { return []; }
+                let attrs = t.getIntArray(Anum_pg_publication_rel_prattrs);
+                var out: list[int] = [];
+                for (var n = 1; n <= 1600; n = n + 1) { if (attrs.contains(n)) { out.push(n); } }
+                return out;
+            }
+            None => { return []; }
+        }
+    }
+
+    ## pgoutput_column_list_init.
+    safe func initColumnList(cache: SysCache, pubs: list[PubInfo], entry: RelationSyncEntry): void {
+        let rel = entry.publishAs;
+        var found = false;
+        var first = true;
+        var columns: list[int] = [];
+        for (p in pubs) {
+            var cols = self.columnList(cache, rel.relid, p);
+            if (cols.length() > 0) {
+                found = true;
+            } else if (pubs.length() > 1) {
+                # pub_form_cols_map
+                for (var i = 0; i < rel.desc.natts; i = i + 1) { if (entry.cols.sends(rel, i)) { cols.push(i + 1); } }
+            }
+            if (first) {
+                columns = cols;
+                first = false;
+            } else if (not sameColumns(columns, cols)) {
+                throw pgoutputError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot use different column lists for table \"" +
+                    rel.nspname + "." + rel.relname + "\" in different publications", 1189,
+                    "pgoutput_column_list_init");
+            }
+        }
+        if (found) {
+            var c = entry.cols;
+            c.columns = columns;
+        }
+    }
+}
+
+## The relation's row filter in publication `p` ("": it has none).
+safe func publicationFilter(cache: SysCache, relid: int, p: PubInfo): string {
+    if (p.alltables) { return ""; }
+    let key1 = CDatum.Int(relid);
+    let key2 = CDatum.Int(p.oid);
+    match (SearchSysCache1(cache, RELOID, key1)) {
+        Some(t) => {
+            let nsp = CDatum.Int(t.getOid(Anum_pg_class_relnamespace));
+            if (SearchSysCacheExists2(cache, PUBLICATIONNAMESPACEMAP, nsp, key2)) { return ""; }
+        }
+        None => { return ""; }
+    }
+    match (SearchSysCache2(cache, PUBLICATIONRELMAP, key1, key2)) {
+        Some(t) => {
+            if (t.isNull(Anum_pg_publication_rel_prqual)) { return ""; }
+            return t.getText(Anum_pg_publication_rel_prqual);
+        }
+        None => { return ""; }
+    }
+}

@@ -1,0 +1,209 @@
+@mode(host.dual)
+
+# Where a standby gets its WAL from: the archive and pg_wal first, then the primary through the WAL receiver, then
+# again. Upstream: WaitForWALToBecomeAvailable and rescanLatestTimeLine of
+# src/backend/access/transam/xlogrecovery.c, RequestXLogStreaming and ShutdownWalRcv of
+# src/backend/replication/walreceiverfuncs.c.
+
+import system.time;
+
+from backend.access.transam.recovery_state import (recoveryState, WALRCV_RESTARTING,
+    WALRCV_STARTING, WALRCV_STOPPED, WALRCV_WAITING);
+from backend.access.transam.timeline import (existsTimeLineHistory, findNewestTimeLine,
+    readTimeLineHistory, tliOfPointInHistory);
+from backend.access.transam.xlogarchive import (ArchiveSource);
+from backend.access.transam.xlogrecovery import (ArchiveReader, recoveryLsnText);
+from backend.access.transam.xlogstream import (walSegmentBytes);
+from port.filestore import (FileStore);
+
+## What to do after a record could not be read.
+pub const SOURCE_RETRY: int = 0;
+pub const SOURCE_WAIT: int = 1;
+pub const SOURCE_END: int = 2;
+
+const FROM_ARCHIVE: int = 0;
+const FROM_STREAM: int = 1;
+
+## The settings a standby reads again whenever they change.
+pub class StandbySettings {
+    pub var conninfo: string = "";
+    pub var slotname: string = "";
+    pub var temporarySlot: bool = false;
+    ## wal_retrieve_retry_interval in milliseconds.
+    pub var retryInterval: int = 5000;
+    ## recovery_min_apply_delay in milliseconds.
+    pub var applyDelay: int = 0;
+    ## max_standby_streaming_delay and max_standby_archive_delay in milliseconds, -1 for ever.
+    pub var streamingDelay: int = 30000;
+    pub var archiveDelay: int = 30000;
+
+    pub func constructor() { }
+}
+
+func standbyNowMs(): int { return system.time.monotonicNs() / 1000000; }
+
+pub class StandbySource {
+    let store: FileStore;
+    let archive: ArchiveSource;
+    pub var settings: StandbySettings = StandbySettings();
+    ## The timeline that is followed (recoveryTargetTLI), and whether it is the latest there is.
+    pub var target: int;
+    let latest: bool;
+    var source: int = FROM_ARCHIVE;
+    var lastFail: int = -1000000000;
+    var waitUntil: int = 0;
+    ## What was flushed when the last read failed: no use trying before there is more.
+    var seenFlushed: int = 0;
+    ## Settings of the connection changed: the receiver starts anew.
+    pub var restartReceiver: bool = false;
+
+    pub func constructor(store: FileStore, archive: ArchiveSource, target: int, latest: bool) {
+        self.store = store;
+        self.archive = archive;
+        self.target = target;
+        self.latest = latest;
+    }
+
+    modifier func say(line: string): void {
+        var a = self.archive;
+        a.log.push(line);
+    }
+
+    ## RequestXLogStreaming: the receiver is to start at the segment `at` is in.
+    safe modifier func startReceiver(at: int, tli: int): void {
+        let c = self.settings;
+        var r = recoveryState().receiver;
+        safe {
+            r.startAt = at - at % walSegmentBytes();
+            r.startTimeline = tli;
+            r.conninfo = c.conninfo;
+            r.slotname = c.slotname;
+            r.temporarySlot = c.temporarySlot and c.slotname == "";
+            r.wanted = true;
+            r.forceReply = false;
+            if (r.state == WALRCV_WAITING) {
+                r.state = WALRCV_RESTARTING;
+            } else {
+                r.state = WALRCV_STARTING;
+            }
+            if (r.receivedTimeline != tli or r.receiveStart == 0) {
+                r.flushed = r.startAt;
+                r.written = r.startAt;
+                r.receivedTimeline = tli;
+            }
+            r.receiveStart = r.startAt;
+            r.receiveStartTimeline = tli;
+        }
+        self.seenFlushed = 0;
+    }
+
+    ## XLogShutdownWalRcv: true once it has stopped.
+    func receiverGone(): bool {
+        var r = recoveryState().receiver;
+        safe { r.wanted = false; }
+        return r.state == WALRCV_STOPPED;
+    }
+
+    ## A read at `reader.at` failed; `replayed` is where the replay is. SOURCE_RETRY: try again at once; SOURCE_WAIT:
+    ## call `ready` until it is true, then try again; SOURCE_END: there is no more WAL.
+    pub modifier func failed(reader: ArchiveReader, replayed: int): int {
+        let st = recoveryState();
+        let now = standbyNowMs();
+        if (self.source == FROM_ARCHIVE) {
+            if (st.promoteTriggered) {
+                if (not self.receiverGone()) { return SOURCE_WAIT; }
+                return SOURCE_END;
+            }
+            self.source = FROM_STREAM;
+            let c = self.settings;
+            if (c.conninfo != "") {
+                let tli = tliOfPointInHistory(reader.at, reader.history);
+                self.startReceiver(reader.at, tli);
+                return SOURCE_WAIT;
+            }
+        }
+        # from the stream
+        let r = st.receiver;
+        if (r.wanted and r.state != WALRCV_STOPPED and r.state != WALRCV_WAITING and not st.promoteTriggered) {
+            # a record that is not complete yet
+            self.seenFlushed = r.flushed;
+            return SOURCE_WAIT;
+        }
+        if (not self.receiverGone() and r.state != WALRCV_WAITING) { return SOURCE_WAIT; }
+        self.source = FROM_ARCHIVE;
+        if (self.latest) { if (self.rescanLatestTimeLine(reader, replayed)) { return SOURCE_RETRY; } }
+        if (st.promoteTriggered) { return SOURCE_RETRY; }
+        let c = self.settings;
+        if (now - self.lastFail < c.retryInterval) {
+            self.say("waiting for WAL to become available at " + recoveryLsnText(reader.at));
+            self.waitUntil = self.lastFail + c.retryInterval;
+            self.lastFail = self.waitUntil;
+            return SOURCE_WAIT;
+        }
+        self.lastFail = now;
+        return SOURCE_RETRY;
+    }
+
+    ## Whether it is worth reading again after SOURCE_WAIT.
+    pub modifier func ready(): bool {
+        let st = recoveryState();
+        if (st.promoteTriggered) {
+            var r = st.receiver;
+            safe { r.wanted = false; }
+            return r.state == WALRCV_STOPPED;
+        }
+        if (self.source == FROM_ARCHIVE) { return standbyNowMs() >= self.waitUntil; }
+        let r = st.receiver;
+        if (not r.wanted) { return true; }
+        if (r.state == WALRCV_STOPPED or r.state == WALRCV_WAITING) { return true; }
+        return r.flushed > self.seenFlushed and r.flushed > r.startAt;
+    }
+
+    ## Read from the stream now (the records come from the primary, max_standby_streaming_delay counts).
+    pub func streaming(): bool { return self.source == FROM_STREAM; }
+
+    ## StartupRequestWalReceiverRestart, done at once.
+    pub modifier func newSettings(s: StandbySettings): bool {
+        let old = self.settings;
+        self.settings = s;
+        let same = old.conninfo == s.conninfo and old.slotname == s.slotname and
+            (s.slotname != "" or old.temporarySlot == s.temporarySlot);
+        if (same) { return false; }
+        if (self.source != FROM_STREAM) { return false; }
+        var r = recoveryState().receiver;
+        if (not r.wanted) { return false; }
+        safe { r.wanted = false; }
+        return true;
+    }
+
+    ## rescanLatestTimeLine.
+    modifier func rescanLatestTimeLine(reader: ArchiveReader, replayed: int): bool {
+        let a = self.archive;
+        let old = self.target;
+        let newest = findNewestTimeLine(self.store, a, old);
+        if (newest == old) { return false; }
+        let history = readTimeLineHistory(self.store, a, newest);
+        var end = -1;
+        for (e in history) { if (e.tli == old) { end = e.end; } }
+        let now = reader.openTimeline.to_string();
+        if (end < 0) {
+            self.say("new timeline " + newest.to_string() + " is not a child of database system timeline " + now);
+            return false;
+        }
+        if (end < replayed) {
+            self.say("new timeline " + newest.to_string() + " forked off current database system timeline " + now +
+                " before current recovery point " + recoveryLsnText(replayed));
+            return false;
+        }
+        self.target = newest;
+        var rd = reader;
+        safe {
+            rd.close();
+            rd.history = history;
+        }
+        # restoreTimeLineHistoryFiles
+        for (var t = old + 1; t < newest; t = t + 1) { existsTimeLineHistory(self.store, a, t); }
+        self.say("new target timeline is " + newest.to_string());
+        return true;
+    }
+}

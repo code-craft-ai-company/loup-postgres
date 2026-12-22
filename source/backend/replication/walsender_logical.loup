@@ -1,0 +1,206 @@
+@mode(host.dual)
+
+# The WAL sender for logical replication: CREATE_REPLICATION_SLOT ... LOGICAL, and what START_REPLICATION ... LOGICAL
+# decodes and sends. Upstream: src/backend/replication/walsender.c; the initial snapshot is
+# src/backend/replication/logical/snapbuild.c's.
+#
+# The decoding runs on the session's statement stack (BackendSession.streamStep), where output functions and the
+# catalogs are usable. The messages go to `sink`, which the client reads at its own pace.
+
+from backend.access.transam.xact import (Xact);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.commands.define import (defGetString);
+from backend.replication.logical.logical import (Decoding, createDecodingContext, createLogicalSlot);
+from backend.replication.logical.output_plugin import (LogicalDecodingContext, OutputWriter, PluginOption);
+from backend.replication.repl_gram import (ReplicationCommand);
+from backend.replication.slot import (CheckLogicalDecodingRequirements, ReplicationSlot, ReplicationSlotAcquire,
+    ReplicationSlotPersist, ReplicationSlotRelease);
+from backend.replication.standby_slots import (standbySlotsProgress);
+from backend.replication.syncrep import (syncStandbysDefined);
+from backend.replication.walsender_state import (LagTracker, copyDataOf, putBig);
+from backend.storage.lmgr.proc import (timestampNow);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.time.snapmgr import (GetSnapshotData);
+from backend.utils.time.snapshot_export import (exportSnapshotOf);
+
+## WALSND_LOGICAL_LAG_TRACK_INTERVAL_MS, in microseconds.
+const LAG_TRACK_INTERVAL: int = 1000000;
+## How many records one turn decodes at most.
+const TURN_RECORDS: int = 1000;
+
+func createError(rest: string, line: int): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, rest, "walsender.c", line, "CreateReplicationSlot"));
+}
+
+## CreateReplicationSlot for a logical slot. Returns its name, LSN and snapshot name (or no third one). With "export"
+## the running transaction holds the snapshot: it must stay open until the next command.
+pub safe func createLogicalReplicationSlot(pid: int, database: int, cmd: ReplicationCommand, action: string,
+        twoPhase: bool, failover: bool, cache: SysCache, xact: Xact): list[string] {
+    CheckLogicalDecodingRequirements(false, database);
+    let what = "CREATE_REPLICATION_SLOT ... (SNAPSHOT '" + action + "')";
+    if (action == "export") {
+        if (xact.IsTransactionBlock()) { throw createError(what + " must not be called inside a transaction", 1319); }
+    } else if (action == "use") {
+        if (not xact.IsTransactionBlock()) { throw createError(what + " must be called inside a transaction", 1329); }
+        let mode = xact.callbacks.isolationShown();
+        if (mode != "repeatable read") {
+            throw createError(what + " must be called in REPEATABLE READ isolation mode transaction", 1335);
+        }
+        if (not xact.callbacks.serializableMode().readOnly) {
+            throw createError(what + " must be called in a read-only transaction", 1340);
+        }
+        if (xact.firstSnapshotSet) { throw createError(what + " must be called before any query", 1346); }
+        if (xact.IsSubTransaction()) { throw createError(what + " must not be called in a subtransaction", 1352); }
+    }
+    let slot = createLogicalSlot(cache, pid, cmd.slotname, cmd.plugin, cmd.temporary, twoPhase, failover, 0);
+    # Nothing ran since the slot's starting point was written: what is committed now, it will not send
+    var out = [slot.name, pg_lsn_out(slot.confirmed_flush)];
+    if (action != "nothing") {
+        let snap = GetSnapshotData(0);
+        var x = xact;
+        x.adoptSnapshot(snap);
+        if (action == "export") {
+            let none: list[int] = [];
+            out.push(exportSnapshotOf(snap, 0, none, "repeatable read", true));
+        }
+    }
+    if (not cmd.temporary) { ReplicationSlotPersist(slot); }
+    ReplicationSlotRelease(pid);
+    return out;
+}
+
+## WalSndPrepareWrite, WalSndWriteData and WalSndUpdateProgress.
+class SenderWriter : OutputWriter {
+    pub let lag: LagTracker;
+    let sink: fn(bytes): void;
+    var lagTime: int = 0;
+    ## The bytes written, for the flushes on the way.
+    pub var written: int = 0;
+
+    pub func constructor(lag: LagTracker, sink: fn(bytes): void) {
+        super();
+        self.lag = lag;
+        self.sink = sink;
+    }
+
+    override pub safe modifier func write(ctx: LogicalDecodingContext, lsn: int, xid: int, last: bool): void {
+        # (sync rep must not see the same LSN several times)
+        var at = 0;
+        if (last) { at = lsn; }
+        var out: list[int] = [119];
+        putBig(edits: out, at, 8);
+        putBig(edits: out, at, 8);
+        putBig(edits: out, timestampNow(), 8);
+        if (ctx.out.length() > 0) {
+            let t = ctx.outText();
+            let n = t.byteLength();
+            for (var i = 0; i < n; i = i + 1) { out.push(t.byteAt(i) as int); }
+        }
+        let data = ctx.outBytes;
+        for (b in data) { out.push(b); }
+        self.written = self.written + out.length();
+        let f = self.sink;
+        f(copyDataOf(out));
+    }
+
+    override pub safe modifier func progress(ctx: LogicalDecodingContext, lsn: int, xid: int, skipped: bool): void {
+        let now = timestampNow();
+        if (ctx.endXact and now - self.lagTime > LAG_TRACK_INTERVAL) {
+            var l = self.lag;
+            l.sent(lsn, now);
+            self.lagTime = now;
+        }
+        if (skipped and syncStandbysDefined()) {
+            let f = self.sink;
+            f(keepaliveMessage(lsn, false, now));
+        }
+    }
+}
+
+## WalSndKeepalive's message.
+pub func keepaliveMessage(lsn: int, requestReply: bool, now: int): bytes {
+    var out: list[int] = [107];
+    putBig(edits: out, lsn, 8);
+    putBig(edits: out, now, 8);
+    if (requestReply) { out.push(1); } else { out.push(0); }
+    return copyDataOf(out);
+}
+
+## What StartLogicalReplication set up.
+pub class LogicalStream {
+    pub let slot: ReplicationSlot;
+    pub var decoding: Decoding;
+    pub var sentPtr: int;
+    ## What was sent when the last unasked keepalive went out.
+    pub var pinged: int = 0;
+    ## Up to where synchronized_standby_slots lets it send.
+    var allowed: int = 0;
+    ## When it last complained about those slots.
+    var complained: int = 0;
+
+    pub func constructor(slot: ReplicationSlot, decoding: Decoding) {
+        self.slot = slot;
+        self.decoding = decoding;
+        self.sentPtr = slot.confirmed_flush;
+    }
+
+    ## Whether there is WAL to decode.
+    pub func hasWork(): bool { return self.decoding.reader.at < self.allowed; }
+
+    ## Whether everything that is flushed was decoded.
+    pub func atEnd(): bool { return self.decoding.reader.at >= xlogShared().stream.flushedLsn; }
+
+    ## NeedToWaitForStandbys: what to say about the standbys it waits for.
+    pub safe modifier func lookAtStandbys(now: int): list[ErrorData] {
+        let flushed = xlogShared().stream.flushedLsn;
+        if (self.allowed >= flushed) { return []; }
+        if (self.slot.failover) {
+            let p = standbySlotsProgress(flushed);
+            if (not p.caughtUp) {
+                if (now - self.complained < 1000000) { return []; }
+                self.complained = now;
+                return p.complaint;
+            }
+        }
+        self.allowed = flushed;
+        return [];
+    }
+
+    ## XLogSendLogical, for as many records as one turn takes.
+    pub safe modifier func turn(): void {
+        let upto = self.allowed;
+        var d = self.decoding;
+        for (var i = 0; i < TURN_RECORDS; i = i + 1) {
+            if (not d.step(upto)) { break; }
+            self.sentPtr = d.reader.at;
+        }
+    }
+
+    ## FreeDecodingContext.
+    pub safe modifier func close(): void {
+        var d = self.decoding;
+        d.close();
+    }
+}
+
+## StartLogicalReplication up to the CopyBothResponse.
+pub safe func startLogicalStream(pid: int, database: int, cmd: ReplicationCommand, cache: SysCache, lag: LagTracker,
+        sink: fn(bytes): void): LogicalStream {
+    CheckLogicalDecodingRequirements(false, database);
+    let slot = ReplicationSlotAcquire(pid, cmd.slotname, true, true);
+    var options: list[PluginOption] = [];
+    for (o in cmd.options) {
+        let name = o.defname ?? "";
+        if (o.arg == None) {
+            options.push(PluginOption(name = name, value = "", hasValue = false));
+        } else {
+            options.push(PluginOption(name = name, value = defGetString(o)));
+        }
+    }
+    let writer: OutputWriter = SenderWriter(lag, sink);
+    let d = createDecodingContext(slot, cache, cmd.startpoint, options, false, writer);
+    return LogicalStream(slot, d);
+}

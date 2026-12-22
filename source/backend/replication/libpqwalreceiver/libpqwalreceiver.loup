@@ -1,57 +1,358 @@
 @mode(host.dual)
 
-# The connection-string checks of the logical replication walreceiver as CREATE / ALTER / DROP SUBSCRIPTION use
-# them. Upstream: src/backend/replication/libpqwalreceiver/libpqwalreceiver.c (libpqrcv_check_conninfo,
-# libpqrcv_connect).
-#
-# This server has no walreceiver and makes no outgoing connections: walrcvConnect runs every check upstream makes
-# before a connection is opened (the conninfo syntax, the password requirement, the proxy-safe options, the port
-# number) and then reports that the connection could not be made.
+# The connections to a publisher that sessions and logical replication workers make: commands, queries and a stream of
+# changes. Upstream: src/backend/replication/libpqwalreceiver/libpqwalreceiver.c. Everything here waits as a statement
+# does. (The WAL receiver of a standby has its own use of libpq, walreceiver.loup.)
 
-from backend.libpq.be_fe_helpers import (libpqsrv_check_proxy_conninfo_opts);
-from interfaces.libpq.conninfo import (PQconninfoParse, pqIntParamValid, pqIntParamValue);
+from backend.libpq.be_fe_helpers import (libpqsrv_check_proxy_conninfo, libpqsrv_connect_params,
+    libpqsrv_disconnect, libpqsrv_exec, libpqsrv_get_result, pchomp);
+from backend.utils.adt.pg_lsn import (pg_lsn_in, pg_lsn_out);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_PROTOCOL_VIOLATION,
+    ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, ERRCODE_SYNTAX_ERROR);
 from backend.utils.error.elog import (ErrorData, PgError);
-from backend.utils.errcodes import (ERRCODE_SYNTAX_ERROR);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from interfaces.libpq.conninfo import (PQconninfoParse);
+from interfaces.libpq.fe_connect import (PQbackendPID, PQconnectionUsedPassword, PQerrorMessage, PQserverVersion,
+    PQsocket, PQstatus);
+from interfaces.libpq.fe_exec import (PQconsumeInput, PQendcopy, PQflush, PQgetCopyData, PQputCopyData, PQputCopyEnd);
+from interfaces.libpq.fe_result import (PG_DIAG_SQLSTATE, PQgetisnull, PQgetvalue, PQnfields, PQntuples,
+    PQresultErrorField, PQresultStatus);
+from interfaces.libpq.libpq_int import (CONNECTION_BAD, CONNECTION_OK, PGRES_COMMAND_OK, PGRES_COPY_BOTH,
+    PGRES_COPY_IN, PGRES_COPY_OUT, PGRES_EMPTY_QUERY, PGRES_SINGLE_TUPLE, PGRES_TUPLES_CHUNK, PGRES_TUPLES_OK, PGconn,
+    PGresult);
 
-## ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED.
-const ERRCODE_SRE_PROHIBITED_SQL: string = "2F003";
+const RECEIVES: string = "LibpqwalreceiverReceive";
+const SECURE_SEARCH_PATH: string = "SELECT pg_catalog.set_config('search_path', '', false);";
+
+func receiverProblem(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "libpqwalreceiver.c", line = line, routine = routine));
+}
+
+## WalRcvExecStatus.
+pub const WALRCV_ERROR: int = 0;
+pub const WALRCV_OK_COMMAND: int = 1;
+pub const WALRCV_OK_TUPLES: int = 2;
+pub const WALRCV_OK_COPY_IN: int = 3;
+pub const WALRCV_OK_COPY_OUT: int = 4;
+pub const WALRCV_OK_COPY_BOTH: int = 5;
+
+# CRSSnapshotAction
+pub const CRS_EXPORT_SNAPSHOT: string = "export";
+pub const CRS_NOEXPORT_SNAPSHOT: string = "nothing";
+pub const CRS_USE_SNAPSHOT: string = "use";
+
+## WalRcvExecResult; the values as the server wrote them, None for NULL.
+pub class WalRcvExecResult {
+    pub var status: int = 0;
+    pub var err: string = "";
+    pub var sqlstate: string = "";
+    pub var rows: list[list[string?]] = [];
+
+    pub func constructor() { }
+
+    ## A value that is not NULL.
+    pub func text(row: int, col: int): string {
+        let r = self.rows[row];
+        return r[col] ?? "";
+    }
+}
+
+## What START_REPLICATION asks a publisher for (WalRcvStreamOptions).
+pub class LogicalStreamOptions {
+    pub var slotname: string = "";
+    pub var startpoint: int = 0;
+    pub var protoVersion: int = 4;
+    pub var publications: list[string] = [];
+    pub var binary: bool = false;
+    ## "" for none.
+    pub var streaming: string = "";
+    pub var twophase: bool = false;
+    pub var origin: string = "";
+
+    pub func constructor() { }
+}
+
+# What receive() gives when there is no message.
+pub const RECEIVED_NOTHING: int = 0;
+pub const RECEIVED_MESSAGE: int = 1;
+pub const RECEIVED_END: int = 2;
+
+## appendQuotedString.
+func quotedFor(s: string, q: string): string { return q + s.replace(q, q + q) + q; }
+
+## stringlist_to_identifierstr.
+func identifierString(names: list[string]): string {
+    var out = "";
+    for (n in names) {
+        if (out != "") { out = out + ","; }
+        out = out + quotedFor(n, "\"");
+    }
+    return out;
+}
+
+## WalReceiverConn of a logical connection.
+pub class PublisherConn {
+    var conn: PGconn;
+    ## The last message (receive).
+    pub var message: list[int] = [];
+
+    pub func constructor(conn: PGconn) { self.conn = conn; }
+
+    func problem(): string { return pchomp(PQerrorMessage(self.conn)); }
+
+    pub func serverVersion(): int { return PQserverVersion(self.conn); }
+    pub func backendPid(): int { return PQbackendPID(self.conn); }
+    pub func socket(): int { return PQsocket(self.conn); }
+    pub func pgconn(): PGconn { return self.conn; }
+
+    pub safe func disconnect(): void { libpqsrv_disconnect(self.conn); }
+
+    ## libpqrcv_exec.
+    pub safe func exec(query: string): WalRcvExecResult {
+        let res = libpqsrv_exec(self.conn, query, RECEIVES);
+        var out = WalRcvExecResult();
+        let status = PQresultStatus(res);
+        if (status == PGRES_TUPLES_OK or status == PGRES_SINGLE_TUPLE or status == PGRES_TUPLES_CHUNK) {
+            out.status = WALRCV_OK_TUPLES;
+            let r: PGresult = res!;
+            let n = PQnfields(r);
+            for (var i = 0; i < PQntuples(r); i = i + 1) {
+                var row: list[string?] = [];
+                for (var j = 0; j < n; j = j + 1) {
+                    if (PQgetisnull(r, i, j)) { row.push(None); } else { row.push(Some(PQgetvalue(r, i, j))); }
+                }
+                out.rows.push(row);
+            }
+        } else if (status == PGRES_COPY_IN) {
+            out.status = WALRCV_OK_COPY_IN;
+        } else if (status == PGRES_COPY_OUT) {
+            out.status = WALRCV_OK_COPY_OUT;
+        } else if (status == PGRES_COPY_BOTH) {
+            out.status = WALRCV_OK_COPY_BOTH;
+        } else if (status == PGRES_COMMAND_OK) {
+            out.status = WALRCV_OK_COMMAND;
+        } else if (status == PGRES_EMPTY_QUERY) {
+            out.err = "empty query";
+        } else {
+            out.err = self.problem();
+            if (res != None) {
+                let r: PGresult = res!;
+                out.sqlstate = PQresultErrorField(r, PG_DIAG_SQLSTATE) ?? "";
+            }
+        }
+        return out;
+    }
+
+    ## libpqrcv_identify_system: the publisher's system identifier.
+    pub safe func identifySystem(): string {
+        let res = libpqsrv_exec(self.conn, "IDENTIFY_SYSTEM", RECEIVES);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "could not receive database system identifier and " +
+                "timeline ID from the primary server: " + self.problem(), 472, "libpqrcv_identify_system");
+        }
+        let r: PGresult = res!;
+        if (PQnfields(r) < 3 or PQntuples(r) != 1) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "invalid response from primary server", 483,
+                "libpqrcv_identify_system", "Could not identify system: got " + PQntuples(r).to_string() +
+                " rows and " + PQnfields(r).to_string() + " fields, expected 1 rows and 3 or more fields.");
+        }
+        return PQgetvalue(r, 0, 0);
+    }
+
+    ## libpqrcv_create_slot: its consistent point. `snapshot`: CRS_*.
+    pub safe func createSlot(name: string, temporary: bool, twoPhase: bool, failover: bool, snapshot: string): int {
+        let modern = self.serverVersion() >= 150000;
+        var cmd = "CREATE_REPLICATION_SLOT " + quotedFor(name, "\"");
+        if (temporary) { cmd = cmd + " TEMPORARY"; }
+        cmd = cmd + " LOGICAL pgoutput ";
+        var opts: list[string] = [];
+        if (twoPhase) { opts.push("TWO_PHASE"); }
+        if (failover) { opts.push("FAILOVER"); }
+        if (modern) {
+            opts.push("SNAPSHOT '" + snapshot + "'");
+            cmd = cmd + "(" + opts.join(", ") + ")";
+        } else {
+            if (snapshot == CRS_EXPORT_SNAPSHOT) { opts.push("EXPORT_SNAPSHOT"); }
+            if (snapshot == CRS_NOEXPORT_SNAPSHOT) { opts.push("NOEXPORT_SNAPSHOT"); }
+            if (snapshot == CRS_USE_SNAPSHOT) { opts.push("USE_SNAPSHOT"); }
+            cmd = cmd + opts.join(" ");
+        }
+        let res = libpqsrv_exec(self.conn, cmd, RECEIVES);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "could not create replication slot \"" + name + "\": " +
+                self.problem(), 1048, "libpqrcv_create_slot");
+        }
+        let r: PGresult = res!;
+        if (PQnfields(r) != 4 or PQntuples(r) != 1) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "invalid response from primary server", 1055,
+                "libpqrcv_create_slot", "Could not create replication slot \"" + name + "\": got " +
+                PQntuples(r).to_string() + " rows and " + PQnfields(r).to_string() +
+                " fields, expected 1 rows and 4 fields.");
+        }
+        return parsedLsn(PQgetvalue(r, 0, 1));
+    }
+
+    ## libpqrcv_alter_slot; each of `failover` and `twoPhase` is [] when it stays.
+    pub safe func alterSlot(name: string, failover: list[bool], twoPhase: list[bool]): void {
+        var opts: list[string] = [];
+        for (f in failover) { if (f) { opts.push("FAILOVER true"); } else { opts.push("FAILOVER false"); } }
+        for (t in twoPhase) { if (t) { opts.push("TWO_PHASE true"); } else { opts.push("TWO_PHASE false"); } }
+        let cmd = "ALTER_REPLICATION_SLOT " + quotedFor(name, "\"") + " ( " + opts.join(", ") + " );";
+        let res = libpqsrv_exec(self.conn, cmd, RECEIVES);
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "could not alter replication slot \"" + name + "\": " +
+                self.problem(), 1108, "libpqrcv_alter_slot");
+        }
+    }
+
+    ## libpqrcv_startstreaming.
+    pub safe func startStreaming(o: LogicalStreamOptions): void {
+        let version = self.serverVersion();
+        var cmd = "START_REPLICATION SLOT " + quotedFor(o.slotname, "\"") + " LOGICAL " + pg_lsn_out(o.startpoint) +
+            " (proto_version '" + o.protoVersion.to_string() + "'";
+        if (o.streaming != "") { cmd = cmd + ", streaming " + quotedFor(o.streaming, "'"); }
+        if (o.twophase and version >= 150000) { cmd = cmd + ", two_phase 'on'"; }
+        if (o.origin != "" and version >= 160000) { cmd = cmd + ", origin " + quotedFor(o.origin, "'"); }
+        cmd = cmd + ", publication_names " + quotedFor(identifierString(o.publications), "'");
+        if (o.binary and version >= 140000) { cmd = cmd + ", binary 'true'"; }
+        cmd = cmd + ")";
+        let status = PQresultStatus(libpqsrv_exec(self.conn, cmd, RECEIVES));
+        if (status != PGRES_COMMAND_OK and status != PGRES_COPY_BOTH) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "could not start WAL streaming: " + self.problem(), 695,
+                "libpqrcv_startstreaming");
+        }
+    }
+
+    ## libpqrcv_endstreaming.
+    pub safe func endStreaming(): void {
+        var c = self.conn;
+        let none: Option[string] = None;
+        if (PQputCopyEnd(edits: c, none) <= 0 or PQflush(edits: c) != 0) {
+            throw receiverProblem(ERRCODE_CONNECTION_FAILURE, "could not send end-of-streaming message to primary: " +
+                self.problem(), 718, "libpqrcv_endstreaming");
+        }
+        var res = libpqsrv_get_result(self.conn, RECEIVES);
+        if (PQresultStatus(res) == PGRES_TUPLES_OK) {
+            res = libpqsrv_get_result(self.conn, RECEIVES);
+        } else if (PQresultStatus(res) == PGRES_COPY_OUT) {
+            if (PQendcopy(edits: c) != 0) {
+                throw receiverProblem(ERRCODE_CONNECTION_FAILURE, "error while shutting down streaming COPY: " +
+                    self.problem(), 758, "libpqrcv_endstreaming");
+            }
+            res = libpqsrv_get_result(self.conn, RECEIVES);
+        }
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "error reading result of streaming command: " +
+                self.problem(), 769, "libpqrcv_endstreaming");
+        }
+        if (libpqsrv_get_result(self.conn, RECEIVES) != None) {
+            throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "unexpected result after CommandComplete: " +
+                self.problem(), 779, "libpqrcv_endstreaming");
+        }
+    }
+
+    ## libpqrcv_receive: RECEIVED_*, with the message in `message`. It does not wait for one.
+    pub safe modifier func receive(): int {
+        var c = self.conn;
+        var got = PQgetCopyData(edits: c, true);
+        if (got.status == 0) {
+            if (not PQconsumeInput(edits: c)) { throw self.lost(ERRCODE_CONNECTION_FAILURE, 867); }
+            got = PQgetCopyData(edits: c, true);
+            if (got.status == 0) { return RECEIVED_NOTHING; }
+        }
+        if (got.status == -1) {
+            let status = PQresultStatus(libpqsrv_get_result(self.conn, RECEIVES));
+            if (status == PGRES_COMMAND_OK) {
+                if (libpqsrv_get_result(self.conn, RECEIVES) != None and PQstatus(self.conn) != CONNECTION_BAD) {
+                    throw receiverProblem(ERRCODE_PROTOCOL_VIOLATION, "unexpected result after CommandComplete: " +
+                        PQerrorMessage(self.conn), 906, "libpqrcv_receive");
+                }
+                return RECEIVED_END;
+            }
+            if (status == PGRES_COPY_IN) { return RECEIVED_END; }
+            throw self.lost(ERRCODE_PROTOCOL_VIOLATION, 920);
+        }
+        if (got.status < -1) { throw self.lost(ERRCODE_PROTOCOL_VIOLATION, 926); }
+        self.message = got.data;
+        return RECEIVED_MESSAGE;
+    }
+
+    func lost(sqlstate: string, line: int): PgError {
+        return receiverProblem(sqlstate, "could not receive data from WAL stream: " + self.problem(), line,
+            "libpqrcv_receive");
+    }
+
+    ## libpqrcv_send.
+    pub safe func send(data: list[int]): void {
+        var c = self.conn;
+        if (PQputCopyData(edits: c, data) <= 0 or PQflush(edits: c) != 0) {
+            throw receiverProblem(ERRCODE_CONNECTION_FAILURE, "could not send data to WAL stream: " + self.problem(),
+                946, "libpqrcv_send");
+        }
+    }
+}
+
+func parsedLsn(text: string): int {
+    match (pg_lsn_in(text)) {
+        Ok(v) => { return v; }
+        Err(e) => { throw PgError(e); }
+    }
+}
+
+## What walrcv_connect gives: the connection, or why there is none.
+pub class WalRcvConnection {
+    pub var conn: list[PublisherConn] = [];
+    pub var err: string = "";
+    pub func constructor() { }
+}
 
 ## libpqrcv_check_conninfo: the string must parse, and when `mustUsePassword` it must give a non-empty password.
 pub func walrcvCheckConninfo(conninfo: string, mustUsePassword: bool): void {
     let opts = PQconninfoParse(conninfo);
     if (opts.failed()) {
-        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_SYNTAX_ERROR,
-            message = "invalid connection string syntax: " + opts.error, file = "libpqwalreceiver.c", line = 343,
-            routine = "libpqrcv_check_conninfo"));
+        throw receiverProblem(ERRCODE_SYNTAX_ERROR, "invalid connection string syntax: " + opts.error, 343,
+            "libpqrcv_check_conninfo");
     }
-    if (mustUsePassword) {
-        if (not opts.isSet("password") or opts.value("password") == "") {
-            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_SRE_PROHIBITED_SQL,
-                message = "password is required",
-                detail = "Non-superusers must provide a password in the connection string.",
-                file = "libpqwalreceiver.c", line = 370, routine = "libpqrcv_check_conninfo"));
-        }
+    if (mustUsePassword and (not opts.isSet("password") or opts.value("password") == "")) {
+        throw receiverProblem(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, "password is required", 370,
+            "libpqrcv_check_conninfo", "Non-superusers must provide a password in the connection string.");
     }
 }
 
-## libpqrcv_connect for a logical replication connection: the checks made before connecting raise their errors;
-## the result is the text of the connection failure (walrcv_connect's `err`).
-pub func walrcvConnect(conninfo: string, mustUsePassword: bool): string {
+## libpqrcv_connect for a logical replication connection.
+pub safe func walrcv_connect(conninfo: string, mustUsePassword: bool, appname: string): WalRcvConnection {
     walrcvCheckConninfo(conninfo, mustUsePassword);
-    let opts = PQconninfoParse(conninfo);
-    libpqsrv_check_proxy_conninfo_opts(opts);
-    # PQconnectPoll: the port of the (first) host
-    if (opts.isSet("port") and opts.value("port") != "") {
-        var port = opts.value("port");
-        let comma = port.indexOf(",");
-        if (comma >= 0) { port = port.substring(0, comma); }
-        if (port != "") {
-            if (not pqIntParamValid(port)) {
-                return "invalid integer value \"" + port + "\" for connection option \"port\"";
-            }
-            let p = pqIntParamValue(port);
-            if (p < 1 or p > 65535) { return "invalid port number: \"" + port + "\""; }
-        }
+    libpqsrv_check_proxy_conninfo(conninfo);
+    var out = WalRcvConnection();
+    let given = PQconninfoParse(conninfo);
+    var options = "";
+    if (given.isSet("options")) { options = given.value("options"); }
+    let sess = runningFmgrSession()!;
+    let keywords = ["dbname", "replication", "client_encoding", "options", "fallback_application_name"];
+    let values = [conninfo, "database", "UTF8",
+        options + " -c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3", appname];
+    let conn = libpqsrv_connect_params(keywords, values, sess, "received message via replication",
+        "LibpqwalreceiverConnect", true);
+    if (PQstatus(conn) != CONNECTION_OK) {
+        out.err = pchomp(PQerrorMessage(conn));
+        libpqsrv_disconnect(conn);
+        return out;
     }
-    return "connections to a publisher are not supported by the Loup PostgreSQL server";
+    if (mustUsePassword and not PQconnectionUsedPassword(conn)) {
+        libpqsrv_disconnect(conn);
+        throw receiverProblem(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, "password is required", 274,
+            "libpqrcv_connect", "Non-superuser cannot connect if the server does not request a password.",
+            "Target server's authentication method must be changed, or set password_required=false in the " +
+            "subscription parameters.");
+    }
+    let res = libpqsrv_exec(conn, SECURE_SEARCH_PATH, RECEIVES);
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        out.err = "could not clear search path: " + pchomp(PQerrorMessage(conn));
+        libpqsrv_disconnect(conn);
+        return out;
+    }
+    out.conn.push(PublisherConn(conn));
+    return out;
 }

@@ -12,6 +12,7 @@
 # (EndCommand, NullCommand, ReadyForQuery).
 
 import system.time;
+from backend.replication.syncrep import (syncCommitLevel, syncStandbysDefined);
 from contrib.module_init import (monitorSettings);
 from backend.utils.activity.statement_monitor import (StatementDepth, UtilityFrame, statementsMonitored, restoreStatementDepth,
     utilityStarts, utilityDone);
@@ -44,7 +45,7 @@ from backend.libpq.be_fe_helpers import (forgetClient);
 from backend.storage.ipc.proc_exit import (runErrorCleanups, runProcExits);
 from backend.storage.lmgr.lock import (LockReleaseSession);
 from port.session_env import (forgetSessionEnv);
-from backend.storage.lmgr.proc import (waitClock);
+from backend.storage.lmgr.proc import (checkForInterrupts, sleepOnLatch, waitClock);
 from backend.storage.page.verify import (PageReporter);
 from backend.commands.oncommit import (PreCommit_on_commit_actions);
 from backend.commands.tablecmds import (myTempNamespace, RemoveTempRelations);
@@ -54,6 +55,7 @@ from backend.utils.cache.relcache import (RelationIdGetRelation);
 from backend.commands.sequence import (ResetSequence, SeqSessionState, setRunningSeqState);
 from backend.catalog.pg_largeobject import (setLoCompatPrivileges);
 from backend.access.common.toast_internals import (installToastAccess);
+from backend.replication.logical.logical_wal import (installLogicalWriter);
 from backend.libpq.be_fsstubs import (LoSessionState, setRunningLoState, AtEOXact_LargeObject, AtEOSubXact_LargeObject);
 from backend.tcop.sqlfunc_session import (StatementFmgrSession);
 from pl.plpgsql.src.pl_exec import (resetPlContextFrames);
@@ -97,7 +99,7 @@ from backend.utils.init.miscinit import (setRunningIdentity, GetUserId);
 from backend.utils.misc.rls import (setRunningRowSecurity);
 from backend.utils.misc.guc_funcs import (GucXactState, ExecSetVariableStmt);
 from backend.libpq.pqformat import (OutMsg);
-from backend.tcop.utility import (UtilityContext, UtilityResult, ProcessUtility, CreateCommandTag,
+from backend.tcop.utility import (commitSyncOf, UtilityContext, ProcessUtility, CreateCommandTag,
     beginUtilityEvents, endUtilityEvents, abortUtilityEvents);
 from backend.commands.copy import (PendingCopyIn, CopyFromLines, copyResponse);
 from backend.commands.explain import (ExplainContext, ExplainQuery);
@@ -114,7 +116,7 @@ from backend.utils.errcodes import (ERRCODE_QUERY_CANCELED, ERRCODE_SYNTAX_ERROR
 from backend.nodes.nodes import (listLength);
 from backend.nodes.copyfuncs import (copyObject);
 from backend.nodes.generated.nodetags import (T_RawStmt, T_PrepareStmt, T_ExecuteStmt, T_DeallocateStmt, T_DiscardStmt,
-    T_VariableShowStmt, T_FetchStmt, T_ClosePortalStmt);
+    T_VariableShowStmt, T_WaitStmt, T_FetchStmt, T_ClosePortalStmt);
 from backend.nodes.generated.parsenodes import (PrepareStmt, ExecuteStmt, DeallocateStmt, DiscardStmt,
     VariableShowStmt, TypeName, DeclareCursorStmt, FetchStmt, ClosePortalStmt);
 from backend.nodes.generated.node_enums import (CMD_MERGE, DISCARD_ALL);
@@ -148,6 +150,7 @@ from backend.tcop.session_log import (SessionLog, GetCommandLogLevel, executedNa
 from backend.utils.error.elog import (errorDataCopy);
 from backend.optimizer.util.datumimage import (datumImageOf);
 from backend.utils.time.snapmgr import (GetActiveSnapshot);
+from backend.utils.time.snapshot_export import (exportedSnapshotCount);
 from backend.utils.misc.leakprobe import (leakProbe, leakRepeat, leakRepeatOn);
 from backend.tcop.leakrepeat import (leakRepeatParserPhases, leakRepeatAnalyzePhases, leakRepeatPlannerPhases,
     leakRepeatExecutorPhases);
@@ -158,6 +161,7 @@ from backend.replication.repl_gram import (ReplicationCommand, parseReplicationC
 from backend.replication.walsender import (AlterReplicationSlot, CreateReplicationSlot, DropReplicationSlot,
     IdentifySystem, ReadReplicationSlot, SendTimeLineHistory, StartReplication, StreamRequest, checkStartpoint,
     copyBothResponse, endReplicationCommand, endStreaming);
+from backend.replication.walsender_logical import (startLogicalStream);
 from backend.replication.walsender_state import (walSndControl);
 
 const CURSOR_OPT_PARALLEL_OK: int = 2048;
@@ -232,6 +236,21 @@ pub func emitMessage(b: bytes): void {
 }
 
 pub func pendingOutputHasReport(): bool { return OUT_REPORTS > 0; }
+
+## What a logical stream sends (the sink of walsender_logical.loup): now and then the client gets it at once.
+safe func emitStreamed(b: bytes): void {
+    emitMessage(b);
+    STREAMED = STREAMED + b.length();
+    if (STREAMED < 1048576) { return; }
+    STREAMED = 0;
+    # as if there were a report among them: the wait sends the messages first
+    OUT_REPORTS = OUT_REPORTS + 1;
+    let be = lockBackend(MyProc().pid);
+    sleepOnLatch(be, 1);
+    checkForInterrupts(be);
+}
+
+var STREAMED: int = 0;
 
 ## The messages produced since the last call, oldest first.
 pub func takeOutput(): list[bytes] {
@@ -509,6 +528,8 @@ pub class SessionXactCallbacks : XactCallbacks {
         }
     }
 
+    override pub func isolationShown(): string { return self.gucs.showOption("transaction_isolation"); }
+
     override pub func serializableMode(): SerializableMode {
         let g = self.gucs;
         setPredicateLockLimits(g.intValue("max_pred_locks_per_transaction"), g.intValue("max_pred_locks_per_relation"),
@@ -564,7 +585,13 @@ pub class SessionXactCallbacks : XactCallbacks {
 
     override pub func maxPreparedXacts(): int { return self.gucs.intValue("max_prepared_transactions"); }
 
-    override pub func synchronousCommit(): bool { return self.gucs.stringValue("synchronous_commit") != "off"; }
+    override pub func synchronousCommit(): int { return syncCommitLevel(self.gucs.stringValue("synchronous_commit")); }
+
+    override pub modifier func waitForStandbys(lsn: int, commit: bool): void {
+        if (not syncStandbysDefined()) { return; }
+        let s = commitSyncOf(self.gucs, self.notices);
+        safe { s.wait(lsn, commit); }
+    }
 
     override pub modifier func subTransactionPortals(isCommit: bool, nestLevel: int): void {
         let pt = self.portals;
@@ -742,6 +769,8 @@ pub class BackendSession {
     var streams: list[StreamRequest] = [];
     var streaming: list[StreamRequest] = [];
     pub var streamFailure: list[ErrorData] = [];
+    ## CREATE_REPLICATION_SLOT exported a snapshot: its transaction lasts until the next command.
+    var exportsSnapshot: bool = false;
     ## When the running command began (monotonic ns, 0: none runs).
     var commandStart: int = 0;
     ## The server log's view of the session.
@@ -1185,6 +1214,11 @@ pub class BackendSession {
                 throw walSenderError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
                     "cannot execute new commands while WAL sender is in stopping mode", 2121);
             }
+            if (self.exportsSnapshot) {
+                # SnapBuildClearExportedSnapshot
+                self.exportsSnapshot = false;
+                self.finishXactCommand();
+            }
             let cmds = parseReplicationCommand(sql);
             if (cmds.length() == 0) {
                 if (self.walsender == WALSENDER_PHYSICAL) {
@@ -1229,7 +1263,17 @@ pub class BackendSession {
             out = ReadReplicationSlot(cmd);
             out.push(endReplicationCommand("READ_REPLICATION_SLOT"));
         } else if (k == REPL_CREATE_SLOT) {
-            out = CreateReplicationSlot(pid, MyProc().databaseId, cmd);
+            var cache = self.catalog;
+            if (cmd.logical) { cache = self.enterStreamTransaction(); }
+            let state = self.xact;
+            out = CreateReplicationSlot(pid, MyProc().databaseId, cmd, cache, state);
+            if (cmd.logical) {
+                if (exportedSnapshotCount(pid) > 0) {
+                    self.exportsSnapshot = true;
+                } else {
+                    self.finishXactCommand();
+                }
+            }
             out.push(endReplicationCommand("CREATE_REPLICATION_SLOT"));
         } else if (k == REPL_DROP_SLOT) {
             DropReplicationSlot(pid, cmd);
@@ -1244,7 +1288,15 @@ pub class BackendSession {
         } else if (k == REPL_START_REPLICATION) {
             self.xact.PreventInTransactionBlock(true, "START_REPLICATION");
             if (cmd.logical) {
-                throw walSenderError(ERRCODE_FEATURE_NOT_SUPPORTED, "logical decoding is not supported yet", 0);
+                let cache = self.enterStreamTransaction();
+                var lr = StreamRequest(cmd.slotname, cmd.startpoint);
+                let stream = startLogicalStream(pid, MyProc().databaseId, cmd, cache, lr.lag, emitStreamed);
+                lr.logical = [stream];
+                self.finishXactCommand();
+                emitMessage(copyBothResponse());
+                self.streams = [lr];
+                self.streaming = [lr];
+                return out;
             }
             let r = StartReplication(pid, cmd);
             if (not r.hasWork()) { return endStreaming(pid, r); }
@@ -1265,6 +1317,32 @@ pub class BackendSession {
         let r = self.streams;
         self.streams = [];
         return r;
+    }
+
+    ## A transaction in which the decoding plugin's callbacks can run.
+    safe modifier func enterStreamTransaction(): SysCache {
+        self.startXactCommand();
+        let dts = self.installSessionGlobals();
+        let env = self.statementEnv(dts);
+        return self.catalog;
+    }
+
+    ## Decodes some more of the running logical stream. An error ends the stream; endReplicationStream reports it.
+    pub safe modifier func streamStep(): void {
+        if (self.xact.attached) { self.xact.activate(); }
+        try {
+            let cache = self.enterStreamTransaction();
+            for (r in self.streaming) {
+                for (l in r.logical) {
+                    var s = l;
+                    s.turn();
+                }
+            }
+            self.finishXactCommand();
+            self.flushNotices();
+        } catch (PgError as e) {
+            self.streamFailure = [e.edata];
+        }
     }
 
     ## The stream is over, with an error or without.
@@ -1719,6 +1797,7 @@ pub class BackendSession {
         let loCompat = self.gucs.boolValue("lo_compat_privileges");
         setLoCompatPrivileges(loCompat);
         installToastAccess();
+        installLogicalWriter();
         setRunningLoState(self.loState);
         # check_stack_depth's limit, and its reference point: the stack where this statement starts
         assign_max_stack_depth(maxStackKb);
@@ -1877,6 +1956,7 @@ pub class BackendSession {
             uctx.env = Some(env);
             uctx.sourceText = sql;
             uctx.sink = Some(emitMessage);
+            uctx.cursorSnapshot = self.portals.holdSnapshots();
             let upenv = self.plannerEnvNow();
             uctx.plannerEnv = Some(upenv);
             let r = ProcessUtility(self.ctx, u, true);
@@ -2087,6 +2167,11 @@ pub class BackendSession {
     ## UtilityTupleDescriptor for the utility statements that return rows (SHOW, EXPLAIN, EXECUTE, CALL).
     pub safe modifier func utilityTupleDesc(stmt: Node?): TupleDesc? {
         let t = nodeTag(stmt);
+        if (t == T_WaitStmt) {
+            var w = TupleDesc();
+            w.addAttr("status", 25, -1, 0);
+            return Some(w);
+        }
         if (t == T_VariableShowStmt) {
             let v: VariableShowStmt = stmt! as VariableShowStmt;
             var name = "";
@@ -2820,7 +2905,7 @@ func sessionUtilityReturnsTuples(stmt: Node?): bool {
         let f: FuncExpr = c.funcexpr! as FuncExpr;
         return f.funcresulttype == 2249;
     }
-    return t == T_VariableShowStmt or t == T_ExplainStmt or t == T_ExecuteStmt;
+    return t == T_VariableShowStmt or t == T_ExplainStmt or t == T_ExecuteStmt or t == T_WaitStmt;
 }
 
 ## The plan cache's view of the session (analysis and planning with the session's settings). Made per message:

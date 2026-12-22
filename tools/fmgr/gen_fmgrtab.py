@@ -68,7 +68,9 @@ FAMILIES = [
              "backend.utils.misc.pg_controldata", "backend.utils.misc.pg_config",
              "backend.utils.activity.wait_event_funcs", "backend.libpq.port_info",
              "backend.access.transam.commit_ts", "backend.access.transam.rmgr", "backend.backup.walsummary",
-             "backend.commands.extension_fmgr", "backend.replication.slotfuncs"]),
+             "backend.commands.extension_fmgr", "backend.replication.slotfuncs",
+             "backend.replication.logical.logicalfuncs", "backend.replication.logical.origin",
+             "backend.access.transam.snapshot_funcs"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),

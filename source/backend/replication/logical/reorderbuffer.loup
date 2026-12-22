@@ -1,0 +1,591 @@
+@mode(host.dual)
+
+# Logical decoding proper: the WAL's records are collected by transaction, and a transaction's changes go to the output
+# plugin when it commits (or while it runs, when the plugin streams and they need too much memory).
+# Upstream: src/backend/replication/logical/decode.c, reorderbuffer.c, snapbuild.c.
+#
+# Upstream needs snapshots of old catalogs to understand a row (snapbuild.c); here the WAL describes each relation
+# itself (logical_wal.loup). Everything stays in memory: what upstream writes to disk when logical_decoding_work_mem is
+# used up only counts as such here.
+
+from backend.access.transam.transam import (TransactionIdDidCommit);
+from backend.access.transam.xlogstream import (LOGICAL_ORIGIN, LOGICAL_SUBABORT, SBK_RUNNING, XK_ABORT_PREPARED,
+    XK_COMMIT, XK_COMMIT_PREPARED, XK_PREPARE, XLR_LOGICAL, XLR_STANDBY, XLR_XACT, XLogRecord);
+from backend.catalog.catcodec import (WordReader);
+from backend.replication.logical.logical_wal import (DecodedRelation, LOGICAL_MESSAGE,
+    LOGICAL_REL, LOGICAL_REWRITTEN, LOGICAL_TRUNCATE, LogicalChange, readChange, readRelation, recordRelids);
+from backend.replication.logical.output_plugin import (DecodedXact, LogicalDecodingContext);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.time.snapmgr import (TransactionIdIsInProgress);
+
+## debug_logical_replication_streaming.
+pub const STREAMING_BUFFERED: int = 0;
+pub const STREAMING_IMMEDIATE: int = 1;
+
+## A restart_lsn that is right once the client has confirmed `valid` (LogicalIncreaseRestartDecodingForSlot).
+pub struct RestartPoint {
+    pub let valid: int;
+    pub let restart: int;
+    pub let catalogXmin: int;
+}
+
+func noRelation(relid: int): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, "could not open relation with OID " + relid.to_string(),
+        "reorderbuffer.c", 0, "ReorderBufferProcessTXN"));
+}
+
+pub class ReorderBuffer {
+    pub let ctx: LogicalDecodingContext;
+    ## Transactions whose commit record is before this LSN are not wanted (start_decoding_at).
+    pub var startAt: int;
+    ## PREPAREs before this LSN were not sent as such (two_phase_at).
+    pub var twoPhaseAt: int = 0;
+    ## In the order of their first record.
+    pub var txns: list[DecodedXact] = [];
+    ## The memory that the changes count for, and what they may use (logical_decoding_work_mem).
+    pub var size: int = 0;
+    pub var workMem: int = 67108864;
+    pub var streamingMode: int = STREAMING_BUFFERED;
+    pub var restartPoints: list[RestartPoint] = [];
+    ## The oldest XID that was running at the last snapshot record.
+    pub var oldestRunning: int = 0;
+    ## In fast-forward mode: something would have been sent.
+    pub var processingRequired: bool = false;
+    # pg_stat_replication_slots
+    pub var spillTxns: int = 0;
+    pub var spillCount: int = 0;
+    pub var spillBytes: int = 0;
+    pub var streamTxns: int = 0;
+    pub var streamCount: int = 0;
+    pub var streamBytes: int = 0;
+    pub var totalTxns: int = 0;
+    pub var totalBytes: int = 0;
+
+    pub func constructor(ctx: LogicalDecodingContext, startAt: int) {
+        self.ctx = ctx;
+        self.startAt = startAt;
+    }
+
+    func find(xid: int): DecodedXact? {
+        for (t in self.txns) { if (t.xid == xid) { return Some(t); } }
+        return None;
+    }
+
+    ## ReorderBufferTXNByXid(create = true).
+    modifier func txnOf(xid: int, lsn: int): DecodedXact {
+        let found = self.find(xid);
+        if (found != None) {
+            let t: DecodedXact = found!;
+            return t;
+        }
+        let made = DecodedXact(xid, lsn);
+        self.txns.push(made);
+        return made;
+    }
+
+    ## ReorderBufferCleanupTXN.
+    modifier func forget(xid: int): void {
+        var kept: list[DecodedXact] = [];
+        for (t in self.txns) {
+            if (t.xid == xid) { self.size = self.size - t.size; } else { kept.push(t); }
+        }
+        self.txns = kept;
+    }
+
+    ## DecodeTXNNeedSkip.
+    safe modifier func needSkip(lsn: int, dbOid: int, origin: int): bool {
+        if (lsn < self.startAt or dbOid != self.ctx.slot.database) { return true; }
+        if (self.fromUnwanted(origin)) { return true; }
+        if (self.ctx.fastForward) {
+            self.processingRequired = true;
+            return true;
+        }
+        return false;
+    }
+
+    ## FilterByOrigin.
+    safe func fromUnwanted(origin: int): bool {
+        var c = self.ctx;
+        if (c.fastForward) { return false; }
+        c.enter("filter_by_origin", 0, false, 0, 0, false);
+        var p = c.plugin;
+        let no = p.filterOrigin(c, origin);
+        c.leave();
+        return no;
+    }
+
+    ## LogicalDecodingProcessRecord.
+    pub safe modifier func process(r: XLogRecord): void {
+        try {
+            if (r.rtype == XLR_LOGICAL) { self.logical(r); }
+            if (r.rtype == XLR_XACT) { self.xact(r); }
+            if (r.rtype == XLR_STANDBY) { if (r.body[0] == SBK_RUNNING) { self.running(r); } }
+        } catch (PgError as e) {
+            throw self.ctx.explained(e);
+        }
+    }
+
+    ## A change of a row, or what it needs.
+    safe modifier func logical(r: XLogRecord): void {
+        let dbOid = r.body[1] & 4294967295;
+        let origin = (r.body[1] >> 32) & 65535;
+        if (dbOid != self.ctx.slot.database) { return; }
+        let top = r.body[0];
+        if (r.flags == LOGICAL_REL) {
+            var t = self.txnOf(top, r.lsn);
+            let rel = readRelation(r);
+            t.rels[rel.relid] = rel;
+            return;
+        }
+        if (r.flags == LOGICAL_SUBABORT) {
+            self.subAbort(r, top);
+            return;
+        }
+        if (r.flags == LOGICAL_ORIGIN) {
+            var t = self.txnOf(top, r.lsn);
+            t.originId = origin;
+            t.originLsn = r.body[2];
+            t.originTime = r.body[3];
+            return;
+        }
+        if (self.fromUnwanted(origin)) { return; }
+        if (self.ctx.fastForward) {
+            # upstream returns before it looks at the transaction, but keeps it for restart_lsn
+            if (top != 0) { self.txnOf(top, r.lsn); }
+            return;
+        }
+        if (r.flags == LOGICAL_REWRITTEN and not self.ctx.receiveRewrites) {
+            self.txnOf(top, r.lsn);
+            return;
+        }
+        if (r.flags == LOGICAL_MESSAGE) {
+            let none: list[DecodedRelation] = [];
+            let m = readChange(r, none);
+            if (m.transactional) {
+                self.queue(top, m);
+            } else if (r.lsn >= self.startAt) {
+                self.plainMessage(m);
+            }
+            return;
+        }
+        let t = self.txnOf(top, r.lsn);
+        if (t.aborted) { return; }
+        var rels: list[DecodedRelation] = [];
+        for (relid in recordRelids(r)) {
+            match (t.rels.get(relid)) {
+                Some(rel) => { rels.push(rel); }
+                None => { throw noRelation(relid); }
+            }
+        }
+        self.queue(top, readChange(r, rels));
+    }
+
+    ## ReorderBufferQueueMessage of one that is not transactional: it goes out at once.
+    safe func plainMessage(m: LogicalChange): void {
+        var c = self.ctx;
+        c.enter("message", m.lsn, true, 0, m.lsn, false);
+        var p = c.plugin;
+        let none: DecodedXact? = None;
+        p.message(c, none, m);
+        c.leave();
+    }
+
+    ## ReorderBufferQueueChange.
+    safe modifier func queue(top: int, c: LogicalChange): void {
+        var t = self.txnOf(top, c.lsn);
+        if (t.aborted) { return; }
+        t.changes.push(c);
+        t.touched = true;
+        t.size = t.size + c.size;
+        self.size = self.size + c.size;
+        self.checkMemoryLimit(c.lsn);
+    }
+
+    ## ReorderBufferCheckMemoryLimit. `at`: where the record that is read starts.
+    safe modifier func checkMemoryLimit(at: int): void {
+        let immediate = self.streamingMode == STREAMING_IMMEDIATE;
+        while (self.size >= self.workMem or (immediate and self.size > 0)) {
+            var largest: list[DecodedXact] = [];
+            var most = 0;
+            for (t in self.txns) {
+                if (t.size > most and not t.aborted) {
+                    largest = [t];
+                    most = t.size;
+                }
+            }
+            if (largest.length() == 0) { return; }
+            let t = largest[0];
+            if (not immediate and self.truncatedAborted(t)) { continue; }
+            if (self.ctx.streaming and at >= self.startAt) {
+                self.stream(t);
+            } else {
+                self.spillTxns = self.spillTxns + 1;
+                self.spillCount = self.spillCount + 1;
+                self.spillBytes = self.spillBytes + t.size;
+                self.emptied(t);
+            }
+        }
+    }
+
+    ## The transaction's changes no longer count.
+    modifier func emptied(t0: DecodedXact): void {
+        var t = t0;
+        self.size = self.size - t.size;
+        safe { t.size = 0; }
+    }
+
+    ## ReorderBufferCheckAndTruncateAbortedTXN.
+    safe modifier func truncatedAborted(t0: DecodedXact): bool {
+        var t = t0;
+        if (TransactionIdIsInProgress(t.xid) or TransactionIdDidCommit(t.xid)) { return false; }
+        t.changes = [];
+        t.aborted = true;
+        self.emptied(t);
+        return true;
+    }
+
+    ## The end of a transaction, or its PREPARE.
+    safe modifier func xact(r: XLogRecord): void {
+        let kind = r.body[0];
+        if (r.xid == 0 and kind != XK_PREPARE) { return; }
+        if (kind == XK_PREPARE) {
+            self.prepare(r);
+            return;
+        }
+        let time = r.body[1];
+        let dbOid = r.body[2];
+        let n = r.body[3];
+        let kids = r.body.slice(4, 4 + n);
+        let commit = kind == XK_COMMIT or kind == XK_COMMIT_PREPARED;
+        let twophase = kind == XK_COMMIT_PREPARED or kind == XK_ABORT_PREPARED;
+        if (commit and changesCatalogs(r.body, 4 + n)) {
+            if (dbOid == self.ctx.slot.database) {
+                var t = self.txnOf(r.xid, r.lsn);
+                t.touched = true;
+            }
+        }
+        let found = self.find(r.xid);
+        if (found == None) { return; }
+        var t: DecodedXact = found!;
+        var when = time;
+        if (t.originTime != 0) { when = t.originTime; }
+        let skip = self.needSkip(r.lsn, dbOid, t.originId);
+        if (commit) {
+            if (skip) {
+                self.forget(r.xid);
+                self.restartAt(r.endLsn);
+                return;
+            }
+            keepLive(t, kids);
+            if (twophase and self.decodedAtPrepare(t)) {
+                self.finishPrepared(t, r, when, true);
+            } else {
+                self.replay(t, r.lsn, r.endLsn, when);
+            }
+        } else if (twophase and not skip and self.decodedAtPrepare(t)) {
+            self.finishPrepared(t, r, when, false);
+        } else {
+            self.abort(t, r.endLsn, when);
+        }
+        self.forget(r.xid);
+        self.restartAt(r.endLsn);
+    }
+
+    ## !FilterPrepare at the end of a prepared transaction.
+    safe func decodedAtPrepare(t: DecodedXact): bool { return self.atPrepare(t.xid, t.gid); }
+
+    safe func atPrepare(xid: int, gid: string): bool {
+        var c = self.ctx;
+        if (not c.twophase) { return false; }
+        c.enter("filter_prepare", 0, false, 0, 0, false);
+        var p = c.plugin;
+        let no = p.filterPrepare(c, xid, gid);
+        c.leave();
+        return not no;
+    }
+
+    ## DecodePrepare and ReorderBufferPrepare.
+    safe modifier func prepare(r: XLogRecord): void {
+        let body = r.body;
+        var rd = WordReader(body, 1);
+        let xid = rd.next();
+        let dbOid = rd.next();
+        rd.next();
+        let time = rd.next();
+        let n = rd.next();
+        let kids = rd.ints(n);
+        let gid = rd.text();
+        if (dbOid != self.ctx.slot.database) { return; }
+        var t = self.txnOf(xid, r.lsn);
+        t.gid = gid;
+        if (preparedCatalogs(edits: rd)) { t.touched = true; }
+        if (not self.atPrepare(xid, gid)) { return; }
+        t.finalLsn = r.lsn;
+        t.endLsn = r.endLsn;
+        t.prepareTime = time;
+        if (t.originTime != 0) { t.prepareTime = t.originTime; }
+        t.prepared = true;
+        if (self.needSkip(r.lsn, dbOid, t.originId)) {
+            t.skippedPrepare = true;
+            return;
+        }
+        keepLive(t, kids);
+        self.replay(t, r.lsn, r.endLsn, t.prepareTime);
+        if (not t.sentPrepare and t.touched) { self.callPrepare(t); }
+    }
+
+    ## ReorderBufferFinishPrepared.
+    safe modifier func finishPrepared(t0: DecodedXact, r: XLogRecord, when: int, isCommit: bool): void {
+        var t = t0;
+        let prepareEnd = t.endLsn;
+        let prepareTime = t.prepareTime;
+        if (t.finalLsn < self.twoPhaseAt and isCommit) { self.replay(t, t.finalLsn, t.endLsn, t.prepareTime); }
+        if (not t.touched) { return; }
+        t.finalLsn = r.lsn;
+        t.endLsn = r.endLsn;
+        t.commitTime = when;
+        var c = self.ctx;
+        var p = c.plugin;
+        if (isCommit) {
+            c.enter("commit_prepared", t.finalLsn, true, t.xid, t.endLsn, true);
+            p.commitPrepared(c, t, r.lsn);
+        } else {
+            c.enter("rollback_prepared", t.finalLsn, true, t.xid, t.endLsn, true);
+            p.rollbackPrepared(c, t, prepareEnd, prepareTime);
+        }
+        c.leave();
+    }
+
+    ## ReorderBufferReplay: all of the transaction goes to the plugin.
+    safe modifier func replay(t0: DecodedXact, lsn: int, endLsn: int, when: int): void {
+        var t = t0;
+        t.finalLsn = lsn;
+        t.endLsn = endLsn;
+        t.commitTime = when;
+        if (t.streamed) {
+            self.streamCommit(t);
+            return;
+        }
+        if (not t.touched) { return; }
+        var c = self.ctx;
+        var p = c.plugin;
+        if (t.prepared) {
+            c.enter("begin_prepare", t.firstLsn, true, t.xid, t.firstLsn, false);
+            p.beginPrepare(c, t);
+        } else {
+            c.enter("begin", t.firstLsn, true, t.xid, t.firstLsn, false);
+            p.begin(c, t);
+        }
+        c.leave();
+        self.apply(t, false);
+        self.totalTxns = self.totalTxns + 1;
+        self.totalBytes = self.totalBytes + t.size;
+        if (t.prepared) {
+            self.callPrepare(t);
+            self.emptied(t);
+            t.changes = [];
+        } else {
+            c.enter("commit", t.finalLsn, true, t.xid, t.endLsn, true);
+            p.commit(c, t, t.finalLsn);
+            c.leave();
+        }
+    }
+
+    safe modifier func callPrepare(t0: DecodedXact): void {
+        var t = t0;
+        var c = self.ctx;
+        var p = c.plugin;
+        c.enter("prepare", t.finalLsn, true, t.xid, t.endLsn, true);
+        p.prepare(c, t, t.finalLsn);
+        c.leave();
+        t.sentPrepare = true;
+    }
+
+    ## The changes, one after the other.
+    safe modifier func apply(t: DecodedXact, streaming: bool): void {
+        var c = self.ctx;
+        var p = c.plugin;
+        let changes = t.changes;
+        for (ch in changes) {
+            c.enter(callbackName(ch.kind, streaming), ch.lsn, true, t.xid, ch.lsn, false);
+            if (ch.kind == LOGICAL_TRUNCATE) {
+                if (streaming) { p.streamTruncate(c, t, ch); } else { p.truncate(c, t, ch); }
+            } else if (ch.kind == LOGICAL_MESSAGE) {
+                let some: DecodedXact? = Some(t);
+                if (streaming) { p.streamMessage(c, some, ch); } else { p.message(c, some, ch); }
+            } else {
+                if (streaming) { p.streamChange(c, t, ch); } else { p.change(c, t, ch); }
+            }
+            c.leave();
+        }
+    }
+
+    ## ReorderBufferStreamTXN: what there is of the transaction goes out now.
+    safe modifier func stream(t0: DecodedXact): void {
+        var t = t0;
+        let changes = t.changes;
+        if (changes.length() > 0) {
+            var c = self.ctx;
+            var p = c.plugin;
+            let first = changes[0].lsn;
+            let last = changes[changes.length() - 1].lsn;
+            c.enter("stream_start", first, true, t.xid, first, false);
+            p.streamStart(c, t);
+            c.leave();
+            self.apply(t, true);
+            c.enter("stream_stop", last, true, t.xid, last, false);
+            p.streamStop(c, t);
+            c.leave();
+            for (ch in changes) { if (ch.xid != t.xid) { t.streamedSubs[ch.xid] = true; } }
+        }
+        self.streamCount = self.streamCount + 1;
+        self.streamBytes = self.streamBytes + t.size;
+        if (not t.streamed) {
+            self.streamTxns = self.streamTxns + 1;
+            self.totalTxns = self.totalTxns + 1;
+        }
+        self.totalBytes = self.totalBytes + t.size;
+        t.streamed = true;
+        t.changes = [];
+        self.emptied(t);
+    }
+
+    ## ReorderBufferStreamCommit.
+    safe modifier func streamCommit(t0: DecodedXact): void {
+        var t = t0;
+        self.stream(t);
+        var c = self.ctx;
+        var p = c.plugin;
+        if (t.prepared) {
+            c.enter("stream_prepare", t.finalLsn, true, t.xid, t.endLsn, true);
+            p.streamPrepare(c, t, t.finalLsn);
+            t.sentPrepare = true;
+        } else {
+            c.enter("stream_commit", t.finalLsn, true, t.xid, t.endLsn, true);
+            p.streamCommit(c, t, t.finalLsn);
+        }
+        c.leave();
+    }
+
+    safe func callStreamAbort(t: DecodedXact, xid: int, lsn: int): void {
+        var c = self.ctx;
+        var p = c.plugin;
+        c.enter("stream_abort", lsn, true, xid, lsn, true);
+        p.streamAbort(c, t, xid, lsn);
+        c.leave();
+    }
+
+    ## A subtransaction rolled back.
+    safe modifier func subAbort(r: XLogRecord, top: int): void {
+        let found = self.find(top);
+        if (found == None) { return; }
+        var t: DecodedXact = found!;
+        if (t.streamedSubs.contains(r.xid)) {
+            self.callStreamAbort(t, r.xid, r.endLsn);
+            t.streamedSubs.remove(r.xid);
+        }
+        var kept: list[LogicalChange] = [];
+        var gone = 0;
+        for (c in t.changes) { if (c.xid == r.xid) { gone = gone + c.size; } else { kept.push(c); } }
+        t.changes = kept;
+        if (gone > t.size) { gone = t.size; }
+        t.size = t.size - gone;
+        self.size = self.size - gone;
+    }
+
+    ## ReorderBufferAbort.
+    safe modifier func abort(t0: DecodedXact, lsn: int, when: int): void {
+        var t = t0;
+        t.abortTime = when;
+        if (t.streamed) {
+            for (x in t.streamedSubs.keys()) { self.callStreamAbort(t, x, lsn); }
+            self.callStreamAbort(t, t.xid, lsn);
+        }
+    }
+
+    ## SnapBuildProcessRunningXacts: a transaction that does not run any more, whose end is not in the WAL, was lost
+    ## in a crash.
+    safe modifier func running(r: XLogRecord): void {
+        let n = r.body[1];
+        let xids = r.body.slice(2, 2 + n);
+        var oldest = 0;
+        for (x in xids) { if (oldest == 0 or ((x - oldest) & 2147483648) != 0) { oldest = x; } }
+        self.oldestRunning = oldest;
+        let all = self.txns;
+        for (t in all) {
+            if (xids.contains(t.xid)) { continue; }
+            if (t.streamed) { self.callStreamAbort(t, t.xid, 0); }
+            self.forget(t.xid);
+        }
+        self.restartAt(r.endLsn);
+    }
+
+    ## Reading may start again at the first record of the oldest transaction that has not ended, or here.
+    modifier func restartAt(end: int): void {
+        let p = self.restartPoint(end);
+        let n = self.restartPoints.length();
+        if (n > 0) {
+            if (self.restartPoints[n - 1].restart == p.restart) { return; }
+        }
+        self.restartPoints.push(p);
+    }
+
+    func restartPoint(end: int): RestartPoint {
+        var restart = end;
+        for (t in self.txns) { if (t.firstLsn < restart) { restart = t.firstLsn; } }
+        return RestartPoint(valid = end, restart = restart, catalogXmin = self.oldestRunning);
+    }
+
+    ## The best restart_lsn when everything before `lsn` is confirmed; `end`: how far the WAL was read. 0: none.
+    pub modifier func confirmed(lsn: int, end: int): int {
+        if (lsn >= end) {
+            let p = self.restartPoint(end);
+            self.restartPoints = [];
+            return p.restart;
+        }
+        var best = 0;
+        var kept: list[RestartPoint] = [];
+        for (p in self.restartPoints) { if (p.valid <= lsn) { best = p.restart; } else { kept.push(p); } }
+        self.restartPoints = kept;
+        return best;
+    }
+}
+
+func callbackName(kind: int, streaming: bool): string {
+    var name = "change";
+    if (kind == LOGICAL_TRUNCATE) { name = "truncate"; }
+    if (kind == LOGICAL_MESSAGE) { name = "message"; }
+    if (streaming) { return "stream_" + name; }
+    return name;
+}
+
+## Only the changes of the transaction and of the subtransactions that ended with it stay.
+safe func keepLive(t0: DecodedXact, kids: list[int]): void {
+    var t = t0;
+    var live: dict[int, bool] = {};
+    live[t.xid] = true;
+    for (k in kids) { live[k] = true; }
+    var kept: list[LogicalChange] = [];
+    for (c in t.changes) { if (live.contains(c.xid)) { kept.push(c); } }
+    t.changes = kept;
+}
+
+## Whether the end of a transaction changes a catalog; its locators start at `at`.
+func changesCatalogs(body: list[int], at: int): bool {
+    let p = at + 1 + body[at] * 2;
+    if (p + 1 >= body.length()) { return false; }
+    return body[p] > 0 or body[p + 1] > 0;
+}
+
+## The same for a PREPARE record that is read up to its locators.
+safe func preparedCatalogs(edits rd: WordReader): bool {
+    let a = rd.next();
+    rd.ints(a * 2);
+    let b = rd.next();
+    rd.ints(b * 2);
+    let locks = rd.next();
+    rd.ints(locks * 6);
+    let ins = rd.next();
+    return ins > 0 or rd.next() > 0;
+}

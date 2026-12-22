@@ -1,0 +1,331 @@
+@mode(host.dual)
+
+# Synchronous replication: a commit waits until enough standbys have confirmed its WAL. A committing session puts itself
+# on a queue; the WAL senders take it off when their standby's answer says so. Upstream:
+# src/backend/replication/syncrep.c.
+
+from backend.access.transam.xlogshared import (SYNCHRONOUS_COMMIT_LOCAL_FLUSH, SYNCHRONOUS_COMMIT_REMOTE_APPLY,
+    SYNCHRONOUS_COMMIT_REMOTE_FLUSH, SYNCHRONOUS_COMMIT_REMOTE_WRITE);
+from backend.replication.syncrep_gram import (SyncRepConfig, SYNC_REP_PRIORITY, parseSyncRepConfig);
+from backend.replication.walsender_state import (WalSnd, walSndControl, SYNC_REP_WAIT_APPLY, SYNC_REP_WAIT_FLUSH,
+    SYNC_REP_WAIT_WRITE, WALSNDSTATE_STOPPING, WALSNDSTATE_STREAMING);
+from backend.storage.lmgr.lock_table import (LockBackend);
+from backend.storage.lmgr.proc import (sleepOnLatch);
+from backend.utils.errcodes import (ERRCODE_ADMIN_SHUTDOWN);
+from backend.utils.error.elog import (ErrorData);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.adt.datetime import (asciiLower);
+
+const NOT_REPLICATED: string =
+    "The transaction has already committed locally, but might not have been replicated to the standby.";
+
+## A session on one of the queues.
+class SyncRepWaiter {
+    pub let be: LockBackend;
+    pub let lsn: int;
+    pub var done: bool = false;
+
+    pub func constructor(be: LockBackend, lsn: int) {
+        self.be = be;
+        self.lsn = lsn;
+    }
+}
+
+## The part of WalSndCtl that syncrep.c uses, and SyncRepConfig.
+class SyncRepControl {
+    ## SYNC_STANDBY_DEFINED: there are synchronous standbys to wait for.
+    pub var defined: bool = false;
+    pub var names: string = "";
+    pub var config: SyncRepConfig;
+    ## Counts the changes of the setting.
+    pub var version: int = 0;
+    ## What the synchronous standbys have confirmed, by SYNC_REP_WAIT_*, and who waits for more, the smallest LSN first.
+    pub var lsn: list[int] = [0, 0, 0];
+    pub var writeQueue: list[SyncRepWaiter] = [];
+    pub var flushQueue: list[SyncRepWaiter] = [];
+    pub var applyQueue: list[SyncRepWaiter] = [];
+
+    pub func constructor() { self.config = SyncRepConfig(); }
+
+    pub func queue(mode: int): list[SyncRepWaiter] {
+        if (mode == SYNC_REP_WAIT_WRITE) { return self.writeQueue; }
+        if (mode == SYNC_REP_WAIT_FLUSH) { return self.flushQueue; }
+        return self.applyQueue;
+    }
+
+    pub modifier func setQueue(mode: int, q: list[SyncRepWaiter]): void {
+        if (mode == SYNC_REP_WAIT_WRITE) {
+            self.writeQueue = q;
+        } else if (mode == SYNC_REP_WAIT_FLUSH) {
+            self.flushQueue = q;
+        } else {
+            self.applyQueue = q;
+        }
+    }
+
+    ## SyncRepWakeQueue: those who waited for no more than what is confirmed go on; with `all` everyone.
+    pub modifier func wake(all: bool, mode: int): void {
+        let upTo = self.lsn[mode];
+        var left: list[SyncRepWaiter] = [];
+        for (w in self.queue(mode)) {
+            if (not all and w.lsn > upTo) {
+                left.push(w);
+                continue;
+            }
+            var x = w;
+            var be = w.be;
+            safe {
+                x.done = true;
+                be.latch = true;
+            }
+        }
+        self.setQueue(mode, left);
+    }
+}
+
+let SYNC_REP: SyncRepControl = SyncRepControl();
+
+func syncRep(): SyncRepControl { return SYNC_REP; }
+
+## How often synchronous_standby_names has changed: the WAL senders look again then (SyncRepInitConfig).
+pub func syncRepVersion(): int { return syncRep().version; }
+
+## SyncRepUpdateSyncStandbysDefined, at the start and after a reload: `names` is synchronous_standby_names.
+pub safe func setSyncStandbyNames(names: string, maxWalSenders: int): void {
+    var c = syncRep();
+    if (c.names == names) { return; }
+    c.names = names;
+    c.version = c.version + 1;
+    if (names == "") {
+        c.config = SyncRepConfig();
+    } else {
+        let parsed = parseSyncRepConfig(names);
+        c.config = parsed;
+    }
+    # (SyncRepRequested: without WAL senders nobody waits)
+    c.defined = names != "" and maxWalSenders > 0;
+    if (not c.defined) { for (var i = 0; i < 3; i = i + 1) { c.wake(true, i); } }
+}
+
+pub func syncStandbysDefined(): bool { return syncRep().defined; }
+
+## synchronous_commit as a number.
+pub func syncCommitLevel(name: string): int {
+    if (name == "off") { return 0; }
+    if (name == "local") { return SYNCHRONOUS_COMMIT_LOCAL_FLUSH; }
+    if (name == "remote_write") { return SYNCHRONOUS_COMMIT_REMOTE_WRITE; }
+    if (name == "remote_apply") { return SYNCHRONOUS_COMMIT_REMOTE_APPLY; }
+    return SYNCHRONOUS_COMMIT_REMOTE_FLUSH;
+}
+
+func waitMode(level: int): int {
+    if (level == SYNCHRONOUS_COMMIT_REMOTE_WRITE) { return SYNC_REP_WAIT_WRITE; }
+    if (level == SYNCHRONOUS_COMMIT_REMOTE_FLUSH) { return SYNC_REP_WAIT_FLUSH; }
+    return SYNC_REP_WAIT_APPLY;
+}
+
+func waitCanceled(sqlstate: string, message: string, line: int): ErrorData {
+    return ErrorData(severity = "WARNING", sqlstate = sqlstate, message = message, detail = NOT_REPLICATED,
+        file = "syncrep.c", line = line, routine = "SyncRepWaitForLSN");
+}
+
+## How a session commits: its synchronous_commit, and where a warning goes.
+pub class CommitSync {
+    pub let level: int;
+    let be: LockBackend;
+    let notices: NoticeSink;
+
+    pub func constructor(level: int, be: LockBackend, notices: NoticeSink) {
+        self.level = level;
+        self.be = be;
+        self.notices = notices;
+    }
+
+    ## SyncRepWaitForLSN: until enough standbys have the WAL up to `lsn`; `commit`: the record ends a transaction.
+    pub safe func wait(lsn: int, commit: bool): void {
+        var c = syncRep();
+        if (self.level <= SYNCHRONOUS_COMMIT_LOCAL_FLUSH or not c.defined) { return; }
+        var mode = waitMode(self.level);
+        # an apply is waited for only when there is something to see
+        if (not commit and mode > SYNC_REP_WAIT_FLUSH) { mode = SYNC_REP_WAIT_FLUSH; }
+        if (lsn <= c.lsn[mode]) { return; }
+        var be = self.be;
+        var out = self.notices;
+        let me = SyncRepWaiter(be, lsn);
+        c.setQueue(mode, queueWith(c.queue(mode), me));
+        be.latch = false;
+        while (not me.done) {
+            if (be.procDie) {
+                out.emit(waitCanceled(ERRCODE_ADMIN_SHUTDOWN, "canceling the wait for synchronous replication and " +
+                    "terminating connection due to administrator command", 312));
+                break;
+            }
+            if (be.queryCancel) {
+                be.queryCancel = false;
+                out.emit(waitCanceled("01000", "canceling wait for synchronous replication due to user request", 330));
+                break;
+            }
+            be.waitEventType = "IPC";
+            be.waitEvent = "SyncRep";
+            if (not be.latch) { sleepOnLatch(be, -1); }
+            be.latch = false;
+            be.waitEventType = "";
+            be.waitEvent = "";
+        }
+        if (not me.done) { c.setQueue(mode, queueWithout(c.queue(mode), be.pid)); }
+    }
+}
+
+## SyncRepQueueInsert: behind those that wait for no more.
+func queueWith(q: list[SyncRepWaiter], me: SyncRepWaiter): list[SyncRepWaiter] {
+    var out: list[SyncRepWaiter] = [];
+    var placed = false;
+    for (w in q) {
+        if (not placed and w.lsn > me.lsn) {
+            out.push(me);
+            placed = true;
+        }
+        out.push(w);
+    }
+    if (not placed) { out.push(me); }
+    return out;
+}
+
+func queueWithout(q: list[SyncRepWaiter], pid: int): list[SyncRepWaiter] {
+    var out: list[SyncRepWaiter] = [];
+    for (w in q) { if (w.be.pid != pid) { out.push(w); } }
+    return out;
+}
+
+## SyncRepGetStandbyPriority for a standby that calls itself `name`: 0 when it is not a synchronous one.
+pub func syncStandbyPriority(name: string): int {
+    let c = syncRep();
+    if (not c.defined) { return 0; }
+    let cfg = c.config;
+    let lower = asciiLower(name);
+    for (var i = 0; i < cfg.members.length(); i = i + 1) {
+        if (cfg.members[i] == "*" or asciiLower(cfg.members[i]) == lower) {
+            if (cfg.method == SYNC_REP_PRIORITY) { return i + 1; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+## SyncRepGetCandidateStandbys: the WAL senders whose standbys count now.
+pub func syncCandidates(): list[WalSnd] {
+    var out: list[WalSnd] = [];
+    let c = syncRep();
+    if (c.names == "") { return out; }
+    let ctl = walSndControl();
+    for (w in ctl.walsnds) {
+        if (w.state != WALSNDSTATE_STREAMING and w.state != WALSNDSTATE_STOPPING) { continue; }
+        if (w.sync_standby_priority == 0 or w.flush == 0) { continue; }
+        out.push(w);
+    }
+    let cfg = c.config;
+    if (cfg.method != SYNC_REP_PRIORITY or out.length() <= cfg.numSync) { return out; }
+    # the numSync ones with the smallest priority numbers, the older connection first among equals
+    var best: list[WalSnd] = [];
+    var after = 0;
+    while (best.length() < cfg.numSync) {
+        var least = 0;
+        for (w in out) {
+            let p = w.sync_standby_priority;
+            if (p > after and (least == 0 or p < least)) { least = p; }
+        }
+        if (least == 0) { break; }
+        for (w in out) {
+            if (w.sync_standby_priority == least and best.length() < cfg.numSync) { best.push(w); }
+        }
+        after = least;
+    }
+    return best;
+}
+
+## The `nth` largest of `xs` (from 1 on).
+func nthLatest(xs: list[int], nth: int): int {
+    for (x in xs) {
+        var more = 0;
+        var same = 0;
+        for (y in xs) {
+            if (y > x) { more = more + 1; }
+            if (y == x) { same = same + 1; }
+        }
+        if (more < nth and nth <= more + same) { return x; }
+    }
+    return 0;
+}
+
+## What a WAL sender keeps for synchronous replication.
+pub class SyncRepSender {
+    let me: WalSnd;
+    var version: int = -1;
+    var announceTakeover: bool = true;
+
+    pub func constructor(me: WalSnd) { self.me = me; }
+
+    ## SyncRepInitConfig when the setting has changed: true then.
+    pub safe modifier func look(): bool {
+        let v = syncRepVersion();
+        if (v == self.version) { return false; }
+        self.version = v;
+        var w = self.me;
+        w.sync_standby_priority = syncStandbyPriority(w.applicationName);
+        return true;
+    }
+
+    ## SyncRepReleaseWaiters: the standby has answered. The result: lines for the server log.
+    pub safe modifier func release(): list[ErrorData] {
+        var log: list[ErrorData] = [];
+        let w = self.me;
+        let state = w.state;
+        if (w.sync_standby_priority == 0 or (state != WALSNDSTATE_STREAMING and state != WALSNDSTATE_STOPPING) or
+                w.flush == 0) {
+            self.announceTakeover = true;
+            return log;
+        }
+        let found = syncCandidates();
+        var amSync = false;
+        for (x in found) { if (x.pid == w.pid) { amSync = true; } }
+        var c = syncRep();
+        let cfg = c.config;
+        if (self.announceTakeover and amSync) {
+            self.announceTakeover = false;
+            if (cfg.method == SYNC_REP_PRIORITY) {
+                log.push(takeover("standby \"" + w.applicationName + "\" is now a synchronous standby with priority " +
+                    w.sync_standby_priority.to_string(), 537));
+            } else {
+                log.push(takeover("standby \"" + w.applicationName +
+                    "\" is now a candidate for quorum synchronous standby",
+                    541));
+            }
+        }
+        if (not amSync or found.length() < cfg.numSync) {
+            self.announceTakeover = not amSync;
+            return log;
+        }
+        # the oldest position among the synchronous standbys, or with ANY the numSync-th latest
+        var nth = found.length();
+        if (cfg.method != SYNC_REP_PRIORITY) { nth = cfg.numSync; }
+        for (var mode = 0; mode < 3; mode = mode + 1) {
+            var at: list[int] = [];
+            for (x in found) {
+                if (mode == SYNC_REP_WAIT_WRITE) { at.push(x.write); }
+                if (mode == SYNC_REP_WAIT_FLUSH) { at.push(x.flush); }
+                if (mode == SYNC_REP_WAIT_APPLY) { at.push(x.apply); }
+            }
+            let lsn = nthLatest(at, nth);
+            if (c.lsn[mode] < lsn) {
+                c.lsn[mode] = lsn;
+                c.wake(false, mode);
+            }
+        }
+        return log;
+    }
+}
+
+func takeover(message: string, line: int): ErrorData {
+    return ErrorData(severity = "LOG", sqlstate = "00000", message = message, file = "syncrep.c", line = line,
+        routine = "SyncRepReleaseWaiters");
+}

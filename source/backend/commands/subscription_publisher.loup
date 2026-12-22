@@ -1,0 +1,294 @@
+@mode(host.dual)
+
+# What CREATE, ALTER and DROP SUBSCRIPTION ask the publisher, and what they make of the answers. Upstream:
+# src/backend/commands/subscriptioncmds.c (check_publications, check_publications_origin_tables,
+# check_publications_origin_sequences, CheckPubDeadTupleRetention, fetch_relation_list, ReplicationSlotDropAtPubNode)
+# and src/backend/executor/execReplication.c (CheckSubscriptionTargetRel).
+
+from backend.catalog.catstore import (Datum);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relpersistence);
+from backend.catalog.generated.syscache_ids import (RELOID);
+from backend.catalog.pg_subscription import (GetPublicationsStr);
+from backend.parser.gram_support import (pg_strcasecmp);
+from backend.replication.libpqwalreceiver.libpqwalreceiver import (PublisherConn, WALRCV_ERROR, WALRCV_OK_COMMAND,
+    WALRCV_OK_TUPLES);
+from backend.statistics.stat_utils import (statsRelkindNotSupportedDetail);
+from backend.utils.adt.varlena import (quote_literal_cstr);
+from backend.utils.cache.lsyscache import (get_namespace_name, get_rel_name, get_rel_namespace, get_rel_relkind);
+from backend.utils.cache.syscache import (SearchSysCache1, SysCache);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_WRONG_OBJECT_TYPE);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.notices import (NoticeSink);
+
+const FIRST_UNPINNED_OID: int = 12000;
+
+func publisherError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message,
+        file = "subscriptioncmds.c", line = line, routine = routine));
+}
+
+func isNoneOrigin(origin: string): bool { return pg_strcasecmp(Some(origin), Some("none")) == 0; }
+
+## check_publications.
+pub safe func check_publications(conn: PublisherConn, publications: list[string], notices: NoticeSink): void {
+    let cmd = "SELECT t.pubname FROM\n pg_catalog.pg_publication t WHERE\n t.pubname IN (" +
+        GetPublicationsStr(publications, true) + ")";
+    let res = conn.exec(cmd);
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw publisherError(ERRCODE_INTERNAL_ERROR, "could not receive list of publications from the publisher: " +
+            res.err, 571, "check_publications");
+    }
+    var there: list[string] = [];
+    for (var i = 0; i < res.rows.length(); i = i + 1) { there.push(res.text(i, 0)); }
+    var missing: list[string] = [];
+    for (p in publications) { if (not there.contains(p)) { missing.push(p); } }
+    if (missing.length() == 0) { return; }
+    var said = "publication " + GetPublicationsStr(missing, false) + " does not exist on the publisher";
+    if (missing.length() > 1) {
+        said = "publications " + GetPublicationsStr(missing, false) + " do not exist on the publisher";
+    }
+    var ns = notices;
+    ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_UNDEFINED_OBJECT, message = said,
+        file = "subscriptioncmds.c", line = 604, routine = "check_publications"));
+}
+
+## The conditions that leave the relations `known` here out.
+func withoutKnown(cache: SysCache, known: list[int]): string {
+    var out = "";
+    for (relid in known) {
+        # the relation may have been dropped concurrently
+        let name = get_rel_name(cache, relid);
+        if (name == None) { continue; }
+        let schema = get_namespace_name(cache, get_rel_namespace(cache, relid));
+        if (schema == None) { continue; }
+        out = out + "AND NOT (N.nspname = " + quote_literal_cstr(schema ?? "") + " AND C.relname = " +
+            quote_literal_cstr(name ?? "") + ")\n";
+    }
+    return out;
+}
+
+## The publications the publisher answers with, each once; an error `what` when it has no answer.
+safe func namedPublications(conn: PublisherConn, cmd: string, what: string, line: int, routine: string): list[string] {
+    let res = conn.exec(cmd);
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw publisherError(ERRCODE_CONNECTION_FAILURE, "could not receive list of replicated " + what +
+            " from the publisher: " + res.err, line, routine);
+    }
+    var out: list[string] = [];
+    for (var i = 0; i < res.rows.length(); i = i + 1) {
+        let name = res.text(i, 0);
+        if (not out.contains(name)) { out.push(name); }
+    }
+    return out;
+}
+
+func otherOriginsDetail(names: list[string], what: string): string {
+    if (names.length() == 1) {
+        return "The subscription subscribes to a publication (" + GetPublicationsStr(names, false) +
+            ") that contains " + what + " other subscriptions.";
+    }
+    return "The subscription subscribes to publications (" + GetPublicationsStr(names, false) + ") that contain " +
+        what + " other subscriptions.";
+}
+
+## check_publications_origin_tables. `known`: the tables that are in the subscription already.
+pub safe func check_publications_origin_tables(cache: SysCache, conn: PublisherConn, publications: list[string],
+        copyData: bool, retainDeadTuples: bool, origin: string, known: list[int], subname: string,
+        notices: NoticeSink): void {
+    let originNone = isNoneOrigin(origin);
+    let checkRdt = retainDeadTuples and not originNone;
+    let checkSync = copyData and originNone;
+    if (not checkRdt and not checkSync) { return; }
+    var cmd = "SELECT DISTINCT P.pubname AS pubname\n" +
+        "FROM pg_publication P,\n" +
+        "     LATERAL pg_get_publication_tables(P.pubname) GPT\n" +
+        "     JOIN pg_subscription_rel PS ON (GPT.relid = PS.srrelid OR" +
+        "     GPT.relid IN (SELECT relid FROM pg_partition_ancestors(PS.srrelid) UNION" +
+        "                   SELECT relid FROM pg_partition_tree(PS.srrelid))),\n" +
+        "     pg_class C JOIN pg_namespace N ON (N.oid = C.relnamespace)\n" +
+        "WHERE C.oid = GPT.relid AND P.pubname IN (" + GetPublicationsStr(publications, true) + ")\n";
+    if (checkSync) { cmd = cmd + withoutKnown(cache, known); }
+    let names = namedPublications(conn, cmd, "tables", 3029, "check_publications_origin_tables");
+    if (names.length() == 0) { return; }
+    let detail = otherOriginsDetail(names, "tables that are written to by");
+    var ns = notices;
+    if (checkSync) {
+        ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "subscription \"" + subname + "\" requested copy_data with origin = NONE but might copy data " +
+                "that had a different origin", detail = detail,
+            hint = "Verify that initial data copied from the publisher tables did not come from other origins.",
+            file = "subscriptioncmds.c", line = 3068, routine = "check_publications_origin_tables"));
+    } else {
+        ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "subscription \"" + subname + "\" enabled retain_dead_tuples but might not reliably detect " +
+                "conflicts for changes from different origins", detail = detail,
+            hint = "Consider using origin = NONE or disabling retain_dead_tuples.", file = "subscriptioncmds.c",
+            line = 3077, routine = "check_publications_origin_tables"));
+    }
+}
+
+## check_publications_origin_sequences.
+pub safe func check_publications_origin_sequences(cache: SysCache, conn: PublisherConn, publications: list[string],
+        copyData: bool, origin: string, known: list[int], subname: string, notices: NoticeSink): void {
+    if (not copyData or not isNoneOrigin(origin) or conn.serverVersion() < 190000) { return; }
+    let cmd = "SELECT DISTINCT P.pubname AS pubname\n" +
+        "FROM pg_publication P,\n" +
+        "     LATERAL pg_get_publication_sequences(P.pubname) GPS\n" +
+        "     JOIN pg_subscription_rel PS ON (GPS.relid = PS.srrelid),\n" +
+        "     pg_class C JOIN pg_namespace N ON (N.oid = C.relnamespace)\n" +
+        "WHERE C.oid = GPS.relid AND P.pubname IN (" + GetPublicationsStr(publications, true) + ")\n" +
+        withoutKnown(cache, known);
+    let names = namedPublications(conn, cmd, "sequences", 3168, "check_publications_origin_sequences");
+    if (names.length() == 0) { return; }
+    let detail = otherOriginsDetail(names, "sequences that are synchronized from");
+    var ns = notices;
+    ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        message = "subscription \"" + subname + "\" requested origin = NONE but might synchronize sequence values " +
+            "that had a different origin", detail = detail,
+        hint = "Verify that the initial values copied from the publisher sequences did not come from other origins.",
+        file = "subscriptioncmds.c", line = 3200, routine = "check_publications_origin_sequences"));
+}
+
+## CheckPubDeadTupleRetention.
+pub safe func CheckPubDeadTupleRetention(conn: PublisherConn): void {
+    if (conn.serverVersion() < 190000) {
+        throw publisherError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot enable retain_dead_tuples if the " +
+            "publisher is running a version earlier than PostgreSQL 19", 3240, "CheckPubDeadTupleRetention");
+    }
+    let res = conn.exec("SELECT pg_is_in_recovery()");
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw publisherError(ERRCODE_CONNECTION_FAILURE, "could not obtain recovery progress from the publisher: " +
+            res.err, 3247, "CheckPubDeadTupleRetention");
+    }
+    if (res.rows.length() == 0) {
+        throw publisherError(ERRCODE_INTERNAL_ERROR, "failed to fetch tuple for the recovery progress", 3254,
+            "CheckPubDeadTupleRetention");
+    }
+    if (res.text(0, 0) == "t") {
+        throw publisherError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot enable retain_dead_tuples if the publisher is " +
+            "in recovery", 3259, "CheckPubDeadTupleRetention");
+    }
+}
+
+## PublicationRelKind: a relation the publisher publishes.
+pub class PublishedRelation {
+    pub let schema: string;
+    pub let name: string;
+    pub let relkind: string;
+
+    pub func constructor(schema: string, name: string, relkind: string) {
+        self.schema = schema;
+        self.name = name;
+        self.relkind = relkind;
+    }
+}
+
+func hasPublished(all: list[PublishedRelation], schema: string, name: string): bool {
+    for (r in all) { if (r.schema == schema and r.name == name) { return true; } }
+    return false;
+}
+
+## fetch_relation_list.
+pub safe func fetch_relation_list(conn: PublisherConn, publications: list[string]): list[PublishedRelation] {
+    let version = conn.serverVersion();
+    let columnLists = version >= 150000;
+    let names = GetPublicationsStr(publications, true);
+    var cmd = "";
+    if (version >= 160000) {
+        cmd = "SELECT DISTINCT n.nspname, c.relname, c.relkind, gpt.attrs\n" +
+            "   FROM pg_class c\n" +
+            "         JOIN pg_namespace n ON n.oid = c.relnamespace\n" +
+            "         JOIN ( SELECT (pg_get_publication_tables(VARIADIC array_agg(pubname::text))).*\n" +
+            "                FROM pg_publication\n" +
+            "                WHERE pubname IN ( " + names + " )) AS gpt\n" +
+            "             ON gpt.relid = c.oid\n";
+        if (version >= 190000) {
+            cmd = cmd + "UNION ALL\n" +
+                "  SELECT DISTINCT s.schemaname, s.sequencename, 'S'::\"char\" AS relkind, NULL::int2vector AS attrs\n" +
+                "  FROM pg_catalog.pg_publication_sequences s\n" +
+                "  WHERE s.pubname IN ( " + names + " )";
+        }
+    } else {
+        cmd = "SELECT DISTINCT t.schemaname, t.tablename, 'r'::\"char\" AS relkind \n";
+        if (columnLists) { cmd = cmd + ", t.attnames\n"; }
+        cmd = cmd + "FROM pg_catalog.pg_publication_tables t\n WHERE t.pubname IN ( " + names + " )";
+    }
+    let res = conn.exec(cmd);
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw publisherError(ERRCODE_CONNECTION_FAILURE, "could not receive list of replicated tables from the " +
+            "publisher: " + res.err, 3430, "fetch_relation_list");
+    }
+    var out: list[PublishedRelation] = [];
+    for (var i = 0; i < res.rows.length(); i = i + 1) {
+        let schema = res.text(i, 0);
+        let name = res.text(i, 1);
+        let kind = res.text(i, 2);
+        if (kind != "S" and columnLists and hasPublished(out, schema, name)) {
+            throw publisherError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot use different column lists for table \"" +
+                schema + "." + name + "\" in different publications", 3458, "fetch_relation_list");
+        }
+        out.push(PublishedRelation(schema, name, kind));
+    }
+    return out;
+}
+
+## ReplicationSlotDropAtPubNode. With `missingOk` a slot that is not there is only logged.
+pub safe func ReplicationSlotDropAtPubNode(conn: PublisherConn, slotname: string, missingOk: bool,
+        notices: NoticeSink): void {
+    let res = conn.exec("DROP_REPLICATION_SLOT \"" + slotname.replace("\"", "\"\"") + "\" WAIT");
+    var ns = notices;
+    if (res.status == WALRCV_OK_COMMAND) {
+        ns.emit(ErrorData(severity = "NOTICE", sqlstate = "00000", message = "dropped replication slot \"" + slotname +
+            "\" on publisher", file = "subscriptioncmds.c", line = 2738, routine = "ReplicationSlotDropAtPubNode"));
+    } else if (res.status == WALRCV_ERROR and missingOk and res.sqlstate == ERRCODE_UNDEFINED_OBJECT) {
+        ns.emit(ErrorData(severity = "LOG", sqlstate = "00000", message = "could not drop replication slot \"" +
+            slotname + "\" on publisher: " + res.err, file = "subscriptioncmds.c", line = 2747,
+            routine = "ReplicationSlotDropAtPubNode"));
+    } else {
+        throw publisherError(ERRCODE_CONNECTION_FAILURE, "could not drop replication slot \"" + slotname +
+            "\" on publisher: " + res.err, 2754, "ReplicationSlotDropAtPubNode");
+    }
+}
+
+# ---------------------------------------------------------------- the relation here
+
+func targetError(sqlstate: string, message: string, detail: string, line: int): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail,
+        file = "execReplication.c", line = line, routine = "CheckSubscriptionTargetRel"));
+}
+
+func sequenceOrTable(relkind: string): string {
+    if (relkind == "S") { return "sequence"; }
+    return "table";
+}
+
+## CheckSubscriptionTargetRel: the relation `relid` can take the changes of the publisher's.
+pub safe func CheckSubscriptionTargetRel(cache: SysCache, relid: int, remoteKind: string, schema: string,
+        name: string): void {
+    let localKind = get_rel_relkind(cache, relid);
+    let refused = "cannot use relation \"" + schema + "." + name + "\" as logical replication target";
+    if (localKind != "r" and localKind != "p" and localKind != "S") {
+        throw targetError(ERRCODE_WRONG_OBJECT_TYPE, refused, statsRelkindNotSupportedDetail(localKind), 1229);
+    }
+    if (relid < FIRST_UNPINNED_OID) {
+        throw targetError(ERRCODE_WRONG_OBJECT_TYPE, refused, "This operation is not supported for system tables.",
+            1244);
+    }
+    let key = Datum.Int(relid);
+    match (SearchSysCache1(cache, RELOID, key)) {
+        Some(t) => {
+            if (t.getText(Anum_pg_class_relpersistence) == "t") {
+                throw targetError(ERRCODE_WRONG_OBJECT_TYPE, refused,
+                    "This operation is not supported for temporary tables.", 1256);
+            }
+        }
+        None => { }
+    }
+    if ((localKind == "S") != (remoteKind == "S")) {
+        throw targetError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "relation \"" + schema + "." + name +
+            "\" type mismatch: source \"" + sequenceOrTable(remoteKind) + "\", target \"" +
+            sequenceOrTable(localKind) + "\"", "", 1269);
+    }
+}

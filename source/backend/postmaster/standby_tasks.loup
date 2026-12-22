@@ -1,0 +1,273 @@
+@mode(host.native)
+
+# Archive recovery and standby mode as tasks beside the sessions: the startup process, which replays the WAL and lets
+# read-only sessions in once that is possible, and the WAL receiver. Upstream: src/backend/postmaster/startup.c, the
+# PM_RECOVERY and PM_HOT_STANDBY states of src/backend/postmaster/postmaster.c, and WalReceiverMain.
+
+import system.time;
+from core.time import (Duration, sleep);
+from backend.access.transam.recovery_state import (WALRCV_STARTING, WALRCV_STOPPED, recoveryState);
+from backend.access.transam.standby_source import (StandbySettings);
+from backend.access.transam.xlog import (FinishStartup, RECOVERY_DONE, RECOVERY_WAITS, RecoveryRun);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.catalog.catxact import (catalogStore, enableCatalogSizes);
+from backend.storage.file.reinit import (ResetUnloggedRelations);
+from backend.postmaster.startup import (controlSettings, runRecoveryEndCommand);
+from backend.replication.walreceiver import (RECEIVER_BUSY, RECEIVER_ENDED, ReceiverSettings, WalReceiver);
+from backend.tcop.postgres import (ServerContext);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.server_log import (joinedReport, logReport, serverLog);
+from backend.utils.init.datadir import (removeLockFile, setLockFileStatus);
+from backend.utils.misc.guc import (GucSession);
+from contrib.module_init import (modulesStart);
+from interfaces.libpq.libpq_int import (LibpqSockets);
+from interfaces.libpq.libpq_sys import (SysSockets);
+from port.signals_sys import (getpid);
+
+## The recovery that a server started with, until it is over.
+pub class RecoveryTasks {
+    pub let run: RecoveryRun;
+    pub let ctx: ServerContext;
+    pub let dataDir: string;
+    ## A shutdown was asked for; `stopped`: the replay and the receiver stand still.
+    pub var stopping: bool = false;
+    pub var replayStopped: bool = false;
+    pub var receiverStopped: bool = false;
+    ## The configuration files were read again.
+    pub var reloaded: bool = false;
+    var sizesOn: bool = false;
+
+    pub func constructor(run: RecoveryRun, ctx: ServerContext, dataDir: string) {
+        self.run = run;
+        self.ctx = ctx;
+        self.dataDir = dataDir;
+    }
+
+    ## What sessions need of the server besides the replayed state.
+    pub safe modifier func openToSessions(): void {
+        if (self.sizesOn) { return; }
+        self.sizesOn = true;
+        enableCatalogSizes();
+        self.ctx.setCatalog(catalogStore(1).current);
+        modulesStart(xlogShared().store, self.ctx.settings, getpid());
+    }
+}
+
+pub func standbySettingsOf(g: GucSession): StandbySettings {
+    var s = StandbySettings();
+    safe {
+        s.conninfo = g.stringValue("primary_conninfo");
+        s.slotname = g.stringValue("primary_slot_name");
+        s.temporarySlot = g.boolValue("wal_receiver_create_temp_slot");
+        s.retryInterval = g.intValue("wal_retrieve_retry_interval");
+        s.applyDelay = g.intValue("recovery_min_apply_delay");
+    }
+    return s;
+}
+
+func readReceiverSettings(g: GucSession, s0: ReceiverSettings): void {
+    var s = s0;
+    safe {
+        s.timeoutMs = g.intValue("wal_receiver_timeout");
+        s.statusInterval = g.intValue("wal_receiver_status_interval");
+        s.feedback = g.boolValue("hot_standby_feedback");
+        s.name = g.stringValue("cluster_name");
+        if (s.name == "") { s.name = "walreceiver"; }
+        s.archiveAlways = g.stringValue("archive_mode") == "always";
+        s.retryInterval = g.intValue("wal_retrieve_retry_interval");
+    }
+}
+
+func takeRunLog(t: RecoveryTasks): void {
+    var res = t.run.res;
+    let lines = res.log;
+    if (lines.length() == 0) { return; }
+    safe { res.log = []; }
+    for (m in lines) { logReport("startup", joinedReport(m)); }
+}
+
+func stopServer(t: RecoveryTasks, code: int): void {
+    safe { removeLockFile(t.dataDir); }
+    if (code == 0) { serverLog("database system is shut down"); }
+    exit(code);
+}
+
+## StartupXLOG after the replay: the server becomes one that writes.
+func recoveryEnded(t0: RecoveryTasks): void {
+    var t = t0;
+    let run = t.run;
+    let res = run.res;
+    let settings = t.ctx.settings;
+    if (res.failure != "") {
+        var f = joinedReport(res.failure);
+        logReport("startup", ErrorData(severity = "FATAL", sqlstate = f.sqlstate, message = f.message,
+            hint = f.hint));
+        stopServer(t, 1);
+    }
+    if (res.shutdown) {
+        serverLog("shutdown at recovery target");
+        stopServer(t, 0);
+    }
+    safe {
+        run.finish();
+        takeRunLog(t);
+        t.openToSessions();
+        xlogShared().control.settings = controlSettings(settings);
+        FinishStartup(true);
+        runRecoveryEndCommand(settings);
+        ResetUnloggedRelations(t.ctx.superuser);
+        t.ctx.setCatalog(catalogStore(1).current);
+    }
+    safe { t.ctx.accept(); }
+    serverLog("database system is ready to accept connections");
+    setLockFileStatus(t.dataDir, "ready   ");
+}
+
+## CheckRecoveryConsistency's last part: read-only sessions may come.
+func beginHotStandby(t0: RecoveryTasks): void {
+    var t = t0;
+    var rs = recoveryState();
+    safe {
+        rs.hotStandby = true;
+        t.openToSessions();
+    }
+    safe { t.ctx.accept(); }
+    serverLog("database system is ready to accept read-only connections");
+    setLockFileStatus(t.dataDir, "ready   ");
+}
+
+## The startup process: replays until there is nothing left, or the server is promoted or shut down.
+pub async func recoveryLoop(t0: RecoveryTasks): Task[void] {
+    var t = t0;
+    var run = t.run;
+    let settings = t.ctx.settings;
+    let hot = settings.boolValue("hot_standby");
+    if (not hot) { setLockFileStatus(t.dataDir, "standby "); }
+    var rs = recoveryState();
+    safe {
+        var src = run.source;
+        src.newSettings(standbySettingsOf(settings));
+    }
+    try {
+        safe { run.begin(); }
+        takeRunLog(t);
+        while (true) {
+            if (t.stopping) {
+                safe { t.replayStopped = true; }
+                return;
+            }
+            if (t.reloaded) {
+                safe { t.reloaded = false; }
+                safe {
+                    var src = run.source;
+                    if (src.newSettings(standbySettingsOf(settings))) {
+                        serverLog("WAL receiver process shutdown requested");
+                    }
+                }
+            }
+            if (rs.promoteAsked and not rs.promoteTriggered) {
+                serverLog("received promote request");
+                safe { rs.promoteTriggered = true; }
+            }
+            let until = system.time.monotonicNs() + 5000000;
+            var what = 0;
+            while (what != RECOVERY_WAITS and what != RECOVERY_DONE and system.time.monotonicNs() < until) {
+                safe { what = run.step(); }
+                if (hot and rs.consistent and rs.snapshotReady and not rs.hotStandby and what != RECOVERY_DONE) {
+                    takeRunLog(t);
+                    beginHotStandby(t);
+                }
+            }
+            takeRunLog(t);
+            if (what == RECOVERY_DONE) { break; }
+            if (what == RECOVERY_WAITS) {
+                await sleep(Duration.ofMillis(5));
+            } else {
+                await sleep(Duration.ofMillis(0));
+            }
+        }
+        recoveryEnded(t);
+    } catch (PgError as e) {
+        takeRunLog(t);
+        logReport("startup", e.edata);
+        stopServer(t, 1);
+    }
+    safe { t.replayStopped = true; }
+}
+
+## The WAL receiver, whenever the replay asks for one.
+pub async func receiverLoop(t0: RecoveryTasks): Task[void] {
+    var t = t0;
+    let settings = t.ctx.settings;
+    let own = ReceiverSettings();
+    var r = recoveryState().receiver;
+    while (true) {
+        let over = t.stopping or t.replayStopped;
+        if (over) {
+            safe {
+                r.wanted = false;
+                r.state = WALRCV_STOPPED;
+            }
+            safe { t.receiverStopped = true; }
+            return;
+        }
+        if (r.state != WALRCV_STARTING) {
+            await sleep(Duration.ofMillis(5));
+            continue;
+        }
+        if (not r.wanted) {
+            safe { r.state = WALRCV_STOPPED; }
+            continue;
+        }
+        readReceiverSettings(settings, own);
+        let io: LibpqSockets = SysSockets();
+        await runReceiver(t, WalReceiver(xlogShared().store, io, t.ctx.reservePid(), own), own);
+    }
+}
+
+func takeReceiverLog(rcv0: WalReceiver): void {
+    var rcv = rcv0;
+    let entries = rcv.log;
+    if (entries.length() == 0) { return; }
+    safe { rcv.log = []; }
+    for (e in entries) { logReport("walreceiver", e); }
+}
+
+async func runReceiver(t: RecoveryTasks, rcv0: WalReceiver, own: ReceiverSettings): Task[void] {
+    var rcv = rcv0;
+    let settings = t.ctx.settings;
+    var turns = 0;
+    var r = recoveryState().receiver;
+    while (true) {
+        if (t.stopping) { safe { r.wanted = false; } }
+        turns = turns + 1;
+        if (turns % 128 == 0) {
+            let feedback = own.feedback;
+            let timeout = own.timeoutMs;
+            let interval = own.statusInterval;
+            readReceiverSettings(settings, own);
+            if (own.feedback != feedback or own.timeoutMs != timeout or own.statusInterval != interval) {
+                safe { rcv.settingsChanged(); }
+            }
+        }
+        var what = RECEIVER_ENDED;
+        try {
+            safe { what = rcv.step(); }
+        } catch (PgError as e) {
+            takeReceiverLog(rcv);
+            logReport("walreceiver", e.edata);
+            what = RECEIVER_ENDED;
+        }
+        takeReceiverLog(rcv);
+        if (what == RECEIVER_ENDED) {
+            safe { rcv.end(); }
+            takeReceiverLog(rcv);
+            return;
+        }
+        if (what == RECEIVER_BUSY) {
+            await sleep(Duration.ofMillis(0));
+        } else {
+            await sleep(Duration.ofMillis(2));
+        }
+    }
+}

@@ -1,0 +1,866 @@
+@mode(host.dual)
+
+# The WAL receiver of a standby: connects to the primary, writes the WAL that it streams to pg_wal and tells it how far
+# the standby is. Upstream: src/backend/replication/walreceiver.c, and the physical part of
+# src/backend/replication/libpqwalreceiver/libpqwalreceiver.c. Nothing here waits: postmaster/standby_tasks.loup calls
+# `step` again and again.
+
+from backend.access.transam.recovery_state import (RecoveryInProgress, recoveryState, WALRCV_CONNECTING,
+    WALRCV_RESTARTING, WALRCV_STOPPED, WALRCV_STREAMING, WALRCV_WAITING);
+from backend.access.transam.timeline import (historyFileText);
+from backend.access.transam.transam import (ReadNextFullTransactionId);
+from backend.access.transam.xlogarchive import (ArchiveSource, TLHistoryFileName, XLogArchiveForceDone,
+    XLogArchiveNotify);
+from backend.access.transam.xlogrecovery import (recoveryLsnText);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.access.transam.xlogstream import (XLogFileNameOf, walSegmentBytes);
+from backend.libpq.be_fe_helpers import (pchomp);
+from backend.storage.lmgr.proc import (timestampNow);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_PROTOCOL_VIOLATION);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.time.snapmgr import (StandbyFeedbackXmin);
+from interfaces.libpq.conninfo import (conninfoDisplay);
+from interfaces.libpq.fe_connect import (PQbackendPID, PQconnectPoll, PQconnectStartParams, PQerrorMessage, PQfinish,
+    PQhost, PQport, PQstatus);
+from interfaces.libpq.fe_exec import (PQconsumeInput, PQflush, PQgetCopyData, PQgetResult, PQisBusy, PQputCopyData,
+    PQputCopyEnd, PQsendQuery);
+from interfaces.libpq.fe_result import (PQgetvalue, PQgetvalueBytes, PQnfields, PQntuples, PQresultStatus, pqAtoi);
+from interfaces.libpq.libpq_int import (CONNECTION_BAD, LibpqSockets, PGRES_COMMAND_OK, PGRES_COPY_BOTH, PGRES_COPY_IN,
+    PGRES_COPY_OUT, PGRES_POLLING_FAILED, PGRES_POLLING_OK, PGRES_POLLING_READING, PGRES_POLLING_WRITING,
+    PGRES_TUPLES_OK, PGconn, PGresult);
+from port.filestore import (FileStore, errnoText);
+
+## What `step` answers: it has ended, call it again at once, or nothing happened.
+pub const RECEIVER_ENDED: int = 0;
+pub const RECEIVER_BUSY: int = 1;
+pub const RECEIVER_IDLE: int = 2;
+
+const TIME_NEVER: int = 9223372036854775807;
+
+const PH_START: int = 0;
+const PH_CONNECTS: int = 1;
+const PH_ASKS: int = 2;
+const PH_CATCHES_UP: int = 3;
+const PH_STREAMS: int = 4;
+const PH_AWAITS_END: int = 5;
+const PH_AWAITS_ORDERS: int = 6;
+const PH_ENDED: int = 7;
+
+# What was asked in PH_ASKS
+const ASK_IDENTIFY: int = 0;
+const ASK_HISTORY: int = 1;
+const ASK_SLOT: int = 2;
+const ASK_START: int = 3;
+const ASK_END: int = 4;
+
+pub class ReceiverSettings {
+    ## wal_receiver_timeout in milliseconds.
+    pub var timeoutMs: int = 60000;
+    ## wal_receiver_status_interval in seconds.
+    pub var statusInterval: int = 10;
+    pub var feedback: bool = false;
+    ## cluster_name or "walreceiver".
+    pub var name: string = "walreceiver";
+    ## archive_mode = always.
+    pub var archiveAlways: bool = false;
+    ## wal_retrieve_retry_interval in milliseconds.
+    pub var retryInterval: int = 5000;
+
+    pub func constructor() { }
+}
+
+func receiverError(severity: string, sqlstate: string, message: string, detail: string, file: string, line: int,
+        routine: string): PgError {
+    return PgError(ErrorData(severity = severity, sqlstate = sqlstate, message = message, detail = detail,
+        file = file, line = line, routine = routine));
+}
+
+const RCV_FILE: string = "walreceiver.c";
+const LIB_FILE: string = "libpqwalreceiver.c";
+
+func putNumber(edits out: list[int], v: int, n: int): void {
+    for (var i = n - 1; i >= 0; i = i - 1) { out.push((v >> (8 * i)) & 255); }
+}
+
+func numberAt(b: list[int], at: int, n: int): int {
+    var v = 0;
+    for (var i = 0; i < n; i = i + 1) { v = (v << 8) | b[at + i]; }
+    return v;
+}
+
+## The words of data[at ..], which the files consist of (little-endian).
+func walWordsOf(data: list[int], at: int): list[int] {
+    var out: list[int] = [];
+    for (var i = at; i + 7 < data.length(); i = i + 8) {
+        let low = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24);
+        var high = data[i + 4] | (data[i + 5] << 8) | (data[i + 6] << 16) | (data[i + 7] << 24);
+        if (high >= 2147483648) { high = high - 4294967296; }
+        out.push(high * 4294967296 + low);
+    }
+    return out;
+}
+
+## Seconds or milliseconds from now on, or never.
+func wakeAt(now: int, ms: int): int {
+    if (ms <= 0) { return TIME_NEVER; }
+    return now + ms * 1000;
+}
+
+func lsnOfText(s: string): int {
+    let parts = s.split("/");
+    if (parts.length() != 2) { return -1; }
+    var v = 0;
+    for (p in parts) {
+        if (p == "" or p.byteLength() > 8) { return -1; }
+        var part = 0;
+        for (var i = 0; i < p.byteLength(); i = i + 1) {
+            let c = p.byteAt(i) as int;
+            var d = -1;
+            if (c >= 48 and c <= 57) { d = c - 48; }
+            if (c >= 65 and c <= 70) { d = c - 55; }
+            if (c >= 97 and c <= 102) { d = c - 87; }
+            if (d < 0) { return -1; }
+            part = part * 16 + d;
+        }
+        v = (v << 32) | part;
+    }
+    return v;
+}
+
+pub class WalReceiver {
+    let store: FileStore;
+    let io: LibpqSockets;
+    let pid: int;
+    let own: ReceiverSettings;
+    var conn: list[PGconn] = [];
+    var phase: int = PH_START;
+    ## PQconnectPoll's last answer.
+    var polled: int = PGRES_POLLING_WRITING;
+    var asked: int = ASK_IDENTIFY;
+    var answers: list[PGresult] = [];
+    pub var log: list[ErrorData] = [];
+    ## Where to start streaming.
+    var startpoint: int = 0;
+    var startTimeline: int = 1;
+    var primaryTimeline: int = 0;
+    var slotname: string = "";
+    var temporarySlot: bool = false;
+    var slotCreated: bool = false;
+    var firstStream: bool = true;
+    ## The timeline whose history file is asked for; `afterEnd`: the stream has ended before.
+    var historyOf: int = 0;
+    var afterEnd: bool = false;
+    var saidCatchup: bool = false;
+    var catchupDeadline: int = 0;
+    var retryAt: int = 0;
+    ## LogstreamResult.
+    var written: int = 0;
+    var flushed: int = 0;
+    ## The open segment: its first LSN (-1: none), handle and timeline.
+    var segStart: int = -1;
+    var segHandle: int = -1;
+    ## When to give up, to ping, to reply and to send feedback.
+    var terminateAt: int = TIME_NEVER;
+    var pingAt: int = TIME_NEVER;
+    var replyAt: int = TIME_NEVER;
+    var feedbackAt: int = TIME_NEVER;
+    ## What the last reply said.
+    var toldWritten: int = 0;
+    var toldFlushed: int = 0;
+    var toldApplied: int = 0;
+    var primaryHasXmin: bool = true;
+
+    pub func constructor(store: FileStore, io: LibpqSockets, pid: int, settings: ReceiverSettings) {
+        self.store = store;
+        self.io = io;
+        self.pid = pid;
+        self.own = settings;
+    }
+
+    modifier func note(message: string, detail: string, line: int, routine: string): void {
+        self.log.push(ErrorData(severity = "LOG", sqlstate = "00000", message = message, detail = detail,
+            file = RCV_FILE, line = line, routine = routine));
+    }
+
+    ## The connection's error message.
+    func problem(): string { return pchomp(PQerrorMessage(self.conn[0])); }
+
+    # ------------------------------------------------------------ the state machine
+
+    ## The next bit of work. An error ends the receiver; `end` must be called then.
+    pub safe modifier func step(): int {
+        let r = recoveryState().receiver;
+        if (self.phase == PH_ENDED) { return RECEIVER_ENDED; }
+        if (not r.wanted) {
+            throw receiverError("FATAL", "57P01", "terminating walreceiver process due to administrator command", "",
+                "postgres.c", 3413, "ProcessInterrupts");
+        }
+        let now = timestampNow();
+        if (self.phase == PH_START) { return self.start(now); }
+        if (self.phase == PH_CONNECTS) { return self.connects(); }
+        if (self.phase == PH_ASKS or self.phase == PH_AWAITS_END) { return self.collects(now); }
+        if (self.phase == PH_CATCHES_UP) {
+            if (now < self.retryAt) { return RECEIVER_IDLE; }
+            if (self.catchupDeadline > 0 and now >= self.catchupDeadline) {
+                throw receiverError("ERROR", ERRCODE_CONNECTION_FAILURE,
+                    "terminating walreceiver due to timeout while waiting for upstream to catch up", "", RCV_FILE, 409,
+                    "WalReceiverMain");
+            }
+            self.ask(ASK_IDENTIFY, "IDENTIFY_SYSTEM");
+            return RECEIVER_BUSY;
+        }
+        if (self.phase == PH_STREAMS) { return self.streams(now); }
+        # WalRcvWaitForStartPosition
+        if (r.state != WALRCV_RESTARTING) { return RECEIVER_IDLE; }
+        self.startpoint = r.startAt;
+        self.startTimeline = r.startTimeline;
+        self.slotname = r.slotname;
+        var rr = r;
+        rr.state = WALRCV_CONNECTING;
+        self.ask(ASK_IDENTIFY, "IDENTIFY_SYSTEM");
+        return RECEIVER_BUSY;
+    }
+
+    ## WalRcvDie.
+    pub safe modifier func end(): void {
+        try { self.flush(true); } catch (PgError as e) { self.log.push(e.edata); }
+        self.closeFile();
+        var r = recoveryState().receiver;
+        r.state = WALRCV_STOPPED;
+        r.pid = 0;
+        r.wanted = false;
+        self.phase = PH_ENDED;
+        let conns = self.conn;
+        for (c0 in conns) {
+            var c = c0;
+            PQfinish(edits: c);
+        }
+        self.conn = [];
+    }
+
+    safe modifier func start(now: int): int {
+        var r = recoveryState().receiver;
+        r.pid = self.pid;
+        r.state = WALRCV_CONNECTING;
+        self.startpoint = r.startAt;
+        self.startTimeline = r.startTimeline;
+        self.slotname = r.slotname;
+        self.temporarySlot = r.temporarySlot;
+        r.lastSendTime = now;
+        r.lastReceiptTime = now;
+        r.latestEndTime = now;
+        r.shownConninfo = "";
+        r.senderHost = "";
+        r.senderPort = 0;
+        let own = self.own;
+        let keys = ["dbname", "replication", "dbname", "fallback_application_name"];
+        let vals = [r.conninfo, "true", "replication", own.name];
+        self.conn = [PQconnectStartParams(self.io, keys, vals, true)];
+        self.polled = PGRES_POLLING_WRITING;
+        self.phase = PH_CONNECTS;
+        return RECEIVER_BUSY;
+    }
+
+    safe func notConnected(): PgError {
+        let own = self.own;
+        return receiverError("ERROR", ERRCODE_CONNECTION_FAILURE, "streaming replication receiver \"" + own.name +
+            "\" could not connect to the primary server: " + self.problem(), "", RCV_FILE, 292, "WalReceiverMain");
+    }
+
+    safe modifier func connects(): int {
+        var c = self.conn[0];
+        if (PQstatus(c) == CONNECTION_BAD) { throw self.notConnected(); }
+        var io = c.io;
+        if (io.poll(c.sock, self.polled == PGRES_POLLING_READING, self.polled != PGRES_POLLING_READING, 0) == 0) {
+            return RECEIVER_IDLE;
+        }
+        self.polled = PQconnectPoll(edits: c);
+        if (self.polled == PGRES_POLLING_FAILED) { throw self.notConnected(); }
+        if (self.polled != PGRES_POLLING_OK) { return RECEIVER_BUSY; }
+        var r = recoveryState().receiver;
+        r.shownConninfo = shownConninfoOf(c);
+        r.senderHost = PQhost(c);
+        r.senderPort = pqAtoi(PQport(c));
+        self.ask(ASK_IDENTIFY, "IDENTIFY_SYSTEM");
+        return RECEIVER_BUSY;
+    }
+
+    safe modifier func ask(what: int, command: string): void {
+        var c = self.conn[0];
+        self.asked = what;
+        self.answers = [];
+        self.phase = PH_ASKS;
+        # (when this fails there is no result, and the message says why)
+        PQsendQuery(edits: c, command);
+    }
+
+    ## libpqsrv_get_result_last, a piece at a time.
+    safe modifier func collects(now: int): int {
+        var c = self.conn[0];
+        if (PQisBusy(edits: c)) {
+            var io = c.io;
+            if (io.poll(c.sock, true, false, 0) == 0) { return RECEIVER_IDLE; }
+            if (PQconsumeInput(edits: c)) { if (PQisBusy(edits: c)) { return RECEIVER_IDLE; } }
+        }
+        let res = PQgetResult(edits: c);
+        match (res) {
+            None => {}
+            Some(r) => {
+                self.answers.push(r);
+                let status = PQresultStatus(Some(r));
+                let copies = status == PGRES_COPY_IN or status == PGRES_COPY_OUT or status == PGRES_COPY_BOTH;
+                if (not copies and PQstatus(c) != CONNECTION_BAD) { return RECEIVER_BUSY; }
+            }
+        }
+        if (self.phase == PH_AWAITS_END) {
+            self.streamOver();
+        } else if (self.asked == ASK_IDENTIFY) {
+            self.identified(now);
+        } else if (self.asked == ASK_HISTORY) {
+            self.gotHistory();
+        } else if (self.asked == ASK_SLOT) {
+            self.gotSlot();
+        } else if (self.asked == ASK_START) {
+            self.started(now);
+        } else {
+            self.gotEnd();
+        }
+        return RECEIVER_BUSY;
+    }
+
+    func lastStatus(): int {
+        let n = self.answers.length();
+        if (n == 0) { return -1; }
+        let r = self.answers[n - 1];
+        return PQresultStatus(Some(r));
+    }
+
+    func protocolError(message: string, detail: string, line: int, routine: string): PgError {
+        return receiverError("ERROR", ERRCODE_PROTOCOL_VIOLATION, message, detail, LIB_FILE, line, routine);
+    }
+
+    safe modifier func identified(now: int): void {
+        if (self.lastStatus() != PGRES_TUPLES_OK) {
+            throw self.protocolError("could not receive database system identifier and timeline ID from the primary " +
+                "server: " + self.problem(), "", 472, "libpqrcv_identify_system");
+        }
+        let res = self.answers[self.answers.length() - 1];
+        if (PQnfields(res) < 3 or PQntuples(res) != 1) {
+            throw self.protocolError("invalid response from primary server", "Could not identify system: got " +
+                PQntuples(res).to_string() + " rows and " + PQnfields(res).to_string() +
+                " fields, expected 1 rows and 3 or more fields.", 483, "libpqrcv_identify_system");
+        }
+        let theirs = PQgetvalue(res, 0, 0);
+        self.primaryTimeline = pqAtoi(PQgetvalue(res, 0, 1));
+        let place = PQgetvalue(res, 0, 2);
+        let flushPtr = lsnOfText(place);
+        if (flushPtr < 0) {
+            throw self.protocolError("could not parse WAL location \"" + place + "\"", "", 498,
+                "libpqrcv_identify_system");
+        }
+        let ours = xlogShared().control.systemIdentifier.to_string();
+        if (theirs != ours) {
+            throw receiverError("ERROR", ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "database system identifier differs between the primary and standby", "The primary's identifier is " +
+                theirs + ", the standby's identifier is " + ours + ".", RCV_FILE, 339, "WalReceiverMain");
+        }
+        if (self.primaryTimeline < self.startTimeline) {
+            throw receiverError("ERROR", ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "highest timeline " +
+                self.primaryTimeline.to_string() + " of the primary is behind recovery timeline " +
+                self.startTimeline.to_string(), "", RCV_FILE, 352, "WalReceiverMain");
+        }
+        let gap = self.startpoint - flushPtr;
+        if (self.startTimeline == self.primaryTimeline and gap > 0 and gap <= walSegmentBytes()) {
+            let own = self.own;
+            if (not self.saidCatchup) {
+                if (own.timeoutMs > 0) { self.catchupDeadline = now + own.timeoutMs * 1000; }
+                self.note("walreceiver requested start point " + recoveryLsnText(self.startpoint) + " on timeline " +
+                    self.startTimeline.to_string() + " is ahead of the upstream server's flush position " +
+                    recoveryLsnText(flushPtr) + ", waiting", "", 395, "WalReceiverMain");
+            }
+            self.saidCatchup = true;
+            self.retryAt = now + own.retryInterval * 1000;
+            self.phase = PH_CATCHES_UP;
+            return;
+        }
+        self.saidCatchup = false;
+        self.catchupDeadline = 0;
+        self.afterEnd = false;
+        self.fetchHistories(self.startTimeline);
+    }
+
+    ## WalRcvFetchTimeLineHistoryFiles, from timeline `first` on; then what comes after it.
+    safe modifier func fetchHistories(first: int): void {
+        let none = ArchiveSource(self.store, "");
+        for (var t = first; t <= self.primaryTimeline; t = t + 1) {
+            if (t == 1) { continue; }
+            if (historyFileText(self.store, none, t).length() > 0) { continue; }
+            self.note("fetching timeline history file for timeline " + t.to_string() + " from primary server", "", 840,
+                "WalRcvFetchTimeLineHistoryFiles");
+            self.historyOf = t;
+            self.ask(ASK_HISTORY, "TIMELINE_HISTORY " + t.to_string());
+            return;
+        }
+        if (self.afterEnd) {
+            self.awaitOrders();
+            return;
+        }
+        if (self.temporarySlot) {
+            if (not self.slotCreated) {
+                self.slotname = "pg_walreceiver_" + PQbackendPID(self.conn[0]).to_string();
+                self.ask(ASK_SLOT, "CREATE_REPLICATION_SLOT \"" + self.slotname +
+                    "\" TEMPORARY PHYSICAL (RESERVE_WAL)");
+                return;
+            }
+        }
+        self.startStream();
+    }
+
+    safe modifier func gotHistory(): void {
+        if (self.lastStatus() != PGRES_TUPLES_OK) {
+            throw self.protocolError("could not receive timeline history file from the primary server: " +
+                self.problem(), "", 806, "libpqrcv_readtimelinehistoryfile");
+        }
+        let res = self.answers[self.answers.length() - 1];
+        if (PQnfields(res) != 2 or PQntuples(res) != 1) {
+            throw self.protocolError("invalid response from primary server", "Expected 1 tuple with 2 fields, got " +
+                PQntuples(res).to_string() + " tuples with " + PQnfields(res).to_string() + " fields.", 812,
+                "libpqrcv_readtimelinehistoryfile");
+        }
+        let name = TLHistoryFileName(self.historyOf);
+        if (PQgetvalue(res, 0, 0) != name) {
+            throw receiverError("ERROR", ERRCODE_PROTOCOL_VIOLATION,
+                "primary reported unexpected file name for timeline history file of timeline " +
+                self.historyOf.to_string(), "", RCV_FILE, 853, "WalRcvFetchTimeLineHistoryFiles");
+        }
+        let content = PQgetvalueBytes(res, 0, 1);
+        var st = self.store;
+        let w = st.writeBytes("pg_wal/" + name, content);
+        if (w < 0) {
+            throw receiverError("ERROR", "58030", "could not create file \"pg_wal/" + name + "\": " + errnoText(w), "",
+                "timeline.c", 480, "writeTimeLineHistoryFile");
+        }
+        st.fsyncDir("pg_wal");
+        self.archiveFile(name);
+        self.fetchHistories(self.historyOf + 1);
+    }
+
+    func archiveFile(name: string): void {
+        let own = self.own;
+        if (own.archiveAlways) {
+            XLogArchiveNotify(self.store, name);
+        } else {
+            XLogArchiveForceDone(self.store, name);
+        }
+    }
+
+    safe modifier func gotSlot(): void {
+        if (self.lastStatus() != PGRES_TUPLES_OK) {
+            throw self.protocolError("could not create replication slot \"" + self.slotname + "\": " + self.problem(),
+                "", 1048, "libpqrcv_create_slot");
+        }
+        self.slotCreated = true;
+        self.startStream();
+    }
+
+    safe modifier func startStream(): void {
+        var r = recoveryState().receiver;
+        if (self.temporarySlot) { r.slotname = self.slotname; }
+        var command = "START_REPLICATION";
+        if (self.slotname != "") { command = command + " SLOT \"" + self.slotname.replace("\"", "\"\"") + "\""; }
+        command = command + " " + recoveryLsnText(self.startpoint) + " TIMELINE " + self.startTimeline.to_string();
+        self.ask(ASK_START, command);
+    }
+
+    ## The answer to START_REPLICATION.
+    safe modifier func started(now: int): void {
+        let status = self.lastStatus();
+        if (status == PGRES_COMMAND_OK) {
+            self.note("primary server contains no more WAL on requested timeline " + self.startTimeline.to_string(), "",
+                705, "WalReceiverMain");
+            self.awaitOrders();
+            return;
+        }
+        if (status != PGRES_COPY_BOTH) {
+            throw self.protocolError("could not start WAL streaming: " + self.problem(), "", 695,
+                "libpqrcv_startstreaming");
+        }
+        let place = recoveryLsnText(self.startpoint) + " on timeline " + self.startTimeline.to_string();
+        if (self.firstStream) {
+            self.note("started streaming WAL from primary at " + place, "", 479, "WalReceiverMain");
+        } else {
+            self.note("restarted WAL streaming at " + place, "", 483, "WalReceiverMain");
+        }
+        self.firstStream = false;
+        let rs = recoveryState();
+        var r = rs.receiver;
+        if (r.state == WALRCV_CONNECTING) { r.state = WALRCV_STREAMING; }
+        self.written = rs.replayed;
+        self.flushed = rs.replayed;
+        self.phase = PH_STREAMS;
+        self.wakeups(now);
+        self.sendReply(now, true, false, false);
+        self.sendFeedback(now, true);
+    }
+
+    ## The settings may have changed: the times count from now.
+    modifier func wakeups(now: int): void {
+        let own = self.own;
+        self.terminateAt = wakeAt(now, own.timeoutMs);
+        self.pingAt = wakeAt(now, own.timeoutMs / 2);
+        self.replyAt = wakeAt(now, own.statusInterval * 1000);
+        self.feedbackAt = TIME_NEVER;
+        if (own.feedback) { self.feedbackAt = self.replyAt; }
+    }
+
+    ## New settings were read into the ReceiverSettings.
+    pub safe modifier func settingsChanged(): void {
+        if (self.phase != PH_STREAMS) { return; }
+        let now = timestampNow();
+        self.wakeups(now);
+        self.sendFeedback(now, true);
+    }
+
+    # ------------------------------------------------------------ streaming
+
+    safe modifier func streams(now: int): int {
+        if (not RecoveryInProgress()) {
+            throw receiverError("FATAL", ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot continue WAL streaming, recovery has already ended", "", RCV_FILE, 527, "WalReceiverMain");
+        }
+        var c = self.conn[0];
+        let own = self.own;
+        var got = false;
+        # (some messages at a time, so that the others can run)
+        for (var turn = 0; turn < 16; turn = turn + 1) {
+            var chunk = PQgetCopyData(edits: c, true);
+            if (chunk.status == 0) {
+                var io = c.io;
+                if (io.poll(c.sock, true, false, 0) == 0) { break; }
+                if (not PQconsumeInput(edits: c)) {
+                    throw receiverError("ERROR", ERRCODE_CONNECTION_FAILURE,
+                        "could not receive data from WAL stream: " +
+                        self.problem(), "", LIB_FILE, 867, "libpqrcv_receive");
+                }
+                chunk = PQgetCopyData(edits: c, true);
+                if (chunk.status == 0) { break; }
+            }
+            if (chunk.status == -1) {
+                self.answers = [];
+                self.phase = PH_AWAITS_END;
+                return RECEIVER_BUSY;
+            }
+            if (chunk.status < -1) {
+                throw self.protocolError("could not receive data from WAL stream: " + self.problem(), "", 926,
+                    "libpqrcv_receive");
+            }
+            got = true;
+            self.terminateAt = wakeAt(now, own.timeoutMs);
+            self.pingAt = wakeAt(now, own.timeoutMs / 2);
+            let data = chunk.data;
+            self.message(data, now);
+        }
+        if (got) {
+            self.sendReply(now, false, false, false);
+            self.flush(false);
+            return RECEIVER_BUSY;
+        }
+        var r = recoveryState().receiver;
+        if (r.forceReply) {
+            r.forceReply = false;
+            self.sendReply(now, false, false, true);
+        }
+        if (now >= self.terminateAt) {
+            throw receiverError("ERROR", ERRCODE_CONNECTION_FAILURE, "terminating walreceiver due to timeout", "",
+                RCV_FILE, 672, "WalReceiverMain");
+        }
+        if (now >= self.pingAt) {
+            self.pingAt = TIME_NEVER;
+            self.sendReply(now, true, true, false);
+        } else if (now >= self.replyAt) {
+            self.sendReply(now, false, false, false);
+        }
+        if (now >= self.feedbackAt) { self.sendFeedback(now, false); }
+        return RECEIVER_IDLE;
+    }
+
+    ## The primary has ended the copy: what libpqrcv_receive does then.
+    safe modifier func streamOver(): void {
+        let status = self.lastStatus();
+        if (status != PGRES_COMMAND_OK and status != PGRES_COPY_IN) {
+            throw self.protocolError("could not receive data from WAL stream: " + self.problem(), "", 920,
+                "libpqrcv_receive");
+        }
+        let now = timestampNow();
+        self.note("replication terminated by primary server", "End of WAL reached on timeline " +
+            self.startTimeline.to_string() + " at " + recoveryLsnText(self.written) + ".", 572, "WalReceiverMain");
+        if (status == PGRES_COPY_IN) { self.sendReply(now, false, false, false); }
+        self.flush(false);
+        # libpqrcv_endstreaming
+        var c = self.conn[0];
+        if (PQputCopyEnd(edits: c, None) <= 0 or PQflush(edits: c) != 0) {
+            throw receiverError("ERROR", ERRCODE_CONNECTION_FAILURE,
+                "could not send end-of-streaming message to primary: " + self.problem(), "", LIB_FILE, 718,
+                "libpqrcv_endstreaming");
+        }
+        self.asked = ASK_END;
+        self.answers = [];
+        self.phase = PH_ASKS;
+    }
+
+    safe modifier func gotEnd(): void {
+        var next = 0;
+        let answers = self.answers;
+        let first = answers.length() > 0;
+        if (first) {
+            let res = answers[0];
+            if (PQresultStatus(Some(res)) == PGRES_TUPLES_OK) {
+                if (PQnfields(res) < 2 or PQntuples(res) != 1) {
+                    throw self.protocolError("unexpected result set after end-of-streaming", "", 742,
+                        "libpqrcv_endstreaming");
+                }
+                next = pqAtoi(PQgetvalue(res, 0, 0));
+            }
+        }
+        if (self.lastStatus() != PGRES_COMMAND_OK) {
+            throw self.protocolError("error reading result of streaming command: " + self.problem(), "", 769,
+                "libpqrcv_endstreaming");
+        }
+        self.primaryTimeline = next;
+        self.afterEnd = true;
+        self.fetchHistories(self.startTimeline);
+    }
+
+    ## The end of the requested timeline: the startup process says how to go on.
+    safe modifier func awaitOrders(): void {
+        if (self.segHandle >= 0) {
+            self.flush(false);
+            let name = XLogFileNameOf(self.startTimeline, self.segStart);
+            self.closeFile();
+            self.archiveFile(name);
+        }
+        var r = recoveryState().receiver;
+        r.state = WALRCV_WAITING;
+        r.receiveStart = 0;
+        r.receiveStartTimeline = 0;
+        self.phase = PH_AWAITS_ORDERS;
+    }
+
+    ## XLogWalRcvProcessMsg.
+    safe modifier func message(data: list[int], now: int): void {
+        let kind = data[0];
+        if (kind == 119) {
+            if (data.length() < 25) {
+                throw receiverError("ERROR", ERRCODE_PROTOCOL_VIOLATION, "invalid WAL message received from primary",
+                    "", RCV_FILE, 937, "XLogWalRcvProcessMsg");
+            }
+            self.heard(numberAt(data, 9, 8), numberAt(data, 17, 8), now);
+            self.write(data, 25, numberAt(data, 1, 8));
+            return;
+        }
+        if (kind == 107) {
+            if (data.length() != 18) {
+                throw receiverError("ERROR", ERRCODE_PROTOCOL_VIOLATION,
+                    "invalid keepalive message received from primary", "", RCV_FILE, 961, "XLogWalRcvProcessMsg");
+            }
+            self.heard(numberAt(data, 1, 8), numberAt(data, 9, 8), now);
+            if (data[17] != 0) { self.sendReply(now, true, false, false); }
+            return;
+        }
+        throw receiverError("ERROR", ERRCODE_PROTOCOL_VIOLATION, "invalid replication message type " +
+            kind.to_string(), "", RCV_FILE, 981, "XLogWalRcvProcessMsg");
+    }
+
+    ## ProcessWalSndrMessage.
+    safe func heard(walEnd: int, sendTime: int, now: int): void {
+        var r = recoveryState().receiver;
+        if (r.latestEnd < walEnd) { r.latestEndTime = sendTime; }
+        r.latestEnd = walEnd;
+        r.lastSendTime = sendTime;
+        r.lastReceiptTime = now;
+    }
+
+    modifier func closeFile(): void {
+        if (self.segHandle >= 0) {
+            var st = self.store;
+            safe { st.close(self.segHandle); }
+        }
+        self.segHandle = -1;
+        self.segStart = -1;
+    }
+
+    func cannotWrite(what: string, err: int, line: int, routine: string): PgError {
+        return receiverError("PANIC", "58030", what + ": " + errnoText(err), "", RCV_FILE, line, routine);
+    }
+
+    ## XLogWalRcvWrite: data[at ..] belongs at `lsn`. The primary sends whole words.
+    safe modifier func write(data: list[int], at: int, lsn: int): void {
+        if ((data.length() - at) % 8 != 0 or lsn % 8 != 0) {
+            throw receiverError("ERROR", ERRCODE_PROTOCOL_VIOLATION, "invalid WAL message received from primary", "",
+                RCV_FILE, 937, "XLogWalRcvProcessMsg");
+        }
+        let words = walWordsOf(data, at);
+        let size = walSegmentBytes();
+        var st = self.store;
+        var done = 0;
+        var to = lsn;
+        while (done < words.length()) {
+            let start = to - to % size;
+            if (start != self.segStart) {
+                self.closeSegment();
+                self.openSegment(start);
+            }
+            let off = (to - start) / 8;
+            var n = words.length() - done;
+            if (n > size / 8 - off) { n = size / 8 - off; }
+            let w = st.write(self.segHandle, off, words, done, n);
+            if (w < 0) {
+                throw self.cannotWrite("could not write to WAL segment " + XLogFileNameOf(self.startTimeline, start) +
+                    " at offset " + (off * 8).to_string() + ", length " + (n * 8).to_string(), w, 1048,
+                    "XLogWalRcvWrite");
+            }
+            done = done + n;
+            to = to + n * 8;
+            self.written = to;
+        }
+        var r = recoveryState().receiver;
+        r.written = self.written;
+        if (self.segStart >= 0 and to >= self.segStart + size) { self.closeSegment(); }
+    }
+
+    ## XLogFileInit.
+    safe modifier func openSegment(start: int): void {
+        let path = "pg_wal/" + XLogFileNameOf(self.startTimeline, start);
+        var st = self.store;
+        let h = st.open(path, true);
+        if (h < 0) { throw self.cannotWrite("could not open file \"" + path + "\"", h, 1048, "XLogWalRcvWrite"); }
+        let words = walSegmentBytes() / 8;
+        if (st.length(h) < words) {
+            let t = st.truncate(h, words);
+            if (t < 0) {
+                throw self.cannotWrite("could not write to file \"" + path + "\"", t, 1048, "XLogWalRcvWrite");
+            }
+        }
+        st.fsyncDir("pg_wal");
+        self.segHandle = h;
+        self.segStart = start;
+    }
+
+    ## XLogWalRcvClose.
+    safe modifier func closeSegment(): void {
+        if (self.segHandle < 0) { return; }
+        self.flush(false);
+        let name = XLogFileNameOf(self.startTimeline, self.segStart);
+        self.closeFile();
+        self.archiveFile(name);
+    }
+
+    ## XLogWalRcvFlush.
+    safe modifier func flush(dying: bool): void {
+        if (self.flushed >= self.written) { return; }
+        if (self.segHandle >= 0) {
+            var st = self.store;
+            let r = st.fsync(self.segHandle);
+            if (r < 0) {
+                throw receiverError("PANIC", "58030", "could not fsync file \"" +
+                    XLogFileNameOf(self.startTimeline, self.segStart) + "\": " + errnoText(r), "", "xlog.c", 8981,
+                    "issue_xlog_fsync");
+            }
+        }
+        self.flushed = self.written;
+        var r = recoveryState().receiver;
+        if (r.flushed < self.flushed) {
+            r.flushed = self.flushed;
+            r.receivedTimeline = self.startTimeline;
+        }
+        if (not dying) {
+            let now = timestampNow();
+            self.sendReply(now, false, false, false);
+            self.sendFeedback(now, false);
+        }
+    }
+
+    # ------------------------------------------------------------ what the primary is told
+
+    safe modifier func send(out: list[int]): void {
+        var c = self.conn[0];
+        if (PQputCopyData(edits: c, out) <= 0 or PQflush(edits: c) != 0) {
+            throw receiverError("ERROR", ERRCODE_CONNECTION_FAILURE, "could not send data to WAL stream: " +
+                self.problem(), "", LIB_FILE, 946, "libpqrcv_send");
+        }
+    }
+
+    ## XLogWalRcvSendReply.
+    safe modifier func sendReply(now: int, force: bool, requestReply: bool, checkApply: bool): void {
+        let own = self.own;
+        if (not force and not checkApply and own.statusInterval <= 0) { return; }
+        let applied = recoveryState().replayed;
+        if (not force and now < self.replyAt) {
+            if (self.toldWritten == self.written and self.toldFlushed == self.flushed and
+                    (not checkApply or self.toldApplied == applied)) {
+                return;
+            }
+        }
+        self.replyAt = wakeAt(now, own.statusInterval * 1000);
+        self.toldWritten = self.written;
+        self.toldFlushed = self.flushed;
+        self.toldApplied = applied;
+        var out: list[int] = [114];
+        putNumber(edits: out, self.written, 8);
+        putNumber(edits: out, self.flushed, 8);
+        putNumber(edits: out, applied, 8);
+        putNumber(edits: out, now, 8);
+        if (requestReply) { out.push(1); } else { out.push(0); }
+        self.send(out);
+    }
+
+    ## XLogWalRcvSendHSFeedback.
+    safe modifier func sendFeedback(now: int, immediately: bool): void {
+        let own = self.own;
+        if ((own.statusInterval <= 0 or not own.feedback) and not self.primaryHasXmin) { return; }
+        if (not immediately and now < self.feedbackAt) { return; }
+        self.feedbackAt = TIME_NEVER;
+        if (own.feedback) { self.feedbackAt = wakeAt(now, own.statusInterval * 1000); }
+        if (not recoveryState().hotStandby) { return; }
+        var xmin = 0;
+        var catalogXmin = 0;
+        if (own.feedback) {
+            let xs = StandbyFeedbackXmin();
+            xmin = xs[0];
+            catalogXmin = xs[1];
+        }
+        let next = ReadNextFullTransactionId();
+        let epoch = next >> 32;
+        var xminEpoch = epoch;
+        var catalogEpoch = epoch;
+        if ((next & 4294967295) < xmin) { xminEpoch = epoch - 1; }
+        if ((next & 4294967295) < catalogXmin) { catalogEpoch = epoch - 1; }
+        var out: list[int] = [104];
+        putNumber(edits: out, now, 8);
+        putNumber(edits: out, xmin, 4);
+        putNumber(edits: out, xminEpoch, 4);
+        putNumber(edits: out, catalogXmin, 4);
+        putNumber(edits: out, catalogEpoch, 4);
+        self.send(out);
+        self.primaryHasXmin = xmin != 0 or catalogXmin != 0;
+    }
+}
+
+## libpqrcv_get_conninfo.
+func shownConninfoOf(c: PGconn): string {
+    let opts = c.opts;
+    let keywords = opts.keywords;
+    let values = opts.values;
+    var out = "";
+    for (var i = 0; i < keywords.length(); i = i + 1) {
+        let shown = conninfoDisplay(i);
+        let mark = shown.1;
+        if (mark.contains("D") or values[i] == "") { continue; }
+        var v = values[i];
+        if (mark.contains("*")) { v = "********"; }
+        if (out != "") { out = out + " "; }
+        out = out + keywords[i] + "=" + v;
+    }
+    return out;
+}

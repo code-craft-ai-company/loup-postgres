@@ -1,0 +1,422 @@
+@mode(host.dual)
+
+# Logical decoding with a slot: creating one, reading its changes, telling it what was received.
+# Upstream: src/backend/replication/logical/logical.c, the logical parts of src/backend/replication/slotfuncs.c, the
+# reading loop of src/backend/replication/logical/logicalfuncs.c.
+
+from backend.access.transam.recovery_state import (recoveryState);
+from backend.access.transam.transam import (ReadNextTransactionId);
+from backend.access.transam.xlog import (LogStandbySnapshot);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.access.transam.xlogstream import (XLogReader);
+from backend.commands.variable import (splitGucList);
+from backend.replication.logical.logical_ops import (LogicalOps, setLogicalOps);
+from backend.replication.logical.logical_wal import (LogLogicalMessage);
+from backend.replication.logical.origin import (installReplicationOrigins);
+from backend.replication.logical.output_plugin import (LogicalDecodingContext, OutputPlugin, OutputWriter, PluginOption,
+    findOutputPlugin);
+from backend.replication.logical.reorderbuffer import (ReorderBuffer, STREAMING_IMMEDIATE);
+from backend.replication.slot import (EnsureLogicalDecodingEnabled, ReplicationSlot,
+    ReplicationSlotAcquire, ReplicationSlotCreate, ReplicationSlotRelease, ReplicationSlotReserveWal,
+    ReplicationSlotSave, ReplicationSlotsComputeRequiredLSN, RS_EPHEMERAL, RS_TEMPORARY, myReplicationSlot);
+from backend.replication.standby_slots import (WaitForStandbyConfirmation);
+from backend.storage.lmgr.lmgr import (XactLockTableWait);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_UNDEFINED_FILE);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.server_log import (logReport);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgrapi import (SrfResultStore);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.utils.time.snapmgr import (MyProc, RunningXids);
+from contrib.libraries import (moduleLibrary);
+
+func logicalError(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "logical.c", line = line, routine = routine));
+}
+
+## A setting of the running session, as SHOW gives it.
+func setting(name: string): string {
+    match (runningFmgrSession()) {
+        Some(s) => { return s.gucShow(name, true) ?? ""; }
+        None => { return ""; }
+    }
+}
+
+## StartupDecodingContext's check of the plugin's name, and LoadOutputPlugin.
+safe func loadOutputPlugin(plugin: string): OutputPlugin {
+    if (plugin == "pgrepack") {
+        throw logicalError(ERRCODE_FEATURE_NOT_SUPPORTED, "unsupported use of logical decoding plugin \"pgrepack\"",
+            229,
+            "StartupDecodingContext", "This plugin can only be used by REPACK (CONCURRENTLY).");
+    }
+    let trusted = setting("output_plugin_libraries");
+    var allowed = false;
+    match (splitGucList(trusted)) {
+        Some(names) => { for (n in names) { if (n == plugin) { allowed = true; } } }
+        None => { }
+    }
+    if (not allowed) {
+        throw logicalError(ERRCODE_INSUFFICIENT_PRIVILEGE, "library \"" + plugin +
+            "\" may not be used as an output plugin", 272, "StartupDecodingContext", "",
+            "If it is safe for all REPLICATION users to use this library as an output plugin, add it to " +
+            "\"output_plugin_libraries\" and reload the server configuration.");
+    }
+    let found = findOutputPlugin(plugin);
+    if (found != None) {
+        let p: OutputPlugin = found!;
+        return p;
+    }
+    if (not libraryExists(plugin)) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_UNDEFINED_FILE,
+            message = "could not access file \"" + plugin + "\": No such file or directory", file = "dfmgr.c",
+            line = 212, routine = "internal_load_library"));
+    }
+    throw logicalError(ERRCODE_INTERNAL_ERROR, "output plugins have to declare the _PG_output_plugin_init symbol", 849,
+        "LoadOutputPlugin");
+}
+
+func libraryExists(name: string): bool {
+    if (name == "plpgsql") { return true; }
+    return moduleLibrary(name) != "";
+}
+
+func memorySetting(shown: string): int {
+    var unit = 1024;
+    var n = 0;
+    for (var i = 0; i < shown.byteLength(); i = i + 1) {
+        let c = shown.byteAt(i) as int;
+        if (c >= 48 and c <= 57) { n = n * 10 + c - 48; }
+        if (c == 77) { unit = 1048576; }
+        if (c == 71) { unit = 1073741824; }
+    }
+    return n * unit;
+}
+
+## A context and its reorder buffer, and where it has read to.
+pub class Decoding {
+    pub let ctx: LogicalDecodingContext;
+    pub var rb: ReorderBuffer;
+    pub var reader: XLogReader;
+
+    pub func constructor(ctx: LogicalDecodingContext, startAt: int, restart: int) {
+        self.ctx = ctx;
+        let made = ReorderBuffer(ctx, startAt);
+        var rb = made;
+        safe {
+            rb.workMem = memorySetting(setting("logical_decoding_work_mem"));
+            if (setting("debug_logical_replication_streaming") == "immediate") {
+                rb.streamingMode = STREAMING_IMMEDIATE;
+            }
+            rb.twoPhaseAt = ctx.slot.two_phase_at;
+        }
+        self.rb = made;
+        let sh = xlogShared();
+        self.reader = XLogReader(sh.store, sh.control.timeline, restart, -1);
+    }
+
+    ## Read and decode one record that ends at `upto` or before; false when there is none.
+    pub safe modifier func step(upto: int): bool {
+        if (self.reader.at >= upto) { return false; }
+        match (self.reader.next()) {
+            Some(r) => {
+                self.rb.process(r);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## LogicalConfirmReceivedLocation: the client has everything before `lsn`.
+    pub safe modifier func confirm(lsn: int): void {
+        var s = self.ctx.slot;
+        let restart = self.rb.confirmed(lsn, self.reader.at);
+        if (lsn > s.confirmed_flush) { s.confirmed_flush = lsn; }
+        if (restart > s.restart_lsn) {
+            s.restart_lsn = restart;
+            let x = self.rb.oldestRunning;
+            if (x != 0) { s.catalog_xmin = x; }
+            s.markDirty();
+            ReplicationSlotSave(s);
+            ReplicationSlotsComputeRequiredLSN();
+        }
+    }
+
+    ## FreeDecodingContext.
+    pub safe modifier func close(): void {
+        if (not self.ctx.fastForward) {
+            var c = self.ctx;
+            c.enter("shutdown", 0, false, 0, 0, false);
+            var p = c.plugin;
+            try {
+                p.shutdown(c);
+            } catch (PgError as e) {
+                throw c.explained(e);
+            }
+            c.leave();
+        }
+        self.reader.close();
+    }
+}
+
+safe func startPlugin(ctx: LogicalDecodingContext, isInit: bool): void {
+    var c = ctx;
+    var p = c.plugin;
+    c.streaming = p.hasStreaming();
+    c.twophase = p.hasTwoPhase();
+    c.enter("startup", 0, false, 0, 0, false);
+    try {
+        p.startup(c, isInit);
+    } catch (PgError as e) {
+        throw c.explained(e);
+    }
+    c.leave();
+}
+
+safe func checkSlotSuitable(slot: ReplicationSlot, lines: list[int], routine: string, fastForward: bool): void {
+    if (not slot.isLogical()) {
+        throw logicalError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot use physical replication slot for logical decoding", lines[0], routine);
+    }
+    if (slot.database != MyProc().databaseId and not fastForward) {
+        throw logicalError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "replication slot \"" + slot.name +
+            "\" was not created in this database", lines[1], routine);
+    }
+}
+
+## CreateInitDecodingContext, for the slot this session has just made. `restartLsn` 0: from here on.
+safe func createInitDecodingContext(slot: ReplicationSlot, cache: SysCache, plugin: string, restartLsn: int): Decoding {
+    var s = slot;
+    let routine = "CreateInitDecodingContext";
+    checkSlotSuitable(slot, [468, 473], routine, false);
+    if (MyProc().xid != 0) {
+        throw logicalError(ERRCODE_ACTIVE_SQL_TRANSACTION,
+            "cannot create logical replication slot in transaction that has performed writes", 480, routine);
+    }
+    s.plugin = plugin;
+    if (restartLsn == 0) { ReplicationSlotReserveWal(slot); } else { s.restart_lsn = restartLsn; }
+    s.catalog_xmin = oldestXid();
+    s.markDirty();
+    ReplicationSlotSave(slot);
+    let p = loadOutputPlugin(plugin);
+    let none: list[PluginOption] = [];
+    let ctx = LogicalDecodingContext(slot, cache, p, none, OutputWriter());
+    startPlugin(ctx, true);
+    var c = ctx;
+    c.twophase = c.twophase and s.two_phase;
+    return Decoding(ctx, s.restart_lsn, s.restart_lsn);
+}
+
+## GetOldestSafeDecodingTransactionId.
+safe func oldestXid(): int {
+    var oldest = ReadNextTransactionId();
+    for (x in RunningXids()) { if (((x - oldest) & 2147483648) != 0) { oldest = x; } }
+    return oldest;
+}
+
+## CreateDecodingContext, for the slot this session uses. `startLsn` 0: where the client confirmed last.
+pub safe func createDecodingContext(slot: ReplicationSlot, cache: SysCache, startLsn: int, options: list[PluginOption],
+        fastForward: bool, writer: OutputWriter): Decoding {
+    var s = slot;
+    let routine = "CreateDecodingContext";
+    checkSlotSuitable(slot, [624, 634], routine, fastForward);
+    if (recoveryState().active and s.synced) {
+        throw logicalError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot use replication slot \"" + s.name +
+            "\" for logical decoding", 645, routine,
+            "This replication slot is being synchronized from the primary server.",
+            "Specify another replication slot.");
+    }
+    var start = startLsn;
+    if (start == 0) {
+        start = s.confirmed_flush;
+    } else if (start < s.confirmed_flush) {
+        logReport("walsender", ErrorData(severity = "LOG", sqlstate = "", message = pg_lsn_out(start) +
+            " has been already streamed, forwarding to " + pg_lsn_out(s.confirmed_flush)));
+        start = s.confirmed_flush;
+    }
+    var p = OutputPlugin();
+    if (not fastForward) {
+        let loaded = loadOutputPlugin(s.plugin);
+        p = loaded;
+    }
+    let ctx = LogicalDecodingContext(slot, cache, p, options, writer);
+    var c = ctx;
+    c.fastForward = fastForward;
+    if (not fastForward) { startPlugin(ctx, false); }
+    c.twophase = c.twophase and (s.two_phase or c.twophaseOptGiven);
+    if (c.twophase and not s.two_phase) {
+        s.two_phase = true;
+        s.two_phase_at = start;
+        s.markDirty();
+        ReplicationSlotSave(slot);
+    }
+    if (not fastForward) {
+        logReport("client backend", ErrorData(severity = "LOG", sqlstate = "",
+            message = "starting logical decoding for slot \"" + s.name + "\"",
+            detail = "Streaming transactions committing after " + pg_lsn_out(s.confirmed_flush) +
+                ", reading WAL from " + pg_lsn_out(s.restart_lsn) + "."));
+    }
+    return Decoding(ctx, start, s.restart_lsn);
+}
+
+## Wait for the end of every transaction that runs now (SnapBuildWaitSnapshot).
+safe func waitForRunning(): bool {
+    let me = MyProc().xid;
+    var any = false;
+    for (x in RunningXids()) {
+        if (x == me) { continue; }
+        any = true;
+        XactLockTableWait(x);
+    }
+    return any;
+}
+
+## DecodingContextFindStartpoint. A transaction that is decoded must have run with row logging on from its start; and
+## as upstream, a second wait makes sure that those that began during the first one have ended.
+safe func findStartpoint(slot: ReplicationSlot): void {
+    var s = slot;
+    var stream = xlogShared().stream;
+    if (waitForRunning()) {
+        s.restart_lsn = LogStandbySnapshot();
+        waitForRunning();
+        s.confirmed_flush = LogStandbySnapshot();
+    } else {
+        let at = LogStandbySnapshot();
+        s.restart_lsn = at;
+        s.confirmed_flush = at;
+    }
+    stream.flush(s.confirmed_flush);
+    if (s.two_phase) { s.two_phase_at = s.confirmed_flush; }
+    s.markDirty();
+    ReplicationSlotSave(slot);
+    ReplicationSlotsComputeRequiredLSN();
+}
+
+## create_logical_replication_slot.
+pub safe func createLogicalSlot(cache: SysCache, pid: int, name: string, plugin: string, temporary: bool,
+        twoPhase: bool,
+        failover: bool, restartLsn: int): ReplicationSlot {
+    var persistency = RS_EPHEMERAL;
+    if (temporary) { persistency = RS_TEMPORARY; }
+    let slot = ReplicationSlotCreate(pid, name, MyProc().databaseId, persistency, twoPhase, false, failover, false);
+    EnsureLogicalDecodingEnabled();
+    var d = createInitDecodingContext(slot, cache, plugin, restartLsn);
+    if (restartLsn == 0) { findStartpoint(slot); }
+    d.close();
+    return slot;
+}
+
+## LogicalOutputWrite: into the function's result.
+class StoreWriter : OutputWriter {
+    let store: SrfResultStore;
+    pub var rows: int = 0;
+
+    pub func constructor(store: SrfResultStore) {
+        super();
+        self.store = store;
+    }
+
+    override pub safe modifier func write(ctx: LogicalDecodingContext, lsn: int, xid: int, last: bool): void {
+        var data = noRef();
+        if (ctx.textual) { data = Datum.Text(ctx.outText()); } else { data = bytesDatum(ctx); }
+        let words = [lsn, xid, 0];
+        let refs = [noRef(), noRef(), data];
+        let nulls = [false, false, false];
+        var st = self.store;
+        st.putValues(words, refs, nulls);
+        self.rows = self.rows + 1;
+    }
+}
+
+## The output as bytea; a plugin that writes text may be asked for binary output too.
+func bytesDatum(ctx: LogicalDecodingContext): Datum {
+    var b: list[int] = [];
+    for (x in ctx.outBytes) { b.push(x); }
+    if (ctx.out.length() > 0) {
+        let t = ctx.outText();
+        for (var i = 0; i < t.byteLength(); i = i + 1) { b.push(t.byteAt(i) as int); }
+    }
+    return Datum.Bytes(bytesFromInts(b));
+}
+
+func functionShown(confirm: bool): string {
+    var name = "pg_logical_slot_peek_changes";
+    if (confirm) { name = "pg_logical_slot_get_changes"; }
+    return name + "(name,pg_lsn,integer,text[])";
+}
+
+class DecodingOps : LogicalOps {
+    pub func constructor() { super(); }
+
+    override pub safe func create(cache: SysCache, pid: int, name: string, plugin: string, temporary: bool,
+            twoPhase: bool, failover: bool, restartLsn: int): ReplicationSlot {
+        return createLogicalSlot(cache, pid, name, plugin, temporary, twoPhase, failover, restartLsn);
+    }
+
+    override pub safe func getChanges(cache: SysCache, pid: int, name: string, uptoLsn: int, uptoChanges: int,
+            options: list[string], confirm: bool, binary: bool, store: SrfResultStore): void {
+        var opts: list[PluginOption] = [];
+        for (var i = 0; i + 1 < options.length(); i = i + 2) {
+            opts.push(PluginOption(name = options[i], value = options[i + 1]));
+        }
+        let endOfWal = xlogShared().stream.flushedLsn;
+        let slot = ReplicationSlotAcquire(pid, name, true, true);
+        let writer = StoreWriter(store);
+        let out: OutputWriter = writer;
+        var d = createDecodingContext(slot, cache, 0, opts, false, out);
+        if (not binary and not d.ctx.textual) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                message = "logical decoding output plugin \"" + slot.plugin +
+                    "\" produces binary output, but function \"" + functionShown(confirm) + "\" expects textual data",
+                file = "logicalfuncs.c", line = 222, routine = "pg_logical_slot_get_changes_guts"));
+        }
+        var waitFor = endOfWal;
+        if (uptoLsn != 0 and uptoLsn < endOfWal) { waitFor = uptoLsn; }
+        WaitForStandbyConfirmation(pid, slot, waitFor);
+        let be = lockBackend(pid);
+        while (d.step(endOfWal)) {
+            if (uptoLsn != 0 and uptoLsn <= d.reader.at) { break; }
+            if (uptoChanges != 0 and uptoChanges <= writer.rows) { break; }
+            checkForInterrupts(be);
+        }
+        if (confirm) {
+            d.confirm(d.reader.at);
+            var s = slot;
+            s.markDirty();
+        }
+        d.close();
+        ReplicationSlotRelease(pid);
+    }
+
+    override pub safe func advance(cache: SysCache, pid: int, moveto: int): int {
+        let slot = myReplicationSlot(pid)!;
+        let none: list[PluginOption] = [];
+        var d = createDecodingContext(slot, cache, 0, none, true, OutputWriter());
+        WaitForStandbyConfirmation(pid, slot, moveto);
+        let be = lockBackend(pid);
+        while (d.step(moveto)) { checkForInterrupts(be); }
+        d.confirm(moveto);
+        var s = slot;
+        s.markDirty();
+        d.close();
+        return s.confirmed_flush;
+    }
+
+    override pub safe func message(prefix: string, content: list[int], transactional: bool, flush: bool): int {
+        return LogLogicalMessage(prefix, content, transactional, flush);
+    }
+}
+
+## At the server's start.
+pub safe func installLogicalDecoding(maxOrigins: int): void {
+    installReplicationOrigins(maxOrigins);
+    let o: LogicalOps = DecodingOps();
+    setLogicalOps(o);
+}

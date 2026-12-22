@@ -1,0 +1,377 @@
+@mode(host.dual)
+
+# The table of the logical replication workers: what the launcher, the workers and the commands on subscriptions know of
+# them, and how one is started, woken and stopped. Upstream: src/backend/replication/logical/launcher.c (all but
+# ApplyLauncherMain, which is launcher_main.loup) and src/include/replication/worker_internal.h.
+#
+# A worker is a session without a client, on a statement stack of its own (postmaster/logical_workers.loup).
+
+from backend.access.transam.xact import (RegisterXactCallback, XACT_EVENT_ABORT, XACT_EVENT_COMMIT);
+from backend.catalog.pg_subscription import (SUBREL_STATE_UNKNOWN);
+from backend.replication.logical.origin_state import (replicationOrigins);
+from backend.storage.lmgr.lock_table import (findLockBackend, lockBackend);
+from backend.storage.lmgr.proc import (canWait, terminateBackend, timestampNow, waitForLatch);
+from backend.utils.errcodes import (ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.time.snapmgr import (MyProc);
+
+pub const WORKERTYPE_TABLESYNC: int = 1;
+pub const WORKERTYPE_SEQUENCESYNC: int = 2;
+pub const WORKERTYPE_APPLY: int = 3;
+pub const WORKERTYPE_PARALLEL_APPLY: int = 4;
+
+## LogicalRepWorker.
+pub class LogicalRepWorker {
+    pub let slot: int;
+    pub var kind: int = 0;
+    pub var launchTime: int = 0;
+    pub var inUse: bool = false;
+    pub var generation: int = 0;
+    ## The worker's session, 0 before it is attached.
+    pub var pid: int = 0;
+    pub var dbid: int = 0;
+    pub var userid: int = 0;
+    pub var subid: int = 0;
+    pub var relid: int = 0;
+    ## The state of the table that a table synchronization worker copies, as its apply worker sees it.
+    pub var relstate: string = "";
+    pub var relstateLsn: int = 0;
+    pub var oldestNonremovableXid: int = 0;
+    pub var lastLsn: int = 0;
+    pub var lastSendTime: int = 0;
+    pub var lastRecvTime: int = 0;
+    pub var replyLsn: int = 0;
+    pub var replyTime: int = 0;
+    pub var lastSeqsyncStart: int = 0;
+
+    pub func constructor(slot: int) { self.slot = slot; }
+
+    ## logicalrep_worker_cleanup.
+    pub modifier func cleanup(): void {
+        self.kind = 0;
+        self.inUse = false;
+        self.pid = 0;
+        self.dbid = 0;
+        self.userid = 0;
+        self.subid = 0;
+        self.relid = 0;
+    }
+
+    pub func isSync(): bool { return self.kind == WORKERTYPE_TABLESYNC or self.kind == WORKERTYPE_SEQUENCESYNC; }
+
+    ## bgw_type.
+    pub func typeName(): string {
+        if (self.kind == WORKERTYPE_TABLESYNC) { return "logical replication tablesync worker"; }
+        if (self.kind == WORKERTYPE_SEQUENCESYNC) { return "logical replication sequencesync worker"; }
+        return "logical replication apply worker";
+    }
+}
+
+## Starts the session of a worker; false when there is no room for one more.
+pub type WorkerStarter = fn(LogicalRepWorker): bool;
+
+## LogicalRepCtxStruct.
+pub class LogicalRepCtx {
+    pub var workers: list[LogicalRepWorker] = [];
+    pub var launcherPid: int = 0;
+    ## max_sync_workers_per_subscription and wal_receiver_timeout.
+    pub var maxSyncWorkers: int = 2;
+    pub var startTimeoutMs: int = 60000;
+    var startSubids: list[int] = [];
+    var startTimes: list[int] = [];
+    ## The sessions whose commit wakes the launcher.
+    var wakeups: list[int] = [];
+    ## The sessions whose commit wakes a subscription's workers, and those subscriptions.
+    var wakePids: list[int] = [];
+    var wakeSubs: list[int] = [];
+    var starters: list[WorkerStarter] = [];
+
+    pub func constructor() { }
+
+    pub modifier func install(limit: int, starter: WorkerStarter): void {
+        var all: list[LogicalRepWorker] = [];
+        for (var i = 0; i < limit; i = i + 1) { all.push(LogicalRepWorker(i)); }
+        self.workers = all;
+        self.starters = [starter];
+    }
+
+    pub func starter(): WorkerStarter? {
+        let s = self.starters;
+        if (s.length() == 0) { return None; }
+        let f = s[0];
+        return Some(f);
+    }
+
+    ## ApplyLauncherGetWorkerStartTime: 0 when it was never started.
+    pub func startTime(subid: int): int {
+        for (var i = 0; i < self.startSubids.length(); i = i + 1) {
+            if (self.startSubids[i] == subid) { return self.startTimes[i]; }
+        }
+        return 0;
+    }
+
+    ## ApplyLauncherForgetWorkerStartTime.
+    pub modifier func forgetStart(subid: int): void {
+        var subs: list[int] = [];
+        var times: list[int] = [];
+        for (var i = 0; i < self.startSubids.length(); i = i + 1) {
+            if (self.startSubids[i] != subid) {
+                subs.push(self.startSubids[i]);
+                times.push(self.startTimes[i]);
+            }
+        }
+        self.startSubids = subs;
+        self.startTimes = times;
+    }
+
+    ## ApplyLauncherSetWorkerStartTime.
+    pub modifier func setStart(subid: int, at: int): void {
+        self.forgetStart(subid);
+        self.startSubids.push(subid);
+        self.startTimes.push(at);
+    }
+
+    pub modifier func wakeLauncherAtCommit(pid: int): void {
+        if (not self.wakeups.contains(pid)) { self.wakeups.push(pid); }
+    }
+
+    pub modifier func wakeWorkersAtCommit(pid: int, subid: int): void {
+        self.wakePids.push(pid);
+        self.wakeSubs.push(subid);
+    }
+
+    ## The transaction of `pid` has ended: whether the launcher is to be woken.
+    pub modifier func takeLauncherWakeup(pid: int): bool {
+        if (not self.wakeups.contains(pid)) { return false; }
+        var kept: list[int] = [];
+        for (p in self.wakeups) { if (p != pid) { kept.push(p); } }
+        self.wakeups = kept;
+        return true;
+    }
+
+    ## And the subscriptions whose workers are to be woken.
+    pub modifier func takeWorkerWakeups(pid: int): list[int] {
+        var out: list[int] = [];
+        if (self.wakePids.length() == 0) { return out; }
+        var pids: list[int] = [];
+        var subs: list[int] = [];
+        for (var i = 0; i < self.wakePids.length(); i = i + 1) {
+            if (self.wakePids[i] == pid) {
+                if (not out.contains(self.wakeSubs[i])) { out.push(self.wakeSubs[i]); }
+            } else {
+                pids.push(self.wakePids[i]);
+                subs.push(self.wakeSubs[i]);
+            }
+        }
+        self.wakePids = pids;
+        self.wakeSubs = subs;
+        return out;
+    }
+}
+
+var LOGICAL_REP_CTX: list[LogicalRepCtx] = [];
+pub safe func logicalRepCtx(): LogicalRepCtx {
+    if (LOGICAL_REP_CTX.length() == 0) { LOGICAL_REP_CTX.push(LogicalRepCtx()); }
+    return LOGICAL_REP_CTX[0];
+}
+
+## Whether this server runs workers at all (it does not in tests without a postmaster).
+pub safe func logicalWorkersRun(): bool { return logicalRepCtx().starter() != None; }
+
+func setBackendLatch(pid: int): void {
+    match (findLockBackend(pid)) {
+        Some(b) => {
+            var x = b;
+            safe { x.latch = true; }
+        }
+        None => { }
+    }
+}
+
+## ApplyLauncherWakeup.
+pub safe func ApplyLauncherWakeup(): void {
+    let pid = logicalRepCtx().launcherPid;
+    if (pid != 0) { setBackendLatch(pid); }
+}
+
+## AtEOXact_ApplyLauncher and AtEOXact_LogicalRepWorkers.
+safe func endOfTransaction(event: int): void {
+    if (event != XACT_EVENT_COMMIT and event != XACT_EVENT_ABORT) { return; }
+    let pid = MyProc().pid;
+    var ctx = logicalRepCtx();
+    let launcher = ctx.takeLauncherWakeup(pid);
+    let subs = ctx.takeWorkerWakeups(pid);
+    if (event != XACT_EVENT_COMMIT) { return; }
+    if (launcher) { ApplyLauncherWakeup(); }
+    for (subid in subs) {
+        for (w in logicalrep_workers_find(subid, true)) { setBackendLatch(w.pid); }
+    }
+}
+
+func onTransactionEnd(event: int): void { safe { endOfTransaction(event); } }
+
+## Once, when the server starts: `limit` is max_logical_replication_workers.
+pub safe func installLogicalWorkers(limit: int, starter: WorkerStarter): void {
+    var ctx = logicalRepCtx();
+    ctx.install(limit, starter);
+    RegisterXactCallback(onTransactionEnd);
+}
+
+## ApplyLauncherWakeupAtCommit.
+pub safe func ApplyLauncherWakeupAtCommit(): void {
+    if (not logicalWorkersRun()) { return; }
+    var ctx = logicalRepCtx();
+    ctx.wakeLauncherAtCommit(MyProc().pid);
+}
+
+## LogicalRepWorkersWakeupAtCommit (worker.c).
+pub safe func LogicalRepWorkersWakeupAtCommit(subid: int): void {
+    if (not logicalWorkersRun()) { return; }
+    var ctx = logicalRepCtx();
+    ctx.wakeWorkersAtCommit(MyProc().pid, subid);
+}
+
+pub safe func ApplyLauncherForgetWorkerStartTime(subid: int): void {
+    var ctx = logicalRepCtx();
+    ctx.forgetStart(subid);
+}
+
+# ---------------------------------------------------------------- finding
+
+## logicalrep_worker_find.
+pub safe func logicalrep_worker_find(kind: int, subid: int, relid: int, onlyRunning: bool): LogicalRepWorker? {
+    for (w in logicalRepCtx().workers) {
+        if (w.inUse and w.subid == subid and w.relid == relid and w.kind == kind and (not onlyRunning or w.pid != 0)) {
+            return Some(w);
+        }
+    }
+    return None;
+}
+
+## logicalrep_workers_find.
+pub safe func logicalrep_workers_find(subid: int, onlyRunning: bool): list[LogicalRepWorker] {
+    var out: list[LogicalRepWorker] = [];
+    for (w in logicalRepCtx().workers) {
+        if (w.inUse and w.subid == subid and (not onlyRunning or w.pid != 0)) { out.push(w); }
+    }
+    return out;
+}
+
+## logicalrep_sync_worker_count.
+pub safe func logicalrep_sync_worker_count(subid: int): int {
+    var n = 0;
+    for (w in logicalRepCtx().workers) { if (w.subid == subid and w.isSync()) { n = n + 1; } }
+    return n;
+}
+
+## logicalrep_worker_wakeup.
+pub safe func logicalrep_worker_wakeup(kind: int, subid: int, relid: int): void {
+    match (logicalrep_worker_find(kind, subid, relid, true)) {
+        Some(w) => { setBackendLatch(w.pid); }
+        None => { }
+    }
+}
+
+# ---------------------------------------------------------------- starting and stopping
+
+func limitWarning(message: string, setting: string, line: int): ErrorData {
+    return ErrorData(severity = "WARNING", sqlstate = ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, message = message,
+        hint = "You might need to increase \"" + setting + "\".", file = "launcher.c", line = line,
+        routine = "logicalrep_worker_launch");
+}
+
+func freeWorker(ctx: LogicalRepCtx): LogicalRepWorker? {
+    for (w in ctx.workers) { if (not w.inUse) { return Some(w); } }
+    return None;
+}
+
+## logicalrep_worker_launch: true when the worker has been started. `xmin`: the conflict detection slot's, 0: none.
+pub safe func logicalrep_worker_launch(kind: int, dbid: int, subid: int, userid: int, relid: int, xmin: int,
+        notices: NoticeSink): bool {
+    var ns = notices;
+    let ctx = logicalRepCtx();
+    let starter = ctx.starter();
+    if (starter == None) { return false; }
+    if (replicationOrigins().limit == 0) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
+            message = "cannot start logical replication workers when \"max_active_replication_origins\" is 0",
+            file = "launcher.c", line = 373, routine = "logicalrep_worker_launch"));
+    }
+    let now = timestampNow();
+    if (freeWorker(ctx) == None or logicalrep_sync_worker_count(subid) >= ctx.maxSyncWorkers) {
+        # a worker that never attached loses its place
+        for (w in ctx.workers) {
+            if (w.inUse and w.pid == 0 and now - w.launchTime >= ctx.startTimeoutMs * 1000) {
+                ns.emit(ErrorData(severity = "WARNING", sqlstate = "XX000", message = "logical replication worker " +
+                    "for subscription " + w.subid.to_string() + " took too long to start; canceled",
+                    file = "launcher.c", line = 422, routine = "logicalrep_worker_launch"));
+                var x = w;
+                x.cleanup();
+            }
+        }
+    }
+    if (kind != WORKERTYPE_APPLY and logicalrep_sync_worker_count(subid) >= ctx.maxSyncWorkers) { return false; }
+    match (freeWorker(ctx)) {
+        Some(found) => {
+            var w = found;
+            w.kind = kind;
+            w.launchTime = now;
+            w.inUse = true;
+            w.generation = w.generation + 1;
+            w.pid = 0;
+            w.dbid = dbid;
+            w.userid = userid;
+            w.subid = subid;
+            w.relid = relid;
+            w.relstate = SUBREL_STATE_UNKNOWN;
+            w.relstateLsn = 0;
+            w.oldestNonremovableXid = xmin;
+            w.lastLsn = 0;
+            w.lastSendTime = 0;
+            w.lastRecvTime = 0;
+            w.replyLsn = 0;
+            w.replyTime = 0;
+            w.lastSeqsyncStart = 0;
+            let run: WorkerStarter = starter!;
+            if (not run(w)) {
+                w.cleanup();
+                ns.emit(limitWarning("out of background worker slots", "max_worker_processes", 565));
+                return false;
+            }
+            return waitForAttach(w, w.generation);
+        }
+        None => {
+            ns.emit(limitWarning("out of logical replication worker slots", "max_logical_replication_workers", 467));
+            return false;
+        }
+    }
+}
+
+## WaitForReplicationWorkerAttach.
+safe func waitForAttach(w: LogicalRepWorker, generation: int): bool {
+    let me = lockBackend(MyProc().pid);
+    while (w.inUse and w.generation == generation and w.pid == 0) {
+        if (not canWait()) { return true; }
+        waitForLatch(me, 10, "IPC", "BgworkerStartup");
+    }
+    return w.inUse and w.generation == generation;
+}
+
+## logicalrep_worker_stop: returns once the worker is gone.
+pub safe func logicalrep_worker_stop(kind: int, subid: int, relid: int): void {
+    match (logicalrep_worker_find(kind, subid, relid, false)) {
+        Some(w) => {
+            let generation = w.generation;
+            let me = lockBackend(MyProc().pid);
+            while (w.inUse and w.pid == 0 and w.generation == generation) {
+                waitForLatch(me, 10, "IPC", "BgworkerStartup");
+            }
+            if (not w.inUse or w.generation != generation) { return; }
+            terminateBackend(w.pid);
+            setBackendLatch(w.pid);
+            while (w.pid != 0 and w.generation == generation) { waitForLatch(me, 10, "IPC", "BgworkerShutdown"); }
+        }
+        None => { }
+    }
+}

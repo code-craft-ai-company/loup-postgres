@@ -1,0 +1,236 @@
+@mode(host.dual)
+
+# WAIT FOR LSN: until the WAL has got so far. Upstream: src/backend/commands/wait.c and
+# src/backend/access/transam/xlogwait.c.
+
+from backend.access.transam.recovery_state import (RecoveryInProgress, recoveryState);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.commands.define import (defGetBoolean, defGetString);
+from backend.nodes.generated.parsenodes import (DefElem, WaitStmt);
+from backend.nodes.list import (listCells);
+from backend.parser.parse_node import (ParseEnv, make_parsestate, parseError);
+from backend.storage.lmgr.lock_table import (LOCKTAG_VIRTUALTRANSACTION, LockBackend, LockTag, lockAt,
+    lockBackend, lockTag);
+from backend.storage.lmgr.locktag_text import (describeLockTag);
+from backend.storage.lmgr.proc import (checkForInterrupts, waitClock, waitForLatch);
+from backend.utils.adt.datetime import (asciiLower);
+from backend.utils.adt.pg_lsn import (pg_lsn_in, pg_lsn_out);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_QUERY_CANCELED, ERRCODE_SYNTAX_ERROR);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.misc.guc import (parseIntMs);
+from backend.utils.time.snapmgr import (IsolationUsesXactSnapshot);
+
+# WaitLSNType
+const STANDBY_REPLAY: int = 0;
+const STANDBY_WRITE: int = 1;
+const STANDBY_FLUSH: int = 2;
+const PRIMARY_FLUSH: int = 3;
+
+# WaitLSNResult
+const WAIT_SUCCESS: int = 0;
+const WAIT_NOT_IN_RECOVERY: int = 1;
+const WAIT_TIMEOUT: int = 2;
+
+func waitError(sqlstate: string, message: string, detail: string, hint: string, line: int): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "wait.c", line = line, routine = "ExecWaitStmt"));
+}
+
+func modeName(mode: int): string {
+    if (mode == STANDBY_REPLAY) { return "standby_replay"; }
+    if (mode == STANDBY_WRITE) { return "standby_write"; }
+    if (mode == STANDBY_FLUSH) { return "standby_flush"; }
+    if (mode == PRIMARY_FLUSH) { return "primary_flush"; }
+    return "";
+}
+
+func waitEventName(mode: int): string {
+    if (mode == STANDBY_REPLAY) { return "WaitForWalReplay"; }
+    if (mode == STANDBY_WRITE) { return "WaitForWalWrite"; }
+    return "WaitForWalFlush";
+}
+
+## GetCurrentLSNForWaitType.
+func currentLsn(mode: int): int {
+    if (mode == PRIMARY_FLUSH) { return xlogShared().stream.flushedLsn; }
+    let rs = recoveryState();
+    var at = rs.replayed;
+    if (mode == STANDBY_WRITE and rs.receiver.written > at) { at = rs.receiver.written; }
+    if (mode == STANDBY_FLUSH and rs.receiver.flushed > at) { at = rs.receiver.flushed; }
+    return at;
+}
+
+## WaitForLSN; `timeout` in milliseconds, 0: none.
+safe func waitForLsn(be: LockBackend, mode: int, target: int, timeout: int): int {
+    let end = waitClock() + timeout * 1000000;
+    while (true) {
+        if (mode != PRIMARY_FLUSH and not RecoveryInProgress()) {
+            if (recoveryState().promoteTriggered and target <= currentLsn(mode)) { return WAIT_SUCCESS; }
+            return WAIT_NOT_IN_RECOVERY;
+        }
+        if (target <= currentLsn(mode)) { return WAIT_SUCCESS; }
+        checkForInterrupts(be);
+        var ms = 10;
+        if (timeout > 0) {
+            let left = end - waitClock();
+            if (left <= 0) { return WAIT_TIMEOUT; }
+            if (left < 10000000) { ms = (left + 999999) / 1000000; }
+        }
+        # (nobody wakes us: the position is looked at every 10 ms)
+        waitForLatch(be, ms, "IPC", waitEventName(mode));
+    }
+    return WAIT_SUCCESS;
+}
+
+## GetAnyGrantedHeavyweightLock: a lock that the backend holds, [] for none (that on its own virtual transaction is not
+## one of its local locks).
+func anyHeldLock(be: LockBackend): list[LockTag] {
+    if (be.fast.length() > 0) { return [lockTag(0, be.fast[0], be.fast[1], 0, 0)]; }
+    for (ix in be.holds) {
+        let l = lockAt(ix);
+        if (l.type_ == LOCKTAG_VIRTUALTRANSACTION) { continue; }
+        for (p in l.holders) { if (p.be.pid == be.pid and p.holdMask != 0) { return [l.tag()]; } }
+    }
+    return [];
+}
+
+class WaitOptions {
+    pub var mode: int = 0;
+    pub var timeout: int = 0;
+    pub var throws: bool = true;
+
+    pub func constructor() {}
+}
+
+safe func waitOptions(env: ParseEnv, sourceText: string, stmt: WaitStmt): WaitOptions {
+    let pstate = make_parsestate(None, env);
+    pstate.p_sourcetext = Some(sourceText);
+    var o = WaitOptions();
+    var seen: list[string] = [];
+    let cells = listCells(stmt.options);
+    for (c in cells) {
+        let d: DefElem = c! as DefElem;
+        let name = d.defname ?? "";
+        if (name != "mode" and name != "timeout" and name != "no_throw") {
+            throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "option \"" + name + "\" not recognized", d.location,
+                "wait.c", 127, "ExecWaitStmt");
+        }
+        if (seen.contains(name)) {
+            throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "conflicting or redundant options", d.location,
+                "define.c", 372, "errorConflictingDefElem");
+        }
+        seen.push(name);
+        if (name == "no_throw") {
+            o.throws = not defGetBoolean(d);
+            continue;
+        }
+        let text = defGetString(d);
+        if (name == "mode") {
+            o.mode = -1;
+            for (var m = STANDBY_REPLAY; m <= PRIMARY_FLUSH; m = m + 1) {
+                if (asciiLower(text) == modeName(m)) { o.mode = m; }
+            }
+            if (o.mode < 0) {
+                throw parseError(Some(pstate), ERRCODE_INVALID_PARAMETER_VALUE,
+                    "unrecognized value for WAIT option \"mode\": \"" + text + "\"", d.location, "wait.c", 86,
+                    "ExecWaitStmt");
+            }
+            continue;
+        }
+        let r = parseIntMs(text);
+        if (not r.ok) {
+            throw parseError(Some(pstate), ERRCODE_INVALID_PARAMETER_VALUE, "invalid timeout value: \"" + text + "\"",
+                d.location, "wait.c", 104, "ExecWaitStmt", "", r.hint);
+        }
+        if (r.ival < 0) {
+            throw parseError(Some(pstate), ERRCODE_INVALID_PARAMETER_VALUE, "timeout cannot be negative", d.location,
+                "wait.c", 111, "ExecWaitStmt");
+        }
+        o.timeout = r.ival;
+    }
+    return o;
+}
+
+## What "replay", "write" and "flush" have done with the WAL, for messages.
+func participle(mode: int): string {
+    if (mode == STANDBY_REPLAY) { return "replayed"; }
+    if (mode == STANDBY_WRITE) { return "written"; }
+    return "flushed";
+}
+
+## The statement as the parser left it, checked: its options and the LSN. Call it while there is still a snapshot.
+pub class WaitRequest {
+    pub let lsn: int;
+    let o: WaitOptions;
+
+    pub func constructor(lsn: int, o: WaitOptions) {
+        self.lsn = lsn;
+        self.o = o;
+    }
+
+    ## `holdsSnapshot`: some snapshot of the transaction is still in use. The result: the status to show.
+    pub safe func run(pid: int, holdsSnapshot: bool): string {
+        let o = self.o;
+        let mode = o.mode;
+        let target = pg_lsn_out(self.lsn);
+        if (holdsSnapshot) {
+            var why = "";
+            if (IsolationUsesXactSnapshot()) {
+                why = "This transaction runs at an isolation level higher than READ COMMITTED, so it holds a snapshot " +
+                    "from its first query until it ends.";
+            }
+            throw waitError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "WAIT cannot be executed while the current transaction holds a snapshot", why, "", 157);
+        }
+        let be = lockBackend(pid);
+        if (RecoveryInProgress()) {
+            if (mode == PRIMARY_FLUSH) {
+                throw waitError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "recovery is in progress", "",
+                    "Waiting for primary_flush can only be done on a primary server. " +
+                    "Use standby_flush mode on a standby server.", 176);
+            }
+            if (self.lsn > currentLsn(mode)) {
+                for (t in anyHeldLock(be)) {
+                    throw waitError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "cannot wait for a standby LSN while holding locks", "This session holds a lock on " +
+                        describeLockTag(t) + ", which could make recovery wait for this session while this session " +
+                        "waits for recovery.", "Release the locks, or execute WAIT before acquiring them.", 227);
+                }
+            }
+        }
+        let got = waitForLsn(be, mode, self.lsn, o.timeout);
+        if (got == WAIT_SUCCESS) { return "success"; }
+        let now = pg_lsn_out(currentLsn(mode));
+        if (got == WAIT_TIMEOUT) {
+            if (not o.throws) { return "timeout"; }
+            throw waitError(ERRCODE_QUERY_CANCELED, "timed out while waiting for target LSN " + target + " to be " +
+                participle(mode) + "; current " + modeName(mode) + " LSN " + now, "", "", 257 + 8 * mode);
+        }
+        if (not o.throws) { return "not in recovery"; }
+        if (recoveryState().promoteTriggered) {
+            throw waitError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "recovery is not in progress",
+                "Recovery ended before target LSN " + target + " was " + participle(mode) + "; last " + modeName(mode) +
+                " LSN " + now + ".", "", 306 + 9 * mode);
+        }
+        throw waitError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "recovery is not in progress", "",
+            "Waiting for the " + modeName(mode) + " LSN can only be executed during recovery.", 341 + 7 * mode);
+    }
+}
+
+## ExecWaitStmt up to the point where the snapshots have to go.
+pub safe func prepareWait(env: ParseEnv, sourceText: string, stmt: WaitStmt, isTopLevel: bool): WaitRequest {
+    if (not isTopLevel) {
+        throw waitError(ERRCODE_FEATURE_NOT_SUPPORTED, "WAIT can only be executed as a top-level statement",
+            "WAIT cannot be used within a function, procedure, or DO block.", "", 55);
+    }
+    let text = stmt.lsn_literal ?? "";
+    let parsed = pg_lsn_in(text);
+    match parsed {
+        Err(e) => { throw PgError(e); }
+        Ok(lsn) => {
+            let o = waitOptions(env, sourceText, stmt);
+            return WaitRequest(lsn, o);
+        }
+    }
+}

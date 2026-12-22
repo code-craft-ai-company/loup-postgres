@@ -1,0 +1,419 @@
+@mode(host.dual)
+
+# Replication origins: names for the places changes come from, and how far each was replayed.
+# Upstream: src/backend/replication/logical/origin.c. The progress is in origin_state.loup; commit records carry it
+# (access/transam/xlog.loup).
+
+from backend.access.transam.recovery_state import (RecoveryInProgress);
+from backend.access.transam.xlog import (XLogReplicationOrigin);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.catalog.catstore import (Datum as CDatum);
+from backend.catalog.catxact import (CatalogTupleDelete, CatalogTupleInsert);
+from backend.catalog.generated.pg_replication_origin_d import (Anum_pg_replication_origin_roident,
+    Anum_pg_replication_origin_roname, ReplicationOriginRelationId);
+from backend.catalog.generated.syscache_ids import (REPLORIGIDENT, REPLORIGNAME);
+from backend.replication.logical.origin_state import (ReplicationState, replicationOrigins);
+from backend.storage.ipc.proc_exit import (on_every_proc_exit);
+from backend.storage.lmgr.lmgr import (LockObjectOid, relationLockTag);
+from backend.storage.lmgr.lock import (LockAcquire, LockRelease);
+from backend.storage.lmgr.lock_table import (AccessExclusiveLock, ExclusiveLock, RowExclusiveLock);
+from backend.utils.cache.syscache import (GetSysCacheOid1, SearchSysCache1, SysCache);
+from backend.utils.errcodes import (ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_OBJECT_IN_USE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNIQUE_VIOLATION);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.fmgr.datum import (Datum, datumText, noRef);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, InitMaterializedSRF, fcSession);
+from backend.utils.time.snapmgr import (MyProc);
+
+const MAX_RONAME_LEN: int = 512;
+
+func originError(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "origin.c", line = line, routine = routine));
+}
+
+safe func checkPrerequisites(checkOrigins: bool, recoveryOk: bool): void {
+    if (checkOrigins and replicationOrigins().limit == 0) {
+        throw originError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot query or manipulate replication origin when \"max_active_replication_origins\" is 0", 210,
+            "replorigin_check_prerequisites");
+    }
+    if (not recoveryOk and RecoveryInProgress()) {
+        throw originError(ERRCODE_READ_ONLY_SQL_TRANSACTION, "cannot manipulate replication origins during recovery",
+            215, "replorigin_check_prerequisites");
+    }
+}
+
+## replorigin_by_name: 0 when there is none and `missingOk`.
+pub func replorigin_by_name(cache: SysCache, name: string, missingOk: bool): int {
+    let key = CDatum.Text(name);
+    let id = GetSysCacheOid1(cache, REPLORIGNAME, Anum_pg_replication_origin_roident, key);
+    if (id == 0 and not missingOk) {
+        throw originError(ERRCODE_UNDEFINED_OBJECT, "replication origin \"" + name + "\" does not exist", 260,
+            "replorigin_by_name");
+    }
+    return id;
+}
+
+## replorigin_by_oid: "" when there is none.
+pub func replorigin_name(cache: SysCache, roident: int): string {
+    let key = CDatum.Int(roident);
+    match (SearchSysCache1(cache, REPLORIGIDENT, key)) {
+        Some(t) => { return t.getText(Anum_pg_replication_origin_roname); }
+        None => { return ""; }
+    }
+}
+
+## replorigin_create.
+pub safe func replorigin_create(cache: SysCache, name: string): int {
+    if (name.byteLength() > MAX_RONAME_LEN) {
+        throw originError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "replication origin name is too long", 290,
+            "replorigin_create",
+            "Replication origin names must be no longer than " + MAX_RONAME_LEN.to_string() + " bytes.");
+    }
+    let pid = MyProc().pid;
+    let tag = relationLockTag(ReplicationOriginRelationId, true);
+    LockAcquire(pid, tag, ExclusiveLock, false, false);
+    if (replorigin_by_name(cache, name, true) != 0) {
+        LockRelease(pid, tag, ExclusiveLock, false);
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_UNIQUE_VIOLATION,
+            message = "duplicate key value violates unique constraint \"pg_replication_origin_roname_index\"",
+            detail = "Key (roname)=(" + name + ") already exists.", file = "nbtinsert.c", line = 669,
+            routine = "_bt_check_unique"));
+    }
+    var id = 1;
+    while (id < 65535) {
+        let key = CDatum.Int(id);
+        let taken = SearchSysCache1(cache, REPLORIGIDENT, key);
+        if (taken == None) { break; }
+        id = id + 1;
+    }
+    if (id < 65535) {
+        let row = [CDatum.Int(id), CDatum.Text(name)];
+        CatalogTupleInsert(cache, pid, ReplicationOriginRelationId, row);
+    }
+    LockRelease(pid, tag, ExclusiveLock, false);
+    if (id == 65535) {
+        throw originError(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "could not find free replication origin ID", 374,
+            "replorigin_create");
+    }
+    return id;
+}
+
+## replorigin_state_clear; it never waits for the sessions that use the origin.
+safe func clearState(roident: int): void {
+    var all = replicationOrigins();
+    match (all.find(roident)) {
+        Some(s) => {
+            if (s.refcount > 0) {
+                var by = "another process";
+                if (s.acquiredBy != 0) { by = "PID " + s.acquiredBy.to_string(); }
+                throw originError(ERRCODE_OBJECT_IN_USE, "could not drop replication origin with ID " +
+                    roident.to_string() + ", in use by " + by, 408, "replorigin_state_clear");
+            }
+            XLogReplicationOrigin(roident, 0, false, true);
+            all.remove(roident);
+        }
+        None => { }
+    }
+}
+
+## replorigin_drop_by_name.
+pub safe func replorigin_drop_by_name(cache: SysCache, name: string, missingOk: bool): void {
+    let id = replorigin_by_name(cache, name, missingOk);
+    if (id == 0) { return; }
+    let pid = MyProc().pid;
+    LockAcquire(pid, relationLockTag(ReplicationOriginRelationId, true), RowExclusiveLock, false, false);
+    LockObjectOid(ReplicationOriginRelationId, id, 0, AccessExclusiveLock, true);
+    let key = CDatum.Int(id);
+    match (SearchSysCache1(cache, REPLORIGIDENT, key)) {
+        Some(t) => {
+            clearState(id);
+            CatalogTupleDelete(cache, pid, t);
+        }
+        None => {
+            if (not missingOk) {
+                throw originError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for replication origin with ID " +
+                    id.to_string(), 479, "replorigin_drop_by_name");
+            }
+        }
+    }
+}
+
+func noFreeState(id: int, line: int, routine: string): PgError {
+    return originError(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
+        "could not find free replication state slot for replication origin with ID " + id.to_string(), line, routine,
+        "", "Increase \"max_active_replication_origins\" and try again.");
+}
+
+func activeError(s: ReplicationState, line: int, routine: string): PgError {
+    var by = "in another process";
+    if (s.acquiredBy != 0) { by = "for PID " + s.acquiredBy.to_string(); }
+    return originError(ERRCODE_OBJECT_IN_USE, "replication origin with ID " + s.roident.to_string() +
+        " is already active " + by, line, routine);
+}
+
+## replorigin_advance, as pg_replication_origin_advance calls it.
+pub safe func replorigin_advance(id: int, remote: int): void {
+    var all = replicationOrigins();
+    match (all.find(id)) {
+        Some(s) => { if (s.refcount > 0) { throw activeError(s, 982, "replorigin_advance"); } }
+        None => { if (all.states.length() >= all.limit) { throw noFreeState(id, 996, "replorigin_advance"); } }
+    }
+    XLogReplicationOrigin(id, remote, true, false);
+    all.advance(id, remote, 0, true);
+}
+
+## replorigin_get_progress.
+pub safe func replorigin_get_progress(id: int, flush: bool): int {
+    match (replicationOrigins().find(id)) {
+        Some(s) => {
+            if (flush and s.localLsn != 0) {
+                var stream = xlogShared().stream;
+                stream.flush(s.localLsn);
+            }
+            return s.remoteLsn;
+        }
+        None => { return 0; }
+    }
+}
+
+# ---------------------------------------------------------------- the session's origin
+
+## replorigin_session_reset_internal of the session `pid`.
+safe func releaseSession(pid: int): void {
+    var all = replicationOrigins();
+    let id = all.sessionOrigin(pid);
+    if (id == 0) { return; }
+    match (all.find(id)) {
+        Some(s) => {
+            var st = s;
+            if (st.acquiredBy == pid) { st.acquiredBy = 0; }
+            st.refcount = st.refcount - 1;
+        }
+        None => { }
+    }
+    all.sessions.remove(pid);
+}
+
+func leaveOrigin(pid: int): void { safe { releaseSession(pid); } }
+
+## At the server's start.
+pub safe func installReplicationOrigins(limit: int): void {
+    var all = replicationOrigins();
+    all.limit = limit;
+    on_every_proc_exit(leaveOrigin);
+}
+
+## replorigin_session_setup; `acquiredBy`: the session that has the origin already, 0 for none.
+pub safe func replorigin_session_setup(id: int, acquiredBy: int): void {
+    let routine = "replorigin_session_setup";
+    let me = MyProc();
+    var all = replicationOrigins();
+    if (all.sessionOrigin(me.pid) != 0) {
+        throw originError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot setup replication origin when one is already setup", 1171, routine);
+    }
+    let found = all.find(id);
+    var state = ReplicationState(id);
+    if (found != None) {
+        let f: ReplicationState = found!;
+        if (acquiredBy == 0) {
+            if (f.acquiredBy != 0) { throw activeError(f, 1203, routine); }
+            if (f.refcount > 0) { throw activeError(f, 1217, routine); }
+        } else if (f.acquiredBy != acquiredBy) {
+            throw originError(ERRCODE_OBJECT_IN_USE, "replication origin with ID " + id.to_string() +
+                " is not active for PID " + acquiredBy.to_string(), 1230, routine);
+        }
+        state = f;
+    } else {
+        if (acquiredBy != 0) {
+            throw originError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot use PID " + acquiredBy.to_string() +
+                " for inactive replication origin with ID " + id.to_string(), 1249, routine);
+        }
+        if (all.states.length() >= all.limit) { throw noFreeState(id, 1256, routine); }
+        let made = all.add(id);
+        state = made;
+    }
+    if (acquiredBy == 0) { state.acquiredBy = me.pid; }
+    state.refcount = state.refcount + 1;
+    all.sessions[me.pid] = id;
+}
+
+func notConfigured(line: int, routine: string): PgError {
+    return originError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "no replication origin is configured", line, routine);
+}
+
+## replorigin_session_reset.
+pub safe func replorigin_session_reset(): void {
+    let me = MyProc();
+    if (replicationOrigins().sessionOrigin(me.pid) == 0) { throw notConfigured(1306, "replorigin_session_reset"); }
+    match (replicationOrigins().find(replicationOrigins().sessionOrigin(me.pid))) {
+        Some(s) => {
+            if (s.acquiredBy == me.pid and s.refcount > 1) {
+                throw originError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot reset replication origin with ID " +
+                    s.roident.to_string() + " because it is still in use by other processes", 1318,
+                    "replorigin_session_reset",
+                    "This session is the first process for this replication origin, and other processes are " +
+                    "currently " +
+                    "sharing it.", "Reset the replication origin in all other processes before retrying.");
+            }
+        }
+        None => { }
+    }
+    releaseSession(me.pid);
+}
+
+## replorigin_xact_clear.
+pub safe func replorigin_xact_clear(clearOrigin: bool): void {
+    var me = MyProc();
+    me.replOriginLsn = 0;
+    me.replOriginTime = 0;
+    if (clearOrigin) { me.replOrigin = 0; }
+}
+
+# ---------------------------------------------------------------- SQL functions
+
+func reservedName(name: string): bool {
+    if (name.startsWith("pg_")) { return true; }
+    let low = name.toLowerCase();
+    return low == "none" or low == "any";
+}
+
+pub func pg_replication_origin_create(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(false, false);
+        let name = datumText(fc.argref[0]);
+        if (reservedName(name)) {
+            throw originError(ERRCODE_RESERVED_NAME, "replication origin name \"" + name + "\" is reserved", 1412,
+                "pg_replication_origin_create",
+                "Origin names \"any\", \"none\", and names starting with \"pg_\" are reserved.");
+        }
+        return replorigin_create(fcSession(fc).cache, name);
+    }
+}
+
+pub func pg_replication_origin_drop(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(false, false);
+        replorigin_drop_by_name(fcSession(fc).cache, datumText(fc.argref[0]), false);
+    }
+    return 0;
+}
+
+pub func pg_replication_origin_oid(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(false, false);
+        let id = replorigin_by_name(fcSession(fc).cache, datumText(fc.argref[0]), true);
+        if (id == 0) { fc.isnull = true; }
+        return id;
+    }
+}
+
+## pg_replication_origin_session_setup(name text, pid int4).
+pub func pg_replication_origin_session_setup(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(true, false);
+        let id = replorigin_by_name(fcSession(fc).cache, datumText(fc.argref[0]), false);
+        replorigin_session_setup(id, fc.args[1]);
+        var me = MyProc();
+        me.replOrigin = id;
+    }
+    return 0;
+}
+
+pub func pg_replication_origin_session_reset(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(true, false);
+        replorigin_session_reset();
+        replorigin_xact_clear(true);
+    }
+    return 0;
+}
+
+pub func pg_replication_origin_session_is_setup(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(false, false);
+        if (MyProc().replOrigin != 0) { return 1; }
+    }
+    return 0;
+}
+
+pub func pg_replication_origin_session_progress(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(true, false);
+        let me = MyProc();
+        if (replicationOrigins().sessionOrigin(me.pid) == 0) {
+            throw notConfigured(1542, "pg_replication_origin_session_progress");
+        }
+        let lsn = replorigin_get_progress(replicationOrigins().sessionOrigin(me.pid), fc.args[0] != 0);
+        if (lsn == 0) { fc.isnull = true; }
+        return lsn;
+    }
+}
+
+## pg_replication_origin_xact_setup(origin_lsn pg_lsn, origin_timestamp timestamptz).
+pub func pg_replication_origin_xact_setup(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(true, false);
+        var me = MyProc();
+        if (replicationOrigins().sessionOrigin(me.pid) == 0) {
+            throw notConfigured(1562, "pg_replication_origin_xact_setup");
+        }
+        me.replOriginLsn = fc.args[0];
+        me.replOriginTime = fc.args[1];
+    }
+    return 0;
+}
+
+pub func pg_replication_origin_xact_reset(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(true, false);
+        replorigin_xact_clear(false);
+    }
+    return 0;
+}
+
+## pg_replication_origin_advance(name text, lsn pg_lsn).
+pub func pg_replication_origin_advance(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(true, false);
+        let id = replorigin_by_name(fcSession(fc).cache, datumText(fc.argref[0]), false);
+        replorigin_advance(id, fc.args[1]);
+    }
+    return 0;
+}
+
+## pg_replication_origin_progress(name text, flush bool).
+pub func pg_replication_origin_progress(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(true, true);
+        let id = replorigin_by_name(fcSession(fc).cache, datumText(fc.argref[0]), false);
+        let lsn = replorigin_get_progress(id, fc.args[1] != 0);
+        if (lsn == 0) { fc.isnull = true; }
+        return lsn;
+    }
+}
+
+const OIDTYPE: int = 26;
+const TEXTTYPE: int = 25;
+const LSNTYPE: int = 3220;
+
+pub func pg_show_replication_origin_status(edits fc: FunctionCallInfo): int {
+    safe {
+        checkPrerequisites(false, true);
+        let types = [OIDTYPE, TEXTTYPE, LSNTYPE, LSNTYPE];
+        var store = InitMaterializedSRF(edits: fc, 0, types);
+        let cache = fcSession(fc).cache;
+        for (s in replicationOrigins().states) {
+            let name = replorigin_name(cache, s.roident);
+            let words = [s.roident, 0, s.remoteLsn, s.localLsn];
+            let refs = [noRef(), Datum.Text(name), noRef(), noRef()];
+            let nulls = [false, name == "", false, false];
+            store.putValues(words, refs, nulls);
+        }
+    }
+    return 0;
+}

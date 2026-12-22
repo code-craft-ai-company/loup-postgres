@@ -1,0 +1,565 @@
+@mode(host.dual)
+
+# The WAL records logical decoding reads: writing them, and reading them back.
+# Upstream: the logical parts of src/backend/access/heap/heapam.c (log_heap_insert, log_heap_update, heap_delete,
+# ExtractReplicaIdentity), src/backend/replication/logical/message.c, src/backend/replication/logical/decode.c
+# (DecodeInsert ... DecodeTruncate).
+#
+# An XLR_LOGICAL record has its kind in the flags and the (sub)transaction in the xid. The body:
+#   0  the top-level transaction's XID
+#   1  the database (32 bits) | the replication origin (16 bits)
+#   2+ by kind:
+#     REL       relid, relreplident's character, natts, namespace, name, then of each attribute its name, type, typmod,
+#               length, alignment, storage kind, flags and collation. A relation is described before a transaction
+#               changes it, and again after any change of a catalog, so decoding needs no old catalogs.
+#     INSERT    relid, the row
+#     UPDATE    relid, 1 when the old key follows the new row, or 2 when the whole old row does (else 0), the number
+#               of the out-of-line values that did not change, their attribute numbers, the new row, the old one
+#     DELETE    relid, 1, 2 or 0 as above, the old row
+#     TRUNCATE  1 (CASCADE) | 2 (RESTART IDENTITY), the number of relations, their relids
+#     MESSAGE   1 when it is transactional, its prefix, its content
+#     SUBABORT  nothing
+#     REWRITTEN as INSERT, a row of a table that was rewritten
+#     ORIGIN    the commit's LSN and time at the origin
+# A row: its bytes, then those, 8 to a word.
+
+from backend.access.common.heaptuple import (HeapDesc, HeapTuple, heap_deform_into, heap_form_tuple, varSizeAny);
+from backend.access.heap.heaptoast import (HeapTupleHasExternal, attributeOffsets);
+from backend.access.common.detoast import (toastRelId, toastValueId, varIsExternal);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.transam.xact import (GetCurrentTransactionId, GetTopTransactionId);
+from backend.access.transam.xlogshared import (XLogLogicalInfoActive, xlogShared);
+from backend.access.transam.xlogstream import (XLR_LOGICAL, XLogRecord);
+from backend.catalog.catcodec import (WordReader, putString);
+from backend.catalog.catxact import (catalogGeneration);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relreplident);
+from backend.catalog.heap import (classTuple);
+from backend.executor.execReplication import (identityKeyAttrs);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from backend.replication.logical.logicalctl import (LogicalWriter, RelationIsLogicallyLogged, logicalControl,
+    setLogicalWriter);
+from backend.storage.page.bufpage import (PageData, getU8);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.utils.time.snapmgr import (MyProc);
+
+pub const LOGICAL_REL: int = 1;
+pub const LOGICAL_INSERT: int = 2;
+pub const LOGICAL_UPDATE: int = 3;
+pub const LOGICAL_DELETE: int = 4;
+pub const LOGICAL_TRUNCATE: int = 5;
+pub const LOGICAL_MESSAGE: int = 6;
+## (7 to 10 are in xlogstream.loup)
+pub const LOGICAL_REWRITTEN: int = 11;
+
+pub const OLD_TUPLE_NONE: int = 0;
+pub const OLD_TUPLE_KEY: int = 1;
+pub const OLD_TUPLE_FULL: int = 2;
+
+const TRUNCATE_CASCADE: int = 1;
+const TRUNCATE_RESTART_SEQS: int = 2;
+
+## Words that may wait in memory before they are written.
+const MAX_PENDING_WORDS: int = 131072;
+
+# ---------------------------------------------------------------- writing
+
+## A relation whose rows are logged, as its last description says.
+class LoggedRelation {
+    pub let relid: int;
+    pub let dbOid: int;
+    ## The transaction and the catalog generation it was described for.
+    pub let top: int;
+    pub let generation: int;
+    pub let desc: HeapDesc;
+    pub let replident: string;
+    pub let keyAttrs: list[int];
+    ## Reads whole rows.
+    pub var slot: TupleTableSlot;
+
+    pub func constructor(rel: Relation, top: int, generation: int, replident: string, keyAttrs: list[int]) {
+        self.relid = rel.relid;
+        self.dbOid = rel.dbOid;
+        self.top = top;
+        self.generation = generation;
+        self.desc = rel.desc;
+        self.replident = replident;
+        self.keyAttrs = keyAttrs;
+        self.slot = TupleTableSlot(heapTupleDesc(rel));
+    }
+}
+
+## The row in the WAL.
+func putTuple(edits out: list[int], tup: HeapTuple): void {
+    out.push(tup.len);
+    let first = tup.off >> 3;
+    let n = (tup.len + 7) >> 3;
+    let b = tup.buf;
+    for (var i = 0; i < n; i = i + 1) { out.push(b.w[first + i]); }
+}
+
+func isOneOf(xs: list[int], x: int): bool {
+    for (v in xs) { if (v == x) { return true; } }
+    return false;
+}
+
+func flagBit(b: bool, v: int): int {
+    if (b) { return v; }
+    return 0;
+}
+
+## Insert a logical record of the running transaction.
+safe func insertLogical(kind: int, xid: int, body: list[int]): int {
+    var st = xlogShared().stream;
+    let end = st.insert(XLR_LOGICAL, kind, xid, body);
+    if (st.pendingWords() > MAX_PENDING_WORDS) { st.writePending(); }
+    return end;
+}
+
+func whereWord(dbOid: int): int { return dbOid | (MyProc().replOrigin << 32); }
+
+pub class WalLogicalWriter : LogicalWriter {
+    ## The relations described last, at most a few hundred.
+    var known: list[LoggedRelation] = [];
+
+    pub func constructor() { super(); }
+
+    ## The relation, described in the WAL first when this transaction has to say what it looks like now.
+    safe modifier func relationOf(rel: Relation, top: int): LoggedRelation {
+        let genNow = catalogGeneration();
+        for (k in self.known) {
+            if (k.relid == rel.relid and k.top == top and k.generation == genNow and k.dbOid == rel.dbOid) { return k; }
+        }
+        let made = describe(rel, top, genNow);
+        var kept: list[LoggedRelation] = [made];
+        for (k in self.known) {
+            if ((k.relid != rel.relid or k.dbOid != rel.dbOid) and k.generation == genNow and kept.length() < 200) {
+                kept.push(k);
+            }
+        }
+        self.known = kept;
+        return made;
+    }
+
+    ## heap_insert.
+    override pub safe modifier func insert(rel: Relation, tup: HeapTuple): void {
+        self.newRow(LOGICAL_INSERT, rel, tup);
+    }
+
+    override pub safe modifier func rewritten(rel: Relation, tup: HeapTuple): void {
+        self.newRow(LOGICAL_REWRITTEN, rel, tup);
+    }
+
+    safe modifier func newRow(kind: int, rel: Relation, tup: HeapTuple): void {
+        let xid = GetCurrentTransactionId();
+        let top = GetTopTransactionId();
+        let r = self.relationOf(rel, top);
+        var body: list[int] = [top, whereWord(rel.dbOid), rel.relid];
+        if (HeapTupleHasExternal(tup.buf, tup.off)) {
+            let none: list[bool] = [];
+            let whole = reformed(r, tup.buf, tup.off, none);
+            putTuple(edits: body, whole);
+        } else {
+            putTuple(edits: body, tup);
+        }
+        insertLogical(kind, xid, body);
+    }
+
+    ## heap_update. An out-of-line value that did not change is not repeated.
+    override pub safe modifier func update(rel: Relation, page: PageData, off: int, whole: HeapTuple,
+            stored: HeapTuple): void {
+        let xid = GetCurrentTransactionId();
+        let top = GetTopTransactionId();
+        let r = self.relationOf(rel, top);
+        let desc = r.desc;
+        let oldAt = attributeOffsets(desc, page, off);
+        var same: list[int] = [];
+        var hide: list[bool] = [];
+        if (HeapTupleHasExternal(stored.buf, stored.off)) {
+            let sb = stored.buf;
+            let newAt = attributeOffsets(desc, sb, stored.off);
+            for (var i = 0; i < desc.natts; i = i + 1) {
+                let kept = keptValue(desc, i, page, oldAt[i], sb, newAt[i]);
+                hide.push(kept);
+                if (kept) { same.push(i + 1); }
+            }
+        }
+        var oldKind = OLD_TUPLE_NONE;
+        if (r.replident == "f") {
+            oldKind = OLD_TUPLE_FULL;
+        } else if (r.keyAttrs.length() > 0 and keyChanged(r, page, off, oldAt, stored)) {
+            oldKind = OLD_TUPLE_KEY;
+        }
+        var body: list[int] = [top, whereWord(rel.dbOid), rel.relid, oldKind, same.length()];
+        for (a in same) { body.push(a); }
+        if (same.length() > 0 or HeapTupleHasExternal(whole.buf, whole.off)) {
+            if (same.length() == 0) { hide = []; }
+            let t = reformed(r, whole.buf, whole.off, hide);
+            putTuple(edits: body, t);
+        } else {
+            putTuple(edits: body, whole);
+        }
+        if (oldKind != OLD_TUPLE_NONE) {
+            let old = replicaIdentityTuple(r, page, off);
+            putTuple(edits: body, old);
+        }
+        insertLogical(LOGICAL_UPDATE, xid, body);
+    }
+
+    ## heap_delete: only the replica identity is known later.
+    override pub safe modifier func delete(rel: Relation, page: PageData, off: int): void {
+        let xid = GetCurrentTransactionId();
+        let top = GetTopTransactionId();
+        let r = self.relationOf(rel, top);
+        var oldKind = OLD_TUPLE_NONE;
+        if (r.replident == "f") { oldKind = OLD_TUPLE_FULL; }
+        else if (r.keyAttrs.length() > 0) { oldKind = OLD_TUPLE_KEY; }
+        var body: list[int] = [top, whereWord(rel.dbOid), rel.relid, oldKind];
+        if (oldKind != OLD_TUPLE_NONE) {
+            let old = replicaIdentityTuple(r, page, off);
+            putTuple(edits: body, old);
+        }
+        insertLogical(LOGICAL_DELETE, xid, body);
+    }
+
+    ## xl_heap_truncate.
+    override pub safe modifier func truncate(rels: list[Relation], cascade: bool, restartSeqs: bool): void {
+        let xid = GetCurrentTransactionId();
+        let top = GetTopTransactionId();
+        for (rel in rels) { self.relationOf(rel, top); }
+        var body: list[int] = [top, whereWord(MyProc().databaseId),
+            flagBit(cascade, TRUNCATE_CASCADE) | flagBit(restartSeqs, TRUNCATE_RESTART_SEQS), rels.length()];
+        for (rel in rels) { body.push(rel.relid); }
+        insertLogical(LOGICAL_TRUNCATE, xid, body);
+    }
+}
+
+## Whether attribute `i` is out of line and the same value as before.
+func keptValue(desc: HeapDesc, i: int, page: PageData, oldAt: int, sb: PageData, newAt: int): bool {
+    if (desc.attlen[i] != -1 or oldAt < 0 or newAt < 0) { return false; }
+    if (not varIsExternal(sb, newAt) or not varIsExternal(page, oldAt)) { return false; }
+    return toastValueId(sb, newAt) == toastValueId(page, oldAt) and toastRelId(sb, newAt) == toastRelId(page, oldAt);
+}
+
+## The bytes of attribute `i` at `at` (-1: null) are the same in both rows (heap_attr_equals).
+func sameAttribute(desc: HeapDesc, i: int, a: PageData, at: int, b: PageData, bt: int): bool {
+    if (at < 0 or bt < 0) { return at < 0 and bt < 0; }
+    var n = desc.attlen[i];
+    if (n == -1) {
+        n = varSizeAny(a, at);
+        if (varSizeAny(b, bt) != n) { return false; }
+    }
+    if (n == -2) {
+        var k = 0;
+        while (true) {
+            let c = getU8(a, at + k);
+            if (getU8(b, bt + k) != c) { return false; }
+            if (c == 0) { return true; }
+            k = k + 1;
+        }
+    }
+    for (var k = 0; k < n; k = k + 1) {
+        if (getU8(a, at + k) != getU8(b, bt + k)) { return false; }
+    }
+    return true;
+}
+
+## key_required: an identity column changed, or was out of line.
+func keyChanged(r: LoggedRelation, page: PageData, off: int, oldAt: list[int], stored: HeapTuple): bool {
+    let desc = r.desc;
+    let sb = stored.buf;
+    let newAt = attributeOffsets(desc, sb, stored.off);
+    for (a in r.keyAttrs) {
+        let i = a - 1;
+        if (desc.attlen[i] == -1 and oldAt[i] >= 0) {
+            if (varIsExternal(page, oldAt[i])) { return true; }
+        }
+        if (not sameAttribute(desc, i, page, oldAt[i], sb, newAt[i])) { return true; }
+    }
+    return false;
+}
+
+## The row at `off` with every value in line; those that `hide` marks become null.
+safe func reformed(r: LoggedRelation, p: PageData, off: int, hide: list[bool]): HeapTuple {
+    var s = r.slot;
+    s.nvalid = 0;
+    let desc = r.desc;
+    heap_deform_into(desc, p, off, edits: s, desc.natts, 0);
+    if (hide.length() > 0) {
+        for (var i = 0; i < desc.natts; i = i + 1) { if (hide[i]) { s.isnull[i] = true; } }
+    }
+    let values = s.values;
+    let refs = s.refs;
+    let isnull = s.isnull;
+    return heap_form_tuple(desc, values, refs, isnull);
+}
+
+## ExtractReplicaIdentity: the whole old row, or its identity columns.
+safe func replicaIdentityTuple(r: LoggedRelation, p: PageData, off: int): HeapTuple {
+    var hide: list[bool] = [];
+    if (r.replident != "f") {
+        for (var i = 0; i < r.desc.natts; i = i + 1) { hide.push(not isOneOf(r.keyAttrs, i + 1)); }
+    }
+    return reformed(r, p, off, hide);
+}
+
+safe func changeCache(): SysCache {
+    let s = runningFmgrSession()!;
+    return s.cache;
+}
+
+safe func describe(rel: Relation, top: int, genNow: int): LoggedRelation {
+    let cache = changeCache();
+    let ct = classTuple(cache, rel.relid);
+    let ident = ct.getText(Anum_pg_class_relreplident);
+    let keys = identityKeyAttrs(cache, rel.relid, ident);
+    let r = LoggedRelation(rel, top, genNow, ident, keys);
+    let d = rel.desc;
+    var body: list[int] = [top, whereWord(rel.dbOid), rel.relid, ident.byteAt(0) as int, d.natts];
+    putString(edits: body, get_namespace_name(cache, rel.relnamespace) ?? "");
+    putString(edits: body, rel.relname);
+    for (var i = 0; i < d.natts; i = i + 1) {
+        putString(edits: body, d.attname[i]);
+        body.push(d.typid[i]);
+        body.push(d.typmod[i]);
+        body.push(d.attlen[i]);
+        body.push(d.alignby[i]);
+        body.push(d.kind[i]);
+        let gen_ = d.generatedOf(i);
+        body.push(flagBit(d.attbyval[i], 1) | flagBit(d.packable[i], 2) | flagBit(d.attisdropped[i], 4) |
+            flagBit(d.attnotnull[i], 8) | flagBit(gen_ == "s", 16) | flagBit(gen_ == "v", 32) |
+            flagBit(isOneOf(keys, i + 1), 64));
+        body.push(d.attcollation[i]);
+    }
+    insertLogical(LOGICAL_REL, GetCurrentTransactionId(), body);
+    return r;
+}
+
+func putRowBytes(edits out: list[int], b: list[int]): void {
+    out.push(b.length());
+    var w = 0;
+    for (var i = 0; i < b.length(); i = i + 1) {
+        w = w | (b[i] << ((i & 7) * 8));
+        if ((i & 7) == 7) {
+            out.push(w);
+            w = 0;
+        }
+    }
+    if ((b.length() & 7) != 0) { out.push(w); }
+}
+
+## LogLogicalMessage; the LSN after it.
+pub safe func LogLogicalMessage(prefix: string, content: list[int], transactional: bool, flush: bool): int {
+    var xid = 0;
+    var top = 0;
+    if (transactional) {
+        xid = GetCurrentTransactionId();
+        top = GetTopTransactionId();
+    }
+    var body: list[int] = [top, whereWord(MyProc().databaseId), flagBit(transactional, 1)];
+    putString(edits: body, prefix);
+    putRowBytes(edits: body, content);
+    let lsn = insertLogical(LOGICAL_MESSAGE, xid, body);
+    if (not transactional and flush) {
+        var st = xlogShared().stream;
+        st.flush(lsn);
+    }
+    return lsn;
+}
+
+## Install the writer, once.
+pub safe func installLogicalWriter(): void {
+    if (logicalControl().hasWriter) { return; }
+    let w: LogicalWriter = WalLogicalWriter();
+    setLogicalWriter(w);
+}
+
+## ExecuteTruncateGuts: the relations that were truncated.
+pub safe func logTruncate(rels: list[Relation], cascade: bool, restartSeqs: bool): void {
+    if (not XLogLogicalInfoActive()) { return; }
+    var logged: list[Relation] = [];
+    for (rel in rels) { if (RelationIsLogicallyLogged(rel)) { logged.push(rel); } }
+    if (logged.length() == 0) { return; }
+    installLogicalWriter();
+    var w = logicalControl().writer;
+    w.truncate(logged, cascade, restartSeqs);
+}
+
+# ---------------------------------------------------------------- reading
+
+## A relation as a REL record describes it.
+pub class DecodedRelation {
+    pub var relid: int = 0;
+    pub var replident: string = "";
+    pub var nspname: string = "";
+    pub var relname: string = "";
+    pub var desc: HeapDesc = HeapDesc();
+    ## Of each attribute: whether it is part of the replica identity.
+    pub var isKey: list[bool] = [];
+    ## The row type's lanes, once asked for.
+    var types: TupleDesc = TupleDesc();
+
+    pub func constructor() { }
+
+    pub safe modifier func rowType(): TupleDesc {
+        let d = self.desc;
+        if (self.types.natts != d.natts) {
+            var t = TupleDesc();
+            for (var i = 0; i < d.natts; i = i + 1) {
+                t.addAttrRaw(d.attname[i], d.typid[i], d.typmod[i], d.attcollation[i], d.attlen[i], d.attbyval[i]);
+            }
+            self.types = t;
+        }
+        return self.types;
+    }
+}
+
+## One change of a transaction. A row's lanes are read from its bytes when a plugin wants them.
+pub class LogicalChange {
+    pub let lsn: int;
+    ## The (sub)transaction.
+    pub let xid: int;
+    pub let kind: int;
+    pub let origin: int;
+    ## For a row: its relation, the new row and the old one, OLD_TUPLE_*, and the attributes that did not change.
+    pub var rel: DecodedRelation = DecodedRelation();
+    pub var newRow: list[int] = [];
+    pub var oldRow: list[int] = [];
+    pub var oldKind: int = 0;
+    pub var unchanged: list[int] = [];
+    ## TRUNCATE.
+    pub var rels: list[DecodedRelation] = [];
+    pub var cascade: bool = false;
+    pub var restartSeqs: bool = false;
+    ## MESSAGE.
+    pub var transactional: bool = false;
+    pub var prefix: string = "";
+    pub var content: list[int] = [];
+    ## The record's size, for logical_decoding_work_mem.
+    pub var size: int = 0;
+
+    pub func constructor(lsn: int, xid: int, kind: int, origin: int) {
+        self.lsn = lsn;
+        self.xid = xid;
+        self.kind = kind;
+        self.origin = origin;
+    }
+}
+
+## sizeof(ReorderBufferChange), sizeof(HeapTupleData).
+const CHANGE_SIZE: int = 80;
+const TUPLE_SIZE: int = 24;
+
+func rowSize(row: list[int]): int {
+    if (row.length() == 0) { return 0; }
+    return TUPLE_SIZE + row.length() * 8;
+}
+
+func readTuple(edits rd: WordReader): list[int] {
+    let len = rd.next();
+    return rd.ints((len + 7) >> 3);
+}
+
+func readBytesOf(edits rd: WordReader): list[int] {
+    let n = rd.next();
+    let words = rd.ints((n + 7) >> 3);
+    var out: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { out.push((words[i >> 3] >> ((i & 7) * 8)) & 255); }
+    return out;
+}
+
+## A REL record's relation.
+pub safe func readRelation(r: XLogRecord): DecodedRelation {
+    let body = r.body;
+    var rd = WordReader(body, 2);
+    var out = DecodedRelation();
+    out.relid = rd.next();
+    let ident = [rd.next()];
+    out.replident = bytesFromInts(ident).toString();
+    let natts = rd.next();
+    out.nspname = rd.text();
+    out.relname = rd.text();
+    var d = out.desc;
+    d.natts = natts;
+    for (var i = 0; i < natts; i = i + 1) {
+        d.attname.push(rd.text());
+        d.typid.push(rd.next());
+        d.typmod.push(rd.next());
+        d.attlen.push(rd.next());
+        d.alignby.push(rd.next());
+        d.kind.push(rd.next());
+        let f = rd.next();
+        d.attbyval.push((f & 1) != 0);
+        d.packable.push((f & 2) != 0);
+        d.attisdropped.push((f & 4) != 0);
+        d.attnotnull.push((f & 8) != 0);
+        var g = "";
+        if ((f & 16) != 0) { g = "s"; }
+        if ((f & 32) != 0) { g = "v"; }
+        d.addGenerated(g);
+        d.attstorage.push("p");
+        d.attcollation.push(rd.next());
+        out.isKey.push((f & 64) != 0);
+    }
+    return out;
+}
+
+## Whose relations a TRUNCATE names, or a row's: the relids of the record.
+pub safe func recordRelids(r: XLogRecord): list[int] {
+    if (r.flags == LOGICAL_TRUNCATE) {
+        let n = r.body[3];
+        return r.body.slice(4, 4 + n);
+    }
+    return [r.body[2]];
+}
+
+## The change in a record; `rels` are the relations recordRelids gives.
+pub safe func readChange(r: XLogRecord, rels: list[DecodedRelation]): LogicalChange {
+    let body = r.body;
+    var rd = WordReader(body, 2);
+    var kind = r.flags;
+    if (kind == LOGICAL_REWRITTEN) { kind = LOGICAL_INSERT; }
+    var c = LogicalChange(r.lsn, r.xid, kind, (body[1] >> 32) & 65535);
+    c.size = CHANGE_SIZE;
+    if (r.flags == LOGICAL_TRUNCATE) {
+        let f = rd.next();
+        c.cascade = (f & TRUNCATE_CASCADE) != 0;
+        c.restartSeqs = (f & TRUNCATE_RESTART_SEQS) != 0;
+        c.size = c.size + 4 * rels.length();
+        c.rels = rels;
+        return c;
+    }
+    if (r.flags == LOGICAL_MESSAGE) {
+        c.transactional = rd.next() != 0;
+        c.prefix = rd.text();
+        c.content = readBytesOf(edits: rd);
+        c.size = c.size + c.prefix.byteLength() + 17 + c.content.length();
+        return c;
+    }
+    c.rel = rels[0];
+    rd.next();
+    if (kind == LOGICAL_INSERT) {
+        c.newRow = readTuple(edits: rd);
+        c.size = c.size + rowSize(c.newRow);
+        return c;
+    }
+    c.oldKind = rd.next();
+    if (r.flags == LOGICAL_UPDATE) {
+        let n = rd.next();
+        c.unchanged = rd.ints(n);
+        c.newRow = readTuple(edits: rd);
+    }
+    if (c.oldKind != OLD_TUPLE_NONE) { c.oldRow = readTuple(edits: rd); }
+    c.size = c.size + rowSize(c.newRow) + rowSize(c.oldRow);
+    return c;
+}
+
+## A decoded row's lanes (heap_deform_tuple).
+pub safe func deformDecoded(rel: DecodedRelation, row: list[int], edits slot: TupleTableSlot): void {
+    var p = PageData(0);
+    p.w = row;
+    slot.nvalid = 0;
+    heap_deform_into(rel.desc, p, 0, edits: slot, rel.desc.natts, 0);
+}
