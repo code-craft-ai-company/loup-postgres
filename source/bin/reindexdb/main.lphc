@@ -1,0 +1,323 @@
+@mode(host.native)
+
+# reindexdb: rebuilds the indexes of databases. Upstream: src/bin/scripts/reindexdb.c.
+
+from bin.scripts.common import (appendQualifiedRelation, badOption, connectableDatabases, connectionOptions,
+    defaultName, helpOrVersion, intOption, takeConnectionOption, tooManyArguments);
+from common.logging import (ToolLog, reportBugs);
+from fe_utils.byte_buf import (ByteBuf);
+from fe_utils.cancel import (cancelRequested);
+from fe_utils.connect_utils import (ConnParams, connectMaintenanceDatabase, mustConnect);
+from fe_utils.parallel_slot import (ParallelSlots);
+from fe_utils.query_utils import (executeQuery, putText);
+from fe_utils.string_utils import (appendStringLiteralConn, fmtIdEnc, fmtQualifiedIdEnc);
+from interfaces.libpq.fe_connect import (PQclientEncoding, PQdb, PQerrorMessage, PQfinish, PQserverVersion);
+from interfaces.libpq.fe_exec import (PQsendQuery);
+from interfaces.libpq.fe_result import (PQgetvalue, PQntuples);
+from interfaces.libpq.libpq_int import (PGconn);
+from port.getopt_long import (GetOpt, LongOption);
+from port.process_sys import (collectInterrupts);
+
+func usage(p: string): string {
+    return p + " reindexes a PostgreSQL database.\n\n" +
+        "Usage:\n" +
+        "  " + p + " [OPTION]... [DBNAME]\n" +
+        "\nOptions:\n" +
+        "  -a, --all                    reindex all databases\n" +
+        "      --concurrently           reindex concurrently\n" +
+        "  -d, --dbname=DBNAME          database to reindex\n" +
+        "  -e, --echo                   show the commands being sent to the server\n" +
+        "  -i, --index=INDEX            recreate specific index(es) only\n" +
+        "  -j, --jobs=NUM               use this many concurrent connections to reindex\n" +
+        "  -q, --quiet                  don't write any messages\n" +
+        "  -s, --system                 reindex system catalogs only\n" +
+        "  -S, --schema=SCHEMA          reindex specific schema(s) only\n" +
+        "  -t, --table=TABLE            reindex specific table(s) only\n" +
+        "      --tablespace=TABLESPACE  tablespace where indexes are rebuilt\n" +
+        "  -v, --verbose                write a lot of output\n" +
+        "  -V, --version                output version information, then exit\n" +
+        "  -?, --help                   show this help, then exit\n" +
+        "\nConnection options:\n" +
+        "  -h, --host=HOSTNAME          database server host or socket directory\n" +
+        "  -p, --port=PORT              database server port\n" +
+        "  -U, --username=USERNAME      user name to connect as\n" +
+        "  -w, --no-password            never prompt for password\n" +
+        "  -W, --password               force password prompt\n" +
+        "  --maintenance-db=DBNAME      alternate maintenance database\n" +
+        "\nRead the description of the SQL command REINDEX for details.\n" + reportBugs();
+}
+
+# ReindexType: the word of the command
+const REINDEX_DATABASE: string = "DATABASE";
+const REINDEX_INDEX: string = "INDEX";
+const REINDEX_SCHEMA: string = "SCHEMA";
+const REINDEX_SYSTEM: string = "SYSTEM";
+const REINDEX_TABLE: string = "TABLE";
+
+class Reindexer {
+    let log: ToolLog;
+    pub var params: ConnParams;
+    pub var echo: bool = false;
+    pub var quiet: bool = false;
+    pub var verbose: bool = false;
+    pub var concurrently: bool = false;
+    pub var jobs: int = 1;
+    ## The tablespace for the new indexes, if one was given.
+    pub var tablespace: list[string] = [];
+    pub var system: bool = false;
+    pub var schemas: list[string] = [];
+    pub var tables: list[string] = [];
+    pub var indexes: list[string] = [];
+
+    pub func constructor(log: ToolLog, params: ConnParams) {
+        self.log = log;
+        self.params = params;
+    }
+
+    safe func needsVersion(conn: PGconn, version: int, option: string, name: string): void {
+        if (PQserverVersion(conn) >= version) { return; }
+        var c = conn;
+        PQfinish(edits: c);
+        let log = self.log;
+        log.error("cannot use the \"" + option + "\" option on server versions older than PostgreSQL " + name);
+        exit(1);
+    }
+
+    ## get_parallel_tables_list: the tables and materialized views of the database, or of the schemas.
+    safe func tablesOf(conn: PGconn, schemas: list[string]): list[string] {
+        # The search path is safe, so there's no need to fully qualify everything
+        let sql = ByteBuf();
+        sql.puts("SELECT c.relname, ns.nspname\n FROM pg_catalog.pg_class c\n" +
+            " JOIN pg_catalog.pg_namespace ns ON c.relnamespace = ns.oid\n");
+        if (schemas.length() == 0) {
+            sql.puts(" WHERE ns.nspname != 'pg_catalog'\n   AND c.relkind IN ('r', 'm')\n" +
+                "   AND c.relpersistence != 't'\n");
+        } else {
+            sql.puts(" WHERE c.relkind IN ('r', 'm')\n   AND c.relpersistence != 't'\n AND ns.nspname IN (");
+            for (var i = 0; i < schemas.length(); i = i + 1) {
+                if (i > 0) { sql.puts(","); }
+                appendStringLiteralConn(sql, schemas[i], conn);
+            }
+            sql.puts(")\n");
+        }
+        sql.puts(" ORDER BY c.relpages DESC;");
+        let res = executeQuery(self.log, conn, sql.text(), self.echo);
+        var out: list[string] = [];
+        for (var i = 0; i < PQntuples(res); i = i + 1) {
+            out.push(fmtQualifiedIdEnc(PQgetvalue(res, i, 1), PQgetvalue(res, i, 0), PQclientEncoding(conn)));
+        }
+        return out;
+    }
+
+    ## get_parallel_tabidx_list: the indexes, those of a table one after the other, and the OID of each one's table.
+    safe func indexesByTable(conn: PGconn, indexes: list[string]): list[list[string]] {
+        let sql = ByteBuf();
+        sql.puts("SELECT x.indrelid, n.nspname, i.relname\nFROM pg_catalog.pg_index x\n" +
+            "JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid\n" +
+            "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace\nWHERE x.indexrelid = ANY(ARRAY[");
+        for (var i = 0; i < indexes.length(); i = i + 1) {
+            if (i > 0) { sql.puts(", "); }
+            # A quoted identifier is not safe to embed in a string literal as it is
+            let rel = ByteBuf();
+            appendQualifiedRelation(self.log, rel, indexes[i], conn, self.echo);
+            appendStringLiteralConn(sql, rel.text(), conn);
+        }
+        # Order tables by the size of its greatest index.  Within each table, order indexes by size.
+        sql.puts("]::pg_catalog.regclass[])\nORDER BY max(i.relpages) OVER \n    (PARTITION BY x.indrelid),\n" +
+            "  x.indrelid, i.relpages;\n");
+        let res = executeQuery(self.log, conn, sql.text(), self.echo);
+        var names: list[string] = [];
+        var owners: list[string] = [];
+        for (var i = 0; i < PQntuples(res); i = i + 1) {
+            owners.push(PQgetvalue(res, i, 0));
+            names.push(fmtQualifiedIdEnc(PQgetvalue(res, i, 1), PQgetvalue(res, i, 2), PQclientEncoding(conn)));
+        }
+        return [names, owners];
+    }
+
+    ## gen_reindex_command.
+    safe func addCommand(sql: ByteBuf, conn: PGconn, kind: string, name: string): void {
+        var options: list[string] = [];
+        if (self.verbose) { options.push("VERBOSE"); }
+        let space = self.tablespace;
+        if (space.length() > 0) { options.push("TABLESPACE " + fmtIdEnc(space[0], PQclientEncoding(conn))); }
+        sql.puts("REINDEX ");
+        if (options.length() > 0) { sql.puts("(" + options.join(", ") + ") "); }
+        sql.puts(kind + " ");
+        if (self.concurrently) { sql.puts("CONCURRENTLY "); }
+        if (kind == REINDEX_DATABASE or kind == REINDEX_SYSTEM) {
+            sql.puts(fmtIdEnc(name, PQclientEncoding(conn)));
+        } else if (kind == REINDEX_SCHEMA) {
+            sql.puts(name);
+        } else {
+            appendQualifiedRelation(self.log, sql, name, conn, self.echo);
+        }
+        sql.puts(";");
+    }
+
+    ## run_reindex_command: sends the commands.
+    safe func send(conn: PGconn, kind: string, name: string, sql: string): void {
+        var c = conn;
+        if (self.echo) { putText(sql + "\n"); }
+        if (PQsendQuery(edits: c, sql)) { return; }
+        var what = "reindexing of ";
+        if (kind == REINDEX_INDEX) { what = what + "index \"" + name + "\" in "; }
+        if (kind == REINDEX_SCHEMA) { what = what + "schema \"" + name + "\" in "; }
+        if (kind == REINDEX_SYSTEM) { what = what + "system catalogs in "; }
+        if (kind == REINDEX_TABLE) { what = what + "table \"" + name + "\" in "; }
+        let log = self.log;
+        log.error(what + "database \"" + PQdb(c) + "\" failed: " + PQerrorMessage(c));
+    }
+
+    ## Sends all the commands; false when it has to stop.
+    safe func work(slots: ParallelSlots, kind: string, items: list[string], owners: list[string]): bool {
+        var i = 0;
+        while (i < items.length()) {
+            if (cancelRequested()) { return false; }
+            let slot = slots.getIdle("");
+            if (slot == None) { return false; }
+            let conn = slot!.conn();
+            let sql = ByteBuf();
+            self.addCommand(sql, conn, kind, items[i]);
+            # The indexes of one table are processed by the same job
+            while (owners.length() > 0 and i + 1 < items.length() and owners[i] == owners[i + 1]) {
+                i = i + 1;
+                sql.puts("\n");
+                self.addCommand(sql, conn, kind, items[i]);
+            }
+            self.send(conn, kind, items[i], sql.text());
+            i = i + 1;
+        }
+        return slots.waitCompletion();
+    }
+
+    ## reindex_one_database.
+    safe func one(kind0: string, given: list[string], jobs0: int): void {
+        var kind = kind0;
+        var jobs = jobs0;
+        var conn = mustConnect(self.log, self.params, self.echo, true);
+        if (self.concurrently) { self.needsVersion(conn, 120000, "concurrently", "12"); }
+        if (self.tablespace.length() > 0) { self.needsVersion(conn, 140000, "tablespace", "14"); }
+        var items = given;
+        var owners: list[string] = [];
+        if (jobs > 1 and (kind == REINDEX_SCHEMA or kind == REINDEX_DATABASE)) {
+            items = self.tablesOf(conn, given);
+            kind = REINDEX_TABLE;
+        } else if (jobs > 1 and kind == REINDEX_INDEX) {
+            let found = self.indexesByTable(conn, given);
+            items = found[0];
+            owners = found[1];
+        } else if (kind == REINDEX_DATABASE or kind == REINDEX_SYSTEM) {
+            items = [PQdb(conn)];
+        }
+        if (items.length() == 0) {
+            PQfinish(edits: conn);
+            return;
+        }
+        if (items.length() < jobs) { jobs = items.length(); }
+        let slots = ParallelSlots(self.log, jobs, self.params, self.echo, "");
+        slots.adopt(conn);
+        let ok = self.work(slots, kind, items, owners);
+        slots.terminate();
+        if (not ok) { exit(1); }
+    }
+
+    ## What was asked for, in the database that the parameters name.
+    pub safe func database(indexJobs: int): void {
+        if (self.system) { self.one(REINDEX_SYSTEM, [], 1); }
+        if (self.schemas.length() > 0) { self.one(REINDEX_SCHEMA, self.schemas, self.jobs); }
+        if (self.indexes.length() > 0) { self.one(REINDEX_INDEX, self.indexes, indexJobs); }
+        if (self.tables.length() > 0) { self.one(REINDEX_TABLE, self.tables, self.jobs); }
+        # The database only if neither index nor table nor schema nor system catalogs is specified
+        if (not self.system and self.indexes.length() == 0 and self.tables.length() == 0 and
+                self.schemas.length() == 0) {
+            self.one(REINDEX_DATABASE, [], self.jobs);
+        }
+    }
+
+    ## reindex_all_databases.
+    pub safe func allDatabases(): void {
+        var p = self.params;
+        let log = self.log;
+        var conn = connectMaintenanceDatabase(log, p, self.echo);
+        let names = connectableDatabases(log, conn, self.echo);
+        PQfinish(edits: conn);
+        for (name in names) {
+            if (not self.quiet) { putText(log.progname + ": reindexing database \"" + name + "\"\n"); }
+            p.overrideDbname = name;
+            self.database(1);
+        }
+    }
+}
+
+func fatal(log: ToolLog, m: string): void {
+    log.error(m);
+    exit(1);
+}
+
+safe func run(log: ToolLog, argv: list[string]): void {
+    var longs = connectionOptions();
+    for (o in [LongOption("quiet", false, "q"), LongOption("schema", true, "S"), LongOption("dbname", true, "d"),
+            LongOption("all", false, "a"), LongOption("system", false, "s"), LongOption("table", true, "t"),
+            LongOption("index", true, "i"), LongOption("jobs", true, "j"), LongOption("verbose", false, "v"),
+            LongOption("concurrently", false, "concurrently"), LongOption("maintenance-db", true, "maintenance-db"),
+            LongOption("tablespace", true, "tablespace")]) {
+        longs.push(o);
+    }
+    var g = GetOpt(log.argv0, argv, "ad:eh:i:j:qp:sS:t:U:vwW", longs);
+    var params = ConnParams();
+    var r = Reindexer(log, params);
+    var dbname: list[string] = [];
+    var maintenance: list[string] = [];
+    var all = false;
+    while (true) {
+        let o = g.next();
+        if (o == "") { break; }
+        let arg = g.optarg;
+        if (takeConnectionOption(params, o, arg)) { continue; }
+        match (o) {
+            "a" => { all = true; }
+            "d" => { dbname = [arg]; }
+            "e" => { r.echo = true; }
+            "i" => { r.indexes.push(arg); }
+            "j" => { r.jobs = intOption(log, arg, "-j/--jobs", 1); }
+            "q" => { r.quiet = true; }
+            "s" => { r.system = true; }
+            "S" => { r.schemas.push(arg); }
+            "t" => { r.tables.push(arg); }
+            "v" => { r.verbose = true; }
+            "concurrently" => { r.concurrently = true; }
+            "maintenance-db" => { maintenance = [arg]; }
+            "tablespace" => { r.tablespace = [arg]; }
+            _ => { badOption(log, g); }
+        }
+    }
+    var rest = g.rest;
+    if (rest.length() > 0 and dbname.length() == 0) {
+        dbname = [rest[0]];
+        rest = rest.slice(1, rest.length());
+    }
+    if (rest.length() > 0) { tooManyArguments(log, rest[0]); }
+    collectInterrupts();
+    if (r.jobs > 1 and r.system) { fatal(log, "cannot use multiple jobs to reindex system catalogs"); }
+    if (r.jobs > 1 and r.concurrently and r.indexes.length() > 0) {
+        fatal(log, "cannot use multiple jobs to reindex indexes concurrently");
+    }
+    if (all) {
+        if (dbname.length() > 0) { fatal(log, "cannot reindex all databases and a specific one at the same time"); }
+        params.dbname = maintenance;
+        r.allDatabases();
+    } else {
+        if (dbname.length() == 0) { dbname = [defaultName(log, ["PGDATABASE", "PGUSER"])]; }
+        params.dbname = dbname;
+        r.database(r.jobs);
+    }
+}
+
+func main(): int {
+    let log = ToolLog("reindexdb");
+    let argv = args();
+    if (helpOrVersion(argv, "reindexdb", usage(log.progname))) { return 0; }
+    safe { run(log, argv); }
+    return 0;
+}

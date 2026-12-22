@@ -1,0 +1,672 @@
+@mode(host.native)
+
+# pg_amcheck: looks for corruption in databases. Upstream: src/bin/pg_amcheck/pg_amcheck.c.
+
+import system.time;
+
+from bin.pg_amcheck.patterns import (AmcheckOptions, PATTERN_DATABASE, PATTERN_RELATION, PATTERN_SCHEMA,
+    databaseListQuery, newPattern, relationListQuery);
+from bin.scripts.common import (badOption, connectionOptions, defaultName, helpOrVersion, intOption,
+    takeConnectionOption, tooManyArguments);
+from common.logging import (PG_LOG_DEBUG, ToolLog, reportBugs);
+from fe_utils.cancel import (cancelRequested);
+from fe_utils.connect_utils import (ConnParams, connectMaintenanceDatabase, disconnectDatabase, mustConnect);
+from fe_utils.parallel_slot import (ParallelSlot, ParallelSlots, SlotHandler);
+from fe_utils.query_utils import (executeCommand, executeQuery, putText);
+from interfaces.libpq.fe_connect import (PQdb, PQerrorMessage, PQsetErrorVerbosity);
+from interfaces.libpq.fe_escape import (PQescapeIdentifier);
+from interfaces.libpq.fe_exec import (PQsendQuery);
+from interfaces.libpq.fe_result import (PG_DIAG_SEVERITY_NONLOCALIZED, PQgetisnull, PQgetvalue, PQntuples,
+    PQresultErrorField, PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_FATAL_ERROR, PGRES_NONFATAL_ERROR, PGRES_TUPLES_OK,
+    PGconn, PGresult, PQERRORS_VERBOSE);
+from interfaces.libpq.libpq_sys import (writeStderr);
+from port.getopt_long import (GetOpt, LongOption);
+from port.process_sys import (collectInterrupts, isTty);
+
+func usage(p: string): string {
+    return p + " checks objects in a PostgreSQL database for corruption.\n\n" +
+        "Usage:\n" +
+        "  " + p + " [OPTION]... [DBNAME]\n" +
+        "\nTarget options:\n" +
+        "  -a, --all                       check all databases\n" +
+        "  -d, --database=PATTERN          check matching database(s)\n" +
+        "  -D, --exclude-database=PATTERN  do NOT check matching database(s)\n" +
+        "  -i, --index=PATTERN             check matching index(es)\n" +
+        "  -I, --exclude-index=PATTERN     do NOT check matching index(es)\n" +
+        "  -r, --relation=PATTERN          check matching relation(s)\n" +
+        "  -R, --exclude-relation=PATTERN  do NOT check matching relation(s)\n" +
+        "  -s, --schema=PATTERN            check matching schema(s)\n" +
+        "  -S, --exclude-schema=PATTERN    do NOT check matching schema(s)\n" +
+        "  -t, --table=PATTERN             check matching table(s)\n" +
+        "  -T, --exclude-table=PATTERN     do NOT check matching table(s)\n" +
+        "      --no-dependent-indexes      do NOT expand list of relations to include indexes\n" +
+        "      --no-dependent-toast        do NOT expand list of relations to include TOAST tables\n" +
+        "      --no-strict-names           do NOT require patterns to match objects\n" +
+        "\nTable checking options:\n" +
+        "      --exclude-toast-pointers    do NOT follow relation TOAST pointers\n" +
+        "      --on-error-stop             stop checking at end of first corrupt page\n" +
+        "      --skip=OPTION               do NOT check \"all-frozen\" or \"all-visible\" blocks\n" +
+        "      --startblock=BLOCK          begin checking table(s) at the given block number\n" +
+        "      --endblock=BLOCK            check table(s) only up to the given block number\n" +
+        "\nB-tree index checking options:\n" +
+        "      --checkunique               check unique constraint if index is unique\n" +
+        "      --heapallindexed            check that all heap tuples are found within indexes\n" +
+        "      --parent-check              check index parent/child relationships\n" +
+        "      --rootdescend               search from root page to refind tuples\n" +
+        "\nConnection options:\n" +
+        "  -h, --host=HOSTNAME             database server host or socket directory\n" +
+        "  -p, --port=PORT                 database server port\n" +
+        "  -U, --username=USERNAME         user name to connect as\n" +
+        "  -w, --no-password               never prompt for password\n" +
+        "  -W, --password                  force password prompt\n" +
+        "      --maintenance-db=DBNAME     alternate maintenance database\n" +
+        "\nOther options:\n" +
+        "  -e, --echo                      show the commands being sent to the server\n" +
+        "  -j, --jobs=NUM                  use this many concurrent connections to the server\n" +
+        "  -P, --progress                  show progress information\n" +
+        "  -v, --verbose                   write a lot of output\n" +
+        "  -V, --version                   output version information, then exit\n" +
+        "      --install-missing           install missing extensions\n" +
+        "  -?, --help                      show this help, then exit\n" + reportBugs();
+}
+
+const AMCHECK_SQL: string = "SELECT n.nspname, x.extversion FROM pg_catalog.pg_extension x" +
+    "\nJOIN pg_catalog.pg_namespace n ON x.extnamespace = n.oid\nWHERE x.extname = 'amcheck'";
+const MAX_BLOCK_NUMBER: int = 4294967294;
+const DATNAME_WIDTH: int = 35;
+
+class DatabaseInfo {
+    pub let name: string;
+    ## The schema of amcheck, quoted.
+    pub var schema: string = "";
+    pub var checkUnique: bool = false;
+
+    pub func constructor(name: string) { self.name = name; }
+}
+
+class RelationInfo {
+    pub let database: DatabaseInfo;
+    pub let oid: string;
+    pub let isHeap: bool;
+    ## Database, schema and name.
+    pub let fullName: string;
+    pub let blocks: int;
+    ## The query that checks it.
+    pub var sql: string = "";
+
+    pub func constructor(database: DatabaseInfo, oid: string, isHeap: bool, fullName: string, blocks: int) {
+        self.database = database;
+        self.oid = oid;
+        self.isHeap = isHeap;
+        self.fullName = fullName;
+        self.blocks = blocks;
+    }
+}
+
+## The number at the start of `s`, 0 without one.
+func leadingNumber(s: string): int {
+    var v = 0;
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) { break; }
+        v = v * 10 + c - 48;
+    }
+    return v;
+}
+
+func trueFalse(b: bool): string {
+    if (b) { return "true"; }
+    return "false";
+}
+
+func padded(s: string, width: int): string {
+    var out = s;
+    while (out.byteLength() < width) { out = " " + out; }
+    return out;
+}
+
+func percentOf(part: int, whole: int): string {
+    if (whole == 0) { return "(0%)"; }
+    return "(" + (part * 100 / whole).to_string() + "%)";
+}
+
+class Checker {
+    pub let log: ToolLog;
+    pub let opts: AmcheckOptions;
+    pub let params: ConnParams;
+    pub var allChecksPass: bool = true;
+    var databases: list[DatabaseInfo] = [];
+    var relations: list[RelationInfo] = [];
+    var pagesTotal: int = 0;
+    ## The last progress line was not ended.
+    var openLine: bool = false;
+    var lastReport: int = 0;
+
+    pub func constructor(log: ToolLog, opts: AmcheckOptions, params: ConnParams) {
+        self.log = log;
+        self.opts = opts;
+        self.params = params;
+    }
+
+    ## progress_report.
+    safe func progress(relations: int, pages: int, datname: string, force: bool, finished: bool): void {
+        var me = self;
+        if (not self.opts.showProgress) { return; }
+        let now = system.time.realtimeNs() / 1000000000;
+        # Max once per second
+        if (now == self.lastReport and not force and not finished) { return; }
+        me.lastReport = now;
+        let relTotal = self.relations.length();
+        let total = relTotal.to_string();
+        let totalPages = self.pagesTotal.to_string();
+        var line = padded(relations.to_string(), total.byteLength()) + "/" + total + " relations " +
+            percentOf(relations, relTotal) + ", " + padded(pages.to_string(), totalPages.byteLength()) + "/" +
+            totalPages + " pages " + percentOf(pages, self.pagesTotal);
+        if (self.opts.verbose) {
+            if (datname == "") {
+                line = line + " " + padded("", DATNAME_WIDTH + 2);
+            } else {
+                var name = datname;
+                if (name.byteLength() > DATNAME_WIDTH) {
+                    name = "..." + name.substring(name.length() - DATNAME_WIDTH + 3, name.length());
+                }
+                while (name.byteLength() < DATNAME_WIDTH) { name = name + " "; }
+                line = line + " (" + name + ")";
+            }
+        }
+        # Stay on the same line if reporting to a terminal and we're not done yet
+        if (not finished and isTty(2)) {
+            writeStderr(line + "\r");
+            me.openLine = true;
+        } else {
+            writeStderr(line + "\n");
+        }
+    }
+
+    ## Ends a line of progress before a message.
+    pub safe func endLine(): void {
+        var me = self;
+        if (self.opts.showProgress and self.openLine) { writeStderr("\n"); }
+        me.openLine = false;
+    }
+
+    safe func addDatabase(name: string): void {
+        var me = self;
+        if (self.opts.verbose) { self.log.info("including database \"" + name + "\""); }
+        me.databases.push(DatabaseInfo(name));
+    }
+
+    ## compile_database_list: the databases the options ask for, besides `initial` ("": none).
+    pub safe func findDatabases(conn: PGconn, initial: string): void {
+        let opts = self.opts;
+        if (initial != "") { self.addDatabase(initial); }
+        let sql = databaseListQuery(opts, conn);
+        if (sql == "") { return; }
+        let res = executeQuery(self.log, conn, sql, opts.echo);
+        var fatal = false;
+        for (var i = 0; i < PQntuples(res); i = i + 1) {
+            if (not PQgetisnull(res, i, 0)) {
+                # Current record pertains to an inclusion pattern that matched no checkable databases
+                fatal = opts.strictNames;
+                let p = opts.include[leadingNumber(PQgetvalue(res, i, 0))];
+                opts.noMatch(self.log, "no connectable databases to check matching \"" + p.pattern + "\"");
+            } else {
+                let name = PQgetvalue(res, i, 1);
+                # Avoid entering a duplicate entry pointing at the initial_dbname
+                if (name != initial) { self.addDatabase(name); }
+            }
+        }
+        if (fatal) {
+            disconnectDatabase(conn);
+            exit(1);
+        }
+    }
+
+    ## How many blocks of a relation will be checked.
+    func blocksOf(pages: int, isHeap: bool): int {
+        let first = self.opts.startBlock;
+        let last = self.opts.endBlock;
+        var n = pages;
+        if (not isHeap) { return n; }
+        if (last >= 0 and n > last) { n = last + 1; }
+        if (first >= 0) { if (n > first) { n = n - first; } else { n = 0; } }
+        return n;
+    }
+
+    ## compile_relation_list_one_db.
+    safe func findRelations(conn: PGconn, d: DatabaseInfo): void {
+        var me = self;
+        let opts = self.opts;
+        let res = executeQuery(self.log, conn, relationListQuery(opts, conn), opts.echo);
+        for (var i = 0; i < PQntuples(res); i = i + 1) {
+            if (not PQgetisnull(res, i, 0)) {
+                # Current record pertains to an inclusion pattern. Record that it matched.
+                var p = opts.include[leadingNumber(PQgetvalue(res, i, 0))];
+                p.matched = true;
+                continue;
+            }
+            let isHeap = PQgetvalue(res, i, 1) == "t";
+            let blocks = self.blocksOf(leadingNumber(PQgetvalue(res, i, 6)), isHeap);
+            let name = d.name + "." + PQgetvalue(res, i, 4) + "." + PQgetvalue(res, i, 5);
+            me.pagesTotal = me.pagesTotal + blocks;
+            me.relations.push(RelationInfo(d, PQgetvalue(res, i, 3), isHeap, name, blocks));
+        }
+    }
+
+    ## Looks for amcheck in the connection's database; false if it is not there.
+    safe func prepareDatabase(conn0: PGconn, d0: DatabaseInfo): bool {
+        var conn = conn0;
+        var d = d0;
+        let opts = self.opts;
+        let log = self.log;
+        if (opts.installMissing) {
+            let schema = PQescapeIdentifier(edits: conn, opts.installSchema) ?? "";
+            executeCommand(log, conn, "CREATE EXTENSION IF NOT EXISTS amcheck WITH SCHEMA " + schema, opts.echo);
+        }
+        let res = executeQuery(log, conn, AMCHECK_SQL, opts.echo);
+        if (PQntuples(res) == 0) {
+            # Querying the catalog succeeded, but amcheck is missing
+            log.warning("skipping database \"" + PQdb(conn) + "\": amcheck is not installed");
+            return false;
+        }
+        let schema = PQgetvalue(res, 0, 0);
+        let version = PQgetvalue(res, 0, 1);
+        if (opts.verbose) {
+            log.info("in database \"" + PQdb(conn) + "\": using amcheck version \"" + version + "\" in schema \"" +
+                schema + "\"");
+        }
+        d.schema = PQescapeIdentifier(edits: conn, schema) ?? "";
+        if (opts.checkUnique) {
+            let parts = version.split(".");
+            let major = leadingNumber(parts[0]);
+            var minor = 0;
+            if (parts.length() > 1) { minor = leadingNumber(parts[1]); }
+            d.checkUnique = major > 1 or (major == 1 and minor >= 4);
+            if (not d.checkUnique) {
+                log.warning("option --checkunique is not supported by amcheck version " + version);
+            }
+        }
+        return true;
+    }
+
+    ## Reports the patterns that nothing matched; false when that is an error.
+    safe func allMatched(): bool {
+        var ok = true;
+        let opts = self.opts;
+        for (p in opts.include) {
+            if (p.matched or (p.schema == "" and p.rel == "")) { continue; }
+            if (opts.strictNames) { ok = false; }
+            var what = "no relations to check matching";
+            if (p.rel == "") { what = "no relations to check in schemas matching"; }
+            if (p.btreeOnly) { what = "no btree indexes to check matching"; }
+            if (p.heapOnly) { what = "no heap tables to check matching"; }
+            opts.noMatch(self.log, what + " \"" + p.pattern + "\"");
+        }
+        return ok;
+    }
+
+    ## prepare_heap_command and prepare_btree_command.
+    func checkQuery(rel: RelationInfo): string {
+        let o = self.opts;
+        if (rel.isHeap) {
+            var sql = "SELECT v.blkno, v.offnum, v.attnum, v.msg FROM pg_catalog.pg_class c, " + rel.database.schema +
+                ".verify_heapam(\nrelation := c.oid, on_error_stop := " + trueFalse(o.onErrorStop) +
+                ", check_toast := " + trueFalse(o.reconcileToast) + ", skip := '" + o.skip + "'";
+            if (o.startBlock >= 0) { sql = sql + ", startblock := " + o.startBlock.to_string(); }
+            if (o.endBlock >= 0) { sql = sql + ", endblock := " + o.endBlock.to_string(); }
+            return sql + "\n) v WHERE c.oid = " + rel.oid + " AND c.relpersistence != 't'";
+        }
+        var call = "bt_index_check(index := c.oid, heapallindexed := " + trueFalse(o.heapAllIndexed) + " ";
+        if (o.parentCheck) {
+            call = "bt_index_parent_check(index := c.oid, heapallindexed := " + trueFalse(o.heapAllIndexed) +
+                ", rootdescend := " + trueFalse(o.rootDescend) + " ";
+        }
+        if (rel.database.checkUnique) { call = call + ", checkunique := true"; }
+        return "SELECT " + rel.database.schema + "." + call +
+            ")\nFROM pg_catalog.pg_class c, pg_catalog.pg_index i WHERE c.oid = " + rel.oid +
+            " AND c.oid = i.indexrelid AND c.relpersistence != 't' " +
+            "AND i.indisready AND i.indisvalid AND i.indislive";
+    }
+
+    ## run_command, with what comes before it.
+    safe func send(slot0: ParallelSlot, rel0: RelationInfo): void {
+        var slot = slot0;
+        var rel = rel0;
+        var conn = slot.conn();
+        let log = self.log;
+        if (self.opts.verbose) {
+            PQsetErrorVerbosity(edits: conn, PQERRORS_VERBOSE);
+            self.endLine();
+            log.info("checking " + kindOf(rel) + " \"" + rel.fullName + "\"");
+        }
+        rel.sql = self.checkQuery(rel);
+        slot.handler = CheckHandler(self, rel);
+        if (self.opts.echo) { putText(rel.sql + "\n"); }
+        if (not PQsendQuery(edits: conn, rel.sql)) {
+            log.error("error sending command to database \"" + PQdb(conn) + "\": " + PQerrorMessage(conn));
+            log.errorDetail("Command was: " + rel.sql);
+            exit(1);
+        }
+    }
+
+    ## Everything after the options.
+    pub safe func run(): void {
+        let opts = self.opts;
+        var p = self.params;
+        var conn: PGconn? = None;
+        if (opts.alldb or opts.dbpattern) {
+            let c = connectMaintenanceDatabase(self.log, p, opts.echo);
+            conn = Some(c);
+            self.findDatabases(c, "");
+        } else {
+            if (p.dbname.length() == 0) { p.dbname = [defaultName(self.log, ["PGDATABASE", "PGUSER"])]; }
+            let c = mustConnect(self.log, p, opts.echo, true);
+            conn = Some(c);
+            self.findDatabases(c, PQdb(c));
+        }
+        if (self.databases.length() == 0) {
+            disconnectDatabase(conn!);
+            self.log.warning("no databases to check");
+            return;
+        }
+        # Compile a list of all relations spanning all databases to be checked
+        for (d in self.databases) {
+            p.overrideDbname = d.name;
+            match (conn) {
+                Some(c) => {
+                    if (PQdb(c) != d.name) {
+                        disconnectDatabase(c);
+                        conn = None;
+                    }
+                }
+                None => { }
+            }
+            if (conn == None) {
+                let fresh = mustConnect(self.log, p, opts.echo, true);
+                conn = Some(fresh);
+            }
+            let here: PGconn = conn!;
+            if (self.prepareDatabase(here, d)) {
+                self.findRelations(here, d);
+            } else {
+                disconnectDatabase(here);
+                conn = None;
+            }
+        }
+        if (not self.allMatched()) {
+            if (conn != None) { disconnectDatabase(conn!); }
+            exit(1);
+        }
+        self.check(conn);
+    }
+
+    ## Checks the relations.
+    safe func check(conn: PGconn?): void {
+        let relations = self.relations;
+        var jobs = self.opts.jobs;
+        if (jobs > relations.length()) { jobs = relations.length(); }
+        if (jobs == 0) {
+            if (conn != None) { disconnectDatabase(conn!); }
+            self.log.error("no relations to check");
+            exit(1);
+        }
+        self.progress(0, 0, "", true, false);
+        let slots = ParallelSlots(self.log, jobs, self.params, self.opts.echo, "");
+        if (conn != None) { slots.adopt(conn!); }
+        var done = 0;
+        var pages = 0;
+        var failed = false;
+        for (rel in relations) {
+            if (cancelRequested()) {
+                failed = true;
+                break;
+            }
+            let datname = rel.database.name;
+            self.progress(done, pages, datname, false, false);
+            done = done + 1;
+            pages = pages + rel.blocks;
+            let slot = slots.getIdle(datname);
+            if (slot == None) {
+                failed = true;
+                break;
+            }
+            let s: ParallelSlot = slot!;
+            self.send(s, rel);
+        }
+        if (not failed) {
+            failed = not slots.waitCompletion();
+            self.progress(done, pages, "", true, true);
+        }
+        slots.terminate();
+        if (failed) { exit(1); }
+        if (not self.allChecksPass) { exit(2); }
+    }
+}
+
+func kindOf(rel: RelationInfo): string {
+    if (rel.isHeap) { return "heap table"; }
+    return "btree index";
+}
+
+## indent_lines.
+func indented(text: string): string {
+    var out = "    ";
+    let parts = text.split("\n");
+    for (var i = 0; i < parts.length(); i = i + 1) {
+        if (i > 0) {
+            out = out + "\n";
+            if (i < parts.length() - 1 or parts[i] != "") { out = out + "    "; }
+        }
+        out = out + parts[i];
+    }
+    return out;
+}
+
+## verify_heap_slot_handler and verify_btree_slot_handler: print what was found wrong with a relation.
+class CheckHandler : SlotHandler {
+    let checker: Checker;
+    let rel: RelationInfo;
+
+    pub func constructor(checker: Checker, rel: RelationInfo) {
+        super(checker.log);
+        self.checker = checker;
+        self.rel = rel;
+    }
+
+    override pub safe func take(res: PGresult, conn: PGconn): bool {
+        var checker = self.checker;
+        let rel = self.rel;
+        let log = checker.log;
+        let verbose = checker.opts.verbose;
+        let title = kindOf(rel) + " \"" + rel.fullName + "\"";
+        let status = PQresultStatus(Some(res));
+        let n = PQntuples(res);
+        if (status != PGRES_TUPLES_OK) {
+            checker.allChecksPass = false;
+            putText(title + ":\n" + indented(PQerrorMessage(conn)));
+            if (verbose) { putText("query was: " + rel.sql + "\n"); }
+        } else if (rel.isHeap) {
+            if (n > 0) { checker.allChecksPass = false; }
+            for (var i = 0; i < n; i = i + 1) { putText(title + heapProblem(res, i)); }
+        } else if (n > 1) {
+            # We expect the btree checking functions to return one void row each, or zero rows if the check was skipped
+            # due to the object being in the wrong state to be checked
+            checker.endLine();
+            log.warning(title + ": btree checking function returned unexpected number of rows: " + n.to_string());
+            if (verbose) { log.warningDetail("Query was: " + rel.sql); }
+            log.warningHint("Are " + log.progname + "'s and amcheck's versions compatible?");
+        }
+        return canContinue(res, status);
+    }
+}
+
+## Where in the table a row of verify_heapam() found something, and what.
+safe func heapProblem(res: PGresult, i: int): string {
+    var where_ = "";
+    if (not PQgetisnull(res, i, 0)) { where_ = ", block " + PQgetvalue(res, i, 0); }
+    if (not PQgetisnull(res, i, 1)) { where_ = where_ + ", offset " + PQgetvalue(res, i, 1); }
+    if (not PQgetisnull(res, i, 2)) { where_ = where_ + ", attribute " + PQgetvalue(res, i, 2); }
+    var msg = "NO MESSAGE";
+    if (not PQgetisnull(res, i, 3)) { msg = PQgetvalue(res, i, 3); }
+    return where_ + ":\n    " + msg + "\n";
+}
+
+## should_processing_continue: not after an error that ended the connection.
+func canContinue(res: PGresult, status: int): bool {
+    if (status == PGRES_COMMAND_OK or status == PGRES_TUPLES_OK or status == PGRES_NONFATAL_ERROR) { return true; }
+    if (status != PGRES_FATAL_ERROR) { return false; }
+    match (PQresultErrorField(res, PG_DIAG_SEVERITY_NONLOCALIZED)) {
+        Some(s) => { return s != "FATAL" and s != "PANIC"; }
+        # libpq failure, probably lost connection
+        None => { return false; }
+    }
+}
+
+func fatal(log: ToolLog, m: string): void {
+    log.error(m);
+    exit(1);
+}
+
+## A block number of --startblock or --endblock, `name` "start" or "end".
+func blockNumber(log: ToolLog, arg: string, name: string): int {
+    let s = arg.trim();
+    var v = 0;
+    var bad = s == "" or arg.endsWith(" ");
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) {
+            if (i > 0 or c != 43 or s.byteLength() == 1) { bad = true; }
+            continue;
+        }
+        if (v < 100000000000000000) { v = v * 10 + c - 48; }
+    }
+    if (bad) { fatal(log, "invalid " + name + " block"); }
+    if (v > MAX_BLOCK_NUMBER) { fatal(log, name + " block out of bounds"); }
+    return v;
+}
+
+func longOptions(): list[LongOption] {
+    var longs = connectionOptions();
+    for (o in [LongOption("maintenance-db", true, "maintenance-db"), LongOption("all", false, "a"),
+            LongOption("database", true, "d"), LongOption("exclude-database", true, "D"),
+            LongOption("index", true, "i"), LongOption("exclude-index", true, "I"), LongOption("jobs", true, "j"),
+            LongOption("progress", false, "P"), LongOption("relation", true, "r"),
+            LongOption("exclude-relation", true, "R"), LongOption("schema", true, "s"),
+            LongOption("exclude-schema", true, "S"), LongOption("table", true, "t"),
+            LongOption("exclude-table", true, "T"), LongOption("verbose", false, "v"),
+            LongOption("no-dependent-indexes", false, "noindexes"), LongOption("no-dependent-toast", false, "notoast"),
+            LongOption("exclude-toast-pointers", false, "nopointers"), LongOption("on-error-stop", false, "stop"),
+            LongOption("skip", true, "skip"), LongOption("startblock", true, "start"),
+            LongOption("endblock", true, "end"), LongOption("rootdescend", false, "root"),
+            LongOption("no-strict-names", false, "nostrict"), LongOption("heapallindexed", false, "allindexed"),
+            LongOption("parent-check", false, "parent"), LongOption("install-missing", true, "install", true),
+            LongOption("checkunique", false, "unique")]) {
+        longs.push(o);
+    }
+    return longs;
+}
+
+## Takes an option with a pattern; false if `o` is another one.
+safe func takePattern(log: ToolLog, opts0: AmcheckOptions, o: string, arg: string): bool {
+    var opts = opts0;
+    let lower = o.toLowerCase();
+    var kind = PATTERN_RELATION;
+    match (lower) {
+        "d" => {
+            kind = PATTERN_DATABASE;
+            opts.dbpattern = true;
+        }
+        "s" => { kind = PATTERN_SCHEMA; }
+        "i" => { }
+        "r" => { }
+        "t" => { }
+        _ => { return false; }
+    }
+    if (o.byteLength() != 1) { return false; }
+    var info = newPattern(log, opts, kind, arg);
+    info.heapOnly = lower == "t";
+    info.btreeOnly = lower == "i";
+    if (o == lower) {
+        if (kind != PATTERN_DATABASE) { opts.allRelations = false; }
+        opts.include.push(info);
+        return true;
+    }
+    if (o == "S") { opts.excludeSchemas = true; }
+    if (o == "I" or o == "R") { opts.excludeIndexes = true; }
+    if (o == "T" or o == "R") { opts.excludeTables = true; }
+    opts.exclude.push(info);
+    return true;
+}
+
+safe func run(log0: ToolLog, argv: list[string]): void {
+    var log = log0;
+    var g = GetOpt(log.argv0, argv, "ad:D:eh:Hi:I:j:p:Pr:R:s:S:t:T:U:vwW", longOptions());
+    var params = ConnParams();
+    var opts = AmcheckOptions();
+    var maintenance: list[string] = [];
+    while (true) {
+        let o = g.next();
+        if (o == "") { break; }
+        let arg = g.optarg;
+        if (takeConnectionOption(params, o, arg)) { continue; }
+        if (takePattern(log, opts, o, arg)) { continue; }
+        match (o) {
+            "a" => { opts.alldb = true; }
+            "e" => { opts.echo = true; }
+            "j" => { opts.jobs = intOption(log, arg, "-j/--jobs", 1); }
+            "P" => { opts.showProgress = true; }
+            "v" => {
+                opts.verbose = true;
+                log.level = PG_LOG_DEBUG;
+            }
+            "maintenance-db" => { maintenance = [arg]; }
+            "noindexes" => { opts.noBtreeExpansion = true; }
+            "notoast" => { opts.noToastExpansion = true; }
+            "nopointers" => { opts.reconcileToast = false; }
+            "stop" => { opts.onErrorStop = true; }
+            "skip" => {
+                let what = arg.toLowerCase();
+                if (what != "all-visible" and what != "all-frozen" and what != "none") {
+                    fatal(log, "invalid argument for option --skip");
+                }
+                opts.skip = what;
+            }
+            "start" => { opts.startBlock = blockNumber(log, arg, "start"); }
+            "end" => { opts.endBlock = blockNumber(log, arg, "end"); }
+            "root" => {
+                opts.rootDescend = true;
+                opts.parentCheck = true;
+            }
+            "nostrict" => { opts.strictNames = false; }
+            "allindexed" => { opts.heapAllIndexed = true; }
+            "parent" => { opts.parentCheck = true; }
+            "install" => {
+                opts.installMissing = true;
+                if (g.hasOptarg) { opts.installSchema = arg; }
+            }
+            "unique" => { opts.checkUnique = true; }
+            _ => { badOption(log, g); }
+        }
+    }
+    if (opts.endBlock >= 0 and opts.endBlock < opts.startBlock) { fatal(log, "end block precedes start block"); }
+    let rest = g.rest;
+    if (rest.length() > 1) { tooManyArguments(log, rest[1]); }
+    collectInterrupts();
+    if (opts.alldb) {
+        if (rest.length() > 0) { fatal(log, "cannot specify a database name with --all"); }
+        params.dbname = maintenance;
+    } else if (rest.length() > 0) {
+        if (opts.dbpattern) { fatal(log, "cannot specify both a database name and database patterns"); }
+        params.dbname = [rest[0]];
+    }
+    Checker(log, opts, params).run();
+}
+
+func main(): int {
+    let log = ToolLog("pg_amcheck");
+    let argv = args();
+    if (helpOrVersion(argv, log.progname, usage(log.progname))) { return 0; }
+    safe { run(log, argv); }
+    return 0;
+}
