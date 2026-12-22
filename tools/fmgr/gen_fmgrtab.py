@@ -56,7 +56,7 @@ FAMILIES = [
     ("int", ["bool", "int", "int8", "oid", "oid8", "xid", "pg_lsn", "backend.access.transam.xlogfuncs"]),
     ("float", ["float", "pseudorandomfuncs"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
-              "backend.utils.mb.mbutils_sql", "pseudotypes"]),
+              "backend.utils.mb.mbutils_sql", "pseudotypes", "ascii"]),
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting", "datetime_zones"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
@@ -65,7 +65,9 @@ FAMILIES = [
              "backend.catalog.pg_publication", "backend.foreign.foreign",
              "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "backend.libpq.be_fsstubs",
              "dbsize", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
-             "backend.utils.misc.pg_controldata", "backend.backup.walsummary"]),
+             "backend.utils.misc.pg_controldata", "backend.utils.misc.pg_config",
+             "backend.utils.activity.wait_event_funcs", "backend.libpq.port_info",
+             "backend.access.transam.commit_ts", "backend.access.transam.rmgr", "backend.backup.walsummary"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),

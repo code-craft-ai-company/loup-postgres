@@ -31,11 +31,12 @@ from backend.nodes.list import (listCells);
 from backend.nodes.generated.nodetags import (T_TransactionStmt, T_SelectStmt, T_InsertStmt, T_UpdateStmt,
     T_DeleteStmt, T_MergeStmt, T_DeclareCursorStmt, T_ExplainStmt, T_CreateTableAsStmt, T_CallStmt, T_CreateStmt,
     T_DropStmt, T_CopyStmt, T_CreatedbStmt, T_DropdbStmt, T_VacuumStmt, T_RepackStmt, T_CreateFunctionStmt, T_GrantStmt,
-    T_CreateTableSpaceStmt, T_CreateEnumStmt, T_CreateOpClassStmt, T_CreateSeqStmt, T_AlterSeqStmt);
+    T_TruncateStmt, T_CreateTableSpaceStmt, T_CreateEnumStmt, T_CreateOpClassStmt, T_CreateSeqStmt, T_AlterSeqStmt);
 from backend.utils.time.snapmgr import (MyProc);
 from backend.storage.lmgr.notify_state import (Notification, takeNotifications, setNotifyIdle, forgetAsyncBackend);
 from backend.storage.lmgr.lock import (LockReleaseSession);
 from backend.storage.lmgr.proc import (waitClock);
+from backend.storage.page.verify import (PageReporter);
 from backend.commands.oncommit import (PreCommit_on_commit_actions);
 from backend.commands.tablecmds import (myTempNamespace, RemoveTempRelations);
 from backend.commands.tablecmds_truncate import (heap_truncate_one_rel);
@@ -244,10 +245,18 @@ func discardMessage(b: bytes): void { }
 ## A DataRow for a portal's holdStore (the MessageSink of the receiver that fills it).
 pub func storeMessage(b: bytes): void { STORE.push(b); }
 
-func takeStore(): list[bytes] {
+pub func takeStore(): list[bytes] {
     let s = STORE;
     STORE = [];
     return s;
+}
+
+## The rows a statement had stored before it waited come first again.
+pub func putBackStore(msgs: list[bytes]): void {
+    let later = STORE;
+    STORE = [];
+    for (m in msgs) { STORE.push(m); }
+    for (m in later) { STORE.push(m); }
 }
 
 ## Where a statement's rows go: to the client, after a RowDescription when `sendDescribe` (the simple query
@@ -646,10 +655,45 @@ func requiresSnapshot(stmt: Node?): bool {
 ## PlannedStmtRequiresSnapshot for the utility statements that read or write tables.
 func utilityRequiresSnapshot(stmt: Node?): bool {
     let t = nodeTag(stmt);
-    return t == T_ExecuteStmt or t == T_CreateStmt or t == T_DropStmt or t == T_CopyStmt or t == T_CreatedbStmt or t == T_DropdbStmt
-        or t == T_VacuumStmt or t == T_RepackStmt or t == T_CreateFunctionStmt or t == T_GrantStmt or t == T_CreateTableSpaceStmt
+    return t == T_PrepareStmt or t == T_TruncateStmt or t == T_ExecuteStmt or t == T_CreateStmt or t == T_DropStmt
+        or t == T_CopyStmt or t == T_CreatedbStmt or t == T_DropdbStmt or t == T_VacuumStmt or t == T_RepackStmt
+        or t == T_CreateFunctionStmt or t == T_GrantStmt or t == T_CreateTableSpaceStmt
         or t == T_CreateEnumStmt or t == T_CreateOpClassStmt or t == T_CreateSeqStmt or t == T_AlterSeqStmt
         or t == T_DropTableSpaceStmt or t == T_AlterTableSpaceOptionsStmt or t == T_AlterTableMoveAllStmt;
+}
+
+## The session's side of a damaged page's reports.
+class SessionPageReporter : PageReporter {
+    let gucs: GucSession;
+    let notices: NoticeSink;
+    let slog: SessionLog;
+    let xact: Xact;
+
+    pub func constructor(gucs: GucSession, notices: NoticeSink, slog: SessionLog, xact: Xact) {
+        super();
+        self.gucs = gucs;
+        self.notices = notices;
+        self.slog = slog;
+        self.xact = xact;
+    }
+
+    override pub func zeroDamagedPages(): bool { return self.gucs.boolValue("zero_damaged_pages"); }
+    override pub func ignoreChecksumFailure(): bool { return self.gucs.boolValue("ignore_checksum_failure"); }
+
+    override pub func warn(e: ErrorData): void {
+        var n = self.notices;
+        safe { n.emit(e); }
+    }
+
+    override pub func log(e: ErrorData): void {
+        if (not self.slog.wants(e.severity)) { return; }
+        var l = self.slog;
+        safe {
+            let be = lockBackend(MyProc().pid);
+            l.report(e, false, be.procNumber.to_string() + "/" + be.lxid.to_string(),
+                self.xact.GetTopTransactionIdIfAny());
+        }
+    }
 }
 
 ## A Query message suspended by COPY FROM STDIN: its statements and where it stopped.
@@ -699,6 +743,8 @@ pub class BackendSession {
     pub var prepared: PreparedStatements = PreparedStatements();
     var unnamedStmt: CachedPlanSource? = None;
     pub let portals: PortalTable;
+    ## WHERE CURRENT OF over those portals (installed before every statement: all sessions share the variable).
+    var currentOf: CurrentOfResolver;
     ## postgres.c's ignore_till_sync: an extended-protocol message failed; messages are skipped until Sync.
     pub var ignoreTillSync: bool = false;
     ## A FATAL error was reported: the session ends.
@@ -720,12 +766,14 @@ pub class BackendSession {
         self.log = SessionLog(LogProc("client backend", 0, 0), gucs);
         let cb = SessionXactCallbacks(gucs, self.notices, catalog, self.portals, self.loState);
         self.xact = Xact(cb, self.notices);
+        safe { self.xact.pageReporter = SessionPageReporter(gucs, self.notices, self.log, self.xact); }
         self.ctx = UtilityContext(self.xact, gucs, self.notices, catalog);
         self.plannerEnv = PlannerEnv(catalog);
         var g = gucs;
         safe { g.catalog = Some(catalog); }
         # WHERE CURRENT OF reads this session's cursors
         let res: CurrentOfResolver = PortalCurrentOf(self.portals);
+        self.currentOf = res;
         safe { SetCurrentOfResolver(res); }
         let spt = self.portals;
         safe { SetSessionPortals(spt); }
@@ -1026,6 +1074,10 @@ pub class BackendSession {
     ## The process-wide state functions read as upstream's globals: the date/time settings with this
     ## transaction's timestamps, extra_float_digits.
     safe modifier func installSessionGlobals(): DateTimeSettings {
+        let res = self.currentOf;
+        SetCurrentOfResolver(res);
+        let spt = self.portals;
+        SetSessionPortals(spt);
         var dts = self.gucs.dateTimeSettings();
         dts.setTransactionTimestamps(self.xact.xactStartTimestamp, self.xact.stmtStartTimestamp);
         setSessionDateTimeSettings(dts);

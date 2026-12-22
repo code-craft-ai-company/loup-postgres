@@ -13,7 +13,7 @@ bad=0
 for tool in "$@"; do
     p="$work/$tool"
     mkdir -p "$p/source"
-    for d in backend bin common port timezone; do ln -s "$root/source/$d" "$p/source/$d"; done
+    for d in backend bin common fe_utils port timezone; do ln -s "$root/source/$d" "$p/source/$d"; done
     # modules are found from the entry file's directory
     cp "source/bin/$tool/main.lphc" "$p/source/main.lphc"
     cat > "$p/$tool.lppkg" <<M

@@ -1,5 +1,8 @@
 # Current work — 2026-12-08
 
+## Wave 14u (2026-12-22, cloud session, same branch)
+- status/wave14u-notes.md: isolation suite and regress fixes; not verified with a native server build yet.
+
 ## Wave 15a (2026-12-22, cloud session, same branch)
 - status/wave15a-notes.md: server log, archiving and recovery, tools; not verified with a native server build yet.
 

@@ -1,0 +1,539 @@
+@mode(host.native)
+
+# pg_resetwal: throws the WAL away and starts a new one. Upstream: src/bin/pg_resetwal/pg_resetwal.c.
+
+import system.time;
+
+from backend.access.transam.xlogstream import (XLogStream, XLR_CHECKPOINT, setWalSegmentBytes);
+from bin.pg_resetwal.resetwal import (CF_NEWEST_COMMIT_TS, CF_NEXT_MULTI, CF_NEXT_OID, CF_OLDEST_COMMIT_TS,
+    CF_OLDEST_MULTI, CF_OLDEST_MULTI_DB, CF_OLDEST_XID, CF_OLDEST_XID_DB, CF_PREV_TIMELINE, CF_SEG_SIZE, CF_SIGNEDNESS,
+    CF_STATE, CF_TIMELINE, CW_NEXT_MULTI_OFFSET, CW_NEXT_XID, CW_REDO, ParsedNumber, controlReport, firstNewSegment,
+    guessedControl, isSegmentFile, isStatusFile, isSummaryFile, leadingHex, parseUnsigned, resetControl, resetStateFile,
+    validSegmentSize, walFileName, walFileNumbers);
+from common.controldata_utils import (CONTROL_DATA_SIZE, CONTROL_FILE, PG_CONTROL_VERSION, controlCrcOk, controlPut32,
+    controlPut64, controlSealed, controlU32);
+from common.logging import (ToolLog, reportBugs, toolVersion);
+from fe_utils.option_utils import (option_parse_int);
+from port.fd_sys import (SysFileStore);
+from port.filestore import (ENOENT, errnoText);
+from port.getopt_long import (GetOpt, LongOption);
+from port.user_sys import (effectiveUserId);
+
+const LOW32: int = 4294967295;
+
+func usage(progname: string): string {
+    var out = progname + " resets the PostgreSQL write-ahead log.\n\n";
+    out = out + "Usage:\n";
+    out = out + "  " + progname + " [OPTION]... DATADIR\n";
+    out = out + "\nOptions:\n";
+    out = out + " [-D, --pgdata=]DATADIR  data directory\n";
+    out = out + "  -f, --force            force update to be done even after unclean shutdown or\n";
+    out = out + "                         if pg_control values had to be guessed\n";
+    out = out + "  -n, --dry-run          no update, just show what would be done\n";
+    out = out + "  -V, --version          output version information, then exit\n";
+    out = out + "  -?, --help             show this help, then exit\n";
+    out = out + "\nOptions to override control file values:\n";
+    out = out + "  -c, --commit-timestamp-ids=XID,XID\n";
+    out = out + "                                   set oldest and newest transactions bearing\n";
+    out = out + "                                   commit timestamp (zero means no change)\n";
+    out = out + "  -e, --epoch=XIDEPOCH             set next transaction ID epoch\n";
+    out = out + "  -l, --next-wal-file=WALFILE      set minimum starting location for new WAL\n";
+    out = out + "  -m, --multixact-ids=MXID,MXID    set next and oldest multitransaction ID\n";
+    out = out + "  -o, --next-oid=OID               set next OID\n";
+    out = out + "  -O, --multixact-offset=OFFSET    set next multitransaction offset\n";
+    out = out + "  -u, --oldest-transaction-id=XID  set oldest transaction ID\n";
+    out = out + "  -x, --next-transaction-id=XID    set next transaction ID\n";
+    out = out + "      --char-signedness=OPTION     set char signedness to \"signed\" or \"unsigned\"\n";
+    out = out + "      --wal-segsize=SIZE           size of WAL segments, in megabytes\n";
+    return out + reportBugs();
+}
+
+## The new values the command line gives; -1: none.
+class ResetOptions {
+    pub var dir: string = "";
+    pub var hasDir: bool = false;
+    pub var force: bool = false;
+    pub var dryRun: bool = false;
+    pub var epoch: int = -1;
+    pub var oldestXid: int = -1;
+    pub var nextXid: int = -1;
+    pub var oldestCommitTs: int = -1;
+    pub var newestCommitTs: int = -1;
+    pub var nextOid: int = -1;
+    pub var nextMulti: int = -1;
+    pub var oldestMulti: int = -1;
+    pub var nextMultiOffset: int = -1;
+    pub var walFile: string = "";
+    pub var segSize: int = -1;
+    pub var signedness: int = -1;
+    pub func constructor() { }
+}
+
+func fatal(log: ToolLog, m: string): void {
+    log.error(m);
+    exit(1);
+}
+
+func badArgument(log: ToolLog, option: string): void {
+    log.error("invalid argument for option " + option);
+    log.moreHelp();
+    exit(1);
+}
+
+## A number that is all of `arg`.
+func wholeNumber(log: ToolLog, option: string, arg: string, max: int): int {
+    let p = parseUnsigned(arg, 0, max);
+    if (p.bad or p.end != arg.byteLength()) { badArgument(log, option); }
+    return p.value;
+}
+
+## The two numbers of `A,B`.
+func numberPair(log: ToolLog, option: string, arg: string): list[int] {
+    let a = parseUnsigned(arg, 0, LOW32);
+    if (a.bad or a.end >= arg.byteLength()) { badArgument(log, option); }
+    if (arg.byteAt(a.end) != 44) { badArgument(log, option); }
+    let b = parseUnsigned(arg, a.end + 1, LOW32);
+    if (b.bad or b.end != arg.byteLength()) { badArgument(log, option); }
+    return [a.value, b.value];
+}
+
+func normalXid(log: ToolLog, what: string, xid: int): int {
+    if (xid < 3) { fatal(log, what + " must be greater than or equal to 3"); }
+    return xid;
+}
+
+## --wal-segsize's argument, in bytes.
+func segmentSizeArg(log: ToolLog, arg: string): int {
+    var mb = 0;
+    safe {
+        let v = option_parse_int(arg, "--wal-segsize", 1, 1024);
+        if (v.problem != "") { fatal(log, v.problem); }
+        mb = v.value;
+    }
+    if (not validSegmentSize(mb * 1048576)) {
+        fatal(log, "argument of --wal-segsize must be a power of two between 1 and 1024");
+    }
+    return mb * 1048576;
+}
+
+safe func readOptions(log: ToolLog, argv: list[string]): ResetOptions {
+    var o = ResetOptions();
+    let longs = [LongOption("commit-timestamp-ids", true, "c"), LongOption("pgdata", true, "D"),
+        LongOption("epoch", true, "e"), LongOption("force", false, "f"), LongOption("next-wal-file", true, "l"),
+        LongOption("multixact-ids", true, "m"), LongOption("dry-run", false, "n"), LongOption("next-oid", true, "o"),
+        LongOption("multixact-offset", true, "O"), LongOption("oldest-transaction-id", true, "u"),
+        LongOption("next-transaction-id", true, "x"), LongOption("wal-segsize", true, "segsize"),
+        LongOption("char-signedness", true, "signedness")];
+    var g = GetOpt(log.argv0, argv, "c:D:e:fl:m:no:O:u:x:", longs);
+    while (true) {
+        let c = g.next();
+        if (c == "") { break; }
+        let arg = g.optarg;
+        if (c == "?") {
+            printErr(g.complaint);
+            log.moreHelp();
+            exit(1);
+        } else if (c == "D") {
+            o.dir = arg;
+            o.hasDir = true;
+        } else if (c == "f") {
+            o.force = true;
+        } else if (c == "n") {
+            o.dryRun = true;
+        } else if (c == "e") {
+            o.epoch = wholeNumber(log, "-e", arg, LOW32);
+        } else if (c == "u") {
+            o.oldestXid = normalXid(log, "oldest transaction ID (-u)", wholeNumber(log, "-u", arg, LOW32));
+        } else if (c == "x") {
+            o.nextXid = normalXid(log, "transaction ID (-x)", wholeNumber(log, "-x", arg, LOW32));
+        } else if (c == "c") {
+            let p = numberPair(log, "-c", arg);
+            for (x in p) {
+                if (x == 1 or x == 2) {
+                    fatal(log, "transaction ID (-c) must be either 0 or greater than or equal to 3");
+                }
+            }
+            o.oldestCommitTs = p[0];
+            o.newestCommitTs = p[1];
+        } else if (c == "o") {
+            o.nextOid = wholeNumber(log, "-o", arg, LOW32);
+            if (o.nextOid == 0) { fatal(log, "OID (-o) must not be 0"); }
+        } else if (c == "m") {
+            let p = numberPair(log, "-m", arg);
+            if (p[0] == 0) { fatal(log, "next multitransaction ID (-m) must not be 0"); }
+            if (p[1] == 0) { fatal(log, "oldest multitransaction ID (-m) must not be 0"); }
+            o.nextMulti = p[0];
+            o.oldestMulti = p[1];
+        } else if (c == "O") {
+            o.nextMultiOffset = wholeNumber(log, "-O", arg, 9223372036854775807);
+            if (o.nextMultiOffset == 0) { fatal(log, "next multitransaction offset (-O) must not be 0"); }
+        } else if (c == "l") {
+            if (leadingHex(arg, true) != 24) { badArgument(log, "-l"); }
+            o.walFile = arg;
+        } else if (c == "segsize") {
+            o.segSize = segmentSizeArg(log, arg);
+        } else if (c == "signedness") {
+            let v = arg.toLowerCase();
+            if (v == "signed") {
+                o.signedness = 1;
+            } else if (v == "unsigned") {
+                o.signedness = 0;
+            } else {
+                badArgument(log, "--char-signedness");
+            }
+        }
+    }
+    let rest = g.rest;
+    var used = 0;
+    if (not o.hasDir and rest.length() > 0) {
+        o.dir = rest[0];
+        o.hasDir = true;
+        used = 1;
+    }
+    if (rest.length() > used) {
+        log.error("too many command-line arguments (first is \"" + rest[used] + "\")");
+        log.moreHelp();
+        exit(1);
+    }
+    if (not o.hasDir) {
+        log.error("no data directory specified");
+        log.moreHelp();
+        exit(1);
+    }
+    return o;
+}
+
+## The data directory, after the checks upstream makes before it reads anything else.
+safe func openDataDir(log: ToolLog, dir: string): SysFileStore {
+    if (effectiveUserId() == 0) {
+        log.error("cannot be executed by \"root\"");
+        log.errorHint("You must run " + log.progname + " as the PostgreSQL superuser.");
+        exit(1);
+    }
+    var st = SysFileStore(dir);
+    var here = SysFileStore(".");
+    let s = here.stat(dir);
+    if (s.length() < 2) {
+        fatal(log, "could not read permissions of directory \"" + dir + "\": " + errnoText(s[0]));
+    }
+    if ((s[4] & 61440) != 16384) { fatal(log, "could not change directory to \"" + dir + "\": Not a directory"); }
+    let vs = st.stat("PG_VERSION");
+    if (vs.length() < 2) { fatal(log, "could not open version file \"./PG_VERSION\": " + errnoText(vs[0])); }
+    let text = bytesFromInts(st.readBytes("PG_VERSION", 0, 64)).toString().trim();
+    if (leadingNumber(text) != 19) {
+        log.error("data directory is of wrong version");
+        log.errorDetail("File \"PG_VERSION\" contains \"" + text +
+            "\", which is not compatible with this program's version \"19\".");
+        exit(1);
+    }
+    if (st.stat("postmaster.pid").length() > 1) {
+        log.error("lock file \"postmaster.pid\" exists");
+        log.errorHint("Is a server running?  If not, delete the lock file and try again.");
+        exit(1);
+    }
+    return st;
+}
+
+func leadingNumber(s: string): int {
+    var v = 0;
+    var i = 0;
+    while (i < s.byteLength() and s.byteAt(i) >= 48 and s.byteAt(i) <= 57 and i < 6) {
+        v = v * 10 + s.byteAt(i) - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+## pg_control as it is or, when that cannot be used, guessed.
+class FoundControl {
+    pub var words: list[int] = [];
+    pub var guessed: bool = false;
+    pub func constructor() { }
+}
+
+safe func readControl(log: ToolLog, st0: SysFileStore): FoundControl {
+    var st = st0;
+    var out = FoundControl();
+    let h = st.open(CONTROL_FILE, false);
+    if (h < 0) {
+        log.error("could not open file \"" + CONTROL_FILE + "\" for reading: " + errnoText(h));
+        if (h == ENOENT) {
+            log.errorHint("If you are sure the data directory path is correct, execute\n  touch " + CONTROL_FILE +
+                "\nand try again.");
+        }
+        exit(1);
+    }
+    let w = st.read(h, 0, 1024);
+    st.close(h);
+    var usable = w.length() >= CONTROL_DATA_SIZE / 8;
+    if (usable) { usable = controlU32(w, 8) == PG_CONTROL_VERSION; }
+    if (not usable) {
+        log.warning("pg_control exists but is broken or wrong version; ignoring it");
+    } else {
+        if (not controlCrcOk(w)) {
+            log.warning("pg_control exists but has invalid CRC; proceed with caution");
+            out.guessed = true;
+        }
+        let size = controlU32(w, CF_SEG_SIZE);
+        if (validSegmentSize(size)) {
+            var full = w;
+            while (full.length() < 1024) { full.push(0); }
+            out.words = full;
+            return out;
+        }
+        var unit = "bytes";
+        if (size == 1) { unit = "byte"; }
+        log.warning("pg_control specifies invalid WAL segment size (" + size.to_string() + " " + unit +
+            "); proceed with caution");
+    }
+    out.guessed = true;
+    # (any twelve bits will do for the process ID in the identifier)
+    let now = system.time.realtimeNs() / 1000;
+    out.words = guessedControl(now / 1000000, now % 1000000, now / 7);
+    return out;
+}
+
+func putGiven(edits w: list[int], at: int, v: int): void { if (v >= 0) { controlPut32(edits: w, at, v); } }
+
+## The control file with the command line's values.
+func withOptions(control: list[int], o: ResetOptions): list[int] {
+    var w = control;
+    var xid = w[CW_NEXT_XID];
+    if (o.epoch >= 0) { xid = (o.epoch << 32) | (xid & LOW32); }
+    if (o.nextXid >= 0) { xid = (((xid >> 32) & LOW32) << 32) | o.nextXid; }
+    w[CW_NEXT_XID] = xid;
+    if (o.oldestXid >= 0) {
+        controlPut32(edits: w, CF_OLDEST_XID, o.oldestXid);
+        controlPut32(edits: w, CF_OLDEST_XID_DB, 0);
+    }
+    if (o.oldestCommitTs > 0) { controlPut32(edits: w, CF_OLDEST_COMMIT_TS, o.oldestCommitTs); }
+    if (o.newestCommitTs > 0) { controlPut32(edits: w, CF_NEWEST_COMMIT_TS, o.newestCommitTs); }
+    putGiven(edits: w, CF_NEXT_OID, o.nextOid);
+    if (o.nextMulti >= 0) {
+        controlPut32(edits: w, CF_NEXT_MULTI, o.nextMulti);
+        controlPut32(edits: w, CF_OLDEST_MULTI, o.oldestMulti);
+        controlPut32(edits: w, CF_OLDEST_MULTI_DB, 0);
+    }
+    if (o.nextMultiOffset >= 0) { w[CW_NEXT_MULTI_OFFSET] = o.nextMultiOffset; }
+    putGiven(edits: w, CF_SEG_SIZE, o.segSize);
+    if (o.signedness >= 0) {
+        # (one byte: the nonce follows it)
+        controlPut32(edits: w, CF_SIGNEDNESS, (controlU32(w, CF_SIGNEDNESS) & 4294967040) | o.signedness);
+    }
+    return w;
+}
+
+## PrintNewControlValues.
+func newValues(w: list[int], o: ResetOptions, segno: int): string {
+    let size = controlU32(w, CF_SEG_SIZE);
+    var out = "\n\nValues to be changed:\n\n";
+    out = out + "First log segment after reset:        " + walFileName(controlU32(w, CF_TIMELINE), segno, size) + "\n";
+    if (o.nextMulti >= 0) {
+        out = out + "NextMultiXactId:                      " + controlU32(w, CF_NEXT_MULTI).to_string() + "\n";
+        out = out + "OldestMultiXid:                       " + controlU32(w, CF_OLDEST_MULTI).to_string() + "\n";
+        out = out + "OldestMulti's DB:                     " + controlU32(w, CF_OLDEST_MULTI_DB).to_string() + "\n";
+    }
+    if (o.nextMultiOffset >= 0) {
+        out = out + "NextMultiOffset:                      " + w[CW_NEXT_MULTI_OFFSET].to_string() + "\n";
+    }
+    if (o.nextOid >= 0) {
+        out = out + "NextOID:                              " + controlU32(w, CF_NEXT_OID).to_string() + "\n";
+    }
+    let xid = w[CW_NEXT_XID];
+    if (o.nextXid >= 0) { out = out + "NextXID:                              " + (xid & LOW32).to_string() + "\n"; }
+    if (o.oldestXid >= 0) {
+        out = out + "OldestXID:                            " + controlU32(w, CF_OLDEST_XID).to_string() + "\n";
+        out = out + "OldestXID's DB:                       " + controlU32(w, CF_OLDEST_XID_DB).to_string() + "\n";
+    }
+    if (o.epoch >= 0) {
+        out = out + "NextXID epoch:                        " + ((xid >> 32) & LOW32).to_string() + "\n";
+    }
+    if (o.oldestCommitTs >= 0) {
+        out = out + "oldestCommitTsXid:                    " + controlU32(w, CF_OLDEST_COMMIT_TS).to_string() + "\n";
+        out = out + "newestCommitTsXid:                    " + controlU32(w, CF_NEWEST_COMMIT_TS).to_string() + "\n";
+    }
+    if (o.segSize >= 0) { out = out + "Bytes per WAL segment:                " + size.to_string() + "\n"; }
+    return out;
+}
+
+safe func requireDir(log: ToolLog, st0: SysFileStore, dir: string): void {
+    var st = st0;
+    let s = st.stat(dir);
+    if (s.length() < 2) { fatal(log, "could not open directory \"" + dir + "\": " + errnoText(s[0])); }
+}
+
+safe func removeFiles(log: ToolLog, st0: SysFileStore, dir: string, wanted: list[string]): void {
+    var st = st0;
+    for (name in wanted) {
+        let path = dir + "/" + name;
+        let r = st.unlink(path);
+        if (r < 0) { fatal(log, "could not delete file \"" + path + "\": " + errnoText(r)); }
+    }
+}
+
+## KillExistingXLOG, KillExistingArchiveStatus and KillExistingWALSummaries.
+safe func removeOldWal(log: ToolLog, st0: SysFileStore): void {
+    var st = st0;
+    let dirs = ["pg_wal", "pg_wal/archive_status", "pg_wal/summaries"];
+    for (var k = 0; k < 3; k = k + 1) {
+        let dir = dirs[k];
+        requireDir(log, st, dir);
+        var gone: list[string] = [];
+        for (name in st.list_(dir)) {
+            var hit = false;
+            if (k == 0) { hit = isSegmentFile(name); }
+            if (k == 1) { hit = isStatusFile(name); }
+            if (k == 2) { hit = isSummaryFile(name); }
+            if (hit) { gone.push(name); }
+        }
+        removeFiles(log, st, dir, gone);
+    }
+}
+
+safe func writeWords(log: ToolLog, st0: SysFileStore, path: string, words: list[int]): void {
+    var st = st0;
+    let tmp = path + ".tmp";
+    st.unlink(tmp);
+    let h = st.open(tmp, true);
+    if (h < 0) { fatal(log, "could not open file \"" + path + "\": " + errnoText(h)); }
+    var r = st.write(h, 0, words, 0, words.length());
+    if (r >= 0) { r = st.fsync(h); }
+    st.close(h);
+    if (r >= 0) { r = st.rename(tmp, path); }
+    if (r < 0) { fatal(log, "could not write file \"" + path + "\": " + errnoText(r)); }
+}
+
+## The state file of the checkpoint at `redo`, else the newest there is.
+safe func oldStateFile(st0: SysFileStore, redo: int): string {
+    var st = st0;
+    let named = "state-" + hex16(redo);
+    var newest = "";
+    for (name in st.list_("pg_catalog")) {
+        if (name == named) { return name; }
+        # (the names are in order)
+        if (name.startsWith("state-") and not name.endsWith(".tmp")) { newest = name; }
+    }
+    return newest;
+}
+
+func hex16(v: int): string {
+    let digits = "0123456789ABCDEF";
+    var out = "";
+    for (var shift = 60; shift >= 0; shift = shift - 4) {
+        let d = (v >> shift) & 15;
+        out = out + digits.substring(d, d + 1);
+    }
+    return out;
+}
+
+safe func readState(st0: SysFileStore, name: string): list[int] {
+    var st = st0;
+    var out: list[int] = [];
+    if (name == "") { return out; }
+    let h = st.open("pg_catalog/" + name, false);
+    if (h < 0) { return out; }
+    out = st.read(h, 0, st.length(h));
+    st.close(h);
+    return out;
+}
+
+safe func resetWal(log: ToolLog, o: ResetOptions): int {
+    var st = openDataDir(log, o.dir);
+    let found = readControl(log, st);
+    let guessed = found.guessed;
+    let old = found.words;
+    let oldSize = controlU32(old, CF_SEG_SIZE);
+    var size = oldSize;
+    if (o.segSize >= 0) { size = o.segSize; }
+    requireDir(log, st, "pg_wal");
+    var segno = firstNewSegment(old[CW_REDO], st.list_("pg_wal"), oldSize, size);
+    if ((guessed and not o.force) or o.dryRun) { print(controlReport(old, guessed)); }
+    var w = withOptions(old, o);
+    if (o.walFile != "") {
+        let t = walFileNumbers(o.walFile, size);
+        if (t[0] > controlU32(w, CF_TIMELINE)) {
+            controlPut32(edits: w, CF_TIMELINE, t[0]);
+            controlPut32(edits: w, CF_PREV_TIMELINE, t[0]);
+        }
+        if (t[1] > segno) { segno = t[1]; }
+    }
+    if (o.dryRun) {
+        print(newValues(w, o, segno));
+        return 0;
+    }
+    if (guessed and not o.force) {
+        print(newValues(w, o, segno));
+        log.error("not proceeding because control file values were guessed");
+        log.errorHint("If these values seem acceptable, use -f to force reset.");
+        return 1;
+    }
+    if (controlU32(w, CF_STATE) != 1 and not o.force) {
+        log.error("database server was not shut down cleanly");
+        log.errorDetail("Resetting the write-ahead log might cause data to be lost.");
+        log.errorHint("If you want to proceed anyway, use -f to force reset.");
+        return 1;
+    }
+    # the state of the last checkpoint, which the server needs with the new one
+    let stateName = oldStateFile(st, old[CW_REDO]);
+    let state = readState(st, stateName);
+    var nextXid = w[CW_NEXT_XID];
+    var nextOid = controlU32(w, CF_NEXT_OID);
+    var nextMulti = controlU32(w, CF_NEXT_MULTI);
+    if (guessed and state.length() > 6) {
+        # better than a guess
+        if (o.nextXid < 0 and o.epoch < 0) { nextXid = state[1]; }
+        if (o.nextOid < 0) { nextOid = state[2]; }
+        if (o.nextMulti < 0) { nextMulti = state[4] + state[5]; }
+    }
+    let newState = resetStateFile(state, nextXid, nextOid, nextMulti);
+    if (newState.length() == 0) { fatal(log, "could not read the last checkpoint's file in directory \"pg_catalog\""); }
+    w[CW_NEXT_XID] = nextXid;
+    controlPut32(edits: w, CF_NEXT_OID, nextOid);
+    controlPut32(edits: w, CF_NEXT_MULTI, nextMulti);
+    let now = system.time.realtimeNs() / 1000000000;
+    let control = controlSealed(resetControl(w, segno, now));
+    let redo = control[CW_REDO];
+    let newName = "state-" + hex16(redo);
+    writeWords(log, st, "pg_catalog/" + newName, newState);
+    st.fsyncDir("pg_catalog");
+    writeWords(log, st, CONTROL_FILE, control);
+    st.fsyncDir("global");
+    if (stateName != newName) { st.unlink("pg_catalog/" + stateName); }
+    removeOldWal(log, st);
+    # WriteEmptyXLOG: one segment, with the checkpoint's record only
+    setWalSegmentBytes(size);
+    var wal = XLogStream(st);
+    wal.timeline = controlU32(control, CF_TIMELINE);
+    wal.startAt(redo, 0);
+    let body = [redo, now];
+    let end = wal.insert(XLR_CHECKPOINT, 1, 0, body);
+    let r = wal.flush(end);
+    if (r < 0) {
+        fatal(log, "could not write file \"pg_wal/" + walFileName(controlU32(control, CF_TIMELINE), segno, size) + "\": " +
+            errnoText(r));
+    }
+    wal.closeSegment();
+    println("Write-ahead log reset");
+    return 0;
+}
+
+func main(): int {
+    let log = ToolLog("pg_resetwal");
+    let argv = args();
+    if (argv.length() > 0) {
+        if (argv[0] == "--help" or argv[0] == "-?") {
+            print(usage(log.progname));
+            return 0;
+        }
+        if (argv[0] == "--version" or argv[0] == "-V") {
+            println(toolVersion("pg_resetwal"));
+            return 0;
+        }
+    }
+    var r = 0;
+    safe {
+        let o = readOptions(log, argv);
+        r = resetWal(log, o);
+    }
+    return r;
+}

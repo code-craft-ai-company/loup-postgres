@@ -26,7 +26,7 @@ So one physical record format serves every access method: no resource manager ne
 | `base/<db>/<relfilenode>[_fsm\|_vm\|_init][.N]`, `global/...` | relation pages, 1 GB segments |
 | `pg_catalog/<database>-<version>` | one database's catalog version (`catalog/catcodec.loup`), written when it changed |
 | `pg_catalog/state-<redo LSN>` | the rest of a checkpoint: which catalog files belong to it, commit status, multixacts, prepared transactions, relation lengths |
-| `pg_wal/<timeline><log><seg>` | 16 MB segments with upstream's names |
+| `pg_wal/<timeline><log><seg>` | segments (16 MB, or `initdb --wal-segsize`) with upstream's names |
 
 ## WAL
 
@@ -149,3 +149,14 @@ Differences: without an earlier summary the summarizer starts at the last checkp
 a switch to a new timeline the end of the old one is not summarized; `pg_get_wal_summarizer_state()` gives the
 server's own pid. System catalogs do not appear, because their changes are not page changes here. Incremental backup
 (`BASE_BACKUP INCREMENTAL`, `pg_combinebackup`) waits for the replication protocol.
+
+## Page checksums
+A page's `pd_checksum` is upstream's `pg_checksum_page` of the page and its block number. Only `md.loup` knows it: it is
+computed when a checkpoint writes the page and checked when the page is read. The page in memory keeps the checksum it
+was read with, so the WAL's page differences never contain a new one. Recovery does not read a page it has a full image
+of (`ZeroBuffer`), because a crash may have left it half written.
+
+## pg_resetwal
+The state of a checkpoint is in `pg_catalog/state-<redo>`, so besides upstream's work the tool writes that file again
+under the new checkpoint's name, with the new counters. Without `pg_control` it takes the newest state file; the next
+XID, OID and MultiXact come from there unless options give them.

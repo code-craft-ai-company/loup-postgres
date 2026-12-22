@@ -22,6 +22,15 @@ from backend.catalog.catstore import (CatTuple, CatRelation, CatalogVersion, Cat
 from backend.utils.cache.syscache import (SysCache);
 from backend.catalog.catphys import (CatPhysical, initdbCatPhysical, catPhysWrite, catPhysSetInitdbRows,
     catPhysVacuumTuples);
+from backend.catalog.catrowlock import (catRowKey, catRowHolder, catRowHold, catRowRelease, catRowSubAbort,
+    catRowSubCommit, catRowTransfer);
+from backend.nodes.generated.node_enums import (LockTupleShare, LockTupleNoKeyExclusive, LockTupleExclusive);
+from backend.storage.lmgr.lock_table import (AccessShareLock, RowShareLock, ExclusiveLock, AccessExclusiveLock, lockTag,
+    LOCKTAG_TUPLE);
+from backend.storage.lmgr.lock import (LockHeldByMe);
+from backend.storage.lmgr.lmgr import (XactLockTableWait, LockTuple, UnlockTuple, XLTW_Update, XLTW_Delete);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
 
 ## The shared catalogs (relisshared): pg_authid, pg_auth_members, pg_database, pg_db_role_setting,
 ## pg_tablespace, pg_shdepend, pg_shdescription, pg_shseclabel, pg_replication_origin, pg_subscription,
@@ -262,16 +271,127 @@ safe func insertTuple(cache: SysCache, pid: int, relid: int, values: list[Datum]
 
 ## CatalogTupleDelete.
 pub safe func CatalogTupleDelete(cache: SysCache, pid: int, t: CatTuple): void {
-    let x = deleteTuple(cache, pid, t);
+    let x = deleteTuple(cache, pid, t, LockTupleExclusive, true);
     noteDeadTuple(x, t.relid);
 }
 
-safe func deleteTuple(cache: SysCache, pid: int, t: CatTuple): CatXact {
+## Takes row `t` away for a delete (`mode` LockTupleExclusive) or an update (LockTupleNoKeyExclusive), waiting for a
+## transaction that holds it. As in simple_heap_update and simple_heap_delete it is an error when another transaction
+## changed the row since it was read. An update in place (not `claim`) has its row locked already.
+safe func deleteTuple(cache: SysCache, pid: int, t: CatTuple, mode: int, claim: bool): CatXact {
     let x = ensureActive(cache, pid);
-    if (not x.overlay.removeInserted(t.relid, t.tid)) { x.overlay.delete(t.relid, t.tid); }
+    if (not x.overlay.removeInserted(t.relid, t.tid)) {
+        if (claim and x.dbOid >= 0) { claimRow(cache, x, pid, t, mode); }
+        x.overlay.delete(t.relid, t.tid);
+    }
     bumpCatalogGeneration();
     noteNamespaceChange(t.relid, x);
     return x;
+}
+
+## The key of a catalog row's holds, for a session of database `dbOid`.
+pub func rowHoldKey(dbOid: int, relid: int, tid: int): string {
+    if (isSharedCatalog(relid)) { return catRowKey(0, relid, tid); }
+    return catRowKey(dbOid, relid, tid);
+}
+
+## The open subtransactions of backend `pid`'s transaction, for catRowHold.
+pub safe func catalogXactDepth(pid: int): int {
+    let x = xactOf(pid);
+    return x.saved.length();
+}
+
+## tupleLockExtraInfo's heavyweight lock of a tuple lock mode.
+func catHwLock(mode: int): int {
+    if (mode == LockTupleExclusive) { return AccessExclusiveLock; }
+    if (mode == LockTupleNoKeyExclusive) { return ExclusiveLock; }
+    if (mode == LockTupleShare) { return RowShareLock; }
+    return AccessShareLock;
+}
+
+## heap_acquire_tuplock for a catalog row: whoever waits for the row's holder is the next to have it. For the catalogs
+## with updates in place it also waits for those (see catrowlock.loup).
+pub safe func lockCatalogTupleTag(dbOid: int, relid: int, tid: int, mode: int): void {
+    var db = dbOid;
+    if (isSharedCatalog(relid)) { db = 0; }
+    LockTuple(db, relid, tid / 50, tid % 50 + 1, catHwLock(mode));
+}
+
+pub safe func unlockCatalogTupleTag(dbOid: int, relid: int, tid: int, mode: int): void {
+    var db = dbOid;
+    if (isSharedCatalog(relid)) { db = 0; }
+    UnlockTuple(db, relid, tid / 50, tid % 50 + 1, catHwLock(mode));
+}
+
+## Whether backend `pid` holds a catalog row's tuple lock in LockTupleNoKeyExclusive's mode.
+pub safe func catalogTupleTagHeld(dbOid: int, relid: int, tid: int, pid: int): bool {
+    var db = dbOid;
+    if (isSharedCatalog(relid)) { db = 0; }
+    return LockHeldByMe(pid, lockTag(LOCKTAG_TUPLE, db, relid, tid / 50, tid % 50 + 1), ExclusiveLock, false);
+}
+
+## Whether `relid` has updates in place (pg_class, pg_database).
+pub func hasInplaceUpdates(relid: int): bool { return relid == 1259 or relid == 1262; }
+
+safe func claimRow(cache: SysCache, x: CatXact, pid: int, t: CatTuple, mode: int): void {
+    if (not hasCatalogStore(x.dbOid)) { return; }
+    let key = rowHoldKey(x.dbOid, t.relid, t.tid);
+    if (hasInplaceUpdates(t.relid) or catRowHolder(key, mode, pid) != 0) {
+        lockCatalogTupleTag(x.dbOid, t.relid, t.tid, mode);
+        waitForRowHolders(cache, x, pid, t, mode, key);
+        unlockCatalogTupleTag(x.dbOid, t.relid, t.tid, mode);
+    }
+    checkRowCurrent(cache, x.dbOid, t, mode == LockTupleExclusive);
+    # a version newer than the statement's snapshot (found by a row lock): its predecessor must not show any more
+    if (cache.version().relation(t.relid).findTid(t.tid) == None) { refreshCatalogSnapshot(cache, pid, x.dbOid); }
+    catRowHold(key, mode, pid, x.saved.length());
+}
+
+safe func waitForRowHolders(cache: SysCache, x: CatXact, pid: int, t: CatTuple, mode: int, key: string): void {
+    var xid = catRowHolder(key, mode, pid);
+    while (xid != 0) {
+        var oper = XLTW_Update;
+        if (mode == LockTupleExclusive) { oper = XLTW_Delete; }
+        XactLockTableWait(xid, oper, t.tid / 50, t.tid % 50 + 1, cache.version().relation(t.relid).def.name);
+        xid = catRowHolder(key, mode, pid);
+    }
+}
+
+## The latest committed version of the row that `t` was, when another transaction has replaced it: Some(t) itself while
+## it is current, None when the row was deleted. (Rows are matched by OID; a catalog without one gives None.)
+pub safe func currentRowOf(dbOid: int, t: CatTuple): Option[CatTuple] {
+    let rel = catalogStore(dbOid).current.relation(t.relid);
+    match (rel.findTid(t.tid)) {
+        Some(c) => { return Some(c); }
+        None => {}
+    }
+    if (rel.def.columns[0].name != "oid") { return None; }
+    let oid = t.getOid(1);
+    for (c in rel.tuples) { if (c.getOid(1) == oid) { return Some(c); } }
+    return None;
+}
+
+safe func checkRowCurrent(cache: SysCache, dbOid: int, t: CatTuple, deleting: bool): void {
+    let seen = cache.version();
+    let now = catalogStore(dbOid).current;
+    if (seen.versionId == now.versionId) { return; }
+    if (now.relation(t.relid).findTid(t.tid) != None) { return; }
+    # a row this transaction made and has replaced since is not another one's doing
+    if (seen.relation(t.relid).findTid(t.tid) == None) { return; }
+    let gone = currentRowOf(dbOid, t) == None;
+    var line = 4684;
+    var routine = "simple_heap_update";
+    var what = "updated";
+    if (gone) {
+        what = "deleted";
+        line = 4688;
+    }
+    if (deleting) {
+        routine = "simple_heap_delete";
+        line = 3246;
+        if (gone) { line = 3250; }
+    }
+    throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "tuple concurrently " + what, "heapam.c", line, routine));
 }
 
 ## A catalog row of `relid` became dead (deleted or replaced by an update): VACUUM then has index entries to
@@ -320,7 +440,8 @@ pub safe func catalogVacuumTakeDead(dbOid: int, relid: int): bool {
 
 ## CatalogTupleUpdate: the row replaced by one with `values` (a new tuple, as heap_update makes).
 pub safe func CatalogTupleUpdate(cache: SysCache, pid: int, old: CatTuple, values: list[Datum]): CatTuple {
-    CatalogTupleDelete(cache, pid, old);
+    let x = deleteTuple(cache, pid, old, LockTupleNoKeyExclusive, true);
+    noteDeadTuple(x, old.relid);
     let oldValues = old.values;
     return insertTuple(cache, pid, old.relid, values, oldValues);
 }
@@ -328,7 +449,7 @@ pub safe func CatalogTupleUpdate(cache: SysCache, pid: int, old: CatTuple, value
 ## An in-place catalog update (heap_inplace_update: vac_update_relstats, index_update_stats): the row
 ## replaced as CatalogTupleUpdate does it, but the catalog does not grow (upstream overwrites the tuple).
 pub safe func CatalogTupleUpdateInplace(cache: SysCache, pid: int, old: CatTuple, values: list[Datum]): CatTuple {
-    deleteTuple(cache, pid, old);
+    deleteTuple(cache, pid, old, LockTupleNoKeyExclusive, false);
     var s = server();
     let tid = s.nextTid;
     s.nextTid = tid + 1;
@@ -437,6 +558,7 @@ pub safe func PostPrepare_Catalog(cache: SysCache, pid: int, toPid: int, dbOid: 
     let x = xactOf(pid);
     s.xacts[toPid] = x;
     s.xacts[pid] = CatXact();
+    catRowTransfer(pid, toPid);
     s.nspGeneration = s.nspGeneration + 1;
     s.catGeneration = s.catGeneration + 1;
     refreshCatalogSnapshot(cache, pid, dbOid);
@@ -450,6 +572,7 @@ safe func resetXact(cache: SysCache, pid: int, dbOid: int): void {
     if (s.xacts.contains(pid) and s.xacts[pid].nspChanged) { s.nspGeneration = s.nspGeneration + 1; }
     if (s.xacts.contains(pid) and s.xacts[pid].active) { s.catGeneration = s.catGeneration + 1; }
     s.xacts[pid] = CatXact();
+    catRowRelease(pid);
     refreshCatalogSnapshot(cache, pid, dbOid);
 }
 
@@ -463,6 +586,7 @@ pub safe func AtSubStart_Catalog(pid: int): void {
 pub safe func AtSubCommit_Catalog(pid: int): void {
     var x = xactOf(pid);
     if (x.saved.length() > 0) { x.saved.pop(); }
+    catRowSubCommit(pid, x.saved.length());
 }
 
 ## A subtransaction aborts: its changes are undone.
@@ -472,6 +596,7 @@ pub safe func AtSubAbort_Catalog(pid: int): void {
         let sv = x.saved[x.saved.length() - 1];
         x.overlay.restore(sv);
         x.saved.pop();
+        catRowSubAbort(pid, x.saved.length());
         bumpCatalogGeneration();
         if (x.nspChanged) {
             var s = server();
@@ -484,4 +609,5 @@ pub safe func AtSubAbort_Catalog(pid: int): void {
 pub safe func forgetBackend(pid: int): void {
     var s = server();
     if (s.xacts.contains(pid)) { s.xacts.remove(pid); }
+    catRowRelease(pid);
 }
