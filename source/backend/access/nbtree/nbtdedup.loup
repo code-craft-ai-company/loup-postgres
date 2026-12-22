@@ -5,12 +5,15 @@
 # inside it.
 # Upstream: src/backend/access/nbtree/nbtdedup.c (_bt_dedup_pass, _bt_dedup_start_pending,
 # _bt_dedup_save_htid, _bt_dedup_finish_pending, _bt_do_singleval, _bt_singleval_fillfactor,
-# _bt_form_posting, _bt_update_posting, _bt_swap_posting). Bottom-up index deletion (_bt_bottomupdel_pass) is
-# not here.
+# _bt_form_posting, _bt_update_posting, _bt_swap_posting, _bt_bottomupdel_pass), nbtinsert.c
+# (_bt_simpledel_pass), nbtpage.c (_bt_delitems_delete_check).
 
 from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageAddItemExtended, ItemIdGetOffset,
     ItemIdGetLength, MAXALIGN, BLCKSZ, SizeOfPageHeaderData, SizeOfItemIdData, InvalidOffsetNumber,
-    PageGetTempPageCopySpecial, pageCopyInto, copyBytes, getU16, setU16);
+    ItemIdIsDead, PageGetExactFreeSpace, PageIndexMultiDelete, PageIndexTupleOverwrite, PageGetTempPageCopySpecial, pageCopyInto, copyBytes, getU16, setU16);
+from backend.access.transam.xlog import (LogConflictHorizon);
+from backend.access.transam.transam import (TransactionIdPrecedes);
+from backend.access.heap.heapam import (heap_index_tid_horizon);
 from backend.storage.buffer.bufmgr import (BufferGetPage, MarkBufferDirty);
 from backend.access.nbtree.nbtpage import (BTRel, P_HIKEY, P_RIGHTMOST, P_FIRSTDATAKEY, P_HAS_GARBAGE, btFlags,
     btSetFlags, BTP_HAS_GARBAGE, BTreeTupleIsPosting, BTreeTupleGetNPosting, BTreeTupleGetPostingOffset,
@@ -224,4 +227,104 @@ pub safe func _bt_update_posting(p: PageData, o: int, deletetids: list[int]): Pa
     }
     let base = CopyIndexTuple(p, o);
     return _bt_form_posting(base, keep);
+}
+
+## _bt_simpledel_pass: delete the LP_DEAD tuples of a leaf page (offsets `deletable`), and with them the entries
+## whose rows are on the same heap pages (or on the new tuple's, `newblk`) and turn out dead to everybody too.
+pub safe func _bt_simpledel_pass(edits bt: BTRel, buf: int, deletable: list[int], newblk: int): void {
+    let page = BufferGetPage(buf);
+    var blks: dict[int, bool] = {};
+    blks[newblk] = true;
+    for (offnum in deletable) {
+        for (tid in leafTupleTids(page, ItemIdGetOffset(page, offnum))) { blks[tid / 65536] = true; }
+    }
+    let maxoff = PageGetMaxOffsetNumber(page);
+    var cand: list[bool] = [];
+    for (var offnum = 0; offnum <= maxoff; offnum = offnum + 1) { cand.push(offnum >= P_FIRSTDATAKEY(page)); }
+    deleteDeadEntries(edits: bt, buf, cand, blks, false);
+}
+
+## _bt_bottomupdel_pass: delete the entries of duplicates on a leaf page (versions of rows whose key an UPDATE did
+## not change, mostly) that are dead to everybody. True when that freed enough to do without deduplication or a split.
+## (Upstream visits only the heap pages that look most promising; this looks at the rows of every duplicate.)
+pub safe func _bt_bottomupdel_pass(edits bt: BTRel, buf: int, newitemsz: int): bool {
+    let page = BufferGetPage(buf);
+    let minoff = P_FIRSTDATAKEY(page);
+    let maxoff = PageGetMaxOffsetNumber(page);
+    var cand: list[bool] = [];
+    for (var offnum = 0; offnum <= maxoff; offnum = offnum + 1) { cand.push(false); }
+    var some = false;
+    for (var offnum = minoff; offnum <= maxoff; offnum = offnum + 1) {
+        let o = ItemIdGetOffset(page, offnum);
+        var dup = BTreeTupleIsPosting(page, o);
+        if (offnum > minoff and bt.keepNattsFast(page, ItemIdGetOffset(page, offnum - 1), page, o) > bt.nkeyatts) {
+            dup = true;
+            cand[offnum - 1] = true;
+        }
+        if (dup) {
+            cand[offnum] = true;
+            some = true;
+        }
+    }
+    if (not some) { return false; }
+    let all: dict[int, bool] = {};
+    deleteDeadEntries(edits: bt, buf, cand, all, true);
+    var need = BLCKSZ / 16;
+    if (newitemsz > need) { need = newitemsz; }
+    return PageGetExactFreeSpace(page) >= need;
+}
+
+## The heap TIDs of the leaf tuple at (p, o).
+safe func leafTupleTids(p: PageData, o: int): list[int] {
+    var out: list[int] = [];
+    if (not BTreeTupleIsPosting(p, o)) {
+        out.push(readTid(p, o));
+        return out;
+    }
+    let n = BTreeTupleGetNPosting(p, o);
+    for (var i = 0; i < n; i = i + 1) { out.push(BTreeTupleGetPostingN(p, o, i)); }
+    return out;
+}
+
+## _bt_delitems_delete_check: of the candidate tuples (by offset number) of the leaf page in `buf`, delete the entries
+## whose rows are dead to everybody (posting lists lose those TIDs). A row on a heap page not in `blks` is not
+## looked at, unless `anyBlock`; an LP_DEAD tuple goes in any case.
+safe func deleteDeadEntries(edits bt: BTRel, buf: int, cand: list[bool], blks: dict[int, bool], anyBlock: bool): void {
+    var page = BufferGetPage(buf);
+    var deletable: list[int] = [];
+    var updOffs: list[int] = [];
+    var updTuples: list[PageData] = [];
+    var horizon = 0;
+    for (var offnum = P_FIRSTDATAKEY(page); offnum < cand.length(); offnum = offnum + 1) {
+        if (not cand[offnum]) { continue; }
+        let o = ItemIdGetOffset(page, offnum);
+        let known = ItemIdIsDead(page, offnum);
+        let tids = leafTupleTids(page, o);
+        var gone: list[int] = [];
+        for (var i = 0; i < tids.length(); i = i + 1) {
+            let tid = tids[i];
+            if (not known and not anyBlock and not blks.contains(tid / 65536)) { continue; }
+            let h = heap_index_tid_horizon(bt.heap, tid);
+            if (h < 0 and not known) { continue; }
+            gone.push(i);
+            if (h > 0 and (horizon == 0 or TransactionIdPrecedes(horizon, h))) { horizon = h; }
+        }
+        if (gone.length() == 0) { continue; }
+        if (gone.length() == tids.length()) {
+            deletable.push(offnum);
+        } else {
+            updOffs.push(offnum);
+            updTuples.push(_bt_update_posting(page, o, gone));
+        }
+    }
+    if (deletable.length() == 0 and updOffs.length() == 0) { return; }
+    # _bt_delitems_delete: the updated posting lists first, then the deletions
+    LogConflictHorizon(bt.heap.dbOid, horizon);
+    for (var k = 0; k < updOffs.length(); k = k + 1) {
+        let t = updTuples[k];
+        PageIndexTupleOverwrite(edits: page, updOffs[k], t, 0, itSize(t, 0));
+    }
+    if (deletable.length() > 0) { PageIndexMultiDelete(edits: page, deletable); }
+    btSetFlags(edits: page, btFlags(page) & (65535 - BTP_HAS_GARBAGE));
+    MarkBufferDirty(buf);
 }
