@@ -1,0 +1,637 @@
+@mode(host.native)
+
+# pg_rewind: makes a data directory a copy of another one that it diverged from, by copying only what differs. It works
+# on this server's own write-ahead log. Upstream: src/bin/pg_rewind/pg_rewind.c and timeline.c.
+
+import system.time;
+
+from backend.access.transam.timeline import (TimeLineHistoryEntry);
+from backend.access.transam.xlogarchive import (TLHistoryFileName);
+from backend.access.transam.xlogshared import (ControlFile);
+from backend.access.transam.xlogstream import (XLogFileNameOf, setWalSegmentBytes, walSegmentBytes);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.adt.varlena import (textBytes);
+from bin.pg_rewind.filemap import (ACTION_COPY, ACTION_COPY_TAIL, ACTION_CREATE, ACTION_REMOVE, ACTION_TRUNCATE,
+    FileEntry, FileMap, SourceFiles, TargetFiles, printFileMap, totalsOf);
+from bin.pg_rewind.parsexlog import (endOfRecordAt, extractPageMap, extractSourcePageMap,
+    lastCheckpointBefore, littleWords);
+from bin.pg_rewind.rewind_source import (LocalSource, RewindSource, ServerSource);
+from bin.pg_rewind.target import (FileVisitor, TargetDirectory, dataFileBytes, traverseDataDirectory);
+from common.controldata_utils import (CATALOG_VERSION_NO, CONTROL_FILE, PG_CONTROL_VERSION, controlCrcOk, controlFileOf,
+    controlPut32, controlPut64, controlSealed, controlU32);
+from common.logging import (ToolLog, reportBugs, toolVersion);
+from common.pg_version import (PG_VERSION_NUM);
+from fe_utils.byte_buf import (ByteBuf);
+from fe_utils.data_dirs import (FailureCleanup, SYNC_BY_FSYNC, cleanUpOnFailure, keepOutput, parseSyncMethod,
+    syncDataDirectory, syncOne, toolFatal);
+from fe_utils.find_exec import (findOtherProgram, pipeReadLine);
+from fe_utils.recovery_gen import (databaseOfConnection, generateRecoveryConfig, writeRecoveryConfig);
+from fe_utils.string_utils import (appendShellStringNoError);
+from interfaces.libpq.fe_connect import (PQconnectdb, PQerrorMessage, PQfinish, PQserverVersion, PQstatus);
+from interfaces.libpq.libpq_int import (CONNECTION_BAD, PGconn);
+from interfaces.libpq.libpq_sys import (SysSockets);
+from port.filestore import (errnoText);
+from port.getopt_long import (GetOpt, LongOption);
+from port.process_sys import (closeFd, openForWriting, pathMode, setUmask, systemCommand,
+    writeFdAll);
+from port.user_sys import (effectiveUserId);
+from timezone.local_zone import (localZone);
+from timezone.localtime import (pg_localtime);
+from timezone.strftime import (pg_strftime);
+
+const PAGE_BYTES: int = 8192;
+const CONTROL_FILE_BYTES: int = 8192;
+## Enum DBState.
+const DB_SHUTDOWNED: int = 1;
+const DB_SHUTDOWNED_IN_RECOVERY: int = 2;
+const DB_IN_ARCHIVE_RECOVERY: int = 5;
+const DB_IN_PRODUCTION: int = 6;
+
+func usage(progname: string): string {
+    return progname + " resynchronizes a PostgreSQL cluster with another copy of the cluster.\n\nUsage:\n  " +
+        progname +
+        " [OPTION]...\n\nOptions:\n" +
+        "  -c, --restore-target-wal       use \"restore_command\" in target configuration to\n" +
+        "                                 retrieve WAL files from archives\n" +
+        "  -D, --target-pgdata=DIRECTORY  existing data directory to modify\n" +
+        "      --source-pgdata=DIRECTORY  source data directory to synchronize with\n" +
+        "      --source-server=CONNSTR    source server to synchronize with\n" +
+        "  -n, --dry-run                  stop before modifying anything\n" +
+        "  -N, --no-sync                  do not wait for changes to be written\n" +
+        "                                 safely to disk\n" +
+        "  -P, --progress                 write progress messages\n" +
+        "  -R, --write-recovery-conf      write configuration for replication\n" +
+        "                                 (requires --source-server)\n" +
+        "      --config-file=FILENAME     use specified main server configuration\n" +
+        "                                 file when running target cluster\n" +
+        "      --debug                    write a lot of debug messages\n" +
+        "      --no-ensure-shutdown       do not automatically fix unclean shutdown\n" +
+        "      --sync-method=METHOD       set method for syncing files to disk\n" +
+        "  -V, --version                  output version information, then exit\n" +
+        "  -?, --help                     show this help, then exit\n" + reportBugs();
+}
+
+func badUsage(log: ToolLog, m: string): void {
+    log.error(m);
+    log.moreHelp();
+    exit(1);
+}
+
+func lesserLsn(a: int, b: int): int {
+    # 0 is no end
+    if (a == 0) { return b; }
+    if (b == 0 or a < b) { return a; }
+    return b;
+}
+
+func laterOf(a: int, b: int): int {
+    if (a > b) { return a; }
+    return b;
+}
+
+## The number at `at`, in decimal or hexadecimal, and where it ends; [] when there is none.
+func digitsAt(s: string, at: int, hex: bool): list[int] {
+    var base = 10;
+    if (hex) { base = 16; }
+    var v = 0;
+    var i = at;
+    while (i < s.byteLength()) {
+        let c = s.byteAt(i) as int;
+        var d = 99;
+        if (c >= 48 and c <= 57) { d = c - 48; }
+        if (c >= 65 and c <= 70) { d = c - 55; }
+        if (c >= 97 and c <= 102) { d = c - 87; }
+        if (d >= base) { break; }
+        v = (v * base + d) & 4294967295;
+        i = i + 1;
+    }
+    if (i == at) { return []; }
+    return [v, i];
+}
+
+func afterSpace(s: string, at: int): int {
+    var i = at;
+    while (i < s.byteLength()) {
+        let c = s.byteAt(i) as int;
+        if (c != 32 and (c < 9 or c > 13)) { break; }
+        i = i + 1;
+    }
+    return i;
+}
+
+## rewind_parseTimeLineHistory: the oldest timeline first.
+safe func parseHistory(log: ToolLog, text: string, target: int): list[TimeLineHistoryEntry] {
+    var out: list[TimeLineHistoryEntry] = [];
+    var last = 0;
+    var begin = 0;
+    for (line in text.split("\n")) {
+        let start = afterSpace(line, 0);
+        if (start >= line.byteLength()) { continue; }
+        if (line.byteAt(start) == 35) { continue; }
+        let tli = digitsAt(line, start, false);
+        if (tli.length() == 0) {
+            log.error("syntax error in history file: " + line);
+            log.errorDetail("Expected a numeric timeline ID.");
+            exit(1);
+        }
+        var end: list[int] = [];
+        let hi = digitsAt(line, afterSpace(line, tli[1]), true);
+        if (hi.length() > 0) {
+            if (hi[1] < line.byteLength()) {
+                if (line.byteAt(hi[1]) == 47) {
+                    let lo = digitsAt(line, afterSpace(line, hi[1] + 1), true);
+                    if (lo.length() > 0) { end = [(hi[0] << 32) | lo[0]]; }
+                }
+            }
+        }
+        if (end.length() == 0) {
+            log.error("syntax error in history file: " + line);
+            log.errorDetail("Expected a write-ahead log switchpoint location.");
+            exit(1);
+        }
+        if (out.length() > 0 and tli[0] <= last) {
+            log.error("invalid data in history file: " + line);
+            log.errorDetail("Timeline IDs must be in increasing sequence.");
+            exit(1);
+        }
+        last = tli[0];
+        out.push(TimeLineHistoryEntry(tli = last, begin = begin, end = end[0]));
+        begin = end[0];
+    }
+    if (out.length() > 0 and target <= last) {
+        log.error("invalid data in history file");
+        log.errorDetail("Timeline IDs must be less than child timeline's ID.");
+        exit(1);
+    }
+    out.push(TimeLineHistoryEntry(tli = target, begin = begin, end = 0));
+    return out;
+}
+
+func littleBytes(words: list[int]): list[int] {
+    var out: list[int] = [];
+    for (w in words) { for (var k = 0; k < 8; k = k + 1) { out.push((w >> (8 * k)) & 255); } }
+    return out;
+}
+
+## Finds the files with the state of the source's newest checkpoint.
+class StateFiles : FileVisitor {
+    pub var paths: list[string] = [];
+
+    pub func constructor() { super(); }
+
+    override pub safe modifier func file(path: string, kind: int, size: int, link: string): void {
+        if (path.startsWith("pg_catalog/")) { self.paths.push(path); }
+    }
+}
+
+struct KeptFile {
+    let path: string;
+    let data: list[int];
+}
+
+## disconnect_atexit.
+class Disconnect : FailureCleanup {
+    var conns: list[PGconn] = [];
+
+    pub func constructor() { super(); }
+
+    pub modifier func watch(conn: PGconn): void { self.conns = [conn]; }
+
+    override pub safe func run(log: ToolLog): void {
+        for (c0 in self.conns) {
+            var c = c0;
+            PQfinish(edits: c);
+        }
+    }
+}
+
+class Rewind {
+    let log: ToolLog;
+    var target: string = "";
+    var hasTarget: bool = false;
+    var sourceDir: list[string] = [];
+    var sourceServer: list[string] = [];
+    var configFile: list[string] = [];
+    var restoreWal: bool = false;
+    var restoreCommand: string = "";
+    var showProgress: bool = false;
+    var dryRun: bool = false;
+    var doSync: bool = true;
+    var writeConf: bool = false;
+    var debug: bool = false;
+    var ensureShutdown: bool = true;
+    var syncMethod: int = SYNC_BY_FSYNC;
+
+    pub func constructor(log: ToolLog) { self.log = log; }
+
+    safe func fatal(m: string): void { toolFatal(self.log, m); }
+
+    safe modifier func options(argv: list[string]): void {
+        var log = self.log;
+        let longs = [LongOption("help", false, "?"), LongOption("target-pgdata", true, "D"),
+            LongOption("write-recovery-conf", false, "R"), LongOption("source-pgdata", true, "dir"),
+            LongOption("source-server", true, "server"), LongOption("no-ensure-shutdown", false, "noensure"),
+            LongOption("config-file", true, "config"), LongOption("version", false, "V"),
+            LongOption("restore-target-wal", false, "c"), LongOption("dry-run", false, "n"),
+            LongOption("no-sync", false, "N"), LongOption("progress", false, "P"), LongOption("debug", false, "debug"),
+            LongOption("sync-method", true, "sync")];
+        var g = GetOpt(log.argv0, argv, "cD:nNPR", longs);
+        while (true) {
+            let c = g.next();
+            if (c == "") { break; }
+            let arg = g.optarg;
+            match (c) {
+                "c" => { self.restoreWal = true; }
+                "P" => { self.showProgress = true; }
+                "n" => { self.dryRun = true; }
+                "N" => { self.doSync = false; }
+                "R" => { self.writeConf = true; }
+                "debug" => {
+                    self.debug = true;
+                    log.level = log.level - 1;
+                }
+                "D" => {
+                    self.target = arg;
+                    self.hasTarget = true;
+                }
+                "dir" => { self.sourceDir = [arg]; }
+                "server" => { self.sourceServer = [arg]; }
+                "noensure" => { self.ensureShutdown = false; }
+                "config" => { self.configFile = [arg]; }
+                "sync" => { self.syncMethod = parseSyncMethod(log, arg); }
+                _ => {
+                    printErr(g.complaint);
+                    log.moreHelp();
+                    exit(1);
+                }
+            }
+        }
+        let fromDir = self.sourceDir.length() > 0;
+        let fromServer = self.sourceServer.length() > 0;
+        if (not fromDir and not fromServer) {
+            badUsage(log, "no source specified (--source-pgdata or --source-server)");
+        }
+        if (fromDir and fromServer) {
+            badUsage(log, "only one of --source-pgdata or --source-server can be specified");
+        }
+        if (not self.hasTarget) { badUsage(log, "no target data directory specified (--target-pgdata)"); }
+        if (self.writeConf and not fromServer) {
+            badUsage(log, "no source server information (--source-server) specified for --write-recovery-conf");
+        }
+        let rest = g.rest;
+        if (rest.length() > 0) { badUsage(log, "too many command-line arguments (first is \"" + rest[0] + "\")"); }
+        if (effectiveUserId() == 0) {
+            log.error("cannot be executed by \"root\"");
+            log.errorHint("You must run pg_rewind as the PostgreSQL superuser.");
+            exit(1);
+        }
+    }
+
+    ## A command that runs postgres on the target.
+    func postgresCommand(path: string, flags: string): ByteBuf {
+        let buf = ByteBuf();
+        appendShellStringNoError(buf, path);
+        buf.puts(flags);
+        appendShellStringNoError(buf, self.target);
+        for (f in self.configFile) {
+            buf.puts(" -c config_file=");
+            appendShellStringNoError(buf, f);
+        }
+        return buf;
+    }
+
+    ## getRestoreCommand.
+    safe modifier func findRestoreCommand(): void {
+        if (not self.restoreWal) { return; }
+        let path = findOtherProgram(self.log, "postgres", toolVersion("postgres"));
+        let buf = self.postgresCommand(path, " -D ");
+        buf.puts(" -C restore_command");
+        var line = pipeReadLine(bytesFromInts(buf.b).toString());
+        if (line == "") { self.fatal("could not read \"restore_command\" from target cluster"); }
+        while (line.endsWith("\n") or line.endsWith("\r")) { line = line.substring(0, line.length() - 1); }
+        self.restoreCommand = line;
+        if (self.restoreCommand == "") { self.fatal("\"restore_command\" is not set in the target cluster"); }
+        self.log.debug("using for rewind \"restore_command = '" + self.restoreCommand + "'\"");
+    }
+
+    ## ensureCleanShutdown: a run in single-user mode finishes the target's recovery.
+    safe func finishRecovery(): void {
+        let path = findOtherProgram(self.log, "postgres", toolVersion("postgres"));
+        self.log.info("executing \"" + path + "\" for target server to complete crash recovery");
+        if (self.dryRun) { return; }
+        let buf = self.postgresCommand(path, " --single -F -D ");
+        buf.puts(" template1 < /dev/null");
+        let command = bytesFromInts(buf.b).toString();
+        if (systemCommand(command) != 0) {
+            self.log.error("postgres single-user mode in target cluster failed");
+            self.log.errorDetail("Command was: " + command);
+            toolFatalQuiet();
+        }
+    }
+
+    ## digestControlFile: the file's words.
+    safe func controlWords(data: list[int]): list[int] {
+        if (data.length() != CONTROL_FILE_BYTES) {
+            self.fatal("unexpected control file size " + data.length().to_string() + ", expected " +
+                CONTROL_FILE_BYTES.to_string());
+        }
+        let w = littleWords(data);
+        let c = controlFileOf(w);
+        let size = c.walSegmentSize;
+        if (size < 1048576 or size > 1073741824 or (size & (size - 1)) != 0) {
+            var unit = " bytes)";
+            if (size == 1) { unit = " byte)"; }
+            self.log.error("invalid WAL segment size in control file (" + size.to_string() + unit);
+            self.log.errorDetail("The WAL segment size must be a power of two between 1 MB and 1 GB.");
+            exit(1);
+        }
+        setWalSegmentBytes(size);
+        if (not controlCrcOk(w)) { self.fatal("unexpected control file CRC"); }
+        return w;
+    }
+
+    ## sanityChecks.
+    safe func checkControls(tw: list[int], sw: list[int], t: ControlFile, s: ControlFile): void {
+        if (t.systemIdentifier != s.systemIdentifier) {
+            self.fatal("source and target clusters are from different systems");
+        }
+        if (controlU32(tw, 8) != PG_CONTROL_VERSION or controlU32(sw, 8) != PG_CONTROL_VERSION or
+            controlU32(tw, 12) != CATALOG_VERSION_NO or controlU32(sw, 12) != CATALOG_VERSION_NO) {
+            self.fatal("clusters are not compatible with this version of pg_rewind");
+        }
+        if (t.checksumVersion != 1 and t.settings[1] == 0) {
+            self.fatal("target server needs to use either data checksums or \"wal_log_hints = on\"");
+        }
+        if (t.state != DB_SHUTDOWNED and t.state != DB_SHUTDOWNED_IN_RECOVERY) {
+            self.fatal("target server must be shut down cleanly");
+        }
+        if (self.sourceDir.length() > 0 and s.state != DB_SHUTDOWNED and s.state != DB_SHUTDOWNED_IN_RECOVERY) {
+            self.fatal("source data directory must be shut down cleanly");
+        }
+    }
+
+    ## getTimelineHistory.
+    safe func historyOf(source: RewindSource, tli: int, ofSource: bool): list[TimeLineHistoryEntry] {
+        var out: list[TimeLineHistoryEntry] = [TimeLineHistoryEntry(tli = tli, begin = 0, end = 0)];
+        if (tli != 1) {
+            let path = "pg_wal/" + TLHistoryFileName(tli);
+            var data: list[int] = [];
+            if (ofSource) { data = source.fetch(path); } else { data = dataFileBytes(self.log, self.target, path); }
+            out = parseHistory(self.log, bytesFromInts(data).toString(), tli);
+        }
+        if (self.debug) {
+            var whose = "Target";
+            if (ofSource) { whose = "Source"; }
+            self.log.debug(whose + " timeline history:");
+            for (e in out) {
+                self.log.debug(e.tli.to_string() + ": " + pg_lsn_out(e.begin) + " - " + pg_lsn_out(e.end));
+            }
+        }
+        return out;
+    }
+
+    ## createBackupLabel.
+    safe func writeLabel(target: TargetDirectory, redo: int, tli: int, checkpoint: int): void {
+        var t = target;
+        var stamp = "";
+        match pg_localtime(system.time.realtimeNs() / 1000000000, localZone()) {
+            Some(tm) => { stamp = pg_strftime("%Y-%m-%d %H:%M:%S %Z", tm); }
+            None => {}
+        }
+        t.openFile("backup_label", true);
+        t.write(textBytes("START WAL LOCATION: " + pg_lsn_out(redo) + " (file " + XLogFileNameOf(tli, redo) + ")\n" +
+            "CHECKPOINT LOCATION: " + pg_lsn_out(checkpoint) + "\nBACKUP METHOD: pg_rewind\nBACKUP FROM: standby\n" +
+            "START TIME: " + stamp + "\n"), 0);
+        t.closeFile();
+    }
+
+    ## update_controlfile.
+    safe func writeControl(words: list[int], end: int, tli: int): void {
+        var w = words;
+        controlPut64(edits: w, 144, end);
+        controlPut32(edits: w, 152, tli);
+        controlPut32(edits: w, 16, DB_IN_ARCHIVE_RECOVERY);
+        controlPut64(edits: w, 24, system.time.realtimeNs() / 1000000000);
+        if (self.dryRun) { return; }
+        let path = self.target + "/" + CONTROL_FILE;
+        let h = openForWriting(path, 384);
+        if (h < 0) { self.fatal("could not open file \"" + path + "\": " + errnoText(h)); }
+        let r = writeFdAll(h, littleBytes(controlSealed(w)));
+        if (r < 0) { self.fatal("could not write file \"" + path + "\": " + errnoText(r)); }
+        closeFd(h);
+        if (self.doSync) {
+            let f = syncOne(path);
+            if (f < 0) { self.fatal("could not fsync file \"" + path + "\": " + errnoText(f)); }
+        }
+    }
+
+    safe func recoverySettings(conn: list[PGconn]): void {
+        if (not self.writeConf or self.dryRun) { return; }
+        for (c in conn) {
+            let server = self.sourceServer[0];
+            let text = generateRecoveryConfig(c, "", databaseOfConnection(self.log, Some(server)));
+            writeRecoveryConfig(self.log, PG_VERSION_NUM, self.target, text);
+        }
+    }
+
+    ## perform_rewind.
+    safe func perform(entries: list[FileEntry], source: RewindSource, target: TargetDirectory, before: list[int],
+            state: list[KeptFile]): void {
+        var src = source;
+        var t = target;
+        for (e in entries) {
+            let path = e.path;
+            for (block in e.pages()) { src.queueRange(path, block * PAGE_BYTES, PAGE_BYTES); }
+            if (e.action == ACTION_COPY) { src.queueFile(path, e.sourceSize); }
+            if (e.action == ACTION_TRUNCATE) { t.truncate(path, e.sourceSize); }
+            if (e.action == ACTION_COPY_TAIL) { src.queueRange(path, e.targetSize, e.sourceSize - e.targetSize); }
+            if (e.action == ACTION_REMOVE) { t.remove(path, e.targetType); }
+            if (e.action == ACTION_CREATE) { t.create(path, e.sourceType, e.sourceLink); }
+        }
+        src.finish();
+        for (f in state) {
+            t.openFile(f.path, true);
+            t.write(f.data, 0);
+        }
+        t.closeFile();
+        t.progress(true);
+        # The control file is the last, so that its minRecoveryPoint is up to date
+        let after = self.controlWords(src.fetch(CONTROL_FILE));
+        let local = self.sourceDir.length() > 0;
+        if (local) {
+            for (var i = 0; i < before.length(); i = i + 1) {
+                if (before[i] != after[i]) { self.fatal("source system was modified while pg_rewind was running"); }
+            }
+        }
+        if (self.showProgress) { self.log.info("creating backup label and updating control file"); }
+        let old = controlFileOf(before);
+        let now = controlFileOf(after);
+        # (upstream starts at the last common checkpoint: see extractSourcePageMap)
+        self.writeLabel(t, before[5], old.timeline, old.checkPoint);
+        var end = now.checkPoint;
+        var endTli = now.timeline;
+        if (not local) {
+            if (now.state == DB_IN_ARCHIVE_RECOVERY) {
+                end = now.minRecoveryPoint;
+                endTli = now.minRecoveryTimeline;
+            } else {
+                if (now.state != DB_IN_PRODUCTION) {
+                    self.fatal("source system was in unexpected state at end of rewind");
+                }
+                end = src.insertLsn();
+                endTli = laterOf(now.timeline, now.minRecoveryTimeline);
+            }
+        }
+        self.writeControl(after, end, endTli);
+    }
+
+    pub safe modifier func run(argv: list[string]): void {
+        self.options(argv);
+        let log = self.log;
+        var bye = Disconnect();
+        cleanUpOnFailure(bye);
+        let mode = pathMode(self.target);
+        if (mode < 0) {
+            self.fatal("could not read permissions of directory \"" + self.target + "\": " + errnoText(mode));
+        }
+        let group = (mode & 40) == 40;
+        if (group) { setUmask(23); } else { setUmask(63); }
+        self.findRestoreCommand();
+        if (self.dryRun) {
+            log.info("executing in dry-run mode");
+            log.infoDetail("The target directory will not be modified.");
+        }
+        var t = TargetDirectory(log, self.target, self.dryRun, group);
+        t.showProgress = self.showProgress;
+        var conns: list[PGconn] = [];
+        var source = RewindSource();
+        for (server in self.sourceServer) {
+            let c = PQconnectdb(SysSockets(), server);
+            conns = [c];
+            bye.watch(c);
+            if (PQstatus(c) == CONNECTION_BAD) { self.fatal(PQerrorMessage(c)); }
+            if (self.showProgress) { log.info("connected to server"); }
+            let s = ServerSource(log, c, t);
+            s.prepare();
+            source = s;
+        }
+        for (dir in self.sourceDir) {
+            let s = LocalSource(log, dir, t);
+            source = s;
+        }
+        self.synchronize(source, t, conns);
+        keepOutput();
+        bye.run(log);
+    }
+
+    safe func synchronize(source: RewindSource, target: TargetDirectory, conns: list[PGconn]): void {
+        let log = self.log;
+        var tw = self.controlWords(dataFileBytes(log, self.target, CONTROL_FILE));
+        let now = controlU32(tw, 16);
+        if (self.ensureShutdown and now != DB_SHUTDOWNED and now != DB_SHUTDOWNED_IN_RECOVERY) {
+            self.finishRecovery();
+            tw = self.controlWords(dataFileBytes(log, self.target, CONTROL_FILE));
+        }
+        var sw = self.controlWords(source.fetch(CONTROL_FILE));
+        let tc = controlFileOf(tw);
+        let sc = controlFileOf(sw);
+        self.checkControls(tw, sw, tc, sc);
+        let sourceTli = laterOf(sc.minRecoveryTimeline, sc.timeline);
+        let targetTli = laterOf(tc.minRecoveryTimeline, tc.timeline);
+        var needed = false;
+        var diverged = 0;
+        var end = 0;
+        var place = 0;
+        var history: list[TimeLineHistoryEntry] = [];
+        var theirs: list[TimeLineHistoryEntry] = [];
+        if (sourceTli == targetTli) {
+            log.info("source and target cluster are on the same timeline");
+        } else {
+            theirs = self.historyOf(source, sourceTli, true);
+            history = self.historyOf(source, targetTli, false);
+            # findCommonAncestorTimeline
+            var n = 0;
+            while (n < theirs.length() and n < history.length()) {
+                if (theirs[n].tli != history[n].tli or theirs[n].begin != history[n].begin) { break; }
+                n = n + 1;
+            }
+            if (n == 0) {
+                self.fatal("could not find common ancestor of the source and target cluster's timelines");
+            }
+            place = n - 1;
+            diverged = lesserLsn(theirs[place].end, history[place].end);
+            log.info("servers diverged at WAL location " + pg_lsn_out(diverged) + " on timeline " +
+                history[place].tli.to_string());
+            # The target's WAL ends with its last checkpoint, or at minRecoveryPoint if it was a standby
+            end = endOfRecordAt(log, self.target, history, history.length() - 1, tc.checkPoint, self.restoreCommand);
+            end = laterOf(end, tc.minRecoveryPoint);
+            needed = end > diverged;
+        }
+        if (not needed) {
+            log.info("no rewind required");
+            self.recoverySettings(conns);
+            return;
+        }
+        var map = FileMap(log);
+        let found = lastCheckpointBefore(log, self.target, history, place, diverged, self.restoreCommand, map);
+        log.info("rewinding from last common checkpoint at " + pg_lsn_out(found.lsn) + " on timeline " +
+            found.timeline.to_string());
+        # The files of the source's checkpoint go with its next one: take them all together
+        var state: list[KeptFile] = [];
+        while (true) {
+            sw = self.controlWords(source.fetch(CONTROL_FILE));
+            state = [];
+            let files = StateFiles();
+            source.traverse(files);
+            for (path in files.paths) {
+                for (data in source.fetchIfThere(path)) { state.push(KeptFile(path: path, data: data)); }
+            }
+            if (littleWords(source.fetch(CONTROL_FILE))[5] == sw[5]) { break; }
+        }
+        if (self.showProgress) { log.info("reading source file list"); }
+        source.traverse(SourceFiles(map));
+        if (self.showProgress) { log.info("reading target file list"); }
+        traverseDataDirectory(log, self.target, "", TargetFiles(map));
+        if (self.showProgress) { log.info("reading WAL in target"); }
+        let tz = localZone();
+        extractPageMap(log, self.target, history, place, found.lsn, end, self.restoreCommand, tz, map);
+        extractSourcePageMap(log, source, theirs, place, found.lsn, sw[5], tz, map);
+        let entries = map.decideAll(diverged - diverged % walSegmentBytes());
+        if (self.debug) { printFileMap(log, entries); }
+        var t = target;
+        if (self.showProgress) {
+            let sizes = totalsOf(entries);
+            log.info("need to copy " + (sizes[0] / 1048576).to_string() + " MB (total source directory size is " +
+                (sizes[1] / 1048576).to_string() + " MB)");
+            t.fetchSize = sizes[0];
+        }
+        self.perform(entries, source, t, sw, state);
+        if (self.showProgress) { log.info("syncing target data directory"); }
+        if (self.doSync and not self.dryRun) { syncDataDirectory(log, self.target, self.syncMethod); }
+        self.recoverySettings(conns);
+        log.info("Done!");
+    }
+}
+
+## Ends the program after its message was printed.
+func toolFatalQuiet(): void { exit(1); }
+
+func main(): int {
+    let log = ToolLog("pg_rewind");
+    let argv = args();
+    if (argv.length() > 0) {
+        if (argv[0] == "--help" or argv[0] == "-?") {
+            print(usage(log.progname));
+            return 0;
+        }
+        if (argv[0] == "--version" or argv[0] == "-V") {
+            println(toolVersion("pg_rewind"));
+            return 0;
+        }
+    }
+    safe {
+        var r = Rewind(log);
+        r.run(argv);
+    }
+    return 0;
+}

@@ -1,0 +1,386 @@
+@mode(host.native)
+
+# Where the files come from: another data directory or a running server. Upstream: src/bin/pg_rewind/local_source.c and
+# libpq_source.c.
+
+from bin.pg_dump.dump_rt import (ALWAYS_SECURE_SEARCH_PATH_SQL);
+from bin.pg_rewind.target import (FILE_TYPE_DIRECTORY, FILE_TYPE_REGULAR, FILE_TYPE_SYMLINK, FileVisitor,
+    TargetDirectory, dataFileBytes, traverseDataDirectory);
+from common.logging import (ToolLog);
+from fe_utils.data_dirs import (toolFatal);
+from fe_utils.lsn_text import (scanLsn);
+from interfaces.libpq.fe_connect import (PQerrorMessage);
+from interfaces.libpq.fe_exec import (PQParam, PQexec, PQexecParams, PQgetResult, PQprepare, PQsendQueryPrepared,
+    PQsetSingleRowMode);
+from interfaces.libpq.fe_result import (PQftype, PQgetisnull, PQgetvalue, PQgetvalueBytes, PQnfields, PQntuples,
+    PQresultErrorMessage, PQresultStatus, pqAtoi);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_SINGLE_TUPLE, PGRES_TUPLES_OK, PGconn, PGresult);
+from port.filestore import (errnoText);
+from port.process_sys import (closeFd, openToRead, readFd, seekFd);
+
+const MAX_CHUNK_SIZE: int = 1048576;
+const MAX_CHUNKS_PER_QUERY: int = 1000;
+const COPY_BYTES: int = 65536;
+const TEXTOID: int = 25;
+const INT8OID: int = 20;
+const BYTEAOID: int = 17;
+
+## rewind_source.
+pub class RewindSource {
+    pub func constructor() { }
+
+    pub safe func traverse(visitor: FileVisitor): void { }
+    ## A whole file.
+    pub safe func fetch(path: string): list[int] { return []; }
+    ## The same, [] when there is no such file.
+    pub safe func fetchIfThere(path: string): list[list[int]] { return []; }
+    ## Has a file copied, or a part of it; it may happen only at finish().
+    pub safe modifier func queueFile(path: string, size: int): void { }
+    pub safe modifier func queueRange(path: string, offset: int, size: int): void { }
+    pub safe modifier func finish(): void { }
+    pub safe func insertLsn(): int { return 0; }
+}
+
+pub class LocalSource : RewindSource {
+    let log: ToolLog;
+    let dir: string;
+    let target: TargetDirectory;
+
+    pub func constructor(log: ToolLog, dir: string, target: TargetDirectory) {
+        super();
+        self.log = log;
+        self.dir = dir;
+        self.target = target;
+    }
+
+    override pub safe func traverse(visitor: FileVisitor): void {
+        traverseDataDirectory(self.log, self.dir, "", visitor);
+    }
+
+    override pub safe func fetch(path: string): list[int] { return dataFileBytes(self.log, self.dir, path); }
+
+    override pub safe func fetchIfThere(path: string): list[list[int]] {
+        let data = self.fetch(path);
+        return [data];
+    }
+
+    safe func openSource(path: string): int {
+        let h = openToRead(path);
+        if (h < 0) { toolFatal(self.log, "could not open source file \"" + path + "\": " + errnoText(h)); }
+        return h;
+    }
+
+    override pub safe modifier func queueFile(path: string, size: int): void {
+        let full = self.dir + "/" + path;
+        let h = self.openSource(full);
+        var t = self.target;
+        t.openFile(path, true);
+        var done = 0;
+        while (true) {
+            var b: list[int] = [];
+            let n = readFd(h, edits: b, COPY_BYTES);
+            if (n < 0) { toolFatal(self.log, "could not read file \"" + full + "\": " + errnoText(n)); }
+            if (n == 0) { break; }
+            t.write(b, done);
+            done = done + n;
+        }
+        if (done != size) {
+            toolFatal(self.log, "size of source file \"" + full + "\" changed concurrently: " + size.to_string() +
+                " bytes expected, " + done.to_string() + " copied");
+        }
+        closeFd(h);
+    }
+
+    override pub safe modifier func queueRange(path: string, offset: int, size: int): void {
+        let full = self.dir + "/" + path;
+        let h = self.openSource(full);
+        let at = seekFd(h, offset, 0);
+        if (at < 0) { toolFatal(self.log, "could not seek in source file: " + errnoText(at)); }
+        var t = self.target;
+        t.openFile(path, false);
+        var done = 0;
+        while (done < size) {
+            var want = size - done;
+            if (want > COPY_BYTES) { want = COPY_BYTES; }
+            var b: list[int] = [];
+            let n = readFd(h, edits: b, want);
+            if (n < 0) { toolFatal(self.log, "could not read file \"" + full + "\": " + errnoText(n)); }
+            if (n == 0) { toolFatal(self.log, "unexpected EOF while reading file \"" + full + "\""); }
+            t.write(b, offset + done);
+            done = done + n;
+        }
+        closeFd(h);
+    }
+}
+
+struct ChunkRequest {
+    let path: string;
+    let offset: int;
+    let length: int;
+}
+
+const FILE_LIST_SQL: string = "WITH RECURSIVE files (path, filename, size, isdir) AS (\n" +
+    "  SELECT '' AS path, filename, size, isdir FROM\n" +
+    "  (SELECT pg_ls_dir('.', true, false) AS filename) AS fn,\n" +
+    "        pg_stat_file(fn.filename, true) AS this\n" +
+    "  UNION ALL\n" +
+    "  SELECT parent.path || parent.filename || '/' AS path,\n" +
+    "         fn, this.size, this.isdir\n" +
+    "  FROM files AS parent,\n" +
+    "       pg_ls_dir(parent.path || parent.filename, true, false) AS fn,\n" +
+    "       pg_stat_file(parent.path || parent.filename || '/' || fn, true) AS this\n" +
+    "       WHERE parent.isdir = 't'\n" +
+    ")\n" +
+    "SELECT path || filename, size, isdir,\n" +
+    "       pg_tablespace_location(pg_tablespace.oid) AS link_target\n" +
+    "FROM files\n" +
+    "LEFT OUTER JOIN pg_tablespace ON files.path = 'pg_tblspc/'\n" +
+    "                             AND oid::text = files.filename\n";
+
+const FETCH_SQL: string = "SELECT path, begin,\n" +
+    "  pg_read_binary_file(path, begin, len, true) AS chunk\n" +
+    "FROM unnest ($1::text[], $2::int8[], $3::int4[]) as x(path, begin, len)";
+
+## appendArrayEscapedString.
+func arrayElement(s: string): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+}
+
+func bigEndian(b: list[int]): int {
+    var v = 0;
+    for (x in b) { v = (v << 8) | x; }
+    return v;
+}
+
+pub class ServerSource : RewindSource {
+    let log: ToolLog;
+    let conn: PGconn;
+    let target: TargetDirectory;
+    var queue: list[ChunkRequest] = [];
+
+    ## init_libpq_source.
+    pub func constructor(log: ToolLog, conn: PGconn, target: TargetDirectory) {
+        super();
+        self.log = log;
+        self.conn = conn;
+        self.target = target;
+    }
+
+    safe func command(sql: string): void {
+        var c = self.conn;
+        let res = PQexec(edits: c, sql);
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            toolFatal(self.log, "error running query (" + sql + ") in source server: " + PQresultErrorMessage(res));
+        }
+    }
+
+    ## run_simple_query.
+    safe func value(sql: string): string {
+        var c = self.conn;
+        let res = PQexec(edits: c, sql);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            toolFatal(self.log, "error running query (" + sql + ") on source server: " + PQresultErrorMessage(res));
+        }
+        let r: PGresult = res!;
+        if (PQnfields(r) != 1 or PQntuples(r) != 1 or PQgetisnull(r, 0, 0)) {
+            toolFatal(self.log, "unexpected result set from query");
+        }
+        return PQgetvalue(r, 0, 0);
+    }
+
+    ## init_libpq_conn.
+    pub safe func prepare(): void {
+        self.command("SET statement_timeout = 0");
+        self.command("SET lock_timeout = 0");
+        self.command("SET idle_in_transaction_session_timeout = 0");
+        self.command("SET transaction_timeout = 0");
+        self.command("SET default_transaction_read_only = on");
+        var c = self.conn;
+        let res = PQexec(edits: c, ALWAYS_SECURE_SEARCH_PATH_SQL);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            toolFatal(self.log, "could not clear \"search_path\": " + PQresultErrorMessage(res));
+        }
+        if (self.value("SHOW full_page_writes") != "on") {
+            toolFatal(self.log, "\"full_page_writes\" must be enabled in the source server");
+        }
+        let types: list[int] = [];
+        let made = PQprepare(edits: c, "fetch_chunks_stmt", FETCH_SQL, types);
+        if (PQresultStatus(made) != PGRES_COMMAND_OK) {
+            toolFatal(self.log, "could not prepare statement to fetch file contents: " + PQresultErrorMessage(made));
+        }
+    }
+
+    override pub safe func insertLsn(): int {
+        let v = self.value("SELECT pg_current_wal_insert_lsn()");
+        let lsn = scanLsn(v);
+        if (lsn.length() == 0) {
+            toolFatal(self.log, "unrecognized result \"" + v + "\" for current WAL insert location");
+        }
+        return lsn[0];
+    }
+
+    override pub safe func traverse(visitor: FileVisitor): void {
+        var v = visitor;
+        var c = self.conn;
+        let res = PQexec(edits: c, FILE_LIST_SQL);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            toolFatal(self.log, "could not fetch file list: " + PQresultErrorMessage(res));
+        }
+        let r: PGresult = res!;
+        if (PQnfields(r) != 4) { toolFatal(self.log, "unexpected result set while fetching file list"); }
+        for (var i = 0; i < PQntuples(r); i = i + 1) {
+            # (a file that went away meanwhile)
+            if (PQgetisnull(r, i, 1)) { continue; }
+            let link = PQgetvalue(r, i, 3);
+            var kind = FILE_TYPE_REGULAR;
+            if (PQgetvalue(r, i, 2) == "t" or link != "") { kind = FILE_TYPE_DIRECTORY; }
+            if (link.startsWith("/")) { kind = FILE_TYPE_SYMLINK; }
+            v.file(PQgetvalue(r, i, 0), kind, pqAtoi(PQgetvalue(r, i, 1)), link);
+        }
+    }
+
+    override pub safe func fetch(path: string): list[int] {
+        let got = self.contents(path, "SELECT pg_read_binary_file($1)");
+        if (got.length() == 0) {
+            toolFatal(self.log, "unexpected result set while fetching remote file \"" + path + "\"");
+        }
+        return got[0];
+    }
+
+    override pub safe func fetchIfThere(path: string): list[list[int]] {
+        return self.contents(path, "SELECT pg_read_binary_file($1, true)");
+    }
+
+    ## [] for a null.
+    safe func contents(path: string, sql: string): list[list[int]] {
+        var c = self.conn;
+        let types: list[int] = [];
+        let none: list[int] = [];
+        let p = PQParam(false, false, path, none);
+        let params = [p];
+        let res = PQexecParams(edits: c, sql, types, params, 1);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            toolFatal(self.log, "could not fetch remote file \"" + path + "\": " + PQresultErrorMessage(res));
+        }
+        let r: PGresult = res!;
+        if (PQntuples(r) != 1 or PQgetisnull(r, 0, 0)) { return []; }
+        let data = PQgetvalueBytes(r, 0, 0);
+        self.log.debug("fetched file \"" + path + "\", length " + data.length().to_string());
+        return [data];
+    }
+
+    override pub safe modifier func queueFile(path: string, size: int): void {
+        var t = self.target;
+        t.openFile(path, true);
+        # (a small file may have grown since)
+        var n = size;
+        if (n < MAX_CHUNK_SIZE) { n = MAX_CHUNK_SIZE; }
+        self.queueRange(path, 0, n);
+    }
+
+    override pub safe modifier func queueRange(path: string, offset: int, size: int): void {
+        var at = offset;
+        var left = size;
+        let n = self.queue.length();
+        if (n > 0) {
+            let last = self.queue[n - 1];
+            if (last.offset + last.length == at and last.length < MAX_CHUNK_SIZE and last.path == path) {
+                var more = MAX_CHUNK_SIZE - last.length;
+                if (more > left) { more = left; }
+                self.queue[n - 1] = ChunkRequest(path: path, offset: last.offset, length: last.length + more);
+                at = at + more;
+                left = left - more;
+            }
+        }
+        while (left > 0) {
+            if (self.queue.length() == MAX_CHUNKS_PER_QUERY) { self.finish(); }
+            var k = left;
+            if (k > MAX_CHUNK_SIZE) { k = MAX_CHUNK_SIZE; }
+            self.queue.push(ChunkRequest(path: path, offset: at, length: k));
+            at = at + k;
+            left = left - k;
+        }
+    }
+
+    ## process_queued_fetch_requests.
+    override pub safe modifier func finish(): void {
+        let count = self.queue.length();
+        if (count == 0) { return; }
+        self.log.debug("getting " + count.to_string() + " file chunks");
+        var paths: list[string] = [];
+        var offsets: list[string] = [];
+        var lengths: list[string] = [];
+        for (q in self.queue) {
+            paths.push(arrayElement(q.path));
+            offsets.push(q.offset.to_string());
+            lengths.push(q.length.to_string());
+        }
+        let none: list[int] = [];
+        let first = PQParam(false, false, "{" + paths.join(",") + "}", none);
+        let second = PQParam(false, false, "{" + offsets.join(",") + "}", none);
+        let third = PQParam(false, false, "{" + lengths.join(",") + "}", none);
+        let params = [first, second, third];
+        var c = self.conn;
+        if (not PQsendQueryPrepared(edits: c, "fetch_chunks_stmt", params, 1)) {
+            toolFatal(self.log, "could not send query: " + PQerrorMessage(c));
+        }
+        if (not PQsetSingleRowMode(edits: c)) {
+            toolFatal(self.log, "could not set libpq connection to single row mode");
+        }
+        var number = 0;
+        while (true) {
+            let res = PQgetResult(edits: c);
+            if (res == None) { break; }
+            let status = PQresultStatus(res);
+            if (status == PGRES_TUPLES_OK) { continue; }
+            if (status != PGRES_SINGLE_TUPLE) {
+                toolFatal(self.log, "unexpected result while fetching remote files: " + PQresultErrorMessage(res));
+            }
+            if (number >= count) { toolFatal(self.log, "received more data chunks than requested"); }
+            let r: PGresult = res!;
+            self.takeChunk(r, self.queue[number]);
+            number = number + 1;
+        }
+        if (number != count) { toolFatal(self.log, "unexpected number of data chunks received"); }
+        self.queue = [];
+    }
+
+    safe func takeChunk(r: PGresult, want: ChunkRequest): void {
+        let log = self.log;
+        if (PQnfields(r) != 3 or PQntuples(r) != 1) {
+            toolFatal(log, "unexpected result set size while fetching remote files");
+        }
+        if (PQftype(r, 0) != TEXTOID or PQftype(r, 1) != INT8OID or PQftype(r, 2) != BYTEAOID) {
+            toolFatal(log, "unexpected data types in result set while fetching remote files: " +
+                PQftype(r, 0).to_string() + " " + PQftype(r, 1).to_string() + " " + PQftype(r, 2).to_string());
+        }
+        if (PQgetisnull(r, 0, 0) or PQgetisnull(r, 0, 1)) {
+            toolFatal(log, "unexpected null values in result while fetching remote files");
+        }
+        let where_ = PQgetvalueBytes(r, 0, 1);
+        if (where_.length() != 8) { toolFatal(log, "unexpected result length while fetching remote files"); }
+        let offset = bigEndian(where_);
+        let path = PQgetvalue(r, 0, 0);
+        var t = self.target;
+        if (PQgetisnull(r, 0, 2)) {
+            log.debug("received null value for chunk for file \"" + path + "\", file has been deleted");
+            t.removeFileAt(path, true);
+            return;
+        }
+        let data = PQgetvalueBytes(r, 0, 2);
+        log.debug("received chunk for file \"" + path + "\", offset " + offset.to_string() + ", size " +
+            data.length().to_string());
+        if (path != want.path) {
+            toolFatal(log, "received data for file \"" + path + "\", when requested for \"" + want.path + "\"");
+        }
+        if (offset != want.offset) {
+            toolFatal(log, "received data at offset " + offset.to_string() + " of file \"" + path +
+                "\", when requested for offset " + want.offset.to_string());
+        }
+        if (data.length() > want.length) {
+            toolFatal(log, "received more than requested for file \"" + path + "\"");
+        }
+        t.openFile(path, false);
+        t.write(data, offset);
+    }
+}

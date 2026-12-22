@@ -4,7 +4,8 @@
 # DIR holds the programs (postgres, initdb, pg_ctl, psql, ...), Loup's or a mix with upstream's; TEST.pl is a path below
 # third_party/postgresql-19.0 (src/test/subscription/t/001_rep_changes.pl). As root, set LOUP_PG_TEST_USER to an
 # unprivileged user: PostgreSQL's programs refuse to run as root. One line per test: "ok" or "FAIL" with prove's
-# summary; the full output is in OUT/<name>.txt.
+# summary; the full output is in OUT/<name>.txt. The clusters listen on TCP only, as the Loup server does; with
+# LOUP_PG_TAP_TCP set to the empty string they use Unix-domain sockets as upstream does.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 third=${LOUP_PG_THIRD_PARTY:-$here/../../third_party}
@@ -36,7 +37,7 @@ for t in "$@"; do
         enable_injection_points=no TESTDATADIR="$dir" TESTLOGDIR="$dir/log" PG_TEST_PORT_DIR="$dir/ports" \
         PG_REGRESS="$third/pg-ref-build/src/test/regress/pg_regress" top_builddir="$third/pg-ref-build" \
         PERL5LIB="$here/perl:$src/src/test/perl" \
-        prove -v --exec "perl -MLoupTcp -I$src/$(dirname "$(dirname "$t")")" "$src/$t") > "$out/$name.txt" 2>&1
+        prove -v --exec "perl ${LOUP_PG_TAP_TCP--MLoupTcp} -I$src/$(dirname "$(dirname "$t")")" "$src/$t") > "$out/$name.txt" 2>&1
     rc=$?
     if [ $rc = 0 ]; then
         echo "ok   $name: $(grep -c '^ok ' "$out/$name.txt")"

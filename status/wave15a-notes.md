@@ -58,3 +58,13 @@ Differences left:
 - Table synchronization copies in the text format also with `binary = true`, and inserts after the last row has come.
 - pgoutput uses the current catalogs, not those at the time of the change.
 - No cascading walsender from a standby, no restartpoint log lines, no spill and stream counters.
+
+## Client programs for backups and standbys (E14.5)
+- pg_basebackup, pg_receivewal, pg_recvlogical, pg_verifybackup, pg_combinebackup and pg_createsubscriber pass their
+  upstream TAP suites (`src/bin/{pg_basebackup,pg_verifybackup,pg_combinebackup}/t`) against upstream's server. Without
+  SSL, LZ4 and ZSTD. pg_createsubscriber talks to the standby through a Unix-domain socket, which the Loup server does
+  not have yet (E01.2): run 040 with `LOUP_PG_TAP_TCP=` in the environment.
+- pg_rewind reads this server's own WAL, so only its option and error cases are compared
+  (`tests/native/standby_tools.sh`); `src/bin/pg_rewind/t` needs a native server build. One design difference: recovery
+  begins at the source's newest checkpoint, not at the last common one, because the state of the catalogs is kept for
+  no older checkpoint; the pages that the source changed in between are therefore copied too.
