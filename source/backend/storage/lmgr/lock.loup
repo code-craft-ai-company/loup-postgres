@@ -1,179 +1,542 @@
 @mode(host.dual)
 
-# The heavyweight lock table, for the relation locks LOCK TABLE takes: lock modes, their conflicts, the locks
-# every backend holds (with the (sub)transaction that took them), released at the end of the transaction
-# (LockReleaseAll), at the abort of the subtransaction that took them, or handed to the parent at its commit;
-# pg_lock_status (utils/adt/lockfuncs.loup) reports them.
-# Upstream: src/backend/storage/lmgr/lock.c (LockConflicts, lock_mode_names, LockAcquireExtended,
-# LockReleaseAll, LockReassignCurrentOwner, GetLockStatusData), src/backend/storage/lmgr/lmgr.c
-# (LockRelationOid, ConditionalLockRelationOid).
+# LockAcquire and LockRelease: the heavyweight locks of the backends, which wait for each other. Relation locks in the
+# weak modes stay in the backend's own list ("fast path") while nobody wants a strong one.
+# Upstream: src/backend/storage/lmgr/lock.c (LockAcquireExtended, LockRelease, LockReleaseAll, LockReleaseCurrentOwner,
+# LockReassignCurrentOwner, LockReleaseSession, LockHeldByMe, GetLockConflicts, VirtualXactLock, GetLockStatusData).
 #
-# Not modelled yet: the locks the other statements take (every relation an upstream statement opens is locked),
-# transaction-ID and virtual-transaction-ID locks, waiting for a conflicting lock (only LOCK TABLE takes these
-# locks; a conflict with another backend's LOCK TABLE is refused instead of waited for, NOWAIT reports it as
-# upstream does), deadlock detection.
+# Every LOCKTAG_ADVISORY and LOCKTAG_USERLOCK lock belongs to upstream's USER_LOCKMETHOD: the end of a transaction
+# leaves the session's ones.
 
-## LOCKMODE (lockdefs.h).
-pub const NoLock: int = 0;
-pub const AccessShareLock: int = 1;
-pub const RowShareLock: int = 2;
-pub const RowExclusiveLock: int = 3;
-pub const ShareUpdateExclusiveLock: int = 4;
-pub const ShareLock: int = 5;
-pub const ShareRowExclusiveLock: int = 6;
-pub const ExclusiveLock: int = 7;
-pub const AccessExclusiveLock: int = 8;
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED);
+from backend.storage.lmgr.lock_table import (addPreparedLockBackend, LockTag, lockTag, LockBackend, PROCLOCK, lockAt, lockTable, lockBackends,
+    findLock, findOrMakeLock, proclockOf, dropEmptyProclock, dropUnusedLock, lockCheckConflicts, grantLock,
+    procLockWakeup, lockConflictMask, lockBackend, isWeakRelationMode, isStrongRelationMode, addStrongRelation,
+    removeStrongRelation, hasStrongRelation, transferFastRelationLocks, removeLockBackend, FAST_STRIDE, FAST_SLOTS,
+    LOCKTAG_RELATION, LOCKTAG_TRANSACTION, LOCKTAG_VIRTUALTRANSACTION, LOCKTAG_ADVISORY, ExclusiveLock, ShareLock,
+    PROC_WAIT_STATUS_OK, PROC_WAIT_STATUS_ERROR);
+from backend.storage.lmgr.proc import (JoinWaitQueue, WaitOnLock, LockErrorCleanup, canWait);
+from backend.storage.lmgr.deadlock import (deadLockError);
 
-## lock_mode_names.
-pub func lockModeName(mode: int): string {
-    let names = ["INVALID", "AccessShareLock", "RowShareLock", "RowExclusiveLock", "ShareUpdateExclusiveLock",
-        "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"];
-    if (mode < 0 or mode >= names.length()) { return "INVALID"; }
-    return names[mode];
-}
+# LockAcquireResult.
+pub const LOCKACQUIRE_NOT_AVAIL: int = 0;
+pub const LOCKACQUIRE_OK: int = 1;
+pub const LOCKACQUIRE_ALREADY_HELD: int = 2;
 
-## LockConflicts: whether a lock in mode `a` conflicts with one in mode `b`.
-pub func lockModesConflict(a: int, b: int): bool {
-    var lo = a;
-    var hi = b;
-    if (lo > hi) {
-        lo = b;
-        hi = a;
-    }
-    if (lo <= 0) { return false; }
-    # the conflicts of each mode with modes at least as strong (the table is symmetric)
-    if (lo == AccessShareLock) { return hi == AccessExclusiveLock; }
-    if (lo == RowShareLock) { return hi >= ExclusiveLock; }
-    if (lo == RowExclusiveLock) { return hi >= ShareLock; }
-    return true;
-}
-
-## One held lock: a relation of a database, in a mode, by a backend, taken at a transaction nesting level.
-pub class HeldLock {
-    pub let pid: int;
-    pub let dbOid: int;
-    pub let relid: int;
-    pub let mode: int;
-    pub var level: int;
-    ## held in the backend's fast-path slots (pg_locks.fastpath): a weak mode while no strong lock on the
-    ## relation exists (EligibleForRelationFastPath, FastPathStrongRelationLocks)
-    pub var fastpath: bool = false;
-
-    pub func constructor(pid: int, dbOid: int, relid: int, mode: int, level: int) {
-        self.pid = pid;
-        self.dbOid = dbOid;
-        self.relid = relid;
-        self.mode = mode;
-        self.level = level;
-    }
-}
-
-var HELD_LOCKS: list[HeldLock] = [];
-## Each backend's virtual transaction ID (pg_locks.virtualtransaction): its proc number, assigned in the order
-## backends first take a lock, and its local transaction counter, advanced at each transaction end.
-var VXID_PIDS: list[int] = [];
-var VXID_LXIDS: list[int] = [];
-
-func vxidSlot(pid: int): int {
-    for (var i = 0; i < VXID_PIDS.length(); i = i + 1) {
-        if (VXID_PIDS[i] == pid) { return i; }
-    }
-    VXID_PIDS.push(pid);
-    VXID_LXIDS.push(1);
-    return VXID_PIDS.length() - 1;
-}
-
-## The virtual transaction ID of backend `pid` ("procNumber/localXid").
-pub func virtualTransactionOf(pid: int): string {
-    let k = vxidSlot(pid);
-    return k.to_string() + "/" + VXID_LXIDS[k].to_string();
-}
-
-## Whether backend `pid` holds a lock on `relid` in `mode`.
-func holds(pid: int, dbOid: int, relid: int, mode: int): bool {
-    for (l in HELD_LOCKS) {
-        if (l.pid == pid and l.dbOid == dbOid and l.relid == relid and l.mode == mode) { return true; }
-    }
-    return false;
-}
-
-## Whether another backend holds a lock on `relid` that conflicts with `mode`.
-pub func lockConflictsWithOthers(pid: int, dbOid: int, relid: int, mode: int): bool {
-    for (l in HELD_LOCKS) {
-        if (l.pid != pid and l.dbOid == dbOid and l.relid == relid and lockModesConflict(l.mode, mode)) {
-            return true;
+## The place of (relation, mode, level) in the fast-path list, or with `level` -1 of any level; -1 when absent.
+func fastAt(be: LockBackend, dbOid: int, relid: int, mode: int, level: int): int {
+    for (var i = 0; i < be.fast.length(); i = i + FAST_STRIDE) {
+        if (be.fast[i + 1] == relid and be.fast[i + 2] == mode and be.fast[i] == dbOid and
+                (level < 0 or be.fast[i + 3] == level)) {
+            return i;
         }
     }
-    return false;
+    return -1;
 }
 
-## LockAcquire of a relation lock that is known to be grantable (no conflict): held by `pid` until the end of
-## its transaction (or of the subtransaction at `level`, if that aborts). A lock already held in the same mode
-## is not entered twice (the lock table counts it once).
-pub safe func grantRelationLock(pid: int, dbOid: int, relid: int, mode: int, level: int): void {
-    if (holds(pid, dbOid, relid, mode)) { return; }
-    let slot = vxidSlot(pid);
-    var strongHeld = false;
-    for (l in HELD_LOCKS) {
-        if (l.dbOid == dbOid and l.relid == relid and l.mode > ShareUpdateExclusiveLock) { strongHeld = true; }
+## How many times the backend holds `mode` on lock `ix`, by anybody (its transaction's levels or the session).
+func heldCount(ix: int, pid: int, mode: int): int {
+    if (ix < 0) { return 0; }
+    for (p in lockAt(ix).holders) {
+        if (p.be.pid != pid) { continue; }
+        var n = 0;
+        for (var i = 0; i < p.owners.length(); i = i + 3) { if (p.owners[i] == mode) { n = n + p.owners[i + 2]; } }
+        return n;
     }
-    if (mode > ShareUpdateExclusiveLock) {
-        # FastPathTransferRelationLocks: the relation's fast-path locks move to the main lock table
-        for (l in HELD_LOCKS) {
-            if (l.dbOid == dbOid and l.relid == relid and l.fastpath) {
-                var h = l;
-                h.fastpath = false;
+    return 0;
+}
+
+## LockAcquireExtended for backend `pid`. With `dontWait` a conflict gives LOCKACQUIRE_NOT_AVAIL; otherwise the
+## statement waits, and a deadlock, a timeout or a cancel request is an error.
+pub safe func LockAcquire(pid: int, t: LockTag, mode: int, sessionLock: bool, dontWait: bool): int {
+    var be = lockBackend(pid);
+    var level = be.nestLevel;
+    if (sessionLock) { level = 0; }
+    let isRelation = t.type_ == LOCKTAG_RELATION;
+    var ix = -1;
+    if (isRelation) {
+        let f = fastAt(be, t.f1, t.f2, mode, level);
+        if (f >= 0) {
+            be.fast[f + 4] = be.fast[f + 4] + 1;
+            return LOCKACQUIRE_ALREADY_HELD;
+        }
+        if (isWeakRelationMode(mode) and t.f1 != 0) {
+            # (EligibleForRelationFastPath: not for shared relations)
+            let other = fastAt(be, t.f1, t.f2, mode, -1) >= 0;
+            let room = be.fast.length() < FAST_SLOTS * FAST_STRIDE;
+            if (other or (room and not hasStrongRelation(t.f2))) {
+                be.fast.push(t.f1);
+                be.fast.push(t.f2);
+                be.fast.push(mode);
+                be.fast.push(level);
+                be.fast.push(1);
+                if (other) { return LOCKACQUIRE_ALREADY_HELD; }
+                return LOCKACQUIRE_OK;
             }
         }
     }
-    let nl = HeldLock(pid, dbOid, relid, mode, level);
-    var n = nl;
-    n.fastpath = mode < ShareUpdateExclusiveLock and not strongHeld;
-    HELD_LOCKS.push(nl);
+    ix = findOrMakeLock(t);
+    if (heldCount(ix, pid, mode) > 0) {
+        grantLock(proclockOf(ix, be), mode, level);
+        return LOCKACQUIRE_ALREADY_HELD;
+    }
+    let strong = isRelation and isStrongRelationMode(mode);
+    if (strong) {
+        # BeginStrongLockAcquire
+        addStrongRelation(t.f2);
+        transferFastRelationLocks(t.f1, t.f2);
+    }
+    let p = proclockOf(ix, be);
+    # a conflicting request ahead in the queue counts as a conflict, unless this backend holds something already
+    var conflict = false;
+    let lock = lockAt(ix);
+    for (w in lock.waiters) { if ((lockConflictMask(mode) & (1 << w.waitLockMode)) != 0) { conflict = true; } }
+    if (not conflict) { conflict = lockCheckConflicts(ix, mode, be); }
+    if (not conflict) {
+        grantLock(p, mode, level);
+        return LOCKACQUIRE_OK;
+    }
+    let st = JoinWaitQueue(ix, mode, p, dontWait);
+    if (st == PROC_WAIT_STATUS_OK) {
+        grantLock(p, mode, level);
+        return LOCKACQUIRE_OK;
+    }
+    if (st == PROC_WAIT_STATUS_ERROR) {
+        if (strong) { removeStrongRelation(t.f2); }
+        dropEmptyProclock(ix, be);
+        dropUnusedLock(ix);
+        if (dontWait) { return LOCKACQUIRE_NOT_AVAIL; }
+        throw deadLockError();
+    }
+    var granted = false;
+    try {
+        WaitOnLock(be);
+        granted = true;
+    } finally {
+        if (not granted and strong) { removeStrongRelation(t.f2); }
+    }
+    grantLock(p, mode, level);
+    return LOCKACQUIRE_OK;
 }
 
-## UnlockRelationOid.
-pub func releaseRelationLock(pid: int, dbOid: int, relid: int, mode: int): void {
-    var kept: list[HeldLock] = [];
-    for (l in HELD_LOCKS) {
-        if (not (l.pid == pid and l.dbOid == dbOid and l.relid == relid and l.mode == mode)) { kept.push(l); }
-    }
-    HELD_LOCKS = kept;
+## XactLockTableInsert: the lock of a new transaction ID on itself, taken by the (sub)transaction at `level`.
+pub safe func XactLockTableInsert(pid: int, xid: int, level: int): void {
+    let be = lockBackend(pid);
+    let ix = findOrMakeLock(lockTag(LOCKTAG_TRANSACTION, xid, 0, 0, 0));
+    grantLock(proclockOf(ix, be), ExclusiveLock, level);
 }
 
-## LockReleaseAll at the end of backend `pid`'s transaction; its next transaction gets a new virtual ID.
-pub func LockReleaseAll(pid: int): void {
-    var kept: list[HeldLock] = [];
-    var had = false;
-    for (l in HELD_LOCKS) {
-        if (l.pid != pid) { kept.push(l); } else { had = true; }
+## The mode is given up on lock `ix`: the waiters that can go on do.
+safe func ungrant(ix: int, p: PROCLOCK, mode: int): void {
+    var q = p;
+    q.holdMask = q.holdMask & (511 - (1 << mode));
+    let l = lockAt(ix);
+    if (l.type_ == LOCKTAG_RELATION and isStrongRelationMode(mode)) { removeStrongRelation(l.f2); }
+    let be = p.be;
+    dropEmptyProclock(ix, be);
+    procLockWakeup(ix);
+    dropUnusedLock(ix);
+}
+
+pub const RELEASED: int = 0;
+## The backend does not hold the lock at all.
+pub const NOT_HELD: int = 1;
+## The transaction holds it, the session does not (or the other way round).
+pub const NOT_THIS_OWNERS: int = 2;
+
+## LockRelease: one hold of the current (sub)transaction, or of the session.
+pub safe func LockRelease(pid: int, t: LockTag, mode: int, sessionLock: bool): int {
+    var be = lockBackend(pid);
+    var level = be.nestLevel;
+    if (sessionLock) { level = 0; }
+    if (t.type_ == LOCKTAG_RELATION) {
+        let f = fastAt(be, t.f1, t.f2, mode, level);
+        if (f >= 0) {
+            if (be.fast[f + 4] > 1) {
+                be.fast[f + 4] = be.fast[f + 4] - 1;
+                return RELEASED;
+            }
+            var kept: list[int] = [];
+            for (var i = 0; i < be.fast.length(); i = i + 1) {
+                if (i < f or i >= f + FAST_STRIDE) { kept.push(be.fast[i]); }
+            }
+            be.fast = kept;
+            return RELEASED;
+        }
+        if (fastAt(be, t.f1, t.f2, mode, -1) >= 0) { return NOT_THIS_OWNERS; }
     }
-    if (had) { HELD_LOCKS = kept; }
-    for (var i = 0; i < VXID_PIDS.length(); i = i + 1) {
-        if (VXID_PIDS[i] == pid) { VXID_LXIDS[i] = VXID_LXIDS[i] + 1; }
+    let ix = findLock(t);
+    if (heldCount(ix, pid, mode) == 0) { return NOT_HELD; }
+    var p = proclockOf(ix, be);
+    var kept: list[int] = [];
+    var found = false;
+    var left = 0;
+    for (var i = 0; i < p.owners.length(); i = i + 3) {
+        var n = p.owners[i + 2];
+        if (p.owners[i] == mode and p.owners[i + 1] == level) {
+            found = true;
+            n = n - 1;
+        }
+        if (n > 0) {
+            kept.push(p.owners[i]);
+            kept.push(p.owners[i + 1]);
+            kept.push(n);
+            if (p.owners[i] == mode) { left = left + n; }
+        }
     }
+    if (not found) { return NOT_THIS_OWNERS; }
+    p.owners = kept;
+    if (left == 0) { ungrant(ix, p, mode); }
+    return RELEASED;
+}
+
+## Drop every hold of backend `pid` at nesting level `from_` or deeper (the session's own holds are level 0).
+safe func releaseLevels(pid: int, from_: int): void {
+    var be = lockBackend(pid);
+    if (be.fast.length() > 0) {
+        var kept: list[int] = [];
+        for (var i = 0; i < be.fast.length(); i = i + FAST_STRIDE) {
+            if (be.fast[i + 3] >= from_) { continue; }
+            for (var k = 0; k < FAST_STRIDE; k = k + 1) { kept.push(be.fast[i + k]); }
+        }
+        be.fast = kept;
+    }
+    if (be.holds.length() == 0) { return; }
+    let places = be.holds;
+    for (ix in places) {
+        var p = proclockOf(ix, be);
+        var kept: list[int] = [];
+        var mask = 0;
+        for (var i = 0; i < p.owners.length(); i = i + 3) {
+            if (p.owners[i + 1] >= from_) { continue; }
+            kept.push(p.owners[i]);
+            kept.push(p.owners[i + 1]);
+            kept.push(p.owners[i + 2]);
+            mask = mask | (1 << p.owners[i]);
+        }
+        let gone = p.holdMask & (511 - mask);
+        p.owners = kept;
+        if (gone == 0) { continue; }
+        p.holdMask = mask;
+        let l = lockAt(ix);
+        if (l.type_ == LOCKTAG_RELATION) {
+            let rel = l.f2;
+            for (var m = 1; m <= 8; m = m + 1) {
+                if ((gone & (1 << m)) != 0 and isStrongRelationMode(m)) { removeStrongRelation(rel); }
+            }
+        }
+        dropEmptyProclock(ix, be);
+        procLockWakeup(ix);
+        dropUnusedLock(ix);
+    }
+}
+
+## A transaction starts: its virtual transaction ID (VirtualXactLockTableInsert).
+pub safe func LockBeginTransaction(pid: int, dbOid: int): void {
+    var be = lockBackend(pid);
+    be.dbOid = dbOid;
+    be.nestLevel = 1;
+    if (be.lxid == 0) {
+        be.lxid = be.nextLxid;
+        be.nextLxid = be.nextLxid + 1;
+        be.fpVxidLock = true;
+    }
+}
+
+## LockReleaseAll and VirtualXactLockTableCleanup at the end of backend `pid`'s transaction.
+pub safe func LockReleaseAll(pid: int): void {
+    var be = lockBackend(pid);
+    LockErrorCleanup(be);
+    releaseLevels(pid, 1);
+    if (not be.fpVxidLock) {
+        # taken over into the table by a waiter (VirtualXactLock)
+        let t = lockTag(LOCKTAG_VIRTUALTRANSACTION, be.procNumber, be.lxid, 0, 0);
+        let ix = findLock(t);
+        if (ix >= 0) {
+            var p = proclockOf(ix, be);
+            p.owners = [];
+            ungrant(ix, p, ExclusiveLock);
+        }
+        be.fpVxidLock = true;
+    }
+    be.lxid = 0;
+    be.nestLevel = 1;
+}
+
+## LockReleaseSession: pg_advisory_unlock_all, DISCARD ALL and the end of the session. Only advisory locks are held
+## by a session.
+pub safe func LockReleaseSession(pid: int): void {
+    var be = lockBackend(pid);
+    let places = be.holds;
+    for (ix in places) {
+        if (lockAt(ix).type_ != LOCKTAG_ADVISORY) { continue; }
+        var p = proclockOf(ix, be);
+        var kept: list[int] = [];
+        var mask = 0;
+        for (var i = 0; i < p.owners.length(); i = i + 3) {
+            if (p.owners[i + 1] == 0) { continue; }
+            kept.push(p.owners[i]);
+            kept.push(p.owners[i + 1]);
+            kept.push(p.owners[i + 2]);
+            mask = mask | (1 << p.owners[i]);
+        }
+        p.owners = kept;
+        p.holdMask = mask;
+        dropEmptyProclock(ix, be);
+        procLockWakeup(ix);
+        dropUnusedLock(ix);
+    }
+}
+
+## The end of backend `pid`.
+pub safe func LockBackendExit(pid: int): void {
+    LockReleaseAll(pid);
+    releaseLevels(pid, 0);
+    removeLockBackend(pid);
+}
+
+## CheckForSessionAndXactLocks: no transaction can be prepared that holds a lock its session holds too.
+pub safe func CheckForSessionAndXactLocks(pid: int): void {
+    let be = lockBackend(pid);
+    for (ix in be.holds) {
+        let p = proclockOf(ix, be);
+        var inSession = false;
+        var inXact = false;
+        for (var i = 0; i < p.owners.length(); i = i + 3) {
+            if (p.owners[i + 1] == 0) { inSession = true; } else { inXact = true; }
+        }
+        if (inSession and inXact) {
+            throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                "cannot PREPARE while holding both session-level and transaction-level locks on the same object",
+                "lock.c", 3495, "CheckForSessionAndXactLocks"));
+        }
+    }
+}
+
+## PostPrepare_Locks: the transaction's locks (not its session's, nor the one on its virtual ID) go from backend `pid`
+## to the prepared transaction `toPid`.
+pub safe func PostPrepare_Locks(pid: int, toPid: int): void {
+    var be = lockBackend(pid);
+    var to = addPreparedLockBackend(toPid, be);
+    var kept: list[int] = [];
+    var moved: list[int] = [];
+    for (var i = 0; i < be.fast.length(); i = i + FAST_STRIDE) {
+        for (var k = 0; k < FAST_STRIDE; k = k + 1) {
+            if (be.fast[i + 3] >= 1) { moved.push(be.fast[i + k]); } else { kept.push(be.fast[i + k]); }
+        }
+    }
+    be.fast = kept;
+    to.fast = moved;
+    var stay: list[int] = [];
+    var go: list[int] = [];
+    for (ix in be.holds) {
+        var l = lockAt(ix);
+        let p = proclockOf(ix, be);
+        var inXact = false;
+        for (var i = 0; i < p.owners.length(); i = i + 3) { if (p.owners[i + 1] != 0) { inXact = true; } }
+        if (l.type_ == LOCKTAG_VIRTUALTRANSACTION or not inXact) {
+            stay.push(ix);
+            continue;
+        }
+        let np = PROCLOCK(to);
+        var q = np;
+        q.holdMask = p.holdMask;
+        q.owners = p.owners;
+        var holders: list[PROCLOCK] = [];
+        for (h in l.holders) { if (h.be.pid == pid) { holders.push(np); } else { holders.push(h); } }
+        l.holders = holders;
+        go.push(ix);
+    }
+    be.holds = stay;
+    to.holds = go;
+}
+
+## A subtransaction starts: new locks are its own.
+pub safe func LockBeginSubtransaction(pid: int, level: int): void {
+    var be = lockBackend(pid);
+    be.nestLevel = level;
 }
 
 ## The abort of backend `pid`'s subtransaction at nesting `level`: the locks it (and its children) took go.
-pub func LockReleaseSubtransaction(pid: int, level: int): void {
-    var kept: list[HeldLock] = [];
-    var had = false;
-    for (l in HELD_LOCKS) {
-        if (l.pid == pid and l.level >= level) { had = true; } else { kept.push(l); }
-    }
-    if (had) { HELD_LOCKS = kept; }
+pub safe func LockReleaseSubtransaction(pid: int, level: int): void {
+    var be = lockBackend(pid);
+    LockErrorCleanup(be);
+    releaseLevels(pid, level);
+    be.nestLevel = level - 1;
 }
 
 ## LockReassignCurrentOwner at the commit of backend `pid`'s subtransaction at nesting `level`: its locks
 ## belong to the parent now.
 pub safe func LockReassignToParent(pid: int, level: int): void {
-    for (l in HELD_LOCKS) {
-        if (l.pid == pid and l.level >= level) {
-            var h = l;
-            h.level = level - 1;
+    var be = lockBackend(pid);
+    be.nestLevel = level - 1;
+    for (var i = 0; i < be.fast.length(); i = i + FAST_STRIDE) {
+        if (be.fast[i + 3] >= level) { be.fast[i + 3] = level - 1; }
+    }
+    let places = be.holds;
+    for (ix in places) {
+        var p = proclockOf(ix, be);
+        for (var i = 0; i < p.owners.length(); i = i + 3) {
+            if (p.owners[i + 1] >= level) { p.owners[i + 1] = level - 1; }
         }
     }
 }
 
-## GetLockStatusData: the held locks, in the order they were granted.
-pub func heldLocks(): list[HeldLock] { return HELD_LOCKS; }
+## LockHeldByMe: in this mode, or with `orStronger` in a stronger one.
+pub safe func LockHeldByMe(pid: int, t: LockTag, mode: int, orStronger: bool): bool {
+    let be = lockBackend(pid);
+    var last = mode;
+    if (orStronger) { last = 8; }
+    let ix = findLock(t);
+    for (var m = mode; m <= last; m = m + 1) {
+        if (t.type_ == LOCKTAG_RELATION) { if (fastAt(be, t.f1, t.f2, m, -1) >= 0) { return true; } }
+        if (heldCount(ix, pid, m) > 0) { return true; }
+    }
+    return false;
+}
+
+## GetLockConflicts: the virtual transactions [procNumber, lxid, ...] of the other backends whose locks on `t`
+## conflict with `mode`.
+pub safe func GetLockConflicts(pid: int, t: LockTag, mode: int): list[int] {
+    let mask = lockConflictMask(mode);
+    var out: list[int] = [];
+    if (t.type_ == LOCKTAG_RELATION) {
+        for (b in lockBackends()) {
+            if (b.pid == pid or b.lxid == 0) { continue; }
+            var hit = false;
+            for (var i = 0; i < b.fast.length(); i = i + FAST_STRIDE) {
+                if (b.fast[i + 1] == t.f2 and b.fast[i] == t.f1 and (mask & (1 << b.fast[i + 2])) != 0) { hit = true; }
+            }
+            if (hit) {
+                out.push(b.procNumber);
+                out.push(b.lxid);
+            }
+        }
+    }
+    let ix = findLock(t);
+    if (ix < 0) { return out; }
+    for (p in lockAt(ix).holders) {
+        if (p.be.pid == pid or p.be.lxid == 0 or (p.holdMask & mask) == 0) { continue; }
+        var dup = false;
+        for (var i = 0; i < out.length(); i = i + 2) { if (out[i] == p.be.procNumber and out[i + 1] == p.be.lxid) { dup = true; } }
+        if (dup) { continue; }
+        out.push(p.be.procNumber);
+        out.push(p.be.lxid);
+    }
+    return out;
+}
+
+## VirtualXactLock: wait until virtual transaction procNumber/lxid has ended; without `wait`, whether it has.
+pub safe func VirtualXactLock(pid: int, procNumber: int, lxid: int, wait: bool): bool {
+    let t = lockTag(LOCKTAG_VIRTUALTRANSACTION, procNumber, lxid, 0, 0);
+    for (b in lockBackends()) {
+        if (b.pid < 0 or b.procNumber != procNumber or b.lxid != lxid) { continue; }
+        if (not wait) { return false; }
+        if (b.fpVxidLock) {
+            let ix = findOrMakeLock(t);
+            let p = proclockOf(ix, b);
+            grantLock(p, ExclusiveLock, 1);
+            var o = b;
+            o.fpVxidLock = false;
+        }
+        let r = LockAcquire(pid, t, ShareLock, false, false);
+        let r2 = LockRelease(pid, t, ShareLock, false);
+        break;
+    }
+    return XactLockForVirtualXact(pid, procNumber, lxid, wait);
+}
+
+## XactLockForVirtualXact: the transaction may have been prepared; then its XID's lock is what ends with it.
+safe func XactLockForVirtualXact(pid: int, procNumber: int, lxid: int, wait: bool): bool {
+    var xid = 0;
+    for (b in lockBackends()) {
+        if (b.pid < 0 and b.procNumber == procNumber and b.lxid == lxid) { xid = 0 - b.pid; }
+    }
+    if (xid == 0) { return true; }
+    let t = lockTag(LOCKTAG_TRANSACTION, xid, 0, 0, 0);
+    if (LockAcquire(pid, t, ShareLock, false, not wait) == LOCKACQUIRE_NOT_AVAIL) { return false; }
+    let r = LockRelease(pid, t, ShareLock, false);
+    return true;
+}
+
+## One row of GetLockStatusData.
+pub class LockStatus {
+    pub let tag: LockTag;
+    pub let be: LockBackend;
+    pub let mode: int;
+    pub let granted: bool;
+    pub let fastpath: bool;
+    pub let waitStart: int;
+
+    pub func constructor(tag: LockTag, be: LockBackend, mode: int, granted: bool, fastpath: bool, waitStart: int) {
+        self.tag = tag;
+        self.be = be;
+        self.mode = mode;
+        self.granted = granted;
+        self.fastpath = fastpath;
+        self.waitStart = waitStart;
+    }
+}
+
+## GetLockStatusData: the fast-path locks of every backend, then the table's.
+pub safe func GetLockStatusData(): list[LockStatus] {
+    var out: list[LockStatus] = [];
+    for (b in lockBackends()) {
+        var seen: list[int] = [];
+        for (var i = 0; i < b.fast.length(); i = i + FAST_STRIDE) {
+            # the levels of one lock are one entry
+            var dup = false;
+            for (var k = 0; k < i; k = k + FAST_STRIDE) {
+                if (b.fast[k + 1] == b.fast[i + 1] and b.fast[k] == b.fast[i] and b.fast[k + 2] == b.fast[i + 2]) {
+                    dup = true;
+                }
+            }
+            if (dup) { continue; }
+            let t = lockTag(LOCKTAG_RELATION, b.fast[i], b.fast[i + 1], 0, 0);
+            out.push(LockStatus(t, b, b.fast[i + 2], true, true, 0));
+        }
+        if (b.pid >= 0 and b.lxid != 0 and b.fpVxidLock) {
+            let t = lockTag(LOCKTAG_VIRTUALTRANSACTION, b.procNumber, b.lxid, 0, 0);
+            out.push(LockStatus(t, b, ExclusiveLock, true, true, 0));
+        }
+    }
+    let locks = lockTable();
+    for (var ix = 0; ix < locks.length(); ix = ix + 1) {
+        let l = locks[ix];
+        if (not l.used) { continue; }
+        for (p in l.holders) {
+            for (var m = 1; m <= 8; m = m + 1) {
+                if ((p.holdMask & (1 << m)) != 0) { out.push(LockStatus(l.tag(), p.be, m, true, false, 0)); }
+            }
+            if (p.be.waitLock == ix) {
+                out.push(LockStatus(l.tag(), p.be, p.be.waitLockMode, false, false, p.be.waitStart));
+            }
+        }
+    }
+    return out;
+}
+
+## pg_blocking_pids: the backends that keep `pid` waiting: they hold a conflicting lock, or wait for one ahead of it.
+pub func blockingPids(pid: int): list[int] {
+    var out: list[int] = [];
+    for (b in lockBackends()) {
+        if (b.pid != pid or b.waitLock < 0) { continue; }
+        let mask = lockConflictMask(b.waitLockMode);
+        let l = lockAt(b.waitLock);
+        for (p in l.holders) {
+            if (p.be.pid == pid) { continue; }
+            if ((p.holdMask & mask) != 0) {
+                # 0 stands for a prepared transaction
+                if (p.be.pid < 0) { out.push(0); } else { out.push(p.be.pid); }
+                continue;
+            }
+            if (p.be.waitLock != b.waitLock or (mask & (1 << p.be.waitLockMode)) == 0) { continue; }
+            for (w in l.waiters) {
+                if (w.pid == pid) { break; }
+                if (w.pid == p.be.pid) { out.push(w.pid); }
+            }
+        }
+    }
+    return out;
+}

@@ -18,18 +18,23 @@
 # The TransactionState stack is a list (index 0 the top-level transaction, the last entry the current one)
 # instead of a parent-linked chain.
 
-from backend.storage.lmgr.lock import (LockReleaseAll, LockReleaseSubtransaction, LockReassignToParent);
-from backend.storage.lmgr.notify_state import (AtEOXact_Notify, AtSubCommit_Notify, AtSubAbort_Notify);
-from backend.storage.lmgr.advisorylock import (AdvisoryLockReleaseLevel, AdvisoryLockReassignToParent);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.access.transam.twophase import (checkPrepareGid, PostPrepareTransaction);
+from backend.storage.lmgr.proc import (timestampNow, waitClock);
+from backend.storage.lmgr.predicate import (GetSerializableTransactionSnapshot, RegisterPredicateLockingXid,
+    PreCommit_CheckForSerializationFailure, ReleasePredicateLocks);
+from backend.storage.lmgr.lock import (CheckForSessionAndXactLocks, LockReleaseAll, LockReleaseSubtransaction, LockReassignToParent,
+    LockBeginTransaction, LockBeginSubtransaction, LockBackendExit, XactLockTableInsert);
+from backend.storage.lmgr.notify_state import (hasPendingNotify, AtEOXact_Notify, AtSubCommit_Notify, AtSubAbort_Notify);
 from backend.utils.cache.relcache_refcnt import (RelationPinCount, RelationPinsTrim, RelationPinsReset);
 from backend.utils.error.elog import (ErrorData, PgError);
 from backend.utils.error.notices import (NoticeSink, makeWarning);
-from backend.utils.errcodes import (ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
     ERRCODE_S_E_INVALID_SPECIFICATION, ERRCODE_INTERNAL_ERROR, ERRCODE_PROGRAM_LIMIT_EXCEEDED);
 from backend.access.transam.transam import (InvalidTransactionId, TransactionIdIsValid, TransactionIdPrecedes,
     GetNewTransactionId, TransactionIdCommitTree, TransactionIdAbortTree, MaintainLatestCompletedXid,
     SubTransSetParent);
-from backend.utils.time.snapmgr import (PGPROC, Snapshot, ProcArrayAdd, ProcArrayRemove, setMyProc,
+from backend.utils.time.snapmgr import (IsolationUsesXactSnapshot, PGPROC, Snapshot, ProcArrayAdd, ProcArrayRemove, setMyProc,
     ProcArrayEndTransaction, XidCacheRemoveRunningXids, GetSnapshotData, CopySnapshot, PushActiveSnapshot,
     PopActiveSnapshot, ClearActiveSnapshots, UpdateActiveSnapshotCommandId);
 from backend.catalog.catxact import (refreshCatalogSnapshot, AtCommit_Catalog, AtAbort_Catalog,
@@ -77,6 +82,19 @@ pub func BlockStateAsString(b: int): string {
     return names[b];
 }
 
+## IsolationIsSerializable(), XactReadOnly, XactDeferrable.
+pub class SerializableMode {
+    pub let serializable: bool;
+    pub let readOnly: bool;
+    pub let deferrable: bool;
+
+    pub func constructor(serializable: bool, readOnly: bool, deferrable: bool) {
+        self.serializable = serializable;
+        self.readOnly = readOnly;
+        self.deferrable = deferrable;
+    }
+}
+
 ## What the session does when transactions start and end (upstream hardwires these calls in xact.c:
 ## AtStart_GUC, AtEOXact_GUC, AtSubStart_GUC / NewGUCNestLevel, the timestamps). The defaults do nothing.
 pub class XactCallbacks {
@@ -93,6 +111,12 @@ pub class XactCallbacks {
     ## PreCommit_Portals: before the commit, after the deferred triggers (holdable cursors keep their rows); an
     ## error makes the commit an abort.
     pub modifier func preCommit(): void { }
+    ## The same before PREPARE TRANSACTION.
+    pub modifier func prePrepare(): void { }
+    ## max_prepared_transactions.
+    pub func maxPreparedXacts(): int { return 0; }
+    ## The transaction's isolation level and modes, asked for when it takes its first snapshot.
+    pub func serializableMode(): SerializableMode { return SerializableMode(false, false, false); }
     ## AtSubCommit_Portals / AtSubAbort_Portals for the subtransaction at transaction nest level `nestLevel`.
     pub modifier func subTransactionPortals(isCommit: bool, nestLevel: int): void { }
 }
@@ -210,13 +234,37 @@ pub safe func EndAndRestartTransaction(isCommit: bool, chain: bool, usesXactSnap
 ## CommitTransactionCommand, StartTransactionCommand, PushActiveSnapshot(GetTransactionSnapshot())). Their callers
 ## have refused to run in a transaction block.
 pub safe func CommitAndRestartTransaction(): void {
+    CommitAndStartTransaction();
+    TakeStatementSnapshot();
+}
+
+## The same without the snapshot: what follows waits for other transactions, which may be waiting for old snapshots to
+## go. TakeStatementSnapshot comes after the wait.
+pub safe func CommitAndStartTransaction(): void {
     if (CURRENT_XACT.length() == 0) { return; }
     var x = CURRENT_XACT[0];
     x.popStatementSnapshots();
     x.CommitTransactionCommand();
     x.beginStatement();
     x.StartTransactionCommand();
+}
+
+## PushActiveSnapshot(GetTransactionSnapshot()) for the running statement.
+pub safe func TakeStatementSnapshot(): void {
+    if (CURRENT_XACT.length() == 0) { return; }
+    var x = CURRENT_XACT[0];
     x.pushStatementSnapshot(false);
+}
+
+## GetTransactionSnapshot, with the current command ID: a new snapshot below REPEATABLE READ, else the transaction's.
+pub safe func GetTransactionSnapshot(): Snapshot {
+    let cid = GetCurrentCommandId(false);
+    if (not IsolationUsesXactSnapshot() or CURRENT_XACT.length() == 0) { return GetSnapshotData(cid); }
+    let own = CURRENT_XACT[0].xactSnapshot;
+    if (own.length() == 0) { return GetSnapshotData(cid); }
+    var m = CopySnapshot(own[0]);
+    m.curcid = cid;
+    return m;
 }
 
 ## A session's transaction state (upstream's CurrentTransactionState stack and the statics around it).
@@ -231,14 +279,21 @@ pub class Xact {
     pub var needImmediateCommit: bool = false;
     ## MyXactFlags' PIPELINING: an extended-protocol Execute completed in this transaction without committing it.
     pub var pipelining: bool = false;
+    ## Changes whenever a transaction or subtransaction starts or ends (no upstream counterpart: a SQL function's
+    ## call site drops the executors it kept from another one).
+    pub var epoch: int = 0;
     ## FirstSnapshotSet: a statement of the transaction took a snapshot.
     pub var firstSnapshotSet: bool = false;
     ## GetCurrentStatementStartTimestamp / GetCurrentTransactionStartTimestamp (PostgreSQL microseconds).
     pub var stmtStartTimestamp: int = 0;
     pub var xactStartTimestamp: int = 0;
+    ## When the transaction started, on waitClock (transaction_timeout).
+    pub var xactStartClock: int = 0;
     ## currentSavepointLevel source: incremented per subtransaction pushed (upstream: savepointLevel is
     ## inherited; only procedures' internal subtransactions change it).
     var nextSubId: int = 1;
+    ## prepareGID: what PREPARE TRANSACTION names the transaction.
+    var prepareGid: string = "";
     ## Set while StartTransaction runs for AND CHAIN.
     pub var chainedStart: bool = false;
     ## The backend's process array entry and catalog handle (attachBackend).
@@ -280,6 +335,7 @@ pub class Xact {
         if (not self.attached) { return; }
         self.activate();
         self.AbortTransactionStorage();
+        LockBackendExit(self.proc.pid);
         ProcArrayRemove(self.proc);
         forgetBackend(self.proc.pid);
         self.attached = false;
@@ -303,14 +359,28 @@ pub class Xact {
     ## current one (SnapshotSetCommandId).
     pub safe modifier func pushStatementSnapshot(usesXactSnapshot: bool): void {
         self.firstSnapshotSet = true;
-        var snap = GetSnapshotData(self.cid);
+        var me = self.proc;
+        me.usesXactSnapshot = usesXactSnapshot;
         if (usesXactSnapshot) {
-            if (self.xactSnapshot.length() == 0) { self.xactSnapshot.push(snap); }
-            snap = CopySnapshot(self.xactSnapshot[0]);
-            snap.curcid = self.cid;
+            if (self.xactSnapshot.length() == 0) {
+                let first = self.takeXactSnapshot();
+                self.xactSnapshot.push(first);
+            }
+            var copy = CopySnapshot(self.xactSnapshot[0]);
+            copy.curcid = self.cid;
+            PushActiveSnapshot(copy);
+        } else {
+            let snap = GetSnapshotData(self.cid);
+            PushActiveSnapshot(snap);
         }
-        PushActiveSnapshot(snap);
         self.statementSnapshots = self.statementSnapshots + 1;
+    }
+
+    ## FirstXactSnapshot: SERIALIZABLE registers the transaction for conflict checks and may wait for a safe snapshot.
+    safe modifier func takeXactSnapshot(): Snapshot {
+        let m = self.callbacks.serializableMode();
+        if (not m.serializable) { return GetSnapshotData(self.cid); }
+        return GetSerializableTransactionSnapshot(self.cid, m.readOnly, m.deferrable);
     }
 
     ## PushActiveSnapshot of a snapshot taken earlier (a portal's), popped with the statement's snapshots.
@@ -339,10 +409,12 @@ pub class Xact {
         var p = self.proc;
         if (level == 0) {
             p.xid = xid;
+            RegisterPredicateLockingXid(xid);
         } else {
             p.subxids.push(xid);
             SubTransSetParent(xid, parentXid);
         }
+        XactLockTableInsert(self.proc.pid, xid, level + 1);
         return xid;
     }
 
@@ -428,7 +500,7 @@ pub class Xact {
             ReleaseAllPins(pid);
         }
         LockReleaseAll(self.proc.pid);
-        AdvisoryLockReleaseLevel(self.proc.pid, 1);
+        ReleasePredicateLocks(isCommit, false);
         AtEOXact_Notify(self.proc.pid, isCommit);
         ClearActiveSnapshots();
         self.statementSnapshots = 0;
@@ -444,6 +516,7 @@ pub class Xact {
 
     safe modifier func StartSubTransactionStorage(): void {
         if (self.attached) { AtSubStart_Catalog(self.proc.pid); }
+        LockBeginSubtransaction(self.proc.pid, self.stack.length());
     }
 
     ## AtSubCommit_childXids and friends: the subtransaction's XIDs become the parent's children.
@@ -462,7 +535,6 @@ pub class Xact {
             AtSubCommit_smgr(self.proc.pid, s.nestingLevel);
         }
         LockReassignToParent(self.proc.pid, s.nestingLevel);
-        AdvisoryLockReassignToParent(self.proc.pid, s.nestingLevel);
         AtSubCommit_Notify(self.proc.pid, s.nestingLevel);
     }
 
@@ -491,7 +563,6 @@ pub class Xact {
             ReleaseAllPins(self.proc.pid);
         }
         LockReleaseSubtransaction(self.proc.pid, s.nestingLevel);
-        AdvisoryLockReleaseLevel(self.proc.pid, s.nestingLevel);
         AtSubAbort_Notify(self.proc.pid, s.nestingLevel);
     }
 
@@ -542,6 +613,7 @@ pub class Xact {
     # ------------------------------------------------------------ low-level transitions
 
     safe modifier func StartTransaction(): void {
+        self.epoch = self.epoch + 1;
         var s = self.current();
         s.state = TRANS_START;
         self.xactStartTimestamp = self.stmtStartTimestamp;
@@ -552,6 +624,8 @@ pub class Xact {
         s.gucNestLevel = 1;
         s.savepointLevel = 0;
         s.chain = false;
+        self.xactStartClock = waitClock();
+        LockBeginTransaction(self.proc.pid, self.proc.databaseId);
         safe { self.callbacks.startTransaction(self.chainedStart); }
         s.state = TRANS_INPROGRESS;
     }
@@ -561,8 +635,40 @@ pub class Xact {
         # AfterTriggerFireDeferred: an error here aborts the transaction instead
         safe { self.triggers.fireDeferred(); }
         safe { self.callbacks.preCommit(); }
+        PreCommit_CheckForSerializationFailure();
         s.state = TRANS_COMMIT;
         self.CommitTransactionStorage();
+        safe { self.triggers.endXact(true); }
+        safe { self.callbacks.endTransaction(true); }
+        safe { RelationPinsReset(); }
+        s.state = TRANS_DEFAULT;
+    }
+
+    ## PrepareTransaction: like a commit, but the transaction lives on in a process array entry of its own.
+    safe modifier func PrepareTransaction(): void {
+        var s = self.current();
+        let xid = self.GetCurrentTransactionId();
+        safe { self.triggers.fireDeferred(); }
+        safe { self.callbacks.prePrepare(); }
+        PreCommit_CheckForSerializationFailure();
+        if (self.proc.accessedTemp) {
+            throw xactError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                "cannot PREPARE a transaction that has operated on temporary objects", 2674, "PrepareTransaction");
+        }
+        s.state = TRANS_PREPARE;
+        checkPrepareGid(self.prepareGid, self.callbacks.maxPreparedXacts());
+        if (hasPendingNotify(self.proc.pid)) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                message = "cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY",
+                file = "async.c", line = 1150, routine = "AtPrepare_Notify"));
+        }
+        CheckForSessionAndXactLocks(self.proc.pid);
+        let kids = s.childXids;
+        let cat = self.catalogs[0];
+        PostPrepareTransaction(self.prepareGid, xid, kids, GetUserId(), timestampNow(), cat);
+        self.prepareGid = "";
+        # the rest is cleanup: nothing of the transaction is left with the session
+        self.endTransactionStorage(true);
         safe { self.triggers.endXact(true); }
         safe { self.callbacks.endTransaction(true); }
         safe { RelationPinsReset(); }
@@ -586,6 +692,7 @@ pub class Xact {
 
     ## PushTransaction: a new subtransaction level in TBLOCK_SUBBEGIN.
     safe modifier func PushTransaction(): void {
+        self.epoch = self.epoch + 1;
         let p = self.current();
         let s = TransactionStateData();
         safe {
@@ -599,6 +706,7 @@ pub class Xact {
     }
 
     safe modifier func PopTransaction(): void {
+        self.epoch = self.epoch + 1;
         if (self.stack.length() > 1) { self.stack.pop(); }
     }
 
@@ -724,8 +832,7 @@ pub class Xact {
             s.blockState = TBLOCK_DEFAULT;
             if (s.chain) { self.restartChained(); }
         } else if (b == TBLOCK_PREPARE) {
-            # PrepareTransaction: two-phase commit needs storage; never reached (PREPARE TRANSACTION is refused)
-            self.CommitTransaction();
+            self.PrepareTransaction();
             s.blockState = TBLOCK_DEFAULT;
         } else if (b == TBLOCK_SUBBEGIN) {
             self.StartSubTransaction();
@@ -740,7 +847,7 @@ pub class Xact {
                 top.blockState = TBLOCK_DEFAULT;
                 if (top.chain) { self.restartChained(); }
             } else if (top.blockState == TBLOCK_PREPARE) {
-                self.CommitTransaction();
+                self.PrepareTransaction();
                 top.blockState = TBLOCK_DEFAULT;
             } else {
                 throw unexpectedInCommit(top.blockState, 3446);
@@ -910,6 +1017,16 @@ pub class Xact {
         var top = self.stack[0];
         top.chain = chain;
         return result;
+    }
+
+    ## PrepareTransactionBlock (PREPARE TRANSACTION): false when the transaction rolls back or there is none.
+    pub safe modifier func PrepareTransactionBlock(gid: string): bool {
+        if (not self.EndTransactionBlock(false)) { return false; }
+        var top = self.stack[0];
+        if (top.blockState != TBLOCK_END) { return false; }
+        self.prepareGid = gid;
+        top.blockState = TBLOCK_PREPARE;
+        return true;
     }
 
     ## Mark every open subtransaction for abort and the top level for the end of the block (the COMMIT /

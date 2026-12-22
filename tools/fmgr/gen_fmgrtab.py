@@ -81,7 +81,9 @@ FAMILIES = [
     # network types (E09.13)
     ("network", ["network", "mac", "mac8"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
-    ("record", ["rowtypes", "rowtypes_image", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "backend.utils.mmgr.portalmem_fmgr", "lockfuncs",
+    ("record", ["rowtypes", "rowtypes_image", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "backend.utils.mmgr.portalmem_fmgr", "lockfuncs", "multixactfuncs",
+        "backend.storage.ipc.signalfuncs",
+        "backend.access.transam.twophase_state",
         "backend.commands.asynccmds",
         "backend.commands.event_trigger_state"]),
     # full text search (tsvector.c, tsquery*.c, tsvector_op.c, tsrank.c, src/backend/tsearch)

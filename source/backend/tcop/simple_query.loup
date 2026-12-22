@@ -12,6 +12,8 @@
 # (EndCommand, NullCommand, ReadyForQuery).
 
 import system.time;
+from backend.tcop.read_only import (PreventCommandIfReadOnly);
+from backend.storage.lmgr.predicate import (setPredicateLockLimits);
 from backend.nodes.generated.nodetags import (T_DropTableSpaceStmt, T_AlterTableSpaceOptionsStmt, T_AlterTableMoveAllStmt);
 from backend.utils.fmgr.receive import (ReceiveFunctionCall);
 from backend.commands.event_trigger import (EventTriggerOnLogin, DatabaseHasLoginEventTriggers);
@@ -27,7 +29,8 @@ from backend.nodes.generated.nodetags import (T_TransactionStmt, T_SelectStmt, T
     T_CreateTableSpaceStmt, T_CreateEnumStmt, T_CreateOpClassStmt, T_CreateSeqStmt, T_AlterSeqStmt);
 from backend.utils.time.snapmgr import (MyProc);
 from backend.storage.lmgr.notify_state import (Notification, takeNotifications, setNotifyIdle, forgetAsyncBackend);
-from backend.storage.lmgr.advisorylock import (AdvisoryLockReleaseSession);
+from backend.storage.lmgr.lock import (LockReleaseSession);
+from backend.storage.lmgr.proc import (waitClock);
 from backend.commands.oncommit import (PreCommit_on_commit_actions);
 from backend.commands.tablecmds import (myTempNamespace, RemoveTempRelations);
 from backend.commands.sequence import (SeqSessionState, setRunningSeqState);
@@ -46,15 +49,17 @@ from backend.parser.gram import (GramParser, GramNode);
 from backend.parser.gram_actions import (NodeActions);
 from backend.parser.gram_support import (asList);
 from backend.parser.parse_node import (ParseEnv);
-from backend.utils.fmgr.fmgrsession import (FmgrSession, setRunningFmgrSession, BYTEA_OUTPUT_HEX, BYTEA_OUTPUT_ESCAPE);
+from backend.utils.fmgr.fmgrsession import (nextPathEpoch, FmgrSession, setRunningFmgrSession, BYTEA_OUTPUT_HEX, BYTEA_OUTPUT_ESCAPE);
 from backend.parser.analyze import (analysisEnv, parse_analyze_fixedparams);
 from backend.rewrite.rewriteHandler import (QueryRewrite);
 from backend.optimizer.util.plannerenv import (PlannerEnv, PlannerSettings, plannerSettingNames);
 from backend.optimizer.plan.planner import (standard_planner);
+from backend.utils.cache.plan_locks import (AcquireExecutorLocks);
+from backend.storage.lmgr.lock_table import (lockBackend);
 from backend.executor.execMain import (QueryDesc, ExecutorStart, ExecutorRun, ExecutorEnd, ExecutorAbortTeardown);
 from backend.executor.execnodes import (SetExecutorMemorySettings);
 from backend.access.common.printtup import (DestReceiver, PrinttupReceiver);
-from backend.access.transam.xact import (Xact, XactCallbacks, haveCurrentXact, GetCurrentTransactionNestLevel);
+from backend.access.transam.xact import (SerializableMode, Xact, XactCallbacks, haveCurrentXact, GetCurrentTransactionNestLevel);
 from backend.catalog.namespaces import (recomputeNamespacePath);
 from backend.catalog.catxact import (namespaceGeneration);
 from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
@@ -110,7 +115,7 @@ from backend.utils.mmgr.portalmem import (Portal, PortalTable, PORTAL_READY, POR
 from backend.executor.execCurrent import (PortalCurrentOf);
 from backend.executor.execnodes import (CurrentOfResolver, SetCurrentOfResolver);
 from backend.commands.portalcmds import (CursorEnv, PerformCursorOpen, PerformPortalFetch, PerformPortalClose,
-    FetchTargetPortal, PreCommitPortals, AtEndPortals, AtSubEndPortals, SetSessionPortals);
+    FetchTargetPortal, PreCommitPortals, PrePreparePortals, AtEndPortals, AtSubEndPortals, SetSessionPortals);
 from backend.tcop.pquery import (PORTAL_ONE_SELECT, PORTAL_ONE_RETURNING, PORTAL_ONE_MOD_WITH, PORTAL_UTIL_SELECT,
     PORTAL_MULTI_QUERY, ChoosePortalStrategyPlanned, PortalListGetPrimaryStmt, PlannedStmtTargetList);
 from backend.libpq.pqformat_getmsg import (MsgBuf, pq_getmsgbyte, pq_getmsgint, pq_getmsgint32, pq_getmsgbytes,
@@ -126,6 +131,11 @@ from backend.tcop.leakrepeat import (leakRepeatParserPhases, leakRepeatAnalyzePh
     leakRepeatExecutorPhases);
 
 const CURSOR_OPT_PARALLEL_OK: int = 2048;
+# Which timeout ends a session that waits for its client.
+pub const IDLE_TIMEOUT_SESSION: int = 1;
+pub const IDLE_TIMEOUT_IN_XACT: int = 2;
+pub const IDLE_TIMEOUT_XACT: int = 3;
+
 ## Seconds from 1970-01-01 to 2000-01-01 (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE days).
 const UNIX_TO_POSTGRES_EPOCH_SECS: int = 946684800;
 
@@ -199,6 +209,16 @@ pub func takeOutput(): list[bytes] {
     OUT = [];
     OUT_REPORTS = 0;
     return out;
+}
+
+## The messages a statement had produced before it waited come first again.
+pub func putBackOutput(msgs: list[bytes]): void {
+    if (msgs.length() == 0) { return; }
+    let later = OUT;
+    OUT = [];
+    OUT_REPORTS = 0;
+    for (m in msgs) { emitMessage(m); }
+    for (m in later) { emitMessage(m); }
 }
 
 ## How many messages wait in the output buffer.
@@ -470,6 +490,14 @@ pub class SessionXactCallbacks : XactCallbacks {
         }
     }
 
+    override pub func serializableMode(): SerializableMode {
+        let g = self.gucs;
+        setPredicateLockLimits(g.intValue("max_pred_locks_per_transaction"), g.intValue("max_pred_locks_per_relation"),
+            g.intValue("max_pred_locks_per_page"));
+        return SerializableMode(g.showOption("transaction_isolation") == "serializable",
+            g.boolValue("transaction_read_only"), g.boolValue("transaction_deferrable"));
+    }
+
     ## RestoreTransactionCharacteristics, through the GUCs that hold them.
     safe func setLocal(name: string, value: string): void {
         let v = VariableSetStmt();
@@ -505,6 +533,17 @@ pub class SessionXactCallbacks : XactCallbacks {
             PreCommit_on_commit_actions(cat);
         }
     }
+
+    override pub modifier func prePrepare(): void {
+        let pt = self.portals;
+        let cat = self.catalog;
+        safe {
+            PrePreparePortals(pt);
+            PreCommit_on_commit_actions(cat);
+        }
+    }
+
+    override pub func maxPreparedXacts(): int { return self.gucs.intValue("max_prepared_transactions"); }
 
     override pub modifier func subTransactionPortals(isCommit: bool, nestLevel: int): void {
         let pt = self.portals;
@@ -599,6 +638,7 @@ pub class BackendSession {
     var plannerGen: int = -1;
     var searchPathText: string = "\u0001";
     var searchPathOids: list[int] = [11];
+    var searchPathEpoch: int = 0;
     var searchPathTemp: int = 0;
     var searchPathUser: int = 0;
     var searchPathGen: int = -1;
@@ -617,6 +657,10 @@ pub class BackendSession {
     pub let portals: PortalTable;
     ## postgres.c's ignore_till_sync: an extended-protocol message failed; messages are skipped until Sync.
     pub var ignoreTillSync: bool = false;
+    ## A FATAL error was reported: the session ends.
+    pub var terminated: bool = false;
+    ## When the running command began (monotonic ns, 0: none runs).
+    var commandStart: int = 0;
 
     pub func constructor(catalog: SysCache, gucs: GucSession, user: string, dbname: string) {
         self.catalog = catalog;
@@ -689,13 +733,50 @@ pub class BackendSession {
         } catch (PgError as e) {
             printErr("LOG:  could not remove temporary relations: " + e.edata.message);
         }
-        AdvisoryLockReleaseSession(MyProc().pid);
+        LockReleaseSession(MyProc().pid);
         forgetAsyncBackend(MyProc().pid);
         self.xact.detachBackend();
     }
 
-    ## start_xact_command.
+    ## The statement is about to wait: the client gets the notices so far.
+    pub safe modifier func flushBeforeWait(): void { self.flushNotices(); }
+
+    ## The settings a wait of the running statement ends by: deadlock_timeout and lock_timeout in ms, and when
+    ## statement_timeout stops the statement (monotonic ns, 0: never).
+    pub func waitTimeouts(): list[int] {
+        var stmtEnd = 0;
+        let st = self.gucs.intValue("statement_timeout");
+        if (st > 0 and self.commandStart > 0) { stmtEnd = self.commandStart + st * 1000000; }
+        return [self.gucs.intValue("deadlock_timeout"), self.gucs.intValue("lock_timeout"), stmtEnd, self.xactEnd()];
+    }
+
+    ## When transaction_timeout ends the session (monotonic ns, 0: never).
+    func xactEnd(): int {
+        let ms = self.gucs.intValue("transaction_timeout");
+        if (ms <= 0 or not self.xact.IsTransactionState()) { return 0; }
+        return self.xact.xactStartClock + ms * 1000000;
+    }
+
+    ## The session waits for its client's next message: when a timeout ends it (monotonic ns, 0: never) and which one
+    ## (IDLE_TIMEOUT_*). `ready`: ReadyForQuery was sent.
+    pub func idleTimeout(ready: bool): list[int] {
+        let xe = self.xactEnd();
+        if (ready) {
+            if (self.xact.TransactionBlockStatusCode() == "I") {
+                let ms = self.gucs.intValue("idle_session_timeout");
+                if (ms > 0) { return [waitClock() + ms * 1000000, IDLE_TIMEOUT_SESSION]; }
+                return [0, 0];
+            }
+            let ms = self.gucs.intValue("idle_in_transaction_session_timeout");
+            let tt = self.gucs.intValue("transaction_timeout");
+            if (ms > 0) { if (tt == 0 or ms < tt) { return [waitClock() + ms * 1000000, IDLE_TIMEOUT_IN_XACT]; } }
+        }
+        return [xe, IDLE_TIMEOUT_XACT];
+    }
+
+    ## start_xact_command (which starts statement_timeout's clock).
     safe modifier func startXactCommand(): void {
+        if (self.commandStart == 0) { self.commandStart = waitClock(); }
         if (not self.xactStarted) {
             self.xact.StartTransactionCommand();
             self.xactStarted = true;
@@ -707,6 +788,7 @@ pub class BackendSession {
 
     ## finish_xact_command.
     safe modifier func finishXactCommand(): void {
+        self.commandStart = 0;
         if (self.xactStarted) {
             self.xact.CommitTransactionCommand();
             self.xactStarted = false;
@@ -746,6 +828,7 @@ pub class BackendSession {
         self.searchPathUser = userid;
         self.searchPathTemp = temp;
         self.searchPathOids = oids;
+        self.searchPathEpoch = nextPathEpoch();
         var g = self.gucs;
         safe { g.namespacePath = oids; }
         return oids;
@@ -987,8 +1070,10 @@ pub class BackendSession {
 
     ## PostgresMain's error path: report the error after the pending notices, abort the transaction.
     safe modifier func recoverFromError(e: ErrorData): void {
+        self.commandStart = 0;
         self.flushNotices();
         emitMessage(errorMessage(e));
+        if (e.severity == "FATAL") { self.terminated = true; }
         try {
             self.xact.popStatementSnapshots();
             self.xact.AbortCurrentTransaction();
@@ -1001,6 +1086,7 @@ pub class BackendSession {
 
     ## ReportChangedGUCOptions + ReadyForQuery.
     pub safe modifier func sendReadyForQuery(): void {
+        if (self.terminated) { return; }
         let reports = self.gucs.takeChangedReports();
         var i = 0;
         while (i + 1 < reports.length()) {
@@ -1041,6 +1127,8 @@ pub class BackendSession {
             }
         }
 
+        var waits = 0;
+        if (self.xact.attached) { waits = lockBackend(MyProc().pid).sleeps; }
         leakProbe("S:snapshot");
         let env = self.statementEnv(dts);
         leakProbe("S:env");
@@ -1070,6 +1158,14 @@ pub class BackendSession {
             if (query.commandType != CMD_UTILITY) {
                 pstmt = standard_planner(self.plannerEnvNow(), query, CURSOR_OPT_PARALLEL_OK);
                 leakProbe("S:plan");
+            }
+            if (takesSnapshot and self.xact.attached and qi == 1) {
+                # analysis and planning had a snapshot of their own upstream: what others committed while this
+                # statement waited for its locks is seen
+                if (lockBackend(MyProc().pid).sleeps != waits) {
+                    self.xact.popStatementSnapshots();
+                    self.pushSnapshot();
+                }
             }
             let qtag = self.execPlanned(env, pstmt, sql, None, out, CreateCommandTag(stmt));
             leakProbe("S:execPlanned");
@@ -1194,6 +1290,10 @@ pub class BackendSession {
     ## (reg* I/O, to_reg*, byteaout, pg_prepared_statements): MyDatabaseId, GetUserId(), activeSearchPath,
     ## bytea_output.
     safe modifier func statementEnv(dts: DateTimeSettings): ParseEnv {
+        if (self.xact.attached) {
+            var me = MyProc();
+            me.modes = self.gucs.modes;
+        }
         var env = analysisEnv(self.catalog, self.activeSearchPath());
         let ident = self.gucs.identity;
         setRunningIdentity(ident);
@@ -1201,6 +1301,7 @@ pub class BackendSession {
         env.userid = ident.currentUserId;
         env.sessionUserid = ident.sessionUserId;
         env.creationNamespace = self.creationNamespace;
+        env.pathEpoch = self.searchPathEpoch;
         env.dtsettings = Some(dts);
         env.dbname = self.dbname;
         env.transform_null_equals = self.gucs.boolValue("transform_null_equals");
@@ -1259,6 +1360,7 @@ pub class BackendSession {
             let u = pstmt.utilityStmt;
             let ut = nodeTag(u);
             if (ut == T_CreateTableAsStmt) {
+                PreventCommandIfReadOnly(CreateCommandTag(u));
                 var uctx = self.ctx;
                 uctx.env = Some(env);
                 uctx.sourceText = sql;
@@ -2366,6 +2468,8 @@ class SessionPlanHooks : PlanCacheHooks {
         safe { rewritten = QueryRewrite(e, q); }
         return rewritten;
     }
+
+    override pub func lockPlan(stmts: list[PlannedStmt]): void { safe { AcquireExecutorLocks(self.sess.catalog, stmts); } }
 
     override pub func planQuery(q: Query, cursorOptions: int, boundParams: ParamListInfo?): PlannedStmt {
         var s = self.sess;

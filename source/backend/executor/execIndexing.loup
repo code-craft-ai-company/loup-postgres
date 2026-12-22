@@ -7,6 +7,7 @@
 # Upstream: src/backend/executor/execIndexing.c (ExecOpenIndices, ExecCloseIndices, ExecInsertIndexTuples),
 # src/backend/utils/cache/relcache.c (RelationGetIndexAttrBitmap, for the HOT decision).
 
+from backend.access.index.predlock import (ssiWritePage);
 from backend.utils.cache.syscache import (SysCache);
 from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
 from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexInfo, RelationGetIndexList);
@@ -23,7 +24,7 @@ from backend.access.gist.gist import (gistinsert);
 from backend.access.spgist.spgdoinsert import (spginsert);
 from backend.access.gin.gininsert import (gininsert);
 from backend.access.brin.brin import (BrinInsertState, brinInsertState, brininsert);
-from backend.access.nbtree.nbtinsert import (UNIQUE_CHECK_NO, UNIQUE_CHECK_YES, BuildIndexValueDescriptionOf);
+from backend.access.nbtree.nbtinsert import (UNIQUE_CHECK_NO, UNIQUE_CHECK_YES, UNIQUE_CHECK_PARTIAL, BuildIndexValueDescriptionOf);
 from backend.executor.execnodes import (TupleDesc, TupleTableSlot, EState);
 from backend.access.table.tableam import (heapTupleDesc);
 from backend.catalog.generated.pg_index_d import (Anum_pg_index_indisexclusion);
@@ -44,11 +45,13 @@ from backend.utils.cache.lsyscache import (get_opcode);
 from backend.utils.fmgr.fmgr import (fmgr_info);
 from backend.utils.fmgr.fmgrapi import (FunctionCallInfo);
 from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_DIRTY);
+from backend.storage.lmgr.lmgr import (XactLockTableWait, SpeculativeInsertionWait, XLTW_RecheckExclusionConstr);
 from backend.utils.errcodes import (ERRCODE_EXCLUSION_VIOLATION, ERRCODE_CHECK_VIOLATION, ERRCODE_INTERNAL_ERROR);
 from backend.utils.error.elog import (makeError);
 from backend.utils.cache.lsyscache import (getBaseType, get_typtype);
 from backend.utils.adt.rangetypes import (RangeIsEmpty);
 from backend.utils.adt.multirangetypes import (MultirangeIsEmpty);
+from backend.access.transam.xact import (GetCurrentTransactionId);
 
 ## The indexes of one table, opened once per statement (ExecOpenIndices's ResultRelInfo arrays).
 pub class IndexTargets {
@@ -64,6 +67,8 @@ pub class IndexTargets {
     ## By heap attnum - 1: the column is used by some index that blocks HOT updates (RelationGetIndexAttrBitmap's
     ## INDEX_ATTR_BITMAP_HOT_BLOCKING).
     pub var indexedAttrs: list[bool] = [];
+    ## The columns of unique indexes a foreign key can reference (INDEX_ATTR_BITMAP_KEY), by attnum - 1.
+    pub var keyAttrs: list[bool] = [];
     ## By heap attnum - 1: the column is used by some summarizing (BRIN) index (INDEX_ATTR_BITMAP_SUMMARIZED).
     pub var summarizedAttrs: list[bool] = [];
     ## Per index: the insert state of a BRIN index (brininsert's BrinInsertState), None for the others.
@@ -78,6 +83,7 @@ pub class IndexTargets {
         self.slot = TupleTableSlot(heapTupleDesc(heap));
         for (var i = 0; i < heap.natts; i = i + 1) {
             self.indexedAttrs.push(false);
+            self.keyAttrs.push(false);
             self.summarizedAttrs.push(false);
         }
     }
@@ -122,6 +128,12 @@ pub safe func ExecOpenIndices(cache: SysCache, heap: Relation): IndexTargets {
         let st = BuildIndexExprState(cache, info, estate);
         t.exprStates.push(st);
         if (not st.simple) { t.needSlot = true; }
+        if (info.isUnique and st.simple) {
+            for (var i = 0; i < info.nkeyatts; i = i + 1) {
+                let a = info.indkey[i];
+                if (a > 0 and a <= t.keyAttrs.length()) { t.keyAttrs[a - 1] = true; }
+            }
+        }
         for (a in info.indkey) {
             if (a > 0 and a <= t.indexedAttrs.length()) {
                 if (summarizing) {
@@ -156,18 +168,62 @@ pub safe func ExecOpenIndices(cache: SysCache, heap: Relation): IndexTargets {
 ## ExecInsertIndexTuples: an entry in every index for the row version at `tid`.
 pub safe func ExecInsertIndexTuples(cache: SysCache, targets: IndexTargets, values: list[int], refs: list[Datum],
         isnull: list[bool], tid: int, indexUnchanged: bool): void {
-    insertIndexTuplesOf(cache, targets, values, refs, isnull, tid, indexUnchanged, false);
+    insertIndexTuplesOf(cache, targets, values, refs, isnull, tid, indexUnchanged, false, false, NO_ARBITERS);
+}
+
+## ExecInsertIndexTuples with EIIT_NO_DUPE_ERROR, for a speculative insertion: a possible conflict in one of the arbiter
+## indexes (none named: every index) is no error; whether there was one (specConflict).
+pub safe func ExecInsertIndexTuplesNoDupe(cache: SysCache, targets: IndexTargets, values: list[int],
+        refs: list[Datum], isnull: list[bool], tid: int, arbiters: list[int]): bool {
+    return insertIndexTuplesOf(cache, targets, values, refs, isnull, tid, false, false, true, arbiters);
+}
+
+let NO_ARBITERS: list[int] = [];
+
+func isArbiterIndex(arbiters: list[int], indexoid: int): bool {
+    if (arbiters.length() == 0) { return true; }
+    for (a in arbiters) { if (a == indexoid) { return true; } }
+    return false;
+}
+
+## The exclusion constraint check after the insertion into index k. With `quiet` a conflict is the result and only an
+## older transaction's speculative insertion is waited for (CEOUC_LIVELOCK_PREVENTING_WAIT).
+safe func checkExclusionOf(cache: SysCache, targets: IndexTargets, k: int, vals: list[int], refs: list[Datum],
+        nulls: list[bool], tid: int, quiet: bool): bool {
+    let excl = targets.exclOps[k];
+    if (excl.length() == 0) { return false; }
+    let info = targets.infos[k];
+    let index = targets.rels[k];
+    let desc = targets.descs[k];
+    if (not quiet) {
+        check_exclusion_constraint(cache, targets.heap, index, info, desc, excl, vals, refs, nulls, tid, false);
+        return false;
+    }
+    if (indexIsWithoutOverlaps(info)) { ExecWithoutOverlapsNotEmpty(cache, targets.heap, info, vals, refs, nulls); }
+    if (not info.nullsNotDistinct) {
+        for (var i = 0; i < info.nkeyatts; i = i + 1) { if (nulls[i]) { return false; } }
+    }
+    while (true) {
+        let found = findExclusionConflict(cache, targets.heap, index, info, desc, excl, vals, refs, tid);
+        if (found.tid < 0) { return false; }
+        if (found.xwait == 0 or found.token == 0) { return true; }
+        if (GetCurrentTransactionId() >= found.xwait) { return true; }
+        SpeculativeInsertionWait(found.xwait, found.token);
+    }
+    return true;
 }
 
 ## ExecInsertIndexTuples with onlySummarizing: entries only in the summarizing (BRIN) indexes, after a HOT update
 ## that changed a column they use (TU_Summarizing).
 pub safe func ExecInsertSummarizingIndexTuples(cache: SysCache, targets: IndexTargets, values: list[int],
         refs: list[Datum], isnull: list[bool], tid: int): void {
-    insertIndexTuplesOf(cache, targets, values, refs, isnull, tid, false, true);
+    insertIndexTuplesOf(cache, targets, values, refs, isnull, tid, false, true, false, NO_ARBITERS);
 }
 
 safe func insertIndexTuplesOf(cache: SysCache, targets: IndexTargets, values: list[int], refs: list[Datum],
-        isnull: list[bool], tid: int, indexUnchanged: bool, onlySummarizing: bool): void {
+        isnull: list[bool], tid: int, indexUnchanged: bool, onlySummarizing: bool, noDupErr: bool,
+        arbiters: list[int]): bool {
+    var specConflict = false;
     var slot = targets.slot;
     if (targets.needSlot) {
         slot.clear();
@@ -201,13 +257,11 @@ safe func insertIndexTuplesOf(cache: SysCache, targets: IndexTargets, values: li
             rs = iv.refs;
             ns = iv.nulls;
         }
-        let excl = targets.exclOps[k];
+        var quiet = false;
+        if (noDupErr) { quiet = isArbiterIndex(arbiters, info.indexoid); }
         if (info.relam == 405) {
             hashinsert(info, targets.rels[k], vals, rs, ns, tid);
-            if (excl.length() > 0) {
-                check_exclusion_constraint(cache, targets.heap, targets.rels[k], info, targets.descs[k], excl,
-                    vals, rs, ns, tid, false);
-            }
+            if (checkExclusionOf(cache, targets, k, vals, rs, ns, tid, quiet)) { specConflict = true; }
             continue;
         }
         if (info.relam == 2742) {
@@ -216,39 +270,39 @@ safe func insertIndexTuplesOf(cache: SysCache, targets: IndexTargets, values: li
         }
         match targets.brinStates[k] {
             Some(bs) => {
+                ssiWritePage(targets.rels[k], -1);
                 brininsert(bs, targets.rels[k], vals, rs, ns, tid);
                 continue;
             }
             None => { }
         }
         if (info.relam == 4000) {
+            ssiWritePage(targets.rels[k], -1);
             spginsert(cache, info, targets.rels[k], vals, rs, ns, tid);
-            if (excl.length() > 0) {
-                check_exclusion_constraint(cache, targets.heap, targets.rels[k], info, targets.descs[k], excl,
-                    vals, rs, ns, tid, false);
-            }
+            if (checkExclusionOf(cache, targets, k, vals, rs, ns, tid, quiet)) { specConflict = true; }
             continue;
         }
         match targets.gistStates[k] {
             Some(g) => {
                 gistinsert(g, targets.rels[k], vals, rs, ns, tid);
-                if (excl.length() > 0) {
-                    check_exclusion_constraint(cache, targets.heap, targets.rels[k], info, targets.descs[k], excl,
-                        vals, rs, ns, tid, false);
-                }
+                if (checkExclusionOf(cache, targets, k, vals, rs, ns, tid, quiet)) { specConflict = true; }
                 continue;
             }
             None => { }
         }
         var check = UNIQUE_CHECK_NO;
-        if (info.isUnique) { check = UNIQUE_CHECK_YES; }
-        btinsert(cache, info, targets.descs[k], targets.heap, targets.rels[k], vals, rs, ns, tid, check,
-            indexUnchanged);
-        if (excl.length() > 0) {
-            check_exclusion_constraint(cache, targets.heap, targets.rels[k], info, targets.descs[k], excl, vals, rs,
-                ns, tid, false);
+        if (info.isUnique) {
+            check = UNIQUE_CHECK_YES;
+            if (quiet) { check = UNIQUE_CHECK_PARTIAL; }
         }
+        let isUnique = btinsert(cache, info, targets.descs[k], targets.heap, targets.rels[k], vals, rs, ns, tid, check,
+            indexUnchanged);
+        if (check == UNIQUE_CHECK_PARTIAL) {
+            if (not isUnique) { specConflict = true; }
+        }
+        if (checkExclusionOf(cache, targets, k, vals, rs, ns, tid, quiet)) { specConflict = true; }
     }
+    return specConflict;
 }
 
 ## ExecCheckIndexConstraints: the TID of a live row that conflicts with (values, refs, isnull) in one of the
@@ -316,6 +370,14 @@ pub safe func ExecIndexedColumnsUnchanged(targets: IndexTargets, oldValues: list
         oldNulls: list[bool], values: list[int], refs: list[Datum], isnull: list[bool],
         byval: list[bool]): bool {
     let attrs = targets.indexedAttrs;
+    return attrsUnchanged(attrs, oldValues, oldRefs, oldNulls, values, refs, isnull, byval);
+}
+
+## Whether the columns a foreign key can reference are unchanged by an update (it needs a weaker row lock then).
+pub safe func ExecKeyColumnsUnchanged(targets: IndexTargets, oldValues: list[int], oldRefs: list[Datum],
+        oldNulls: list[bool], values: list[int], refs: list[Datum], isnull: list[bool],
+        byval: list[bool]): bool {
+    let attrs = targets.keyAttrs;
     return attrsUnchanged(attrs, oldValues, oldRefs, oldNulls, values, refs, isnull, byval);
 }
 
@@ -395,8 +457,7 @@ safe func exclusionScanKeys(cache: SysCache, info: IndexRelInfo, exclOps: list[i
 ## check_exclusion_constraint: raises when a row other than the one at `tid` (live, or inserted or deleted by a
 ## transaction in progress) has index values that conflict with (vals, refs, nulls) under every exclusion
 ## operator. `newIndex`: the check of CREATE INDEX / REINDEX (IndexCheckExclusion), with its message. A
-## conflicting row of a transaction in progress counts as a conflict (upstream waits for the transaction and
-## looks again).
+## transaction that is inserting or deleting a conflicting row is waited for.
 pub safe func check_exclusion_constraint(cache: SysCache, heap: Relation, index: Relation, info: IndexRelInfo,
         itupDesc: TupleDesc, exclOps: list[int], vals: list[int], refs: list[Datum], nulls: list[bool], tid: int,
         newIndex: bool): void {
@@ -405,7 +466,7 @@ pub safe func check_exclusion_constraint(cache: SysCache, heap: Relation, index:
     if (not info.nullsNotDistinct) {
         for (var i = 0; i < info.nkeyatts; i = i + 1) { if (nulls[i]) { return; } }
     }
-    let found = findExclusionConflict(cache, heap, index, info, itupDesc, exclOps, vals, refs, tid);
+    let found = awaitExclusionConflict(cache, heap, index, info, itupDesc, exclOps, vals, refs, tid);
     if (found.tid >= 0) {
         let errorNew = BuildIndexValueDescriptionOf(cache, heap, info.indexoid, info, vals, refs, nulls);
         let exv = found.vals;
@@ -440,6 +501,9 @@ pub class ExclConflict {
     pub var vals: list[int] = [];
     pub var refs: list[Datum] = [];
     pub var nulls: list[bool] = [];
+    ## The transaction still inserting or deleting it (0: none), and the token when the insertion is speculative.
+    pub var xwait: int = 0;
+    pub var token: int = 0;
     pub func constructor() { }
 }
 
@@ -462,6 +526,9 @@ safe func findExclusionConflict(cache: SysCache, heap: Relation, index: Relation
         let ex = FormIndexDatum(edits: st, edits: slot);
         if (scan.recheck and not exclusionRecheck(info, keys, ex, vals, refs)) { continue; }
         out.tid = scan.tid;
+        out.xwait = dirty.dirtyXmin;
+        if (out.xwait == 0) { out.xwait = dirty.dirtyXmax; }
+        out.token = dirty.speculativeToken;
         out.vals = ex.vals;
         out.refs = ex.refs;
         out.nulls = ex.nulls;
@@ -469,6 +536,21 @@ safe func findExclusionConflict(cache: SysCache, heap: Relation, index: Relation
     }
     scan.end();
     return out;
+}
+
+## findExclusionConflict, again after each wait for a transaction that is inserting or deleting the row it found.
+safe func awaitExclusionConflict(cache: SysCache, heap: Relation, index: Relation, info: IndexRelInfo,
+        itupDesc: TupleDesc, exclOps: list[int], vals: list[int], refs: list[Datum], tid: int): ExclConflict {
+    while (true) {
+        let found = findExclusionConflict(cache, heap, index, info, itupDesc, exclOps, vals, refs, tid);
+        if (found.tid < 0 or found.xwait == 0) { return found; }
+        if (found.token != 0) {
+            SpeculativeInsertionWait(found.xwait, found.token);
+            continue;
+        }
+        XactLockTableWait(found.xwait, XLTW_RecheckExclusionConstr, found.tid / 65536, found.tid % 65536, heap.relname);
+    }
+    return ExclConflict();
 }
 
 ## Whether the existing entry `ex` really conflicts (a lossy index's recheck of every exclusion operator).
@@ -491,7 +573,7 @@ pub safe func exclusionConflict(cache: SysCache, heap: Relation, index: Relation
     if (not info.nullsNotDistinct) {
         for (var i = 0; i < info.nkeyatts; i = i + 1) { if (nulls[i]) { return -1; } }
     }
-    let found = findExclusionConflict(cache, heap, index, info, itupDesc, exclOps, vals, refs, tid);
+    let found = awaitExclusionConflict(cache, heap, index, info, itupDesc, exclOps, vals, refs, tid);
     return found.tid;
 }
 

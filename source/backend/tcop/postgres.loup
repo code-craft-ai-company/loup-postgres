@@ -14,8 +14,13 @@ from backend.utils.misc.guc import (GucSession);
 from backend.utils.error.elog import (PgError);
 from backend.catalog.catstore import (CatalogVersion);
 from backend.utils.cache.syscache import (SysCache, sysCacheFor);
-from backend.storage.lmgr.notify_state import (setNotifyIdle, idleBackendsToNotify, takeNotifications);
-from backend.tcop.simple_query import (notificationResponse, BackendSession, takeOutput, parameterStatus, pendingOutputCount,
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.notify_state import (setNotifyIdle);
+from backend.storage.lmgr.proc import (cancelBackend);
+from backend.tcop.statement_stack import (setIdleTimeout, runStatementWork, WORK_SIMPLE_QUERY, WORK_EXTENDED, WORK_FUNCTION_CALL,
+    WORK_COPY_DONE, WORK_COPY_FAIL, WORK_LOGIN, WORK_END,
+    addBackendConn, forgetBackendConn, serveIdleBackends);
+from backend.tcop.simple_query import (notificationResponse, BackendSession, takeOutput, parameterStatus,
     pendingOutputHasReport);
 from backend.catalog.catxact import (installCatalogStore, hasCatalogStore, catalogStore);
 from backend.commands.dbcommands import (databaseSettings);
@@ -98,34 +103,6 @@ safe func ensureCatalogStores(base: CatalogVersion): void {
     installCatalogStore(1, base);
     installCatalogStore(4, base);
     installCatalogStore(5, base);
-}
-
-class BackendConn {
-    pub let pid: int;
-    pub let conn: PqConn;
-
-    pub func constructor(pid: int, conn: PqConn) {
-        self.pid = pid;
-        self.conn = conn;
-    }
-}
-
-# The connections of the sessions in their message loops, for notifications from other sessions.
-var BACKEND_CONNS: list[BackendConn] = [];
-
-func backendConn(pid: int): PqConn? {
-    for (b in BACKEND_CONNS) {
-        if (b.pid == pid) { return Some(b.conn); }
-    }
-    return None;
-}
-
-func forgetBackendConn(pid: int): void {
-    var kept: list[BackendConn] = [];
-    for (b in BACKEND_CONNS) {
-        if (b.pid != pid) { kept.push(b); }
-    }
-    BACKEND_CONNS = kept;
 }
 
 struct DatabaseRow {
@@ -265,8 +242,7 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
                 let key = InMsg("", body);
                 let skip = key.take(8);
                 if (ctx.matches(target, key.take(body.length() - 8))) {
-                    # Nothing can be cancelled yet: no statement runs long enough (E01.4).
-                    printErr("LOG:  cancel request for backend " + target.to_string());
+                    safe { cancelBackend(target); }
                 }
             }
             return 0 - 1;
@@ -455,29 +431,32 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     safe { g.takeChangedReports(); }
     leakProbe("conn:reports");
     var sess = BackendSession(sysCacheFor(catalogStore(dbOid).current), g, user, database);
-    safe { sess.attach(pid, dbOid); }
-    var loggedIn = true;
-    safe { loggedIn = sess.fireLoginEventTriggers(); }
+    safe {
+        sess.attach(pid, dbOid);
+        lockBackend(pid).roleId = roleRow.oid;
+    }
+    let loggedIn = await runStatementWork(conn, sess, WORK_LOGIN, 0, "", bytesFromInts([]));
     for (m in takeOutput()) { out.push(m); }
     if (not loggedIn) {
-        safe { sess.endSession(); }
+        await runStatementWork(conn, sess, WORK_END, 0, "", bytesFromInts([]));
         await conn.sendAll(out);
         return pid;
     }
     out.push(readyForQuery("I"));
     await conn.sendAll(out);
     leakProbe("conn:session");
-    BACKEND_CONNS.push(BackendConn(pid, conn));
+    addBackendConn(pid, conn);
+    var failure = "";
     try {
         await messageLoop(conn, sess, pid);
     } catch (Exception as x) {
-        forgetBackendConn(pid);
-        safe { sess.endSession(); }
-        throw x;
+        failure = x.message;
+        if (failure == "") { failure = "the message loop failed"; }
     }
     forgetBackendConn(pid);
     leakProbe("conn:loop");
-    safe { sess.endSession(); }
+    await runStatementWork(conn, sess, WORK_END, 0, "", bytesFromInts([]));
+    if (failure != "") { throw Exception(failure); }
     leakProbe("conn:endSession");
     return pid;
 }
@@ -485,8 +464,12 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
 ## PostgresMain's frontend message loop; returns when the client terminates or the connection breaks.
 async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[void] {
     var sess = sess0;
+    # replies that wait for the Sync
+    var held: list[bytes] = [];
     # --- PostgresMain: the frontend message loop ---
+    var ready = true;
     while (true) {
+        setIdleTimeout(myPid, sess.idleTimeout(ready));
         let t = await conn.readExact(1);
         if (t.length() < 1) {
             return;
@@ -504,7 +487,11 @@ async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[vo
         if (body.length() < len - 4) {
             return;
         }
+        if (lockBackend(myPid).procDie) { return; }
+        setIdleTimeout(myPid, [0, 0]);
         let kind = t[0];
+        ready = kind == 81 or kind == 83 or kind == 70 or kind == 99 or kind == 102;
+        if (sess.inCopyIn()) { ready = kind != 100; }
         leakProbe("message");
         safe { setNotifyIdle(myPid, false); }
         if (kind == 88) {
@@ -519,7 +506,7 @@ async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[vo
             # 'Q' simple query
             let q = InMsg("Q", body);
             let sql = q.cstring();
-            safe { sess.execSimpleQuery(sql); }
+            await runStatementWork(conn, sess, WORK_SIMPLE_QUERY, 0, sql, bytesFromInts([]));
             leakProbe("Q:done");
             await conn.sendAll(takeOutput());
             leakProbe("Q:sent");
@@ -527,27 +514,31 @@ async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[vo
             # the extended query protocol: Parse/Bind/Describe/Execute/Close/Flush/Sync. The replies wait for the
             # Sync or Flush (or a full buffer).
             if (kind == 83) { safe { sess.ignoreTillSync = false; } }
-            safe { sess.execExtendedMessage(kind, bytesFromInts(body)); }
+            await runStatementWork(conn, sess, WORK_EXTENDED, kind, "", bytesFromInts(body));
             leakProbe("ext:done:" + bytesFromInts([kind]).toString());
-            if (kind == 83 or kind == 72 or pendingOutputCount() >= 256 or pendingOutputHasReport()) {
-                await conn.sendAll(takeOutput());
+            let hasReport = pendingOutputHasReport();
+            for (m in takeOutput()) { held.push(m); }
+            if (kind == 83 or kind == 72 or held.length() >= 256 or hasReport) {
+                let ready = held;
+                held = [];
+                await conn.sendAll(ready);
                 leakProbe("ext:sent");
             }
         } else if (kind == 70) {
             # FunctionCall (fastpath)
-            safe { sess.execFunctionCall(bytesFromInts(body)); }
+            await runStatementWork(conn, sess, WORK_FUNCTION_CALL, 0, "", bytesFromInts(body));
             await conn.sendAll(takeOutput());
         } else if ((kind == 100 or kind == 99 or kind == 102) and sess.inCopyIn()) {
             # the COPY FROM STDIN sub-protocol
             if (kind == 100) {
                 safe { sess.copyData(bytesFromInts(body)); }
             } else if (kind == 99) {
-                safe { sess.copyDone(); }
+                await runStatementWork(conn, sess, WORK_COPY_DONE, 0, "", bytesFromInts([]));
                 await conn.sendAll(takeOutput());
             } else {
                 let fm = InMsg("f", body);
                 let reason = fm.cstring();
-                safe { sess.copyFail(reason); }
+                await runStatementWork(conn, sess, WORK_COPY_FAIL, 0, reason, bytesFromInts([]));
                 await conn.sendAll(takeOutput());
             }
         } else if (kind == 100 or kind == 99 or kind == 102) {
@@ -557,15 +548,9 @@ async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[vo
                 "invalid frontend message type " + kind.to_string())));
             return;
         }
-        # SignalBackends: the notifications this session has committed go to the sessions waiting for their client
-        for (pid in idleBackendsToNotify()) {
-            var msgs: list[bytes] = [];
-            safe { for (n in takeNotifications(pid)) { msgs.push(notificationResponse(n)); } }
-            match (backendConn(pid)) {
-                Some(c) => { await c.sendAll(msgs); }
-                None => {}
-            }
-        }
+        await serveIdleBackends();
+        if (sess.inCopyIn()) { ready = false; }
+        if (sess.terminated) { return; }
     }
 }
 

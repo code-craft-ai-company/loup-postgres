@@ -1,0 +1,136 @@
+@mode(host.dual)
+
+# What CREATE INDEX, REINDEX and DROP INDEX CONCURRENTLY share: session locks that outlive their transactions, the waits
+# for the transactions that may still use an index as it was, and the pg_index flags.
+# Upstream: src/backend/commands/indexcmds.c (WaitForOlderSnapshots, set_indexsafe_procflags),
+# src/backend/storage/lmgr/lmgr.c (LockRelationIdForSession, WaitForLockersMultiple), src/backend/catalog/index.c
+# (index_set_state_flags, validate_index, index_concurrently_set_dead).
+
+from backend.catalog.catstore import (Datum);
+from backend.catalog.catxact import (CatalogTupleUpdate, isSharedCatalog);
+from backend.catalog.index import (index_build);
+from backend.catalog.rellock import (AcceptInvalidationMessages);
+from backend.commands.indexcmds_partition import (pgIndexTuple);
+from backend.commands.relfilenumber import (RelationSetNewRelfilenumber);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indrelid, Anum_pg_index_indisvalid,
+    Anum_pg_index_indisready, Anum_pg_index_indislive, Anum_pg_index_indexprs, Anum_pg_index_indpred);
+from backend.access.transam.xact import (CommandCounterIncrement, CommitAndStartTransaction, TakeStatementSnapshot);
+from backend.storage.lmgr.lock_table import (AccessExclusiveLock, ShareLock, ShareUpdateExclusiveLock, lockBackend);
+from backend.storage.lmgr.lock import (LockAcquire, LockRelease, VirtualXactLock);
+from backend.storage.lmgr.lmgr import (WaitForLockers, relationLockTag);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.error.elog import (PgError);
+from backend.utils.time.snapmgr import (MyProc, BackendsWithOldSnapshots, GetActiveSnapshot, PROC_IN_SAFE_IC);
+
+## LockRelationIdForSession(..., ShareUpdateExclusiveLock) of each relation.
+pub safe func lockForSession(relids: list[int]): void {
+    let pid = MyProc().pid;
+    for (r in relids) {
+        LockAcquire(pid, relationLockTag(r, isSharedCatalog(r)), ShareUpdateExclusiveLock, true, false);
+    }
+}
+
+pub safe func unlockForSession(relids: list[int]): void {
+    let pid = MyProc().pid;
+    for (r in relids) { LockRelease(pid, relationLockTag(r, isSharedCatalog(r)), ShareUpdateExclusiveLock, true); }
+}
+
+## Commit, then wait in a new transaction until every transaction with a lock on one of the tables that conflicts with
+## `mode` has ended. The snapshot is taken afterwards. Returns whether there was anything to wait for.
+pub safe func commitAndWaitForLockers(cache: SysCache, heapids: list[int], mode: int): bool {
+    CommitAndStartTransaction();
+    let pid = MyProc().pid;
+    let before = lockBackend(pid).sleeps;
+    for (h in heapids) { WaitForLockers(h, isSharedCatalog(h), mode); }
+    let waited = lockBackend(pid).sleeps != before;
+    AcceptInvalidationMessages(cache);
+    TakeStatementSnapshot();
+    return waited;
+}
+
+## Commit, then WaitForOlderSnapshots(limitXmin) without a snapshot of our own.
+pub safe func commitAndWaitForOlderSnapshots(cache: SysCache, limitXmin: int): void {
+    CommitAndStartTransaction();
+    waitForOlderSnapshots(limitXmin);
+    AcceptInvalidationMessages(cache);
+    TakeStatementSnapshot();
+}
+
+## WaitForOlderSnapshots.
+pub safe func waitForOlderSnapshots(limitXmin: int): void {
+    let pid = MyProc().pid;
+    for (p in BackendsWithOldSnapshots(limitXmin)) {
+        # one that is gone by the time it is its turn need not be waited for
+        var still = false;
+        for (q in BackendsWithOldSnapshots(limitXmin)) { if (q == p) { still = true; } }
+        if (not still) { continue; }
+        let be = lockBackend(p);
+        VirtualXactLock(pid, be.procNumber, be.lxid, true);
+    }
+}
+
+## set_indexsafe_procflags, when the index has neither expressions nor a predicate: other concurrent builds need not
+## wait for this one.
+pub safe func setIndexSafe(cache: SysCache, indexoid: int): void {
+    let it = pgIndexTuple(cache, indexoid);
+    if (it.isNull(Anum_pg_index_indexprs) and it.isNull(Anum_pg_index_indpred)) {
+        var p = MyProc();
+        p.statusFlags = p.statusFlags | PROC_IN_SAFE_IC;
+    }
+}
+
+## index_set_state_flags.
+pub safe func setIndexStateFlags(cache: SysCache, indexoid: int, valid: bool, ready: bool, live: bool): void {
+    let it = pgIndexTuple(cache, indexoid);
+    var vals: list[Datum] = [];
+    var n = 1;
+    for (x in it.values) {
+        var v = x;
+        if (n == Anum_pg_index_indisvalid) { v = Datum.Bool(valid); }
+        if (n == Anum_pg_index_indisready) { v = Datum.Bool(ready); }
+        if (n == Anum_pg_index_indislive) { v = Datum.Bool(live); }
+        vals.push(v);
+        n = n + 1;
+    }
+    CatalogTupleUpdate(cache, MyProc().pid, it, vals);
+    CommandCounterIncrement();
+}
+
+## The phases of a concurrent build once the empty index is committed: wait for the writers that do not know the index,
+## build it, let it take inserts, wait for the writers that did not fill it, and add what they left out
+## (validate_index: built anew here, since a build cannot be interrupted by them). Returns the xmin of the snapshot
+## that saw the index complete.
+pub safe func buildConcurrently(cache: SysCache, heapid: int, indexoid: int): int {
+    commitAndWaitForLockers(cache, [heapid], ShareLock);
+    setIndexSafe(cache, indexoid);
+    let pid = MyProc().pid;
+    let before = lockBackend(pid).sleeps;
+    index_build(cache, heapid, indexoid);
+    # a function of the index waited: others have written to the table meanwhile
+    var missed = lockBackend(pid).sleeps != before;
+    setIndexStateFlags(cache, indexoid, false, true, true);
+    if (commitAndWaitForLockers(cache, [heapid], ShareLock)) { missed = true; }
+    setIndexSafe(cache, indexoid);
+    if (missed) {
+        RelationSetNewRelfilenumber(cache, indexoid, -1);
+        index_build(cache, heapid, indexoid);
+    }
+    return GetActiveSnapshot().xmin;
+}
+
+## index_drop's concurrent part: the index is no longer used by queries, then no longer filled, each time after the
+## transactions that may still do so have ended.
+pub safe func retireIndexConcurrently(cache: SysCache, indexoid: int): void {
+    let heapid = pgIndexTuple(cache, indexoid).getOid(Anum_pg_index_indrelid);
+    lockForSession([heapid, indexoid]);
+    try {
+        setIndexStateFlags(cache, indexoid, false, true, true);
+        commitAndWaitForLockers(cache, [heapid], AccessExclusiveLock);
+        setIndexStateFlags(cache, indexoid, false, false, false);
+        commitAndWaitForLockers(cache, [heapid], AccessExclusiveLock);
+    } catch (PgError as e) {
+        unlockForSession([heapid, indexoid]);
+        throw e;
+    }
+    unlockForSession([heapid, indexoid]);
+}

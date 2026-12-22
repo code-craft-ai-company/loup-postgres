@@ -1,0 +1,133 @@
+@mode(host.dual)
+
+# Locking a row for the executor: heap_lock_tuple, then (READ COMMITTED) the way along the update chain to the row's
+# latest version, which is locked instead.
+# Upstream: src/backend/access/heap/heapam_handler.c (heapam_tuple_lock).
+
+from backend.storage.page.bufpage import (PageGetMaxOffsetNumber, ItemIdIsNormal, ItemIdGetOffset);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage);
+from backend.access.common.heaptuple import (htXmin, htCtidBlock, htCtidPos);
+from backend.access.heap.heapam import (heap_lock_tuple, TM_FailureData, tmfdMovedPartitions, MOVED_BLOCK, MOVED_POS);
+from backend.access.heap.heapam_visibility import (HeapTupleSatisfiesDirty, HeapTupleHeaderGetCmin,
+    HeapTupleHeaderGetUpdateXid, TM_Updated, TM_Deleted, TM_SelfModified, TM_WouldBlock);
+from backend.access.heap.tuplock import (LockWaitBlock, LockWaitSkip);
+from backend.storage.lmgr.lmgr import (XactLockTableWait, ConditionalXactLockTableWait, XLTW_FetchUpdated);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_DIRTY, TransactionIdIsCurrentTransactionId);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_T_R_SERIALIZATION_FAILURE, ERRCODE_LOCK_NOT_AVAILABLE,
+    ERRCODE_DATA_CORRUPTED);
+
+## What one look at a version of the chain found.
+const CHAIN_GONE: int = 0;
+const CHAIN_WAIT: int = 1;
+const CHAIN_SELF: int = 2;
+const CHAIN_LOCK: int = 3;
+const CHAIN_NEXT: int = 4;
+
+class ChainStep {
+    pub var tid: int = 0;
+    pub var priorXmax: int = 0;
+    pub var waitXid: int = 0;
+    pub var cmin: int = 0;
+    pub func constructor() { }
+}
+
+## The version at st.tid, whose predecessor's updater is st.priorXmax: what heapam_tuple_lock does next.
+safe func chainLook(rel: Relation, st0: ChainStep, cid: int): int {
+    var st = st0;
+    let blk = st.tid / 65536;
+    let pos = st.tid % 65536;
+    if (blk >= rel.br.nblocks) { return CHAIN_GONE; }
+    let buf = ReadBuffer(rel.br, blk);
+    var page = BufferGetPage(buf);
+    if (pos < 1 or pos > PageGetMaxOffsetNumber(page) or not ItemIdIsNormal(page, pos)) {
+        ReleaseBuffer(buf);
+        return CHAIN_GONE;
+    }
+    let off = ItemIdGetOffset(page, pos);
+    let dirty = Snapshot(SNAPSHOT_DIRTY);
+    let visible = HeapTupleSatisfiesDirty(edits: page, off, dirty);
+    let xmin = htXmin(page, off);
+    let cmin = visible and TransactionIdIsCurrentTransactionId(st.priorXmax);
+    if (cmin) { st.cmin = HeapTupleHeaderGetCmin(page, off); }
+    let nextBlk = htCtidBlock(page, off);
+    let nextPos = htCtidPos(page, off);
+    let updater = HeapTupleHeaderGetUpdateXid(page, off);
+    ReleaseBuffer(buf);
+    # another row took the place of the version, or the whole update chain was undone
+    if (xmin != st.priorXmax) { return CHAIN_GONE; }
+    if (visible) {
+        if (dirty.dirtyXmin != 0) {
+            throw PgError(makeError(ERRCODE_DATA_CORRUPTED, "t_xmin " + dirty.dirtyXmin.to_string()
+                + " is uncommitted in tuple (" + blk.to_string() + "," + pos.to_string() + ") to be updated in table \""
+                + rel.relname + "\"", "heapam_handler.c", 348, "heapam_tuple_lock"));
+        }
+        if (dirty.dirtyXmax != 0) {
+            st.waitXid = dirty.dirtyXmax;
+            return CHAIN_WAIT;
+        }
+        if (cmin and st.cmin >= cid) { return CHAIN_SELF; }
+        return CHAIN_LOCK;
+    }
+    if (nextBlk == blk and nextPos == pos) { return CHAIN_GONE; }
+    st.tid = nextBlk * 65536 + nextPos;
+    st.priorXmax = updater;
+    return CHAIN_NEXT;
+}
+
+## heapam_tuple_lock: lock the row at `tid` for command `cid`. With `findLast` (TUPLE_LOCK_FLAG_FIND_LAST_VERSION) a
+## row that another transaction updated is followed to its latest version. `followUpdates` is
+## TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS. tmfd.tid is the version locked, tmfd.traversed whether it is a later one.
+pub safe func heapam_tuple_lock(rel: Relation, tid: int, cid: int, mode: int, waitPolicy: int, findLast: bool,
+        followUpdates: bool, edits tmfd: TM_FailureData): int {
+    tmfd.traversed = false;
+    tmfd.tid = tid;
+    var cur = tid;
+    while (true) {
+        let result = heap_lock_tuple(rel, cur / 65536, cur % 65536, cid, mode, waitPolicy, followUpdates, edits: tmfd);
+        tmfd.tid = cur;
+        if (result != TM_Updated or not findLast) { return result; }
+        let next = tmfd.ctidBlk * 65536 + tmfd.ctidPos;
+        # the row was deleted, not updated
+        if (next == cur) { return TM_Deleted; }
+        var st = ChainStep();
+        st.tid = next;
+        st.priorXmax = tmfd.xmax;
+        tmfd.traversed = true;
+        let r = followChain(rel, st, cid, waitPolicy);
+        tmfd.tid = st.tid;
+        if (r == TM_SelfModified) {
+            tmfd.xmax = st.priorXmax;
+            tmfd.cmax = st.cmin;
+        }
+        if (r != TM_Updated) { return r; }
+        cur = st.tid;
+    }
+    return TM_Deleted;
+}
+
+## The loop along the chain from st.tid; TM_Updated: st.tid is the version to lock.
+safe func followChain(rel: Relation, st: ChainStep, cid: int, waitPolicy: int): int {
+    while (true) {
+        if (st.tid == MOVED_BLOCK * 65536 + MOVED_POS) {
+            throw PgError(makeError(ERRCODE_T_R_SERIALIZATION_FAILURE,
+                "tuple to be locked was already moved to another partition due to concurrent update",
+                "heapam_handler.c", 322, "heapam_tuple_lock"));
+        }
+        let what = chainLook(rel, st, cid);
+        if (what == CHAIN_GONE) { return TM_Deleted; }
+        if (what == CHAIN_SELF) { return TM_SelfModified; }
+        if (what == CHAIN_LOCK) { return TM_Updated; }
+        if (what == CHAIN_WAIT) {
+            if (waitPolicy == LockWaitBlock) {
+                XactLockTableWait(st.waitXid, XLTW_FetchUpdated, st.tid / 65536, st.tid % 65536, rel.relname);
+            } else if (not ConditionalXactLockTableWait(st.waitXid)) {
+                if (waitPolicy == LockWaitSkip) { return TM_WouldBlock; }
+                throw PgError(makeError(ERRCODE_LOCK_NOT_AVAILABLE, "could not obtain lock on row in relation \""
+                    + rel.relname + "\"", "heapam_handler.c", 377, "heapam_tuple_lock"));
+            }
+        }
+    }
+    return TM_Deleted;
+}

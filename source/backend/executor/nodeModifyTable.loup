@@ -9,11 +9,14 @@
 #
 # An INSERT into a partitioned table routes each row to its leaf partition (backend.executor.execPartition); an
 # inherited UPDATE / DELETE has one result relation per leaf target, picked by the subplan's junk tableoid, and an
-# UPDATE whose new row leaves its partition moves it (ExecCrossPartitionUpdate). No ON CONFLICT or MERGE yet. Its triggers fire through
-# backend.commands.trigger_exec (ExecBR*/ExecAR*/ExecBS*/ExecAS* Triggers). Rows updated or deleted concurrently by another session's open transaction need tuple locks
-# (E04.10 / E05.11): heap_update / heap_delete report them as not supported. A row this command already
-# changed is skipped (TM_SelfModified), one a later command of the transaction changed is an error, as
-# upstream.
+# UPDATE whose new row leaves its partition moves it (ExecCrossPartitionUpdate). Its triggers fire through
+# backend.commands.trigger_exec (ExecBR*/ExecAR*/ExecBS*/ExecAS* Triggers).
+#
+# heap_update / heap_delete wait for another transaction that changed the row. If that one committed, READ COMMITTED
+# locks the row's latest version, evaluates the query again for it (EvalPlanQual, backend.executor.execEPQ) and
+# updates or deletes that version if it still qualifies; the higher isolation levels raise a serialization error. A row
+# this command already changed is skipped (TM_SelfModified), one a later command of the transaction changed is an
+# error.
 
 from backend.nodes.nodes import (Node, NodeList, listLength);
 from backend.nodes.list import (listCells, listInts, list_nth, makeList);
@@ -42,22 +45,29 @@ from backend.catalog.heap import (classTuple, relationCheckTuples);
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_relchecks);
 from backend.access.common.heaptuple import (HeapDesc, HeapTuple, heap_form_tuple);
 from backend.access.common.printtup import (OutputFuncs);
-from backend.executor.execIndexing import (IndexTargets, ExecOpenIndices, ExecInsertIndexTuples,
-    ExecIndexedColumnsUnchanged, ExecCheckIndexConstraints, ExecSummarizedColumnsUnchanged,
+from backend.executor.execIndexing import (IndexTargets, ExecOpenIndices, ExecInsertIndexTuples, ExecInsertIndexTuplesNoDupe,
+    ExecIndexedColumnsUnchanged, ExecKeyColumnsUnchanged, ExecCheckIndexConstraints, ExecSummarizedColumnsUnchanged,
     ExecInsertSummarizingIndexTuples);
-from backend.access.heap.heapam import (heap_insert, heap_update, heap_delete, heap_fetch, HeapSlotDeformer,
+from backend.access.heap.heapam import (heap_insert_speculative, heap_finish_speculative,
+    heap_abort_speculative, heap_insert, heap_update, heap_delete_part, heap_fetch, HeapSlotDeformer,
     TM_FailureData);
+from backend.access.heap.heapam_tuple_lock import (heapam_tuple_lock);
+from backend.access.heap.tuplock import (LockTupleKeyShare, LockTupleShare, LockTupleNoKeyExclusive,
+    LockTupleExclusive, LockWaitBlock);
+from backend.executor.execEPQ import (EPQState, buildAuxRowMarks, fetchAny);
 from backend.access.heap.hio import (BulkInsertState);
 from backend.access.heap.heapam_visibility import (TM_Ok, TM_SelfModified, TM_Updated, TM_Deleted, TM_Invisible);
 from backend.access.table.tableam import (heapTupleDesc, isCatalogStoreRelation);
 from backend.access.table.catalog_dml import (CatalogTarget);
-from backend.access.transam.xact import (GetCurrentCommandId);
+from backend.access.transam.xact import (GetCurrentTransactionId, GetCurrentCommandId);
 from backend.utils.cache.relcache import (Relation, RelationIdGetRelation, errtablecol, errtableconstraint, errtable);
 from backend.executor.execReplication import (CheckCmdReplicaIdentity);
 from backend.utils.cache.syscache import (SysCache);
-from backend.utils.time.snapmgr import (GetActiveSnapshot, Snapshot, SNAPSHOT_DIRTY, TransactionIdIsCurrentTransactionId);
-from backend.access.heap.heapam_visibility import (HeapTupleHeaderGetCmin);
-from backend.nodes.generated.node_enums import (ONCONFLICT_NOTHING, ONCONFLICT_UPDATE, ONCONFLICT_SELECT);
+from backend.utils.time.snapmgr import (GetActiveSnapshot, Snapshot, SNAPSHOT_ANY,
+    TransactionIdIsCurrentTransactionId, IsolationUsesXactSnapshot);
+from backend.access.heap.heapam_visibility import (HeapTupleSatisfiesVisibility);
+from backend.nodes.generated.node_enums import (ONCONFLICT_NOTHING, ONCONFLICT_UPDATE, ONCONFLICT_SELECT,
+    LCS_NONE, LCS_FORKEYSHARE, LCS_FORSHARE, LCS_FORNOKEYUPDATE);
 from backend.nodes.makefuncs import (makeTargetEntry);
 from backend.catalog.pg_inherits import (get_partition_ancestors);
 from backend.utils.fmgr.datum import (Datum, noRef, datumComposite, compositeRefs);
@@ -77,11 +87,12 @@ from backend.executor.execPartition import (PartitionTupleRouting, PartitionChec
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_relispartition);
 from backend.commands.trigger_types import (TRIGGER_EVENT_INSERT, TRIGGER_EVENT_UPDATE, TRIGGER_EVENT_DELETE,
     TRIGGER_TYPE_INSERT, TRIGGER_TYPE_UPDATE, TRIGGER_TYPE_DELETE, TRIGGER_TYPE_ROW, TRIGGER_TYPE_INSTEAD,
-    TRIGGER_TYPE_BEFORE);
+    TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_AFTER);
 from backend.utils.errcodes import (ERRCODE_NOT_NULL_VIOLATION, ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
     ERRCODE_INTERNAL_ERROR, ERRCODE_CHECK_VIOLATION, ERRCODE_WRONG_OBJECT_TYPE, ERRCODE_WITH_CHECK_OPTION_VIOLATION,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_CARDINALITY_VIOLATION, ERRCODE_INSUFFICIENT_PRIVILEGE,
-    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_T_R_SERIALIZATION_FAILURE);
+from backend.storage.lmgr.lmgr import (SpeculativeInsertionLockAcquire, SpeculativeInsertionLockRelease);
 
 # ---------------------------------------------------------------- row routines
 
@@ -420,6 +431,37 @@ pub safe func ExecInsertRow(cache: SysCache, rel: Relation, desc: TupleDesc, val
     return tup;
 }
 
+var SPECULATIVE_TOKEN: list[int] = [0];
+
+## SpeculativeInsertionLockAcquire's token: never 0.
+func nextSpeculativeToken(): int {
+    var t = SPECULATIVE_TOKEN[0] + 1;
+    if (t > 4294967295) { t = 1; }
+    SPECULATIVE_TOKEN[0] = t;
+    return t;
+}
+
+## ExecInsert's speculative insertion: the row and its index entries, whose readers wait for the token; the stored
+## tuple, or None when an arbiter index had the key already, and the row was taken back.
+safe func insertSpeculatively(cache: SysCache, rel: Relation, ix: IndexTargets, cid: int, values: list[int],
+        refs: list[Datum], nulls: list[bool], arbiters: list[int]): Option[HeapTuple] {
+    let xid = GetCurrentTransactionId();
+    let token = nextSpeculativeToken();
+    SpeculativeInsertionLockAcquire(xid, token);
+    let tup = heap_form_tuple(rel.desc, values, refs, nulls);
+    heap_insert_speculative(rel, tup, cid, token);
+    let conflict = ExecInsertIndexTuplesNoDupe(cache, ix, values, refs, nulls, tup.blk * 65536 + tup.posid, arbiters);
+    if (conflict) {
+        heap_abort_speculative(rel, tup.blk, tup.posid);
+    } else {
+        heap_finish_speculative(rel, tup.blk, tup.posid);
+    }
+    # whoever waits looks at the tuple again
+    SpeculativeInsertionLockRelease(xid, token);
+    if (conflict) { return None; }
+    return Some(tup);
+}
+
 ## The (block, offset) of a ctid datum (6 bytes: block high and low halves, offset; each little-endian).
 pub func ctidOf(d: Datum): list[int] {
     match d {
@@ -522,6 +564,8 @@ class InsertedRowDeformer : SlotDeformer {
 ## row that needs them.
 pub class ResultRel {
     pub var relid: int;
+    ## ri_RangeTableIndex (0: a partition that tuple routing or ON CONFLICT opened).
+    pub var rti: int = 0;
     pub var rel: Relation;
     pub var desc: TupleDesc;
     ## An inheritance child's rows in its parent's layout (the transition tables' tuple conversion; a
@@ -766,6 +810,9 @@ pub class PartitionRouter {
     pub var routedRefs: list[Datum] = [];
     pub var routedNulls: list[bool] = [];
     pub var routedLeaf: int = 0;
+    ## Its place in the leaf.
+    pub var routedBlk: int = -1;
+    pub var routedOff: int = 0;
     ## INSERT ... ON CONFLICT: the statement's arbiter indexes; a routed row that conflicts is not inserted, and
     ## the conflicting row's TID and partition are left in conflictTid / conflictLeaf (the proposed row, in the
     ## partition's layout, in routedValues/...).
@@ -900,27 +947,57 @@ pub class PartitionRouter {
             var pc = leaf.partCheck;
             ExecPartitionCheck(cache, lrel, ldesc, lv, lr, ln, edits: pc, view);
         }
+        return self.insertIntoLeaf(leaf, lv, lr, ln);
+    }
+
+    ## ExecInsert's `vlock` loop: the routed row whose conflicting row went away is tried again (its BEFORE ROW
+    ## triggers have fired).
+    pub safe modifier func retryInsert(): bool {
+        let leaf = self.leafFor(self.conflictLeaf);
+        let lv = self.routedValues;
+        let lr = self.routedRefs;
+        let ln = self.routedNulls;
+        self.conflictTid = -1;
+        return self.insertIntoLeaf(leaf, lv, lr, ln);
+    }
+
+    ## Insert the row, in the partition's layout, unless ON CONFLICT finds a conflicting one.
+    safe modifier func insertIntoLeaf(leaf: LeafTarget, lv: list[int], lr: list[Datum], ln: list[bool]): bool {
+        let cache = self.cache;
+        let leafOid = leaf.rel.relid;
+        let view = leaf.view;
+        let lrel = leaf.rel;
+        var specTuple: Option[HeapTuple] = None;
         if (self.ocEnabled) {
             # ON CONFLICT's pre-check, in the partition's arbiter indexes
             let oix = leaf.indexTargets;
             if (oix.any()) {
                 let arb = self.leafArbiters(leaf);
-                let ctid = ExecCheckIndexConstraints(cache, oix, lv, lr, ln, arb);
-                if (ctid >= 0) {
-                    self.conflictTid = ctid;
-                    self.conflictLeaf = leafOid;
-                    self.routedValues = lv;
-                    self.routedRefs = lr;
-                    self.routedNulls = ln;
-                    return false;
+                while (specTuple == None) {
+                    let ctid = ExecCheckIndexConstraints(cache, oix, lv, lr, ln, arb);
+                    if (ctid >= 0) {
+                        self.conflictTid = ctid;
+                        self.conflictLeaf = leafOid;
+                        self.routedValues = lv;
+                        self.routedRefs = lr;
+                        self.routedNulls = ln;
+                        return false;
+                    }
+                    specTuple = insertSpeculatively(cache, lrel, oix, self.cid, lv, lr, ln, arb);
                 }
             }
         }
-        let tup = heap_form_tuple(lrel.desc, lv, lr, ln);
-        heap_insert(lrel, tup, self.cid, 0, self.bistate);
-        var ix = leaf.indexTargets;
-        if (ix.any()) {
-            ExecInsertIndexTuples(cache, ix, lv, lr, ln, tup.blk * 65536 + tup.posid, false);
+        var tup: HeapTuple;
+        match (specTuple) {
+            Some(st) => { tup = st; }
+            None => {
+                tup = heap_form_tuple(lrel.desc, lv, lr, ln);
+                heap_insert(lrel, tup, self.cid, 0, self.bistate);
+                var ix = leaf.indexTargets;
+                if (ix.any()) {
+                    ExecInsertIndexTuples(cache, ix, lv, lr, ln, tup.blk * 65536 + tup.posid, false);
+                }
+            }
         }
         if (leaf.hasTriggers) {
             match (leaf.triggers) {
@@ -948,9 +1025,19 @@ pub class PartitionRouter {
             self.routedNulls = ln;
         }
         self.routedLeaf = leafOid;
+        self.routedBlk = tup.blk;
+        self.routedOff = tup.posid;
         return true;
     }
 }
+
+# What updateRow, deleteRow and onConflict did: nothing; changed the row; moved it to another partition; found that a
+# concurrent transaction changed it and that its latest version is to be tried; or, for MERGE, only that it changed.
+const CHANGE_NONE: int = 0;
+const CHANGE_DONE: int = 1;
+const CHANGE_MOVED: int = 2;
+const CHANGE_RETRY: int = 3;
+const CHANGE_TM: int = 4;
 
 pub class ModifyTableState : PlanState {
     var operation: int = 0;
@@ -971,9 +1058,25 @@ pub class ModifyTableState : PlanState {
     var rootTriggers: Option[ResultRelTriggers] = None;
     var bistate: Option[BulkInsertState] = None;
     var done: bool = false;
+    ## The recheck state (mt_epqstate), made when a row first needs it, and the subplan row being processed (its
+    ## origslot).
+    var epq: EPQState? = None;
+    var planRow: TupleTableSlot;
+    ## CHANGE_RETRY's row: the version now locked and the subplan's row for it. CHANGE_TM's result.
+    var retryTid: list[int] = [];
+    var retryRow: TupleTableSlot;
+    var changeTm: int = 0;
+    ## MERGE: whether the target row still matches after a concurrent update (ExecMergeMatched's *matched), and the
+    ## subplan row whose NOT MATCHED BY TARGET action is still to run (mt_merge_pending_not_matched).
+    var mergeStillMatched: bool = false;
+    var mergePending: Option[TupleTableSlot] = None;
+    ## ON CONFLICT DO SELECT's lock strength (oc_LockStrength).
+    var ocLockStrength: int = 0;
     ## ModifyTable.canSetTag: only the statement's own ModifyTable counts its rows into es_processed.
     var canSetTag: bool = true;
     ## Tuple routing (an INSERT into a partitioned table, or an UPDATE moving rows between partitions).
+    ## The root's triggers, for rows moving between partitions that foreign keys reference.
+    var crossRootTriggers: Option[ResultRelTriggers] = None;
     var router: Option[PartitionRouter] = None;
     ## The columns the statement sets in the root relation (attnums; failing-row descriptions).
     var rootPermCols: list[int] = [];
@@ -1024,6 +1127,8 @@ pub class ModifyTableState : PlanState {
         self.rootRel = rootRel;
         self.rootDesc = heapTupleDesc(rootRel);
         self.subplan = subplan;
+        self.planRow = TupleTableSlot(self.rootDesc);
+        self.retryRow = self.planRow;
         self.ocSet = ExprState();
         self.ocWhere = ExprState();
         self.ocExisting = TupleTableSlot(self.rootDesc);
@@ -1171,24 +1276,115 @@ pub class ModifyTableState : PlanState {
         self.mergeRetBase = ri * 3;
         var econtext = self.ps_ExprContext;
         econtext.ecxt_outertuple = planSlot;
-        let matched = not planSlot.isnull[self.ctidCol];
-        var tid: list[int] = [-1, 0];
-        var wantKind = MERGE_WHEN_NOT_MATCHED_BY_TARGET;
-        if (matched) {
-            tid = self.fetchOld(rr, planSlot);
-            # a target row gone since the scan (a concurrent delete) has nothing to act on
-            if (tid[0] < 0) { return false; }
-            econtext.ecxt_scantuple = rr.oldSlot;
-            wantKind = MERGE_WHEN_MATCHED;
-            if (self.mergeHasJoinCond[ri]) {
-                var jc = self.mergeJoinCond[ri];
-                if (not ExecQual(edits: jc, edits: econtext)) { wantKind = MERGE_WHEN_NOT_MATCHED_BY_SOURCE; }
-            }
-        } else {
-            var os = rr.oldSlot;
-            os.clear();
-            econtext.ecxt_scantuple = rr.oldSlot;
+        if (planSlot.isnull[self.ctidCol]) { return self.mergeNotMatched(rr, planSlot); }
+        self.mergeStillMatched = true;
+        let changed = self.mergeMatched(rr, planSlot);
+        if (not self.mergeStillMatched) {
+            # a concurrent change turned the MATCHED row into a NOT MATCHED one. When it also had a NOT MATCHED BY
+            # SOURCE action, whose RETURNING row comes first, the NOT MATCHED BY TARGET one waits for the next call.
+            if (not changed) { return self.mergeNotMatched(rr, planSlot); }
+            self.mergePending = Some(planSlot);
         }
+        return changed;
+    }
+
+    ## ExecMergeNotMatched.
+    safe modifier func mergeNotMatched(rr: ResultRel, planSlot: TupleTableSlot): bool {
+        self.mergeRetBase = self.lastRel * 3;
+        var os = rr.oldSlot;
+        os.clear();
+        let none: list[int] = [-1, 0];
+        return self.mergeAct(rr, planSlot, none, MERGE_WHEN_NOT_MATCHED_BY_TARGET) == CHANGE_DONE;
+    }
+
+    ## ExecMergeMatched, whether a row was updated or deleted; mergeStillMatched is its *matched.
+    safe modifier func mergeMatched(rr: ResultRel, planSlot: TupleTableSlot): bool {
+        let ri = self.lastRel;
+        var econtext = self.ps_ExprContext;
+        var tid = self.fetchOld(rr, planSlot);
+        if (tid[0] < 0) { return false; }
+        econtext.ecxt_scantuple = rr.oldSlot;
+        var kind = MERGE_WHEN_MATCHED;
+        if (self.mergeHasJoinCond[ri]) {
+            var jc = self.mergeJoinCond[ri];
+            if (not ExecQual(edits: jc, edits: econtext)) { kind = MERGE_WHEN_NOT_MATCHED_BY_SOURCE; }
+        }
+        while (true) {
+            let r = self.mergeAct(rr, planSlot, tid, kind);
+            if (r != CHANGE_TM) { return r != CHANGE_NONE; }
+            let xactSnap = IsolationUsesXactSnapshot();
+            if (self.changeTm == TM_Deleted) {
+                if (xactSnap) { throw serializationError("delete", 3593, "ExecMergeMatched"); }
+                if (kind == MERGE_WHEN_MATCHED) { self.mergeStillMatched = false; }
+                return false;
+            }
+            # TM_Updated: lock the latest version and look at the actions again
+            if (xactSnap) { throw serializationError("update", 3619, "ExecMergeMatched"); }
+            var cols: list[int] = [];
+            for (a in self.mergeActions) {
+                if (a.rel != ri) { continue; }
+                for (c in a.updateColnos) { cols.push(c); }
+            }
+            let all = self.allUpdatedCols(rr, cols, false);
+            let mode = self.updateLockMode(rr, all);
+            var fd = TM_FailureData();
+            let rel = rr.rel;
+            let res = heapam_tuple_lock(rel, tid[0] * 65536 + tid[1], self.cid, mode, LockWaitBlock, true, false,
+                edits: fd);
+            if (res == TM_Deleted) {
+                if (kind == MERGE_WHEN_MATCHED) { self.mergeStillMatched = false; }
+                return false;
+            }
+            if (res == TM_SelfModified) { throw self.mergeSelfModified(fd, 3785, 3791, 3799); }
+            if (res != TM_Ok) { throw lockStatusError(res, 3804, "ExecMergeMatched"); }
+            tid = [fd.tid / 65536, fd.tid % 65536];
+            if (kind == MERGE_WHEN_MATCHED) {
+                let e = self.epqState();
+                var x = e;
+                x.setOrig(planSlot);
+                x.fetchTest(rel, rr.rti, fd.tid);
+                let row = x.evaluate(rr.rti);
+                if (row.empty) { return false; }
+                var still = not row.isnull[self.ctidCol];
+                self.fetchOldAt(rr, tid);
+                econtext.ecxt_scantuple = rr.oldSlot;
+                econtext.ecxt_outertuple = planSlot;
+                if (still and self.mergeHasJoinCond[ri]) {
+                    var jc = self.mergeJoinCond[ri];
+                    still = ExecQual(edits: jc, edits: econtext);
+                }
+                if (not still) {
+                    self.mergeStillMatched = false;
+                    kind = MERGE_WHEN_NOT_MATCHED_BY_SOURCE;
+                    self.countSplitMergeRow(ri);
+                }
+            } else {
+                self.fetchOldAt(rr, tid);
+            }
+        }
+        return false;
+    }
+
+    ## A MATCHED row that a concurrent update split into a NOT MATCHED BY SOURCE and a NOT MATCHED BY TARGET one
+    ## counts twice in EXPLAIN ANALYZE's rows of the subplan, when both have actions.
+    safe modifier func countSplitMergeRow(ri: int): void {
+        var bySource = false;
+        var byTarget = false;
+        for (a in self.mergeActions) {
+            if (a.rel != ri) { continue; }
+            if (a.matchKind == MERGE_WHEN_NOT_MATCHED_BY_SOURCE) { bySource = true; }
+            if (a.matchKind == MERGE_WHEN_NOT_MATCHED_BY_TARGET) { byTarget = true; }
+        }
+        var sp = self.subplan;
+        if (bySource and byTarget and sp.instrumented) { sp.instr_tuplecount = sp.instr_tuplecount + 1.0; }
+    }
+
+    ## The first action of kind `wantKind` whose condition holds, on the target row at `tid` (in rr.oldSlot):
+    ## CHANGE_NONE, CHANGE_DONE, or CHANGE_TM when a concurrent transaction changed the row.
+    safe modifier func mergeAct(rr: ResultRel, planSlot: TupleTableSlot, tid: list[int], wantKind: int): int {
+        let ri = self.lastRel;
+        let matched = wantKind != MERGE_WHEN_NOT_MATCHED_BY_TARGET;
+        var econtext = self.ps_ExprContext;
         for (st0 in self.mergeActions) {
             if (st0.rel != ri or st0.matchKind != wantKind) { continue; }
             var st = st0;
@@ -1198,7 +1394,7 @@ pub class ModifyTableState : PlanState {
                 if (not ExecQual(edits: st.qual, edits: econtext)) { continue; }
             }
             self.mergeKind = mergeKindIndex(st.commandType);
-            if (st.commandType == CMD_NOTHING) { return false; }
+            if (st.commandType == CMD_NOTHING) { return CHANGE_NONE; }
             # ExecMergeMatched: the target row must pass the USING quals of the UPDATE / DELETE policies, checked
             # once the WHEN condition holds (the UPDATE policies' WITH CHECK is updateRow's)
             if (matched and (st.commandType == CMD_UPDATE or st.commandType == CMD_DELETE)) {
@@ -1216,16 +1412,17 @@ pub class ModifyTableState : PlanState {
                 match (self.mergeRoot) {
                     Some(root) => {
                         self.mergeRetBase = self.resultRels.length() * 3;
-                        return self.execInsert(root, newSlot);
+                        return changeOf(self.execInsert(root, newSlot));
                     }
                     None => {}
                 }
-                return self.execInsert(rr, newSlot);
+                return changeOf(self.execInsert(rr, newSlot));
             }
             if (st.commandType == CMD_DELETE) {
-                if (not self.deleteRow(rr, tid)) { return false; }
+                let dres = self.deleteRow(rr, tid, false);
+                if (dres != CHANGE_DONE) { return dres; }
                 if (rr.hasReturning) { econtext.ecxt_scantuple = rr.oldSlot; }
-                return true;
+                return CHANGE_DONE;
             }
             # UPDATE: the old row with the assigned columns
             let setSlot = ExecProject(edits: st.proj, edits: econtext);
@@ -1249,17 +1446,17 @@ pub class ModifyTableState : PlanState {
             }
             let ucols = st.updateColnos;
             let res = self.updateRow(rr, tid, edits: values, edits: refs, edits: nulls, ucols, false);
-            if (res == 0) { return false; }
-            if (res == 2) { return true; }
+            if (res == CHANGE_MOVED) { return CHANGE_DONE; }
+            if (res != CHANGE_DONE) { return res; }
             self.execWithCheckOptions(WCO_VIEW_CHECK, rr, values, refs, nulls);
             if (rr.hasReturning) {
                 var r = rr;
                 r.storeRow(values, refs, nulls, rr.relid);
                 self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
             }
-            return true;
+            return CHANGE_DONE;
         }
-        return false;
+        return CHANGE_NONE;
     }
 
     ## fireBSTriggers / fireASTriggers of a MERGE: the statement triggers of each subcommand kind present.
@@ -1286,6 +1483,7 @@ pub class ModifyTableState : PlanState {
     ## ExecInitModifyTable's ON CONFLICT part.
     pub safe modifier func initOnConflict(mt: ModifyTable): void {
         self.ocAction = mt.onConflictAction;
+        self.ocLockStrength = mt.onConflictLockStrength;
         self.ocArbiters = listInts(mt.arbiterIndexes);
         let ctx = buildContext(self);
         let rootDesc = self.rootDesc;
@@ -1352,32 +1550,94 @@ pub class ModifyTableState : PlanState {
         return rr;
     }
 
+    ## ExecOnConflictLockRow: false when the row was updated or deleted meanwhile (the insertion starts over).
+    safe modifier func lockConflictRow(rel: Relation, ctid: int, mode: int): bool {
+        var fd = TM_FailureData();
+        let r = heapam_tuple_lock(rel, ctid, self.cid, mode, LockWaitBlock, false, false, edits: fd);
+        if (r == TM_Ok) { return true; }
+        if (r == TM_Invisible) {
+            # a row this command inserted (or updated) cannot be changed again
+            var s = TupleTableSlot(self.rootDesc);
+            let d = HeapSlotDeformer(rel.desc, rel.relid);
+            let any = Snapshot(SNAPSHOT_ANY);
+            if (heap_fetch(rel, ctid / 65536, ctid % 65536, any, d, edits: s)) {
+                if (TransactionIdIsCurrentTransactionId(htXmin(d.page, d.off))) {
+                    var what = "ON CONFLICT DO SELECT";
+                    if (self.ocAction == ONCONFLICT_UPDATE) { what = "ON CONFLICT DO UPDATE"; }
+                    throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CARDINALITY_VIOLATION,
+                        message = what + " command cannot affect row a second time",
+                        hint = "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+                        file = "nodeModifyTable.c", line = 2833, routine = "ExecOnConflictLockRow"));
+                }
+            }
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "attempted to lock invisible tuple", "nodeModifyTable.c",
+                2841, "ExecOnConflictLockRow"));
+        }
+        if (r == TM_SelfModified) {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "unexpected self-updated tuple", "nodeModifyTable.c", 2851,
+                "ExecOnConflictLockRow"));
+        }
+        let xactSnap = IsolationUsesXactSnapshot();
+        if (r == TM_Updated) {
+            if (xactSnap) { throw serializationError("update", 2856, "ExecOnConflictLockRow"); }
+            return false;
+        }
+        if (r == TM_Deleted) {
+            if (xactSnap) { throw serializationError("delete", 2872, "ExecOnConflictLockRow"); }
+            return false;
+        }
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "unrecognized table_tuple_lock status: " + r.to_string(),
+            "nodeModifyTable.c", 2881, "ExecOnConflictLockRow"));
+    }
+
     ## ExecOnConflictUpdate / ExecOnConflictSelect (DO NOTHING just skips the row): the proposed row, in
     ## `target`'s layout, conflicts with the row at `ctid` of `target` (the statement's target `rr`, or the
-    ## partition the row was routed to). Whether a row was updated or selected (RETURNING sees it).
+    ## partition the row was routed to). CHANGE_DONE when a row was updated or selected (RETURNING sees it),
+    ## CHANGE_RETRY when the conflicting row went away.
     safe modifier func onConflict(rr: ResultRel, target: ResultRel, ctid: int, values: list[int], refs: list[Datum],
-            nulls: list[bool]): bool {
-        self.countTuples2();
-        if (self.ocAction == ONCONFLICT_NOTHING) { return false; }
+            nulls: list[bool]): int {
         let cache = self.state.es_catalog;
         var t = target;
         var os = target.oldSlot;
         os.clear();
         let deformer = target.deformer;
-        if (not heap_fetch(target.rel, ctid / 65536, ctid % 65536, Snapshot(SNAPSHOT_DIRTY), deformer, edits: os)) {
-            return false;
+        let trel = target.rel;
+        if (self.ocAction == ONCONFLICT_NOTHING) {
+            # ExecCheckTIDVisible
+            if (IsolationUsesXactSnapshot()) {
+                if (not fetchAny(trel, ctid, os)) {
+                    throw notExpected("failed to fetch conflicting tuple for ON CONFLICT");
+                }
+                checkTupleVisible(deformer);
+            }
+            self.countTuples2();
+            return CHANGE_NONE;
         }
-        # ExecOnConflictLockRow: a row this command inserted (or updated) cannot be changed again
+        # the SET list's columns in the target's layout
+        var cols = self.ocCols;
+        if (target.view.routed) {
+            let fromRoot = t.mapFromRoot(cache, self.rootRel.relid);
+            var tc: list[int] = [];
+            for (var j = 0; j < fromRoot.length(); j = j + 1) {
+                for (a in self.ocCols) { if (fromRoot[j] == a) { tc.push(j + 1); } }
+            }
+            cols = tc;
+        }
+        # lock the existing row (DO SELECT without FOR ... does not)
+        var mode = LockTupleExclusive;
+        if (self.ocAction == ONCONFLICT_UPDATE) {
+            let all = self.allUpdatedCols(target, cols, true);
+            mode = self.updateLockMode(target, all);
+        } else {
+            mode = lockModeOfStrength(self.ocLockStrength);
+        }
+        if (self.ocAction == ONCONFLICT_UPDATE or self.ocLockStrength != LCS_NONE) {
+            if (not self.lockConflictRow(trel, ctid, mode)) { return CHANGE_RETRY; }
+        }
+        if (not fetchAny(trel, ctid, os)) { throw notExpected("failed to fetch conflicting tuple for ON CONFLICT"); }
+        checkTupleVisible(deformer);
+        self.countTuples2();
         let xmin = htXmin(deformer.page, deformer.off);
-        if (TransactionIdIsCurrentTransactionId(xmin) and
-            HeapTupleHeaderGetCmin(deformer.page, deformer.off) >= self.cid) {
-            var what = "ON CONFLICT DO SELECT";
-            if (self.ocAction == ONCONFLICT_UPDATE) { what = "ON CONFLICT DO UPDATE"; }
-            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CARDINALITY_VIOLATION,
-                message = what + " command cannot affect row a second time",
-                hint = "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
-                file = "nodeModifyTable.c", line = 2833, routine = "ExecOnConflictLockRow"));
-        }
         if (target.hasTriggers) { t.setOldXmin(xmin); }
         slot_getallattrs(edits: os);
         var oldv: list[int] = [];
@@ -1434,7 +1694,7 @@ pub class ModifyTableState : PlanState {
             var w = self.ocWhere;
             if (not ExecQual(edits: w, edits: ec)) {
                 self.countFiltered1();
-                return false;
+                return CHANGE_NONE;
             }
         }
         var r = rr;
@@ -1444,7 +1704,7 @@ pub class ModifyTableState : PlanState {
                 r.storeRow(ev, er, en, target.relid);
                 self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
             }
-            return true;
+            return CHANGE_DONE;
         }
         # DO UPDATE: the SET list over the existing row and EXCLUDED
         var sp = self.ocSet;
@@ -1459,22 +1719,16 @@ pub class ModifyTableState : PlanState {
             nn[attno - 1] = ss.isnull[k];
             k = k + 1;
         }
-        var cols = self.ocCols;
         if (routed) {
             let fromRoot = t.mapFromRoot(cache, self.rootRel.relid);
             let c3 = convertRow(fromRoot, nv, nr, nn);
             nv = c3.values;
             nr = c3.refs;
             nn = c3.nulls;
-            var tc: list[int] = [];
-            for (var j = 0; j < fromRoot.length(); j = j + 1) {
-                for (a in self.ocCols) { if (fromRoot[j] == a) { tc.push(j + 1); } }
-            }
-            cols = tc;
         }
         let tid = [ctid / 65536, ctid % 65536];
         let res = self.updateRow(target, tid, edits: nv, edits: nr, edits: nn, cols, true);
-        if (res == 0) { return false; }
+        if (res != CHANGE_DONE) { return CHANGE_NONE; }
         # WITH CHECK OPTION and RETURNING of the new row, in the statement target's layout
         var bv = nv;
         var br = nr;
@@ -1493,7 +1747,7 @@ pub class ModifyTableState : PlanState {
             r.storeRow(bv, br, bn, target.relid);
             self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
         }
-        return true;
+        return CHANGE_DONE;
     }
 
     pub modifier func addResultRel(rr: ResultRel): void {
@@ -1724,6 +1978,19 @@ pub class ModifyTableState : PlanState {
             }
         }
         while (not self.done) {
+            if (self.mergePending != None) {
+                # the NOT MATCHED BY TARGET action execMerge put off
+                let pend: TupleTableSlot = self.mergePending!;
+                self.mergePending = None;
+                self.planRow = pend;
+                let prr = self.resultRels[self.lastRel];
+                let done = self.mergeNotMatched(prr, pend);
+                if (done) {
+                    let out = self.changedRow(prr, pend);
+                    if (prr.hasReturning) { return out; }
+                }
+                continue;
+            }
             let planSlot = ExecProcNode(self.subplan);
             if (planSlot.empty) {
                 self.done = true;
@@ -1751,6 +2018,7 @@ pub class ModifyTableState : PlanState {
             }
             slot_getallattrs(edits: planSlot);
             self.ocReturningOld = false;
+            self.planRow = planSlot;
             let rr = self.resultRelFor(planSlot);
             var changed = false;
             if (rr.isView and self.operation != CMD_MERGE) {
@@ -1765,30 +2033,35 @@ pub class ModifyTableState : PlanState {
                 changed = self.execDelete(rr, planSlot, true);
             }
             if (changed) {
-                if (self.canSetTag) { self.state.es_processed = self.state.es_processed + 1; }
-                if (self.operation == CMD_MERGE) {
-                    if (self.mergeKind == 0) {
-                        self.mergeInserted = self.mergeInserted + 1.0;
-                    } else if (self.mergeKind == 1) {
-                        self.mergeUpdated = self.mergeUpdated + 1.0;
-                    } else {
-                        self.mergeDeleted = self.mergeDeleted + 1.0;
-                    }
-                }
-                if (rr.hasReturning) {
-                    self.ps_ExprContext.ecxt_outertuple = planSlot;
-                    self.setReturningRows(rr);
-                    if (self.operation == CMD_MERGE) {
-                        var mret = self.mergeReturning[self.mergeRetBase + self.mergeKind];
-                        return ExecProject(edits: mret, edits: self.ps_ExprContext);
-                    }
-                    var ret = rr.returning;
-                    return ExecProject(edits: ret, edits: self.ps_ExprContext);
-                }
+                let out = self.changedRow(rr, planSlot);
+                if (rr.hasReturning) { return out; }
             }
         }
         self.ps_ResultTupleSlot.clear();
         return self.ps_ResultTupleSlot;
+    }
+
+    ## A row was changed: count it, and its RETURNING row (when there is a RETURNING list).
+    safe modifier func changedRow(rr: ResultRel, planSlot: TupleTableSlot): TupleTableSlot {
+        if (self.canSetTag) { self.state.es_processed = self.state.es_processed + 1; }
+        if (self.operation == CMD_MERGE) {
+            if (self.mergeKind == 0) {
+                self.mergeInserted = self.mergeInserted + 1.0;
+            } else if (self.mergeKind == 1) {
+                self.mergeUpdated = self.mergeUpdated + 1.0;
+            } else {
+                self.mergeDeleted = self.mergeDeleted + 1.0;
+            }
+        }
+        if (not rr.hasReturning) { return self.ps_ResultTupleSlot; }
+        self.ps_ExprContext.ecxt_outertuple = planSlot;
+        self.setReturningRows(rr);
+        if (self.operation == CMD_MERGE) {
+            var mret = self.mergeReturning[self.mergeRetBase + self.mergeKind];
+            return ExecProject(edits: mret, edits: self.ps_ExprContext);
+        }
+        var ret = rr.returning;
+        return ExecProject(edits: ret, edits: self.ps_ExprContext);
     }
 
     ## ExecInsert: the subplan's row is the new row.
@@ -1807,15 +2080,16 @@ pub class ModifyTableState : PlanState {
             Some(rt0) => {
                 var rt = rt0;
                 self.execWithCheckOptions(WCO_RLS_INSERT_CHECK, rr, values, refs, nulls);
-                if (not rt.execInsertRouted(values, refs, nulls)) {
-                    if (rt.conflictTid >= 0) {
-                        let target = self.conflictTarget(rt.conflictLeaf);
-                        let pv = rt.routedValues;
-                        let pr = rt.routedRefs;
-                        let pn = rt.routedNulls;
-                        return self.onConflict(rr, target, rt.conflictTid, pv, pr, pn);
-                    }
-                    return false;
+                var inserted = rt.execInsertRouted(values, refs, nulls);
+                while (not inserted) {
+                    if (rt.conflictTid < 0) { return false; }
+                    let target = self.conflictTarget(rt.conflictLeaf);
+                    let pv = rt.routedValues;
+                    let pr = rt.routedRefs;
+                    let pn = rt.routedNulls;
+                    let oc = self.onConflict(rr, target, rt.conflictTid, pv, pr, pn);
+                    if (oc != CHANGE_RETRY) { return oc == CHANGE_DONE; }
+                    inserted = rt.retryInsert();
                 }
                 let rv = rt.routedValues;
                 let rref = rt.routedRefs;
@@ -1858,6 +2132,8 @@ pub class ModifyTableState : PlanState {
             var pc = r.partitionCheck(self.state);
             ExecPartitionCheck(cache, rel, desc, values, refs, nulls, edits: pc, view);
         }
+        # the row a speculative insertion stored
+        var specTuple: Option[HeapTuple] = None;
         if (self.ocAction != 0) {
             # ON CONFLICT: the constraints first, then the pre-check in the arbiter indexes
             if (not rr.isPartition) {
@@ -1867,8 +2143,18 @@ pub class ModifyTableState : PlanState {
             let oix = r.indexes(self.state);
             if (oix.any()) {
                 let arbs = self.ocArbiters;
-                let ctid = ExecCheckIndexConstraints(cache, oix, values, refs, nulls, arbs);
-                if (ctid >= 0) { return self.onConflict(rr, rr, ctid, values, refs, nulls); }
+                while (true) {
+                    let ctid = ExecCheckIndexConstraints(cache, oix, values, refs, nulls, arbs);
+                    if (ctid < 0) {
+                        if (rr.catalog != None) { break; }
+                        specTuple = insertSpeculatively(cache, rel, oix, self.cid, values, refs, nulls, arbs);
+                        if (specTuple != None) { break; }
+                        # another session inserted the key meanwhile (`vlock`)
+                        continue;
+                    }
+                    let oc = self.onConflict(rr, rr, ctid, values, refs, nulls);
+                    if (oc != CHANGE_RETRY) { return oc == CHANGE_DONE; }
+                }
             }
         }
         let iview = rr.view;
@@ -1886,10 +2172,17 @@ pub class ModifyTableState : PlanState {
             }
             None => {}
         }
-        let tup = ExecInsertRow(cache, rel, desc, values, refs, nulls, self.cid, self.bistate, edits: checks, iview);
-        var ix = r.indexes(self.state);
-        if (ix.any()) {
-            ExecInsertIndexTuples(cache, ix, values, refs, nulls, tup.blk * 65536 + tup.posid, false);
+        var tup: HeapTuple;
+        match (specTuple) {
+            Some(st) => { tup = st; }
+            None => {
+                tup = ExecInsertRow(cache, rel, desc, values, refs, nulls, self.cid, self.bistate, edits: checks,
+                    iview);
+                var ix = r.indexes(self.state);
+                if (ix.any()) {
+                    ExecInsertIndexTuples(cache, ix, values, refs, nulls, tup.blk * 65536 + tup.posid, false);
+                }
+            }
         }
         if (rr.hasTriggers) {
             match (rr.triggers) {
@@ -1930,114 +2223,276 @@ pub class ModifyTableState : PlanState {
             }
             None => {}
         }
+        self.fetchOldAt(rr, tid);
+        return tid;
+    }
+
+    ## The row version at `tid` of a heap table into rr.oldSlot.
+    safe modifier func fetchOldAt(rr: ResultRel, tid: list[int]): void {
+        var os = rr.oldSlot;
+        os.clear();
         let deformer = rr.deformer;
         let rel = rr.rel;
-        if (not heap_fetch(rel, tid[0], tid[1], GetActiveSnapshot(), deformer, edits: os)) {
-            return [-1, 0];
+        let any = Snapshot(SNAPSHOT_ANY);
+        if (not heap_fetch(rel, tid[0], tid[1], any, deformer, edits: os)) {
+            throw notExpected("failed to fetch tuple being updated");
         }
         if (rr.hasTriggers) {
             var r = rr;
             r.setOldXmin(htXmin(deformer.page, deformer.off));
         }
         slot_getallattrs(edits: os);
-        return tid;
     }
 
-    ## The outcome of heap_update / heap_delete: whether the row was changed.
-    func checkResult(r: int, fd: TM_FailureData, what: string): bool {
-        if (r == TM_Ok) { return true; }
-        if (r == TM_SelfModified and self.operation == CMD_MERGE) {
-            if (fd.cmax != self.cid) {
-                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
-                    message = "tuple to be updated or deleted was already modified by an operation triggered by the current command",
-                    hint = "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
-                    file = "nodeModifyTable.c", line = 3574, routine = "ExecMergeMatched"));
+    ## mt_epqstate.
+    safe modifier func epqState(): EPQState {
+        match (self.epq) {
+            Some(e) => { return e; }
+            None => {}
+        }
+        let e = makeModifyTableEpq(self);
+        self.epq = Some(e);
+        return e;
+    }
+
+    ## ExecGetAllUpdatedCols: `colnos` and the generated columns that depend on them.
+    safe modifier func allUpdatedCols(rr: ResultRel, colnos: list[int], onConflict: bool): list[int] {
+        if (not rr.rel.desc.hasGeneratedStored and not rr.rel.desc.hasGeneratedVirtual) { return colnos; }
+        var r = rr;
+        let g0 = r.generated(self.state, true, not onConflict and self.operation != CMD_MERGE);
+        if (g0.extraUpdated.length() == 0) { return colnos; }
+        var ac: list[int] = [];
+        for (c in colnos) { ac.push(c); }
+        for (c in g0.extraUpdated) { ac.push(c); }
+        return ac;
+    }
+
+    ## ExecUpdateLockMode: changing a column of a key that foreign keys can reference takes the stronger lock.
+    safe modifier func updateLockMode(rr: ResultRel, updatedCols: list[int]): int {
+        var r = rr;
+        let ix = r.indexes(self.state);
+        for (c in updatedCols) {
+            if (c >= 1 and c <= ix.keyAttrs.length()) {
+                if (ix.keyAttrs[c - 1]) { return LockTupleExclusive; }
             }
-            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CARDINALITY_VIOLATION,
-                message = "MERGE command cannot affect row a second time",
-                hint = "Ensure that not more than one source row matches any one target row.",
-                file = "nodeModifyTable.c", line = 3580, routine = "ExecMergeMatched"));
+        }
+        return LockTupleNoKeyExclusive;
+    }
+
+    ## The tuple lock BEFORE ROW triggers take before they fire (GetTupleForTrigger): CHANGE_DONE to go on.
+    safe modifier func lockForTrigger(rr: ResultRel, tid: list[int], mode: int): int {
+        if (rr.catalog != None) { return CHANGE_DONE; }
+        var fd = TM_FailureData();
+        let rel = rr.rel;
+        let xactSnap = IsolationUsesXactSnapshot();
+        let r = heapam_tuple_lock(rel, tid[0] * 65536 + tid[1], self.cid, mode, LockWaitBlock, not xactSnap, false,
+            edits: fd);
+        let merge = self.operation == CMD_MERGE;
+        if (r == TM_Ok) {
+            if (not fd.traversed) { return CHANGE_DONE; }
+            if (merge) {
+                self.changeTm = TM_Updated;
+                return CHANGE_TM;
+            }
+            return self.recheckLatest(rr, fd.tid);
         }
         if (r == TM_SelfModified) {
-            if (fd.cmax != self.cid and what == "deleted") {
-                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
-                    message = "tuple to be deleted was already modified by an operation triggered by the current command",
-                    hint = "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
-                    file = "nodeModifyTable.c", line = 1734, routine = "ExecDelete"));
-            }
             if (fd.cmax != self.cid) {
                 throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
                     message = "tuple to be updated was already modified by an operation triggered by the current command",
                     hint = "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
-                    file = "nodeModifyTable.c", line = 2633, routine = "ExecUpdate"));
+                    file = "trigger.c", line = 3414, routine = "GetTupleForTrigger"));
             }
-            return false;
+            if (merge) { throw self.mergeSelfModified(fd, 3574, 3580, 3588); }
+            return CHANGE_NONE;
         }
-        if (r == TM_Invisible) { throw notExpected("attempted to " + what + " invisible tuple"); }
-        # TM_Updated / TM_Deleted only happen with a concurrent transaction (no tuple locks yet)
-        return false;
+        if (r == TM_Updated) {
+            if (xactSnap) { throw triggerLockError(ERRCODE_T_R_SERIALIZATION_FAILURE, "could not serialize access due to concurrent update", 3457); }
+            throw triggerLockError(ERRCODE_INTERNAL_ERROR, "unexpected table_tuple_lock status: " + r.to_string(), 3460);
+        }
+        if (r == TM_Deleted) {
+            if (xactSnap) { throw triggerLockError(ERRCODE_T_R_SERIALIZATION_FAILURE, "could not serialize access due to concurrent delete", 3465); }
+            if (merge) {
+                self.changeTm = TM_Deleted;
+                return CHANGE_TM;
+            }
+            return CHANGE_NONE;
+        }
+        if (r == TM_Invisible) {
+            throw triggerLockError(ERRCODE_INTERNAL_ERROR, "attempted to lock invisible tuple", 3472);
+        }
+        throw triggerLockError(ERRCODE_INTERNAL_ERROR, "unrecognized table_tuple_lock status: " + r.to_string(), 3476);
+    }
+
+    ## EvalPlanQual of the row version at word `t`, now locked: CHANGE_RETRY when it still qualifies (retryTid and
+    ## retryRow; its old row in rr.oldSlot).
+    safe modifier func recheckLatest(rr: ResultRel, t: int): int {
+        if (rr.rti == 0) { throw notExpected("unexpected concurrent update of a routed row"); }
+        let e = self.epqState();
+        var x = e;
+        x.setOrig(self.planRow);
+        let rel = rr.rel;
+        x.fetchTest(rel, rr.rti, t);
+        let row = x.evaluate(rr.rti);
+        if (row.empty) { return CHANGE_NONE; }
+        self.retryRow = row;
+        self.retryTid = [t / 65536, t % 65536];
+        let at = self.retryTid;
+        self.fetchOldAt(rr, at);
+        return CHANGE_RETRY;
+    }
+
+    ## A row a later command of this transaction, or this MERGE, already changed (ExecMergeMatched's TM_SelfModified).
+    func mergeSelfModified(fd: TM_FailureData, trigLine: int, twiceLine: int, invisibleLine: int): PgError {
+        if (fd.cmax != self.cid) {
+            return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
+                message = "tuple to be updated or deleted was already modified by an operation triggered by the current command",
+                hint = "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
+                file = "nodeModifyTable.c", line = trigLine, routine = "ExecMergeMatched"));
+        }
+        if (TransactionIdIsCurrentTransactionId(fd.xmax)) {
+            return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CARDINALITY_VIOLATION,
+                message = "MERGE command cannot affect row a second time",
+                hint = "Ensure that not more than one source row matches any one target row.",
+                file = "nodeModifyTable.c", line = twiceLine, routine = "ExecMergeMatched"));
+        }
+        return PgError(makeError(ERRCODE_INTERNAL_ERROR, "attempted to update or delete invisible tuple",
+            "nodeModifyTable.c", invisibleLine, "ExecMergeMatched"));
+    }
+
+    ## A row that a later command of this transaction changed is an error, one that this command changed is skipped.
+    func selfModified(fd: TM_FailureData, deleting: bool, locking: bool): int {
+        if (fd.cmax == self.cid) { return CHANGE_NONE; }
+        var what = "updated";
+        var line = 2633;
+        var routine = "ExecUpdate";
+        if (locking) { line = 2723; }
+        if (deleting) {
+            what = "deleted";
+            line = 1734;
+            routine = "ExecDelete";
+            if (locking) { line = 1808; }
+        }
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION,
+            message = "tuple to be " + what + " was already modified by an operation triggered by the current command",
+            hint = "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
+            file = "nodeModifyTable.c", line = line, routine = routine));
+    }
+
+    ## The outcome `r` of heap_update / heap_delete of the row at `tid` for ExecUpdate / ExecDelete: CHANGE_DONE,
+    ## CHANGE_NONE, CHANGE_RETRY (a concurrent update's version still qualifies) or, for MERGE, CHANGE_TM.
+    safe modifier func outcome(rr: ResultRel, tid: list[int], r: int, fd: TM_FailureData, deleting: bool): int {
+        if (r == TM_Ok) { return CHANGE_DONE; }
+        let merge = self.operation == CMD_MERGE;
+        if (r == TM_SelfModified) {
+            if (merge) { throw self.mergeSelfModified(fd, 3574, 3580, 3588); }
+            return self.selfModified(fd, deleting, false);
+        }
+        var routine = "ExecUpdate";
+        var verb = "update";
+        if (deleting) {
+            routine = "ExecDelete";
+            verb = "delete";
+        }
+        if (r == TM_Invisible) { throw notExpected("attempted to " + verb + " invisible tuple"); }
+        if (merge) {
+            self.changeTm = r;
+            return CHANGE_TM;
+        }
+        let xactSnap = IsolationUsesXactSnapshot();
+        if (r == TM_Deleted) {
+            if (xactSnap) {
+                if (deleting) { throw serializationError("delete", 1841, routine); }
+                throw serializationError("delete", 2741, routine);
+            }
+            return CHANGE_NONE;
+        }
+        if (r != TM_Updated) {
+            throw notExpected("unrecognized table_tuple_" + verb + " status: " + r.to_string());
+        }
+        if (xactSnap) {
+            if (deleting) { throw serializationError("update", 1751, routine); }
+            throw serializationError("update", 2650, routine);
+        }
+        # lock the row's latest version, and see whether that one still satisfies the query
+        var lk = TM_FailureData();
+        let rel = rr.rel;
+        var mode = fd.lockmode;
+        if (deleting) { mode = LockTupleExclusive; }
+        let res = heapam_tuple_lock(rel, tid[0] * 65536 + tid[1], self.cid, mode, LockWaitBlock, true, false, edits: lk);
+        if (res == TM_Ok) { return self.recheckLatest(rr, lk.tid); }
+        if (res == TM_Deleted) { return CHANGE_NONE; }
+        if (res == TM_SelfModified) { return self.selfModified(lk, deleting, true); }
+        if (deleting) { throw lockStatusError(res, 1830, routine); }
+        throw lockStatusError(res, 2731, routine);
     }
 
     ## ExecUpdate: the old row with the subplan's new values for the updated columns. When the new row fails
     ## the partition constraint of a partition updated through its partitioned root, it moves
     ## (ExecCrossPartitionUpdate).
     safe modifier func execUpdate(rr: ResultRel, planSlot: TupleTableSlot): bool {
-        let tid = self.fetchOld(rr, planSlot);
+        var tid = self.fetchOld(rr, planSlot);
         if (tid[0] < 0) { return false; }
         let n = rr.desc.natts;
-        var values: list[int] = [];
-        var refs: list[Datum] = [];
-        var nulls: list[bool] = [];
-        let old = rr.oldSlot;
-        for (var i = 0; i < n; i = i + 1) {
-            values.push(old.values[i]);
-            refs.push(old.refs[i]);
-            nulls.push(old.isnull[i]);
+        var row = planSlot;
+        while (true) {
+            # ExecGetUpdateNewTuple
+            var values: list[int] = [];
+            var refs: list[Datum] = [];
+            var nulls: list[bool] = [];
+            let old = rr.oldSlot;
+            for (var i = 0; i < n; i = i + 1) {
+                values.push(old.values[i]);
+                refs.push(old.refs[i]);
+                nulls.push(old.isnull[i]);
+            }
+            var k = 0;
+            for (attno in rr.updateColnos) {
+                values[attno - 1] = row.values[k];
+                refs[attno - 1] = row.refs[k];
+                nulls[attno - 1] = row.isnull[k];
+                k = k + 1;
+            }
+            let res = self.updateRow(rr, tid, edits: values, edits: refs, edits: nulls, rr.updateColnos, false);
+            if (res == CHANGE_RETRY) {
+                # redo_act, with the version a concurrent transaction left
+                row = self.retryRow;
+                tid = self.retryTid;
+                continue;
+            }
+            if (res == CHANGE_MOVED) { return true; }
+            if (res != CHANGE_DONE) { return false; }
+            self.execWithCheckOptions(WCO_VIEW_CHECK, rr, values, refs, nulls);
+            if (rr.hasReturning) {
+                var r = rr;
+                r.storeRow(values, refs, nulls, rr.relid);
+                self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+            }
+            return true;
         }
-        var k = 0;
-        for (attno in rr.updateColnos) {
-            values[attno - 1] = planSlot.values[k];
-            refs[attno - 1] = planSlot.refs[k];
-            nulls[attno - 1] = planSlot.isnull[k];
-            k = k + 1;
-        }
-        let res = self.updateRow(rr, tid, edits: values, edits: refs, edits: nulls, rr.updateColnos, false);
-        if (res == 0) { return false; }
-        if (res == 2) { return true; }
-        self.execWithCheckOptions(WCO_VIEW_CHECK, rr, values, refs, nulls);
-        if (rr.hasReturning) {
-            var r = rr;
-            r.storeRow(values, refs, nulls, rr.relid);
-            self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
-        }
-        return true;
+        return false;
     }
 
     ## ExecUpdate's row part for the old row in rr.oldSlot at `tid` and the new row in values/refs/nulls (BEFORE
-    ## ROW triggers may change it): 0 when it was not updated, 1 when it was, 2 when it moved to another partition
-    ## (its WITH CHECK OPTION and RETURNING done). `onConflict`: ON CONFLICT DO UPDATE, which cannot move rows.
+    ## ROW triggers may change it): CHANGE_NONE when it was not updated, CHANGE_DONE when it was, CHANGE_MOVED when it
+    ## moved to another partition (its WITH CHECK OPTION and RETURNING done), CHANGE_RETRY / CHANGE_TM (outcome). `onConflict`: ON CONFLICT DO UPDATE, which cannot move rows.
     safe modifier func updateRow(rr: ResultRel, tid: list[int], edits values: list[int], edits refs: list[Datum],
             edits nulls: list[bool], colnos: list[int], onConflict: bool): int {
         let n = rr.desc.natts;
         let old = rr.oldSlot;
         let cache = self.state.es_catalog;
         var r = rr;
-        # ExecGetAllUpdatedCols: the generated columns the update reaches count as updated (UPDATE OF triggers)
-        var allColnos = colnos;
-        let hasGenerated = rr.rel.desc.hasGeneratedStored or rr.rel.desc.hasGeneratedVirtual;
-        if (hasGenerated) {
-            let g0 = r.generated(self.state, true, not onConflict and self.operation != CMD_MERGE);
-            if (g0.extraUpdated.length() > 0) {
-                var ac: list[int] = [];
-                for (c in colnos) { ac.push(c); }
-                for (c in g0.extraUpdated) { ac.push(c); }
-                allColnos = ac;
-            }
-        }
+        # the generated columns the update reaches count as updated (UPDATE OF triggers)
+        let allColnos = self.allUpdatedCols(rr, colnos, onConflict);
         if (rr.hasTriggers) {
             match (rr.triggers) {
                 Some(t) => {
                     var tt = t;
+                    if (tt.trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_UPDATE)) {
+                        let mode = self.updateLockMode(rr, allColnos);
+                        let lr = self.lockForTrigger(rr, tid, mode);
+                        if (lr != CHANGE_DONE) { return lr; }
+                    }
                     if (not tt.ExecBRUpdateTriggers(old, edits: values, edits: refs, edits: nulls, allColnos)) {
                         return 0;
                     }
@@ -2066,8 +2521,7 @@ pub class ModifyTableState : PlanState {
                 if (self.rootIsResult) {
                     ExecPartitionCheck(cache, rel, desc, values, refs, nulls, edits: pc, view);
                 }
-                if (self.crossPartitionUpdate(rr, tid, values, refs, nulls)) { return 2; }
-                return 0;
+                return self.crossPartitionUpdate(rr, tid, values, refs, nulls);
             }
         }
         self.execWithCheckOptions(WCO_RLS_UPDATE_CHECK, rr, values, refs, nulls);
@@ -2085,14 +2539,17 @@ pub class ModifyTableState : PlanState {
         let newtup = heap_form_tuple(rel.desc, values, refs, nulls);
         var ix = r.indexes(self.state);
         var hotOk = true;
+        var keyIntact = true;
         if (ix.any()) {
             var byval: list[bool] = [];
             for (var i = 0; i < n; i = i + 1) { byval.push(rel.desc.attbyval[i]); }
             hotOk = ExecIndexedColumnsUnchanged(ix, old.values, old.refs, old.isnull, values, refs, nulls, byval);
+            keyIntact = ExecKeyColumnsUnchanged(ix, old.values, old.refs, old.isnull, values, refs, nulls, byval);
         }
         var fd = TM_FailureData();
-        let res = heap_update(rel, tid[0], tid[1], newtup, self.cid, hotOk, edits: fd);
-        if (not self.checkResult(res, fd, "updated")) { return 0; }
+        let res = heap_update(rel, tid[0], tid[1], newtup, self.cid, hotOk, keyIntact, edits: fd);
+        let did = self.outcome(rr, tid, res, fd, false);
+        if (did != CHANGE_DONE) { return did; }
         if (rr.hasReturning or onConflict) { r.noteNewRow(newtup, rr.relid); }
         if (ix.any() and not (hotOk and newtup.blk == tid[0])) {
             ExecInsertIndexTuples(cache, ix, values, refs, nulls, newtup.blk * 65536 + newtup.posid, hotOk);
@@ -2122,8 +2579,9 @@ pub class ModifyTableState : PlanState {
     ## ExecCrossPartitionUpdate: delete the old row from its partition (its DELETE triggers fire, no RETURNING),
     ## then insert the new row through the root, which routes it to its partition.
     safe modifier func crossPartitionUpdate(rr: ResultRel, tid: list[int], values: list[int], refs: list[Datum],
-            nulls: list[bool]): bool {
-        if (not self.deleteRow(rr, tid)) { return false; }
+            nulls: list[bool]): int {
+        let dres = self.deleteRow(rr, tid, true);
+        if (dres != CHANGE_DONE) { return dres; }
         # ExecDeleteEpilogue: an UPDATE statement's moved row goes into the UPDATE's old table (a MERGE's into the
         # DELETE's, by deleteRow)
         let mtc = self.tcs;
@@ -2138,7 +2596,8 @@ pub class ModifyTableState : PlanState {
         }
         let rt0: PartitionRouter = self.router!;
         var rt = rt0;
-        if (not rt.execInsertRouted(conv.values, conv.refs, conv.nulls)) { return true; }
+        if (not rt.execInsertRouted(conv.values, conv.refs, conv.nulls)) { return CHANGE_MOVED; }
+        if (rr.hasTriggers) { self.crossPartitionForeignKeys(rr, tid, rt); }
         # WITH CHECK OPTION and RETURNING see the row in the updated relation's layout
         var r = rr;
         let back = r.mapFromRoot(cache, self.rootRel.relid);
@@ -2159,18 +2618,67 @@ pub class ModifyTableState : PlanState {
             r.storeRow(mine.values, mine.refs, mine.nulls, rt.routedLeaf);
             self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
         }
-        return true;
+        return CHANGE_MOVED;
+    }
+
+    ## ExecCrossPartitionUpdateForeignKey: the foreign keys that reference the root see the move as an update of it;
+    ## one that references a table between the root and the partition cannot be enforced.
+    safe modifier func crossPartitionForeignKeys(rr: ResultRel, tid: list[int], rt: PartitionRouter): void {
+        var wanted = false;
+        match (rr.triggers) {
+            Some(t) => { wanted = t.trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_AFTER, TRIGGER_TYPE_UPDATE); }
+            None => {}
+        }
+        if (not wanted) { return; }
+        let cache = self.state.es_catalog;
+        let rootRel = self.rootRel;
+        let ancestors = get_partition_ancestors(cache, rr.relid);
+        for (a in ancestors) {
+            if (a == rootRel.relid) { break; }
+            let arel = RelationIdGetRelation(cache, a);
+            let at = ResultRelTriggers(cache, arel, heapTupleDesc(arel), relationTriggers(cache, a), self.state);
+            if (at.hasAfterRow and at.hasOwnReferencedKey()) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                    message = "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key",
+                    detail = "A foreign key points to ancestor \"" + arel.relname + "\" but not the root ancestor \"" +
+                        rootRel.relname + "\".",
+                    hint = "Consider defining the foreign key on table \"" + rootRel.relname + "\".",
+                    file = "nodeModifyTable.c", line = 2463, routine = "ExecCrossPartitionUpdateForeignKey"));
+            }
+        }
+        if (self.crossRootTriggers == None) {
+            let trigdesc = relationTriggers(cache, rootRel.relid);
+            let made = ResultRelTriggers(cache, rootRel, heapTupleDesc(rootRel), trigdesc, self.state);
+            self.crossRootTriggers = Some(made);
+        }
+        match (self.crossRootTriggers) {
+            Some(r0) => {
+                var tt = r0;
+                let old = rr.oldSlot;
+                slot_getallattrs(edits: rr.oldSlot);
+                let conv = convertRow(rr.view.toRoot, old.values, old.refs, old.isnull);
+                let os = tt.newRowSlot(conv.values, conv.refs, conv.nulls);
+                let ns = tt.newRowSlot(rt.routedValues, rt.routedRefs, rt.routedNulls);
+                tt.saveCrossPartitionUpdate(os, rr.relid, tid[0], tid[1], ns, rt.routedLeaf, rt.routedBlk, rt.routedOff);
+            }
+            None => {}
+        }
     }
 
     ## ExecDelete's row part (BEFORE ROW triggers, heap_delete, AFTER ROW triggers) of the old row in oldSlot
-    ## at `tid`: whether it was deleted.
-    safe modifier func deleteRow(rr: ResultRel, tid: list[int]): bool {
+    ## at `tid`: CHANGE_DONE when it was deleted (outcome gives the others). `changingPart`: a row moving to another
+    ## partition.
+    safe modifier func deleteRow(rr: ResultRel, tid: list[int], changingPart: bool): int {
         let old = rr.oldSlot;
         if (rr.hasTriggers) {
             match (rr.triggers) {
                 Some(t) => {
                     var tt = t;
-                    if (not tt.ExecBRDeleteTriggers(old)) { return false; }
+                    if (tt.trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_DELETE)) {
+                        let lr = self.lockForTrigger(rr, tid, LockTupleExclusive);
+                        if (lr != CHANGE_DONE) { return lr; }
+                    }
+                    if (not tt.ExecBRDeleteTriggers(old)) { return CHANGE_NONE; }
                 }
                 None => {}
             }
@@ -2179,14 +2687,15 @@ pub class ModifyTableState : PlanState {
             Some(ct0) => {
                 var ct = ct0;
                 var cslot = TupleTableSlot(rr.desc);
-                return ct.delete(tid, edits: cslot);
+                return changeOf(ct.delete(tid, edits: cslot));
             }
             None => {}
         }
         var fd = TM_FailureData();
         let rel = rr.rel;
-        let res = heap_delete(rel, tid[0], tid[1], self.cid, edits: fd);
-        if (not self.checkResult(res, fd, "deleted")) { return false; }
+        let res = heap_delete_part(rel, tid[0], tid[1], self.cid, changingPart, edits: fd);
+        let did = self.outcome(rr, tid, res, fd, true);
+        if (did != CHANGE_DONE) { return did; }
         if (rr.hasTriggers) {
             match (rr.triggers) {
                 Some(t) => {
@@ -2194,14 +2703,14 @@ pub class ModifyTableState : PlanState {
                     let none: list[int] = [];
                     let dtc = self.tcs;
                     tt.AfterTriggerSaveEvent(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE, old, tid[0], tid[1],
-                        rr.oldXmin, tt.emptySlot(), -1, 0, none, dtc);
+                        rr.oldXmin, tt.emptySlot(), -1, 0, none, dtc, changingPart);
                 }
                 None => {}
             }
         }
         let ctc = self.tcs;
         self.captureOldRow(ctc, TRIGGER_EVENT_DELETE, rr);
-        return true;
+        return CHANGE_DONE;
     }
 
     ## ExecInsert / ExecUpdate / ExecDelete for a view with INSTEAD OF triggers (ExecIRInsertTriggers etc.): the
@@ -2405,12 +2914,76 @@ pub class ModifyTableState : PlanState {
             if (self.ctidCol < 0 or planSlot.isnull[self.ctidCol]) { throw notExpected("ctid is NULL"); }
             tid = ctidOf(planSlot.refs[self.ctidCol]);
         }
-        if (not self.deleteRow(rr, tid)) { return false; }
+        while (true) {
+            let res = self.deleteRow(rr, tid, false);
+            if (res == CHANGE_DONE) { break; }
+            if (res != CHANGE_RETRY) { return false; }
+            # ldelete, with the version a concurrent transaction left
+            tid = self.retryTid;
+        }
         if (processReturning and rr.hasReturning) { self.ps_ExprContext.ecxt_scantuple = rr.oldSlot; }
         return true;
     }
 
-    override pub safe modifier func end(): void { self.subplan.end(); }
+    override pub safe modifier func end(): void {
+        match (self.epq) {
+            Some(e) => {
+                var x = e;
+                x.finish();
+                self.epq = None;
+            }
+            None => {}
+        }
+        self.subplan.end();
+    }
+}
+
+## EvalPlanQualInit of a ModifyTable node: its result relations and its non-locking row marks.
+safe func makeModifyTableEpq(mts: ModifyTableState): EPQState {
+    let n: Node = mts.plan!;
+    let mt: ModifyTable = n as ModifyTable;
+    let sub: Node = mt.lefttree!;
+    let subplan: Plan = sub as Plan;
+    let marks = buildAuxRowMarks(mts.state, mt.rowMarks, subplan, false);
+    let rels = listInts(mt.resultRelations);
+    return EPQState(mts.state, sub, marks, mt.epqParam, rels, mts.ps_ExprContext);
+}
+
+func changeOf(b: bool): int {
+    if (b) { return CHANGE_DONE; }
+    return CHANGE_NONE;
+}
+
+func serializationError(what: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_T_R_SERIALIZATION_FAILURE, "could not serialize access due to concurrent " + what,
+        "nodeModifyTable.c", line, routine));
+}
+
+func lockStatusError(status: int, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, "unexpected table_tuple_lock status: " + status.to_string(),
+        "nodeModifyTable.c", line, routine));
+}
+
+func triggerLockError(sqlstate: string, message: string, line: int): PgError {
+    return PgError(makeError(sqlstate, message, "trigger.c", line, "GetTupleForTrigger"));
+}
+
+## ExecOnConflictSelect's lock mode for its FOR UPDATE / SHARE strength.
+func lockModeOfStrength(strength: int): int {
+    if (strength == LCS_FORKEYSHARE) { return LockTupleKeyShare; }
+    if (strength == LCS_FORSHARE) { return LockTupleShare; }
+    if (strength == LCS_FORNOKEYUPDATE) { return LockTupleNoKeyExclusive; }
+    return LockTupleExclusive;
+}
+
+## ExecCheckTupleVisible: under REPEATABLE READ and SERIALIZABLE, the conflicting row the deformer holds must be
+## visible to the snapshot or be this transaction's own.
+safe func checkTupleVisible(d: HeapSlotDeformer): void {
+    if (not IsolationUsesXactSnapshot()) { return; }
+    var page = d.page;
+    if (HeapTupleSatisfiesVisibility(edits: page, d.off, GetActiveSnapshot())) { return; }
+    if (TransactionIdIsCurrentTransactionId(htXmin(d.page, d.off))) { return; }
+    throw serializationError("update", 402, "ExecCheckTupleVisible");
 }
 
 ## The position of the junk column `name` in a plan's target list, or -1 (ExecFindJunkAttributeInTlist).
@@ -2521,6 +3094,7 @@ pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): Plan
         checkResultRelKind(cache, rel, mt.operation);
         checkResultRelReplicaIdentity(cache, rel, mt, k);
         var rr = ResultRel(cache, rel, estate);
+        rr.rti = rti;
         if (mt.rootRelation > 0) { rr.setRoot(cache, rootRel.relid, rootDesc); }
         if (mt.rootRelation == 0 and k > 0) { rr.setInheritanceParent(cache, rootRel.relid, rootDesc.natts); }
         # the failing-row descriptions: a routed row's in the root's terms

@@ -1,0 +1,345 @@
+@mode(host.dual)
+
+# EvalPlanQual: whether a row still satisfies its query after a concurrent transaction changed it. The node's subplan is
+# run again in an EState of its own, with the changed row as the only row of its relation, and the rows that were
+# joined to it (non-locking row marks, from the original output row) as the only rows of theirs.
+# Upstream: src/backend/executor/execMain.c (EvalPlanQualInit, EvalPlanQualSlot, EvalPlanQual, EvalPlanQualBegin,
+# EvalPlanQualStart, EvalPlanQualNext, EvalPlanQualFetchRowMark, EvalPlanQualEnd, ExecBuildAuxRowMark).
+
+from backend.nodes.nodes import (Node, NodeList, listLength);
+from backend.nodes.list import (listCells);
+from backend.nodes.bitmapset import (bms_members);
+from backend.nodes.generated.plannodes import (Plan, PlannedStmt, PlanRowMark);
+from backend.nodes.generated.primnodes import (TargetEntry);
+from backend.executor.execnodes import (PlanState, EState, EPQRelSubs, ExprContext, ExecRowMark, ParamExecData,
+    TupleTableSlot, ExecProcNode, slot_getallattrs, execError);
+from backend.access.heap.heapam import (HeapSlotDeformer, heap_fetch);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_ANY);
+from backend.utils.fmgr.datum import (Datum, noRef, datumComposite, compositeRefs);
+
+## RowMarkType: the marks up to ROW_MARK_KEYSHARE lock rows (RowMarkRequiresRowShareLock).
+pub const ROW_MARK_KEYSHARE_EPQ: int = 3;
+const ROW_MARK_COPY_EPQ: int = 5;
+
+## ExecAuxRowMark: a row mark with the columns of the plan's output (0-based, -1: none) that identify its row: the
+## ctid, or the whole row of a relation without one, and the tableoid of an inheritance child.
+pub class AuxRowMark {
+    pub let rowmark: ExecRowMark;
+    pub var ctidAttNo: int = -1;
+    pub var toidAttNo: int = -1;
+    pub var wholeAttNo: int = -1;
+    ## The marked table (None for a catalog and for what is not a table).
+    pub var rel: Relation? = None;
+
+    pub func constructor(rowmark: ExecRowMark) { self.rowmark = rowmark; }
+
+    ## The highest output column the mark reads, + 1.
+    pub func columns(): int {
+        var n = self.ctidAttNo;
+        if (self.toidAttNo > n) { n = self.toidAttNo; }
+        if (self.wholeAttNo > n) { n = self.wholeAttNo; }
+        return n + 1;
+    }
+}
+
+## ExecFindJunkAttributeInTlist, for a row mark's column.
+func rowMarkColumn(tlist: NodeList?, name: string, line: int): int {
+    var i = 0;
+    for (c in listCells(tlist)) {
+        let tle: TargetEntry = c! as TargetEntry;
+        if (tle.resjunk and (tle.resname ?? "") == name) { return i; }
+        i = i + 1;
+    }
+    throw execError("could not find junk " + name + " column", "execMain.c", line, "ExecBuildAuxRowMark");
+}
+
+## ExecBuildAuxRowMark.
+pub safe func ExecBuildAuxRowMark(estate: EState, erm: ExecRowMark, tlist: NodeList?): AuxRowMark {
+    var aerm = AuxRowMark(erm);
+    if (erm.markType != ROW_MARK_COPY_EPQ) {
+        aerm.ctidAttNo = rowMarkColumn(tlist, "ctid" + erm.rowmarkId.to_string(), 2631);
+        if (not estate.es_catalog.version().hasRelation(erm.relid)) {
+            let rel = RelationIdGetRelation(estate.es_catalog, erm.relid);
+            aerm.rel = Some(rel);
+        }
+    } else {
+        aerm.wholeAttNo = rowMarkColumn(tlist, "wholerow" + erm.rowmarkId.to_string(), 2640);
+    }
+    if (erm.rti != erm.prti) { aerm.toidAttNo = rowMarkColumn(tlist, "tableoid" + erm.rowmarkId.to_string(), 2650); }
+    return aerm;
+}
+
+## A node's row marks (its plan's PlanRowMark list) that lock rows (`locking`) or that do not, with their columns in
+## the output of `outerPlan`.
+pub safe func buildAuxRowMarks(estate: EState, rowMarks: NodeList?, outerPlan: Plan, locking: bool): list[AuxRowMark] {
+    var out: list[AuxRowMark] = [];
+    let tlist = outerPlan.targetlist;
+    for (c in listCells(rowMarks)) {
+        let rc: PlanRowMark = c! as PlanRowMark;
+        if (rc.isParent) { continue; }
+        let found = estate.findRowMark(rc.rti);
+        match (found) {
+            Some(erm) => {
+                if ((erm.markType <= ROW_MARK_KEYSHARE_EPQ) == locking) {
+                    let a = ExecBuildAuxRowMark(estate, erm, tlist);
+                    out.push(a);
+                }
+            }
+            None => {
+                throw execError("failed to find ExecRowMark for rangetable index " + rc.rti.to_string(), "execMain.c",
+                    2604, "ExecFindRowMark");
+            }
+        }
+    }
+    return out;
+}
+
+## A ctid datum as block * 65536 + offset.
+pub func tidWordOf(d: Datum): int {
+    match d {
+        Datum.Bytes(b) => {
+            let hi = b[0] | (b[1] << 8);
+            let lo = b[2] | (b[3] << 8);
+            return ((hi << 16) | lo) * 65536 + (b[4] | (b[5] << 8));
+        }
+        _ => { return -1; }
+    }
+}
+
+## EPQState.
+pub class EPQState : EPQRelSubs {
+    let parent: EState;
+    let plan: Node;
+    let epqParam: int;
+    ## The parent node's expression context, for the initplans the recheck needs.
+    let econtext: ExprContext;
+    ## The non-locking row marks, and by range table index - 1 the position of the relation's (-1: none).
+    var marks: list[AuxRowMark] = [];
+    var markOf: list[int] = [];
+    ## The output row the row marks' columns are read from (origslot).
+    var orig: TupleTableSlot? = None;
+    var rcstate: EState? = None;
+    var rcplan: PlanState? = None;
+
+    ## EvalPlanQualInit: the rechecks of `plan`, the subplan of a node with `resultRelations`.
+    pub safe func constructor(parent: EState, plan: Node, marks: list[AuxRowMark], epqParam: int,
+            resultRelations: list[int], econtext: ExprContext) {
+        super(listLength(parent.es_range_table));
+        self.parent = parent;
+        self.plan = plan;
+        self.epqParam = epqParam;
+        self.econtext = econtext;
+        self.marks = marks;
+        for (d in self.done) { self.markOf.push(-1); }
+        var i = 0;
+        for (m in marks) {
+            self.markOf[m.rowmark.rti - 1] = i;
+            i = i + 1;
+        }
+        for (r in resultRelations) {
+            self.blocked[r - 1] = true;
+            self.done[r - 1] = true;
+        }
+    }
+
+    ## EvalPlanQualSlot: the slot of the test row of relation `rti`.
+    pub safe modifier func testSlot(rel: Relation, rti: int): TupleTableSlot {
+        let have = self.slots[rti - 1];
+        match (have) {
+            Some(s) => { return s; }
+            None => {}
+        }
+        var s = TupleTableSlot(heapTupleDesc(rel));
+        s.setDeformer(HeapSlotDeformer(rel.desc, rel.relid));
+        self.slots[rti - 1] = Some(s);
+        return s;
+    }
+
+    ## The row version at `tid` into the test slot of `rti`.
+    pub safe modifier func fetchTest(rel: Relation, rti: int, tid: int): TupleTableSlot {
+        var s = self.testSlot(rel, rti);
+        s.clear();
+        if (not fetchAny(rel, tid, s)) {
+            throw execError("failed to fetch tuple for EvalPlanQual recheck", "execMain.c", 2925,
+                "EvalPlanQualFetchRowMark");
+        }
+        return s;
+    }
+
+    ## EvalPlanQualSetSlot.
+    pub modifier func setOrig(slot: TupleTableSlot): void { self.orig = Some(slot); }
+
+    ## EvalPlanQual: run the recheck for the row in the test slot of `rti`; an empty slot when it does not qualify.
+    pub safe modifier func evaluate(rti: int): TupleTableSlot {
+        self.begin();
+        self.setDone(rti, false);
+        self.blocked[rti - 1] = false;
+        let slot = self.nextRow();
+        let t = self.slots[rti - 1];
+        match (t) {
+            Some(s) => {
+                var ts = s;
+                ts.clear();
+            }
+            None => {}
+        }
+        self.blocked[rti - 1] = true;
+        return slot;
+    }
+
+    ## EvalPlanQualNext, the row materialized.
+    pub safe modifier func nextRow(): TupleTableSlot {
+        let ps: PlanState = self.rcplan!;
+        var slot = ExecProcNode(ps);
+        if (not slot.empty) { slot_getallattrs(edits: slot); }
+        return slot;
+    }
+
+    ## The PARAM_EXEC values of the parent execution, its initplans that the plan needs computed first
+    ## (ExecSetParamPlanMulti).
+    safe modifier func copyParams(rc: EState, needed: list[int]): void {
+        let parent = self.parent;
+        let from0 = parent.es_param_exec_vals;
+        for (p in needed) {
+            if (p < from0.execPlan.length() and from0.execPlan[p] >= 0) {
+                let f = parent.evalSubPlan;
+                f(parent, from0.execPlan[p], self.econtext);
+            }
+        }
+        var to = rc.es_param_exec_vals;
+        for (var i = 0; i < from0.values.length(); i = i + 1) {
+            to.set(i, from0.values[i], from0.refs[i], from0.isnull[i]);
+        }
+    }
+
+    ## EvalPlanQualBegin / EvalPlanQualStart.
+    pub safe modifier func begin(): void {
+        let p: Plan = self.plan as Plan;
+        let needed = bms_members(p.extParam);
+        match (self.rcstate) {
+            Some(rc0) => {
+                for (var i = 0; i < self.done.length(); i = i + 1) { self.done[i] = self.blocked[i]; }
+                self.copyParams(rc0, needed);
+                let ps: PlanState = self.rcplan!;
+                var top = ps;
+                top.addChgParam(self.epqParam);
+                return;
+            }
+            None => {}
+        }
+        let parent = self.parent;
+        var rc = EState(parent.es_catalog);
+        let me: EPQRelSubs = self;
+        rc.es_epq = Some(me);
+        rc.es_managed = true;
+        rc.es_range_table = parent.es_range_table;
+        rc.es_plannedstmt = parent.es_plannedstmt;
+        rc.es_rowmarkList = parent.es_rowmarkList;
+        rc.es_queryEnv = parent.es_queryEnv;
+        rc.es_top_eflags = parent.es_top_eflags;
+        rc.es_work_mem = parent.es_work_mem;
+        rc.es_hash_mem_multiplier = parent.es_hash_mem_multiplier;
+        rc.setInitNode(parent.initNode);
+        rc.setSubPlanFns(parent.initSubPlan, parent.evalSubPlan);
+        if (parent.hasParamList) { rc.setParamList(parent.es_param_list_info); }
+        rc.setParamExec(ParamExecData(parent.es_param_exec_vals.values.length()));
+        self.copyParams(rc, needed);
+        self.rcstate = Some(rc);
+        var ps = parent;
+        ps.addEpqState(me);
+        let init = parent.initNode;
+        let stmt: PlannedStmt = parent.es_plannedstmt! as PlannedStmt;
+        for (sp in listCells(stmt.subplans)) {
+            match (sp) {
+                None => { rc.addSubPlanState(PlanState(None, rc)); }
+                Some(x) => { rc.addSubPlanState(init(sp, rc, 0)); }
+            }
+        }
+        for (var i = 0; i < self.done.length(); i = i + 1) { self.done[i] = self.blocked[i]; }
+        self.rcplan = Some(init(Some(self.plan), rc, 0));
+    }
+
+    override pub func hasRowMark(rti: int): bool { return self.markOf[rti - 1] >= 0; }
+
+    ## EvalPlanQualFetchRowMark.
+    override pub safe modifier func fetchRowMark(rti: int, slot0: TupleTableSlot): bool {
+        var slot = slot0;
+        let aerm = self.marks[self.markOf[rti - 1]];
+        let erm = aerm.rowmark;
+        let orig: TupleTableSlot = self.orig!;
+        if (erm.rti != erm.prti) {
+            if (orig.isnull[aerm.toidAttNo] or orig.values[aerm.toidAttNo] != erm.relid) { return false; }
+        }
+        if (erm.markType != ROW_MARK_COPY_EPQ) {
+            if (orig.isnull[aerm.ctidAttNo]) { return false; }
+            let tid = tidWordOf(orig.refs[aerm.ctidAttNo]);
+            let r = aerm.rel;
+            match (r) {
+                Some(rel) => {
+                    if (fetchAny(rel, tid, slot)) { return true; }
+                }
+                None => {}
+            }
+            throw execError("failed to fetch tuple for EvalPlanQual recheck", "execMain.c", 2925,
+                "EvalPlanQualFetchRowMark");
+        }
+        if (orig.isnull[aerm.wholeAttNo]) { return false; }
+        let c = datumComposite(orig.refs[aerm.wholeAttNo]);
+        let crefs = compositeRefs(c);
+        for (var i = 0; i < slot.natts; i = i + 1) {
+            if (i < c.words.length() and not c.nulls[i]) {
+                slot.setValue(i, c.words[i], crefs[i], false);
+            } else {
+                slot.setValue(i, 0, noRef(), true);
+            }
+        }
+        slot.storeVirtual();
+        return true;
+    }
+
+    ## EvalPlanQualEnd.
+    pub safe modifier func finish(): void {
+        match (self.rcplan) {
+            Some(ps0) => {
+                var ps = ps0;
+                ps.end();
+            }
+            None => {}
+        }
+        self.release();
+    }
+
+    ## The recheck's EState and plan states are dropped: they refer to each other.
+    override pub safe modifier func release(): void {
+        self.rcplan = None;
+        self.orig = None;
+        match (self.rcstate) {
+            Some(rc0) => {
+                var rc = rc0;
+                self.rcstate = None;
+                rc.es_epq = None;
+                rc.releasePlanStates();
+                rc.shutdownSqlSites();
+            }
+            None => {}
+        }
+    }
+}
+
+## table_tuple_fetch_row_version(rel, tid, SnapshotAny, slot), every column deformed.
+pub safe func fetchAny(rel: Relation, tid: int, slot0: TupleTableSlot): bool {
+    var slot = slot0;
+    let any = Snapshot(SNAPSHOT_ANY);
+    if (slot.hasDeformer) {
+        let d: HeapSlotDeformer = slot.deformer as HeapSlotDeformer;
+        if (not heap_fetch(rel, tid / 65536, tid % 65536, any, d, edits: slot)) { return false; }
+    } else {
+        let d = HeapSlotDeformer(rel.desc, rel.relid);
+        slot.setDeformer(d);
+        if (not heap_fetch(rel, tid / 65536, tid % 65536, any, d, edits: slot)) { return false; }
+    }
+    slot_getallattrs(edits: slot);
+    return true;
+}

@@ -1,0 +1,420 @@
+@mode(host.native)
+
+# Statements that can wait. The server has one thread; a statement runs on a stack of its own, and when it has to wait (for
+# a lock, or in pg_sleep) that stack is left as it is, the session's task sleeps, and the other sessions go on. When the
+# backend's latch is set or its time is up, the statement continues where it was.
+# Upstream has a process per backend instead (src/backend/storage/ipc/latch.c, WaitLatch).
+#
+# The stacks are kept for later statements. Only the thread's own stack switches to them, and they only back to it.
+
+import system.time;
+from backend.utils.errcodes import (ERRCODE_IDLE_SESSION_TIMEOUT, ERRCODE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT);
+from core.time import (Duration, sleep);
+from backend.libpq.pqcomm import (PqConn);
+from backend.storage.lmgr.lock_table import (LockBackend);
+from backend.storage.lmgr.notify_state import (idleBackendsToNotify, takeNotifications);
+from backend.storage.lmgr.proc import (transactionTimeoutError, setWaitLatchHook, setTimeoutsHook, takeIdleToTerminate, adminShutdown);
+from backend.utils.error.elog import (ErrorData, errorMessage);
+from backend.tcop.simple_query import (IDLE_TIMEOUT_SESSION, IDLE_TIMEOUT_IN_XACT, BackendSession, takeOutput, putBackOutput, pendingOutputHasReport,
+    notificationResponse);
+from backend.tcop.statement_state import (StatementState);
+
+const STATEMENT_STACK_BYTES: int = 16777216;
+
+## An anonymous mapping of `len` bytes (PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE).
+func mapStack(len: uint64): uint64 {
+    var ret: uint64 = 0;
+    asm {
+        "mov rax, 9"
+        "xor rdi, rdi"
+        "mov rdx, 3"
+        "mov r10, 16418"
+        "mov r8, -1"
+        "xor r9, r9"
+        "syscall"
+        out: ret = "rax"
+        in: "rsi" = len
+        clobbers: ["rcx", "r11", "rdi", "rdx", "r10", "r8", "r9", "memory"]
+    }
+    return ret;
+}
+
+## The page at `at` may not be touched (mprotect PROT_NONE): the end of a stack.
+func protectPage(at: uint64): void {
+    var ret: uint64 = 0;
+    asm {
+        "mov rax, 10"
+        "mov rsi, 4096"
+        "xor rdx, rdx"
+        "syscall"
+        out: ret = "rax"
+        in: "rdi" = at
+        clobbers: ["rcx", "r11", "rsi", "rdx", "memory"]
+    }
+}
+
+## Calls `body` on the stack that ends at `top`; returns, when that stack first switches back, its stack pointer. The
+## body gets this one's. A closure's code is at offset 24 of its environment, which is its first argument.
+func coStart(top: uint64, body: fn(int): int): uint64 {
+    var ret: uint64 = 0;
+    asm {
+        "sub rsp, 128"
+        "push rbx"
+        "push rbp"
+        "push r12"
+        "push r13"
+        "push r14"
+        "push r15"
+        "lea rax, [rip + 1f]"
+        "push rax"
+        "mov rax, rsp"
+        "mov rsp, rdi"
+        "xor rbp, rbp"
+        "mov rdi, rsi"
+        "mov rdx, rsi"
+        "add rdx, 24"
+        "mov rdx, [rdx]"
+        "mov rsi, rax"
+        "call rdx"
+        "ud2"
+        "1:"
+        "pop r15"
+        "pop r14"
+        "pop r13"
+        "pop r12"
+        "pop rbp"
+        "pop rbx"
+        "add rsp, 128"
+        out: ret = "rax"
+        in: "rdi" = top, "rsi" = body
+        clobbers: ["rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "cc"]
+    }
+    return ret;
+}
+
+## Leaves this stack for the one that was left with stack pointer `to`; returns, when somebody comes back here, the stack
+## pointer of the stack that did.
+func coSwitch(to: uint64): uint64 {
+    var ret: uint64 = 0;
+    asm {
+        "sub rsp, 128"
+        "push rbx"
+        "push rbp"
+        "push r12"
+        "push r13"
+        "push r14"
+        "push r15"
+        "lea rax, [rip + 1f]"
+        "push rax"
+        "mov rax, rsp"
+        "mov rsp, rdi"
+        "pop rcx"
+        "jmp rcx"
+        "1:"
+        "pop r15"
+        "pop r14"
+        "pop r13"
+        "pop r12"
+        "pop rbp"
+        "pop rbx"
+        "add rsp, 128"
+        out: ret = "rax"
+        in: "rdi" = to
+        clobbers: ["rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "cc"]
+    }
+    return ret;
+}
+
+# What a stack is given to do.
+pub const WORK_SIMPLE_QUERY: int = 1;
+pub const WORK_EXTENDED: int = 2;
+pub const WORK_FUNCTION_CALL: int = 3;
+pub const WORK_COPY_DONE: int = 4;
+pub const WORK_COPY_FAIL: int = 5;
+pub const WORK_LOGIN: int = 6;
+pub const WORK_END: int = 7;
+
+class StatementWork {
+    pub let sess: BackendSession;
+    pub let kind: int;
+    pub let msgKind: int;
+    pub let text: string;
+    pub let body: bytes;
+    pub var ok: bool = true;
+    ## An exception that ends the session (none is expected).
+    pub var failure: string = "";
+
+    pub func constructor(sess: BackendSession, kind: int, msgKind: int, text: string, body: bytes) {
+        self.sess = sess;
+        self.kind = kind;
+        self.msgKind = msgKind;
+        self.text = text;
+        self.body = body;
+    }
+}
+
+## The connection of each session in its message loop, by pid.
+class BackendConn {
+    pub let pid: int;
+    pub let conn: PqConn;
+    ## When a timeout ends the session, which waits for its client (0: none), and which (IDLE_TIMEOUT_*).
+    pub var idleEnd: int = 0;
+    pub var idleKind: int = 0;
+
+    pub func constructor(pid: int, conn: PqConn) {
+        self.pid = pid;
+        self.conn = conn;
+    }
+}
+
+var BACKEND_CONNS: list[BackendConn] = [];
+
+pub func addBackendConn(pid: int, conn: PqConn): void { BACKEND_CONNS.push(BackendConn(pid, conn)); }
+
+func backendConn(pid: int): PqConn? {
+    for (b in BACKEND_CONNS) {
+        if (b.pid == pid) { return Some(b.conn); }
+    }
+    return None;
+}
+
+## The session waits for its client (`t`: BackendSession.idleTimeout) or runs again ([0, 0]).
+pub func setIdleTimeout(pid: int, t: list[int]): void {
+    for (b in BACKEND_CONNS) {
+        if (b.pid == pid) {
+            var x = b;
+            safe {
+                x.idleEnd = t[0];
+                x.idleKind = t[1];
+            }
+        }
+    }
+}
+
+func idleTimeoutError(kind: int): ErrorData {
+    if (kind == IDLE_TIMEOUT_SESSION) {
+        return ErrorData(severity = "FATAL", sqlstate = ERRCODE_IDLE_SESSION_TIMEOUT,
+            message = "terminating connection due to idle-session timeout", file = "postgres.c", line = 3590,
+            routine = "ProcessInterrupts");
+    }
+    if (kind == IDLE_TIMEOUT_IN_XACT) {
+        return ErrorData(severity = "FATAL", sqlstate = ERRCODE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+            message = "terminating connection due to idle-in-transaction timeout", file = "postgres.c", line = 3564,
+            routine = "ProcessInterrupts");
+    }
+    return transactionTimeoutError();
+}
+
+## Ends the sessions whose client has been silent for too long (idle_session_timeout,
+## idle_in_transaction_session_timeout, transaction_timeout); runs as long as the server.
+pub async func idleTimeoutLoop(): Task[void] {
+    while (true) {
+        await sleep(Duration.ofMillis(20));
+        if (BACKEND_CONNS.length() == 0) { continue; }
+        let now = system.time.monotonicNs();
+        var due: list[BackendConn] = [];
+        for (b in BACKEND_CONNS) {
+            if (b.idleEnd != 0) { if (now >= b.idleEnd) { due.push(b); } }
+        }
+        for (b in due) {
+            let msg = errorMessage(idleTimeoutError(b.idleKind));
+            setIdleTimeout(b.pid, [0, 0]);
+            try {
+                await b.conn.send(msg);
+            } catch (Exception as e) {
+                # the client is gone already
+            }
+            b.conn.close();
+        }
+    }
+}
+
+pub func forgetBackendConn(pid: int): void {
+    var kept: list[BackendConn] = [];
+    for (b in BACKEND_CONNS) {
+        if (b.pid != pid) { kept.push(b); }
+    }
+    BACKEND_CONNS = kept;
+}
+
+## What the statement that ran did to sessions waiting for their client: the notifications it committed go to them
+## (SignalBackends), and those that pg_terminate_backend stops are told so and lose their connection.
+pub async func serveIdleBackends(): Task[void] {
+    for (pid in idleBackendsToNotify()) {
+        var msgs: list[bytes] = [];
+        safe { for (n in takeNotifications(pid)) { msgs.push(notificationResponse(n)); } }
+        match (backendConn(pid)) {
+            Some(c) => { await c.sendAll(msgs); }
+            None => {}
+        }
+    }
+    let ending = takeIdleToTerminate();
+    for (pid in ending) {
+        match (backendConn(pid)) {
+            Some(c) => {
+                let msg = errorMessage(adminShutdown());
+                await c.send(msg);
+                c.close();
+            }
+            None => {}
+        }
+    }
+}
+
+## The work for the stack that is entered next, and the one that runs now.
+var NEXT_WORK: list[StatementWork] = [];
+var RUNNING_WORK: list[StatementWork] = [];
+## The stack pointer of the thread's stack while a statement runs, and whether the statement left it because it is done.
+var CALLER_SP: int = 0;
+var WORK_DONE: bool = false;
+## What the waiting statement asked for.
+var WAIT_BACKEND: list[LockBackend] = [];
+var WAIT_MS: int = 0;
+## The stacks without work (stack pointers).
+var IDLE_STACKS: list[int] = [];
+
+safe func doWork(w: StatementWork): void {
+    var s = w.sess;
+    if (w.kind == WORK_SIMPLE_QUERY) {
+        s.execSimpleQuery(w.text);
+    } else if (w.kind == WORK_EXTENDED) {
+        s.execExtendedMessage(w.msgKind, w.body);
+    } else if (w.kind == WORK_FUNCTION_CALL) {
+        s.execFunctionCall(w.body);
+    } else if (w.kind == WORK_COPY_DONE) {
+        s.copyDone();
+    } else if (w.kind == WORK_COPY_FAIL) {
+        s.copyFail(w.text);
+    } else if (w.kind == WORK_LOGIN) {
+        let ok = s.fireLoginEventTriggers();
+        var ww = w;
+        ww.ok = ok;
+    } else if (w.kind == WORK_END) {
+        s.endSession();
+    }
+}
+
+safe func workOnce(): void {
+    let w: StatementWork = NEXT_WORK[0];
+    NEXT_WORK = [];
+    try {
+        doWork(w);
+    } catch (Exception as e) {
+        var ww = w;
+        ww.failure = e.message;
+    }
+}
+
+## What a stack runs: one piece of work after the other, never returning.
+func stackMain(callerSp: int): int {
+    CALLER_SP = callerSp;
+    while (true) {
+        safe { workOnce(); }
+        WORK_DONE = true;
+        leaveStack();
+    }
+    return 0;
+}
+
+func leaveStack(): void {
+    let back = coSwitch(CALLER_SP as uint64);
+    CALLER_SP = back as int;
+}
+
+## The WaitLatch hook, called on the statement's stack.
+func waitOnStack(be: LockBackend, ms: int): void {
+    WAIT_BACKEND = [be];
+    WAIT_MS = ms;
+    leaveStack();
+}
+
+## The running statement's deadlock_timeout, lock_timeout and end by statement_timeout.
+func statementTimeouts(): list[int] {
+    if (RUNNING_WORK.length() == 0) { return [1000, 0, 0, 0]; }
+    let w: StatementWork = RUNNING_WORK[0];
+    let s = w.sess;
+    return s.waitTimeouts();
+}
+
+pub func installStatementStacks(): void {
+    setWaitLatchHook(waitOnStack);
+    setTimeoutsHook(statementTimeouts);
+}
+
+func enterStack(w: StatementWork): int {
+    NEXT_WORK = [w];
+    WORK_DONE = false;
+    if (IDLE_STACKS.length() > 0) {
+        let sp = IDLE_STACKS.pop();
+        return coSwitch(sp as uint64) as int;
+    }
+    let st = mapStack(STATEMENT_STACK_BYTES as uint64);
+    protectPage(st);
+    return coStart(st + (STATEMENT_STACK_BYTES as uint64), stackMain) as int;
+}
+
+func resumeStack(sp: int): int {
+    WORK_DONE = false;
+    return coSwitch(sp as uint64) as int;
+}
+
+func flushSession(sess: BackendSession): void {
+    var s = sess;
+    safe { s.flushBeforeWait(); }
+}
+
+## The statement's values go away while it waits, and come back.
+func setAside(st: StatementState): void {
+    var v = st;
+    safe { v.save(); }
+}
+func takeUp(st: StatementState, sess: BackendSession): void {
+    var s = sess;
+    var v = st;
+    safe {
+        if (s.xact.attached) { s.xact.activate(); }
+        v.restore();
+    }
+}
+
+## Run `kind` of `sess` to its end, letting other sessions run while it waits. What it has to say to the client is in the
+## output buffer afterwards (takeOutput); notices from before a wait are sent at once.
+pub async func runStatementWork(conn: PqConn, sess: BackendSession, kind: int, msgKind: int, text: string,
+        body: bytes): Task[bool] {
+    let w = StatementWork(sess, kind, msgKind, text, body);
+    RUNNING_WORK = [w];
+    var sp = enterStack(w);
+    while (not WORK_DONE) {
+        let be: LockBackend = WAIT_BACKEND[0];
+        let ms = WAIT_MS;
+        WAIT_BACKEND = [];
+        flushSession(sess);
+        let st = StatementState();
+        setAside(st);
+        # elog sends a NOTICE at once; rows before it go along
+        let hasReport = pendingOutputHasReport();
+        var pending = takeOutput();
+        if (hasReport) {
+            await conn.sendAll(pending);
+            pending = [];
+        }
+        await serveIdleBackends();
+        let end = system.time.monotonicNs() + ms * 1000000;
+        var step = 1;
+        var turns = 0;
+        while (not be.latch and not be.queryCancel and not be.procDie) {
+            if (ms >= 0) { if (system.time.monotonicNs() >= end) { break; } }
+            await sleep(Duration.ofMillis(step));
+            turns = turns + 1;
+            if (turns == 200) { step = 5; }
+        }
+        takeUp(st, sess);
+        putBackOutput(pending);
+        RUNNING_WORK = [w];
+        sp = resumeStack(sp);
+    }
+    RUNNING_WORK = [];
+    IDLE_STACKS.push(sp);
+    if (w.failure != "") { throw Exception(w.failure); }
+    return w.ok;
+}
