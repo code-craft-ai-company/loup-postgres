@@ -1,0 +1,373 @@
+@mode(host.dual)
+
+# Making a heap tuple fit: compressing its large values and moving them to the table's TOAST table.
+# Upstream: src/backend/access/heap/heaptoast.c (heap_toast_insert_or_update, heap_toast_delete),
+# src/backend/access/table/toast_helper.c.
+#
+# The executor's values are plain (heap_deform_into fetches and decompresses what it reads), so an UPDATE cannot
+# see from the new tuple alone that a value is still the old out-of-line one: the old tuple's value is fetched and
+# compared, and an equal one keeps its TOAST pointer, as upstream's unchanged pointer does.
+
+from backend.storage.page.bufpage import (PageData, getU8, getU16, getU32, setU8, setU16, copyBytes, MAXALIGN,
+    TYPEALIGN);
+from backend.access.common.heaptuple import (HeapTuple, HeapDesc, varSizeAny, SizeofHeapTupleHeader, T_HOFF, T_BITS,
+    T_INFOMASK, T_INFOMASK2, HEAP_HASNULL, HEAP_HASVARWIDTH, HEAP_HASEXTERNAL, HEAP_NATTS_MASK);
+from backend.access.common.detoast import (openToastSource, varIsExternal, varIsCompressed,
+    toastValueId, toastRelId, toastRawSize, detoast_attr, toast_compress_datum, makeToastPointer, TOAST_POINTER_SIZE);
+from backend.utils.cache.relcache import (Relation);
+
+pub const TOAST_TUPLE_THRESHOLD: int = 2032;
+const TOAST_TUPLE_TARGET_MAIN: int = 8160;
+
+## MaxHeapTupleSize / 16.
+const TOAST_INDEX_TARGET: int = 510;
+
+const TOASTCOL_IGNORE: int = 1;
+const TOASTCOL_INCOMPRESSIBLE: int = 2;
+
+## Whether the tuple has an out-of-line value (HeapTupleHasExternal).
+pub func HeapTupleHasExternal(p: PageData, off: int): bool {
+    return (getU16(p, off + T_INFOMASK) & HEAP_HASEXTERNAL) != 0;
+}
+
+## Where each attribute of the tuple at `off` starts in `p` (-1: NULL, or beyond the tuple's attributes).
+func attributeOffsets(desc: HeapDesc, p: PageData, off: int): list[int] {
+    let tupNatts = getU16(p, off + T_INFOMASK2) & HEAP_NATTS_MASK;
+    let hasnulls = (getU16(p, off + T_INFOMASK) & HEAP_HASNULL) != 0;
+    let tp = off + getU8(p, off + T_HOFF);
+    var out: list[int] = [];
+    var o = 0;
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        if (i >= tupNatts or (hasnulls and (getU8(p, off + T_BITS + (i >> 3)) & (1 << (i & 7))) == 0)) {
+            out.push(-1);
+            continue;
+        }
+        let attlen = desc.attlen[i];
+        if (attlen == -1) {
+            if (getU8(p, tp + o) == 0) { o = TYPEALIGN(desc.alignby[i], o); }
+            out.push(tp + o);
+            o = o + varSizeAny(p, tp + o);
+        } else if (attlen == -2) {
+            out.push(tp + o);
+            while (getU8(p, tp + o) != 0) { o = o + 1; }
+            o = o + 1;
+        } else {
+            o = TYPEALIGN(desc.alignby[i], o);
+            out.push(tp + o);
+            o = o + attlen;
+        }
+    }
+    return out;
+}
+
+## The tuple being toasted (ToastTupleContext): each attribute's bytes are `size` bytes at `at` in `src`, the
+## tuple itself or a changed value.
+class ToastTuple {
+    pub let desc: HeapDesc;
+    pub let toastrelid: int;
+    pub var src: list[PageData] = [];
+    pub var at: list[int] = [];
+    pub var size: list[int] = [];
+    pub var flags: list[int] = [];
+    pub var hasNulls: bool = false;
+    pub var changed: bool = false;
+
+    pub func constructor(desc: HeapDesc, toastrelid: int) {
+        self.desc = desc;
+        self.toastrelid = toastrelid;
+    }
+
+    pub safe modifier func load(p: PageData, off: int): void {
+        let desc = self.desc;
+        let offs = attributeOffsets(desc, p, off);
+        for (var i = 0; i < desc.natts; i = i + 1) {
+            let o = offs[i];
+            let attlen = desc.attlen[i];
+            var n = attlen;
+            var fl = TOASTCOL_IGNORE;
+            if (o < 0) {
+                n = 0;
+                self.hasNulls = true;
+            } else if (attlen == -1) {
+                n = varSizeAny(p, o);
+                if (desc.attstorage[i] != "p") { fl = 0; }
+            } else if (attlen == -2) {
+                n = 0;
+                while (getU8(p, o + n) != 0) { n = n + 1; }
+                n = n + 1;
+            }
+            self.src.push(p);
+            self.at.push(o);
+            self.size.push(n);
+            self.flags.push(fl);
+        }
+    }
+
+    ## Attribute `i` becomes the varlena at the start of `v`. (The lanes are built anew: a list element that is an
+    ## object is not replaced in place, CLAUDE.md's native leaks.)
+    pub safe modifier func replace(i: int, v: PageData, flags: int): void {
+        var ns: list[PageData] = [];
+        var k = 0;
+        for (s in self.src) {
+            if (k == i) { ns.push(v); } else { ns.push(s); }
+            k = k + 1;
+        }
+        self.src = ns;
+        self.at[i] = 0;
+        self.size[i] = varSizeAny(v, 0);
+        self.flags[i] = self.flags[i] | flags;
+        self.changed = true;
+    }
+
+    ## Whether attribute `i`'s value needs no alignment: it has a 1-byte header (short, or a TOAST pointer).
+    func unaligned(i: int): bool {
+        let s = self.src[i];
+        return self.desc.attlen[i] == -2 or (self.desc.attlen[i] == -1 and (getU8(s, self.at[i]) & 1) == 1);
+    }
+
+    ## heap_compute_data_size.
+    pub func dataSize(): int {
+        var o = 0;
+        for (var i = 0; i < self.desc.natts; i = i + 1) {
+            if (self.at[i] < 0) { continue; }
+            if (not self.unaligned(i)) { o = TYPEALIGN(self.desc.alignby[i], o); }
+            o = o + self.size[i];
+        }
+        return o;
+    }
+
+    pub func headerSize(): int {
+        var h = SizeofHeapTupleHeader;
+        if (self.hasNulls) { h = h + ((self.desc.natts + 7) >> 3); }
+        return MAXALIGN(h);
+    }
+
+    ## toast_tuple_find_biggest_attribute.
+    pub func biggest(forCompression: bool, checkMain: bool): int {
+        var best = -1;
+        var bestSize = MAXALIGN(TOAST_POINTER_SIZE);
+        var skip = TOASTCOL_IGNORE;
+        if (forCompression) { skip = skip | TOASTCOL_INCOMPRESSIBLE; }
+        for (var i = 0; i < self.desc.natts; i = i + 1) {
+            if ((self.flags[i] & skip) != 0) { continue; }
+            let s = self.src[i];
+            if (varIsExternal(s, self.at[i])) { continue; }
+            if (forCompression and varIsCompressed(s, self.at[i])) { continue; }
+            let st = self.desc.attstorage[i];
+            if (checkMain and st != "m") { continue; }
+            if (not checkMain and st != "x" and st != "e") { continue; }
+            if (self.size[i] > bestSize) {
+                best = i;
+                bestSize = self.size[i];
+            }
+        }
+        return best;
+    }
+
+    ## toast_tuple_try_compression.
+    pub safe modifier func tryCompression(i: int): void {
+        let s = self.src[i];
+        let a = self.at[i];
+        var hdr = 4;
+        if ((getU8(s, a) & 1) == 1) { hdr = 1; }
+        match (toast_compress_datum(s, a + hdr, self.size[i] - hdr)) {
+            Some(c) => { self.replace(i, c, 0); }
+            None => { self.flags[i] = self.flags[i] | TOASTCOL_INCOMPRESSIBLE; }
+        }
+    }
+
+    ## toast_tuple_externalize: attribute `i` stored in the TOAST table.
+    pub safe modifier func externalize(i: int, options: int): void {
+        let s = self.src[i];
+        let a = self.at[i];
+        var hdr = 4;
+        if ((getU8(s, a) & 1) == 1) { hdr = 1; }
+        let n = self.size[i] - hdr;
+        var rawsize = n + 4;
+        # (extinfo's compression method bits: 0 for pglz)
+        if (varIsCompressed(s, a)) { rawsize = (getU32(s, a + 4) & 1073741823) + 4; }
+        let toast = openToastSource(self.toastrelid);
+        let valueid = toast.save(s, a + hdr, n, options);
+        self.replace(i, makeToastPointer(rawsize, n, valueid, self.toastrelid), TOASTCOL_IGNORE);
+    }
+
+    ## The tuple with the changed values; its header is that of `tup`.
+    pub func build(tup: HeapTuple): HeapTuple {
+        let hoff = self.headerSize();
+        let len = hoff + self.dataSize();
+        var p = PageData(MAXALIGN(len) >> 3);
+        let old = tup.buf;
+        copyBytes(edits: p, 0, old, tup.off, SizeofHeapTupleHeader);
+        var im = getU16(p, T_INFOMASK) & (65535 - HEAP_HASNULL - HEAP_HASVARWIDTH - HEAP_HASEXTERNAL);
+        if (self.hasNulls) { im = im | HEAP_HASNULL; }
+        var o = hoff;
+        for (var i = 0; i < self.desc.natts; i = i + 1) {
+            if (self.at[i] < 0) { continue; }
+            if (self.hasNulls) { setU8(edits: p, T_BITS + (i >> 3), getU8(p, T_BITS + (i >> 3)) | (1 << (i & 7))); }
+            if (not self.unaligned(i)) { o = TYPEALIGN(self.desc.alignby[i], o); }
+            let s = self.src[i];
+            copyBytes(edits: p, o, s, self.at[i], self.size[i]);
+            if (self.desc.attlen[i] < 0) { im = im | HEAP_HASVARWIDTH; }
+            if (self.desc.attlen[i] == -1 and varIsExternal(s, self.at[i])) { im = im | HEAP_HASEXTERNAL; }
+            o = o + self.size[i];
+        }
+        setU16(edits: p, T_INFOMASK, im);
+        setU16(edits: p, T_INFOMASK2, (getU16(p, T_INFOMASK2) & (65535 - HEAP_NATTS_MASK)) | self.desc.natts);
+        setU8(edits: p, T_HOFF, hoff);
+        return HeapTuple(p, 0, len);
+    }
+}
+
+# Whether the varlena at `a` in `x` (plain or short) holds the same bytes as the plain one at the start of `y`.
+func samePayload(x: PageData, a: int, y: PageData): bool {
+    var hx = 4;
+    if ((getU8(x, a) & 1) == 1) { hx = 1; }
+    let n = varSizeAny(x, a) - hx;
+    if (n != varSizeAny(y, 0) - 4) { return false; }
+    for (var k = 0; k < n; k = k + 1) { if (getU8(x, a + hx + k) != getU8(y, 4 + k)) { return false; } }
+    return true;
+}
+
+## heap_toast_insert_or_update: `tup` is changed to the tuple to store when a value was compressed, moved out of
+## line or (UPDATE: the old tuple is at `oldOff` in `oldPage`) kept out of line. The out-of-line values of the old
+## tuple that are no longer used are deleted.
+pub safe func heap_toast_insert_or_update(rel: Relation, tup: HeapTuple, oldPage: PageData?, oldOff: int,
+        options: int): void {
+    var t = ToastTuple(rel.desc, rel.reltoastrelid);
+    let nb = tup.buf;
+    t.load(nb, tup.off);
+    let desc = rel.desc;
+    # toast_tuple_init's part for UPDATE: [TOAST table, value] of the old values to delete
+    var gone: list[int] = [];
+    match (oldPage) {
+        Some(op) => {
+            if (HeapTupleHasExternal(op, oldOff)) {
+                let offs = attributeOffsets(desc, op, oldOff);
+                for (var i = 0; i < desc.natts; i = i + 1) {
+                    if (desc.attlen[i] != -1 or offs[i] < 0) { continue; }
+                    let oo = offs[i];
+                    if (not varIsExternal(op, oo)) { continue; }
+                    var same = false;
+                    if (t.at[i] >= 0 and not desc.attisdropped[i] and
+                            varSizeAny(nb, t.at[i]) == toastRawSize(op, oo)) {
+                        let v = detoast_attr(op, oo);
+                        same = samePayload(nb, t.at[i], v);
+                    }
+                    if (same) {
+                        let keep = makeToastPointer(toastRawSize(op, oo), getU32(op, oo + 6), toastValueId(op, oo),
+                            toastRelId(op, oo));
+                        t.replace(i, keep, TOASTCOL_IGNORE);
+                    } else {
+                        gone.push(toastRelId(op, oo));
+                        gone.push(toastValueId(op, oo));
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    let hasToast = rel.reltoastrelid != 0;
+    let hoff = t.headerSize();
+    var maxDataLen = rel.toastTupleTarget - hoff;
+    # 1: compress EXTENDED values, and store the very large EXTENDED and EXTERNAL ones out of line
+    while (t.dataSize() > maxDataLen) {
+        let b = t.biggest(true, false);
+        if (b < 0) { break; }
+        if (desc.attstorage[b] == "x") {
+            t.tryCompression(b);
+        } else {
+            t.flags[b] = t.flags[b] | TOASTCOL_INCOMPRESSIBLE;
+        }
+        if (t.size[b] > maxDataLen and hasToast) { t.externalize(b, options); }
+    }
+    # 2: store EXTENDED and EXTERNAL values out of line
+    while (hasToast and t.dataSize() > maxDataLen) {
+        let b = t.biggest(false, false);
+        if (b < 0) { break; }
+        t.externalize(b, options);
+    }
+    # 3: compress MAIN values
+    while (t.dataSize() > maxDataLen) {
+        let b = t.biggest(true, true);
+        if (b < 0) { break; }
+        t.tryCompression(b);
+    }
+    # 4: store MAIN values out of line, with a larger target
+    maxDataLen = TOAST_TUPLE_TARGET_MAIN - hoff;
+    while (hasToast and t.dataSize() > maxDataLen) {
+        let b = t.biggest(false, true);
+        if (b < 0) { break; }
+        t.externalize(b, options);
+    }
+    if (t.changed) {
+        let r = t.build(tup);
+        var out = tup;
+        out.buf = r.buf;
+        out.off = 0;
+        out.len = r.len;
+    }
+    toastDeleteValues(gone);
+}
+
+## index_form_tuple's compression: the values of `tup`, formed from an index's columns, that are over
+## TOAST_INDEX_TARGET and may be compressed, are.
+pub safe func compressIndexValues(desc: HeapDesc, tup: HeapTuple): HeapTuple {
+    if (tup.len <= TOAST_INDEX_TARGET) { return tup; }
+    var t = ToastTuple(desc, 0);
+    let b = tup.buf;
+    t.load(b, tup.off);
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        if (t.at[i] < 0 or desc.attlen[i] != -1 or t.size[i] <= TOAST_INDEX_TARGET) { continue; }
+        if (desc.attstorage[i] == "x" or desc.attstorage[i] == "m") { t.tryCompression(i); }
+    }
+    if (not t.changed) { return tup; }
+    return t.build(tup);
+}
+
+safe func toastDeleteValues(gone: list[int]): void {
+    var k = 0;
+    while (k < gone.length()) {
+        let s = openToastSource(gone[k]);
+        s.remove(gone[k + 1]);
+        k = k + 2;
+    }
+}
+
+## heap_toast_delete: the out-of-line values of the deleted tuple at `off` in `page` deleted too.
+pub safe func heap_toast_delete(rel: Relation, page: PageData, off: int): void {
+    let desc = rel.desc;
+    let offs = attributeOffsets(desc, page, off);
+    var gone: list[int] = [];
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        if (desc.attlen[i] == -1 and offs[i] >= 0 and varIsExternal(page, offs[i])) {
+            gone.push(toastRelId(page, offs[i]));
+            gone.push(toastValueId(page, offs[i]));
+        }
+    }
+    toastDeleteValues(gone);
+}
+
+## The physical form of attribute `attnum` (1-based) of the tuple at `off`, for pg_column_size,
+## pg_column_compression and pg_column_toast_chunk_id: [stored size, 1 if compressed with pglz, TOAST value OID or 0];
+## empty for NULL.
+pub func storedAttribute(desc: HeapDesc, p: PageData, off: int, attnum: int): list[int] {
+    let offs = attributeOffsets(desc, p, off);
+    let o = offs[attnum - 1];
+    if (o < 0) {
+        let none: list[int] = [];
+        return none;
+    }
+    if (desc.attlen[attnum - 1] != -1) {
+        let none: list[int] = [];
+        return none;
+    }
+    if (varIsExternal(p, o)) {
+        let ext = getU32(p, o + 6) & 1073741823;
+        var comp = 0;
+        if (ext < toastRawSize(p, o) - 4) { comp = 1; }
+        return [ext, comp, toastValueId(p, o)];
+    }
+    var comp = 0;
+    if (varIsCompressed(p, o)) { comp = 1; }
+    return [varSizeAny(p, o), comp, 0];
+}

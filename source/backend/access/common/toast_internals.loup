@@ -1,0 +1,246 @@
+@mode(host.dual)
+
+# TOAST tables: storing, fetching and deleting out-of-line values.
+# Upstream: src/backend/access/common/toast_internals.c (toast_save_datum, toast_delete_datum, toast_open_indexes),
+# src/backend/access/heap/heaptoast.c (heap_fetch_toast_slice).
+#
+# The heap (heapam, heaptuple) reaches this module through the opener of access/common/detoast.loup, which the
+# server installs at start (installToastAccess), since a TOAST table is itself a heap with a btree index.
+
+from backend.access.common.detoast import (ToastSource, ToastOpener, setToastOpener, hasToastOpener, setToastOverride);
+from backend.access.common.heaptuple import (heap_form_tuple);
+from backend.access.common.scankey import (ScanKey, BTEqualStrategyNumber);
+from backend.access.heap.heapam import (heap_insert, heap_delete, TM_FailureData);
+from backend.access.heap.heapam_visibility import (TM_Ok);
+from backend.access.index.genam import (IndexScanDesc);
+from backend.access.index.indexam import (indexEntryDesc);
+from backend.access.nbtree.nbtree import (btinsert, btbeginscan, btbuildempty);
+from backend.access.nbtree.nbtinsert import (UNIQUE_CHECK_YES);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.access.transam.transam import (GetNewObjectId);
+from backend.access.transam.xact import (GetCurrentCommandId);
+from backend.executor.execIndexKeys import (operatorKey);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot, slot_getallattrs);
+from backend.storage.page.bufpage import (PageData, getU8, setU8);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexInfo, RelationGetIndexList);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_DATA_CORRUPTED);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.fmgr.fmgrsession import (FmgrSession, runningFmgrSession);
+from backend.utils.time.snapmgr import (Snapshot, SNAPSHOT_TOAST);
+
+const TOAST_MAX_CHUNK_SIZE: int = 1996;
+const OIDEqualOperator: int = 607;
+const OIDOID: int = 26;
+
+func toastError(sqlstate: string, message: string, file: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, file, line, routine));
+}
+
+## A TOAST table open with its index.
+class ToastRelation : ToastSource {
+    pub var cache: SysCache;
+    pub let heap: Relation;
+    pub let index: Relation;
+    pub let info: IndexRelInfo;
+    pub let itupDesc: TupleDesc;
+    pub let key: ScanKey;
+
+    pub func constructor(cache: SysCache, heap: Relation, index: Relation, info: IndexRelInfo, itupDesc: TupleDesc,
+            key: ScanKey) {
+        super();
+        self.cache = cache;
+        self.heap = heap;
+        self.index = index;
+        self.info = info;
+        self.itupDesc = itupDesc;
+        self.key = key;
+    }
+
+    override pub func relid(): int { return self.heap.relid; }
+
+    ## The chunks of value `valueid` in order, into `slot`.
+    safe func beginChunks(valueid: int, edits slot: TupleTableSlot): IndexScanDesc {
+        let snap = Snapshot(SNAPSHOT_TOAST);
+        let scan: IndexScanDesc = btbeginscan(self.info, self.itupDesc, self.heap, self.index, snap, edits: slot);
+        var k = self.key;
+        k.argWord = valueid;
+        let keys = [k];
+        var s = scan;
+        s.rescan(keys, true);
+        return s;
+    }
+
+    ## heap_fetch_toast_slice for the whole value.
+    override pub safe func fetch(valueid: int, extsize: int, edits dst: PageData, doff: int): void {
+        let total = (extsize - 1) / TOAST_MAX_CHUNK_SIZE + 1;
+        let relname = self.heap.relname;
+        var slot = TupleTableSlot(heapTupleDesc(self.heap));
+        var scan = self.beginChunks(valueid, edits: slot);
+        var expected = 0;
+        while (scan.getNextTid()) {
+            if (not scan.fetchHeap(edits: slot)) { continue; }
+            slot_getallattrs(edits: slot);
+            let seq = slot.values[1];
+            if (seq != expected) {
+                throw toastError(ERRCODE_DATA_CORRUPTED, "unexpected chunk number " + seq.to_string() + " (expected " +
+                    expected.to_string() + ") for toast value " + valueid.to_string() + " in " + relname,
+                    "heaptoast.c", 751, "heap_fetch_toast_slice");
+            }
+            if (seq >= total) {
+                throw toastError(ERRCODE_DATA_CORRUPTED, "unexpected chunk number " + seq.to_string() +
+                    " (out of range 0.." + (total - 1).to_string() + ") for toast value " + valueid.to_string() +
+                    " in " + relname, "heaptoast.c", 757, "heap_fetch_toast_slice");
+            }
+            var want = TOAST_MAX_CHUNK_SIZE;
+            if (seq == total - 1) { want = extsize - (total - 1) * TOAST_MAX_CHUNK_SIZE; }
+            let at = doff + seq * TOAST_MAX_CHUNK_SIZE;
+            var got = 0;
+            let chunk = slot.refs[2];
+            match (chunk) {
+                Datum.Bytes(b) => {
+                    got = b.length();
+                    if (got == want) {
+                        for (var i = 0; i < got; i = i + 1) { setU8(edits: dst, at + i, b[i] as int); }
+                    }
+                }
+                _ => {}
+            }
+            if (got != want) {
+                throw toastError(ERRCODE_DATA_CORRUPTED, "unexpected chunk size " + got.to_string() + " (expected " +
+                    want.to_string() + ") in chunk " + seq.to_string() + " of " + total.to_string() +
+                    " for toast value " + valueid.to_string() + " in " + relname, "heaptoast.c", 766,
+                    "heap_fetch_toast_slice");
+            }
+            expected = expected + 1;
+        }
+        scan.end();
+        if (expected != total) {
+            throw toastError(ERRCODE_DATA_CORRUPTED, "missing chunk number " + expected.to_string() +
+                " for toast value " + valueid.to_string() + " in " + relname, "heaptoast.c", 795,
+                "heap_fetch_toast_slice");
+        }
+    }
+
+    ## toast_save_datum.
+    override pub safe func save(src: PageData, soff: int, n: int, options: int): int {
+        let cid = GetCurrentCommandId(true);
+        let valueid = GetNewObjectId();
+        if (self.index.br.nblocks == 0) {
+            btbuildempty(self.cache, self.info, self.itupDesc, self.heap, self.index);
+        }
+        let nulls = [false, false, false];
+        var done = 0;
+        var seq = 0;
+        while (done < n) {
+            var size = n - done;
+            if (size > TOAST_MAX_CHUNK_SIZE) { size = TOAST_MAX_CHUNK_SIZE; }
+            var chunk: list[int] = [];
+            for (var i = 0; i < size; i = i + 1) { chunk.push(getU8(src, soff + done + i)); }
+            let values = [valueid, seq, 0];
+            let refs: list[Datum] = [noRef(), noRef(), Datum.Bytes(bytesFromInts(chunk))];
+            let tup = heap_form_tuple(self.heap.desc, values, refs, nulls);
+            heap_insert(self.heap, tup, cid, options, None);
+            let ok = btinsert(self.cache, self.info, self.itupDesc, self.heap, self.index, values, refs, nulls,
+                tup.blk * 65536 + tup.posid, UNIQUE_CHECK_YES, false);
+            seq = seq + 1;
+            done = done + size;
+        }
+        return valueid;
+    }
+
+    ## toast_delete_datum.
+    override pub safe func remove(valueid: int): void {
+        let cid = GetCurrentCommandId(true);
+        var slot = TupleTableSlot(heapTupleDesc(self.heap));
+        var scan = self.beginChunks(valueid, edits: slot);
+        var tids: list[int] = [];
+        while (scan.getNextTid()) {
+            if (scan.fetchHeap(edits: slot)) { tids.push(scan.tid); }
+        }
+        scan.end();
+        for (t in tids) {
+            # simple_heap_delete
+            var tmfd = TM_FailureData();
+            let r = heap_delete(self.heap, t / 65536, t % 65536, cid, edits: tmfd);
+            if (r != TM_Ok) {
+                throw toastError(ERRCODE_INTERNAL_ERROR, "tuple concurrently updated", "heapam.c", 3246,
+                    "simple_heap_delete");
+            }
+        }
+    }
+}
+
+## Opens TOAST tables through the running session's catalog cache; the ones open already are kept while their
+## pg_class rows, and those of their indexes, are the same.
+class ToastRelationOpener : ToastOpener {
+    pub func constructor() { super(); }
+
+    override pub safe func open(toastrelid: int): ToastSource {
+        match (runningFmgrSession()) {
+            Some(s) => {
+                let cache = s.cache;
+                return toastRelationOf(cache, toastrelid);
+            }
+            None => {}
+        }
+        throw toastError(ERRCODE_INTERNAL_ERROR, "no session to open TOAST table " + toastrelid.to_string() + " in",
+            "toast_internals.loup", 0, "toast_open_indexes");
+    }
+}
+
+var TOAST_RELATIONS: list[ToastRelation] = [];
+
+## toast_open_indexes: TOAST table `toastrelid` with its valid index.
+safe func toastRelationOf(cache: SysCache, toastrelid: int): ToastRelation {
+    let heap = RelationIdGetRelation(cache, toastrelid);
+    for (t in TOAST_RELATIONS) {
+        if (t.heap.relid != toastrelid or t.heap.dbOid != heap.dbOid or t.heap.classTid != heap.classTid) { continue; }
+        let ix = RelationIdGetRelation(cache, t.index.relid);
+        if (ix.classTid == t.index.classTid) {
+            var tt = t;
+            tt.cache = cache;
+            return tt;
+        }
+    }
+    var kept: list[ToastRelation] = [];
+    for (t in TOAST_RELATIONS) {
+        if (t.heap.relid != toastrelid and kept.length() < 15) { kept.push(t); }
+    }
+    let made = openToastRelation(cache, heap);
+    kept.push(made);
+    TOAST_RELATIONS = kept;
+    return made;
+}
+
+safe func openToastRelation(cache: SysCache, heap: Relation): ToastRelation {
+    for (oid in RelationGetIndexList(cache, heap.relid)) {
+        let info = RelationGetIndexInfo(cache, oid);
+        if (not info.valid) { continue; }
+        let index = RelationIdGetRelation(cache, oid);
+        let key = operatorKey(cache, info, 1, OIDEqualOperator, 0, 0, OIDOID);
+        return ToastRelation(cache, heap, index, info, indexEntryDesc(cache, info), key);
+    }
+    throw toastError(ERRCODE_INTERNAL_ERROR, "no valid index found for toast relation with Oid " +
+        heap.relid.to_string(), "toast_internals.c", 602, "toast_open_indexes");
+}
+
+## The server's TOAST access, installed once.
+pub safe func installToastAccess(): void {
+    if (hasToastOpener()) { return; }
+    let o: ToastOpener = ToastRelationOpener();
+    setToastOpener(o);
+}
+
+## A table rewrite is about to give TOAST table `toastrelid` new storage: until endToastRewrite the values the old
+## rows point to are read from the storage it has now.
+pub safe func beginToastRewrite(cache: SysCache, toastrelid: int): void {
+    if (toastrelid == 0) { return; }
+    let heap = RelationIdGetRelation(cache, toastrelid);
+    let t: ToastSource = openToastRelation(cache, heap);
+    setToastOverride(toastrelid, Some(t));
+}
+
+pub safe func endToastRewrite(): void { setToastOverride(0, None); }

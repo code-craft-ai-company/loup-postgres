@@ -60,11 +60,11 @@ FAMILIES = [
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
-    ("array", ["arrayfuncs", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
+    ("array", ["arrayfuncs", "arrayfuncs_binary", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
              "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "backend.libpq.be_fsstubs",
-             "dbsize", "xid8funcs"]),
+             "dbsize", "xid8funcs", "tablespace_funcs", "tid_fmgr"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
@@ -75,13 +75,14 @@ FAMILIES = [
     # jsonpath (E09.16)
     ("jsonpath", ["jsonpath", "jsonpath_exec"]),
     # range and multirange types
-    ("range", ["rangetypes", "multirangetypes", "misc"]),
+    ("range", ["rangetypes", "multirangetypes", "misc", "pseudotypes_dummy"]),
     # the geometric types (geo_ops.c, geo_selfuncs.c, the index-free part of geo_spgist.c)
     ("geo", ["geo_ops", "geo_selfuncs", "geo_spgist"]),
     # network types (E09.13)
     ("network", ["network", "mac", "mac8"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
     ("record", ["rowtypes", "rowtypes_image", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "backend.utils.mmgr.portalmem_fmgr", "lockfuncs",
+        "backend.commands.asynccmds",
         "backend.commands.event_trigger_state"]),
     # full text search (tsvector.c, tsquery*.c, tsvector_op.c, tsrank.c, src/backend/tsearch)
     ("tsearch", ["tsvector", "tsquery", "tsvector_op", "tsquery_op", "tsrank", "tsquery_rewrite",

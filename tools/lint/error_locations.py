@@ -613,6 +613,11 @@ def check_site(site, upstream):
     for cf in cands:
         if cf.starts_report(site.line) and upstream.in_routine(cf, site.line, site.routine):
             return
+        # pseudotypes.c defines its dummy I/O functions with a macro: __LINE__ is the macro use's line
+        if site.line <= len(cf.lines):
+            m = re.match(r"PSEUDOTYPE_DUMMY_\w+\((\w+)\);", cf.lines[site.line - 1])
+            if m and re.sub(r"_(in|out|recv|send)$", "", site.routine) == m.group(1):
+                return
     problems = []
     for cf in cands:
         rel = os.path.relpath(cf.path, upstream.root)

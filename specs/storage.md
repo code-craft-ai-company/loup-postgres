@@ -122,9 +122,15 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
 - **FSM.** One leaf page per relation, ported from fsmpage.c (the binary tree of category bytes, with
   `fp_next_slot`). Upper levels are only refreshed by FreeSpaceMapVacuum, as in upstream, so searches see the
   same stale values.
-- **TOAST.** Not implemented (E04.11). A row too big for a page raises upstream's "row is too big" error.
-  - CREATE TABLE still creates the TOAST table and index catalog rows, so OIDs match upstream.
-  - Values are never compressed.
+- **TOAST.** As upstream, with pglz (the reference is built without lz4): `access/heap/heaptoast.loup` compresses and
+  moves out large values in upstream's four rounds, `access/common/toast_internals.loup` stores, fetches and deletes the
+  chunks, `common/pg_lzcompress.loup` gives upstream's bytes, and `index_form_tuple` compresses index keys.
+  - A value is fetched and decompressed when its column is deformed, not when it is used: the executor only sees plain
+    values. An UPDATE therefore compares an out-of-line old value with the new one, and keeps the TOAST pointer when they
+    are equal. `pg_column_size`, `pg_column_compression` and `pg_column_toast_chunk_id` of a plain table column read the
+    stored tuple (EEOP_STORED_ATTR); after a sort or a join they describe the plain value.
+  - The heap reaches the TOAST tables through an opener (`access/common/detoast.loup`), since a TOAST table is a heap.
+  - During a table rewrite the old rows' values are read from the TOAST table's old storage (startToastRewrite).
 
 ## Indexes
 

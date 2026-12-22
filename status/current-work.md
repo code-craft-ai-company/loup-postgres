@@ -1,5 +1,12 @@
 # Current work — 2026-12-08
 
+## Wave 14r (2026-12-22, cloud session, branch claude/upbeat-fermat-kkbd4s)
+- Started from the last pushed main, so it does not contain waves 14o, 14p and 14q, which are on the lead's machine only.
+  Merging them will conflict most in utility.loup, simple_query.loup, fmgrtab*.loup (regenerate) and the *_recv / *_send
+  functions if 14p added its own.
+- What it contains, what is left and which wire cases to run: status/wave14r-notes.md. Scoreboard of a build from the
+  middle of the wave: tests/compat/regress-each-2026-12-22.txt.
+
 ## HANDOFF (2026-12-13, lead)
 - main aa8c0db = wave 13 complete (13a-13f), all verified (integration 540da3c: check, build, unit 235/235, 30/30 wire
   identical; regress join 3455/26 s, subselect 1377, with 455, partition_prune 774, partition_join 918). No agents

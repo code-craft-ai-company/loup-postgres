@@ -43,11 +43,50 @@ work was not on origin): expect small merge conflicts in functioncmds, utility a
   from cmdtaglist.h (`tools/tcop/gen_cmdtags.py`).
 - **ALTER DATABASE** RENAME / options / SET TABLESPACE / REFRESH COLLATION VERSION (dbcommands_alter.loup), SECURITY
   LABEL's errors (seclabel.loup).
+- **Tablespaces** (commands/tablespace.loup, tablespace_lookup.loup): options, DROP / RENAME / SET / RESET,
+  reltablespace of tables, TOAST tables and indexes, default_tablespace, ALTER ... SET TABLESPACE, ALTER ... ALL IN
+  TABLESPACE, REINDEX (TABLESPACE), dependencies; pg_tablespace_location, pg_tablespace_databases,
+  pg_relation_filepath (utils/adt/tablespace_funcs.loup).
+- **TOAST** (specs/storage.md): pglz byte for byte, out-of-line values, compressed index keys, TOAST tables for tables
+  that come to need one by ALTER TABLE, pg_column_size / _compression / _toast_chunk_id of stored values; regress.so's
+  test_pglz_*. Wire case toast.cases, unit tests pg_lzcompress_test and toast_sql_test.
+- **CREATE privilege on the target schema** in every CREATE command that names one.
+- **Binary receive / send functions** of every type (`*_recv`, `*_send`; utils/fmgr/receive.loup), used by Bind.
+  `tests/harness/tools/diff_binary.py --ref PORT --port PORT` compares them with the reference.
+- **Values of composite types**: heap attributes, constants, range subtypes (heaptuple.loup KIND_COMPOSITE).
+- **Column COMPRESSION** (CREATE TABLE, ADD COLUMN, SET COMPRESSION, inheritance conflicts; pglz only: like the
+  reference build, lz4 is refused). A table rewritten by ALTER TABLE, CLUSTER or VACUUM FULL loses a TOAST table it no
+  longer needs.
+- **ADD COLUMN** builds its default as upstream (domain defaults and constraints; a domain constraint forces a
+  rewrite).
+- **Maintenance runs as the table's owner** in a security-restricted operation with search_path "pg_catalog, pg_temp"
+  (utils/init/usercontext.loup): CREATE INDEX, REINDEX, ANALYZE, CLUSTER / REPACK, REFRESH MATERIALIZED VIEW.
+- **Event triggers** for CREATE TABLE AS, SELECT INTO and CREATE MATERIALIZED VIEW, which the session runs itself
+  (utility.loup beginUtilityEvents / endUtilityEvents).
+- **Recovery functions** (pg_is_in_recovery, pg_last_wal_replay_lsn, pg_promote, ...: their answers on a primary).
+- **LOAD** (utils/fmgr/dfmgr.loup): the libraries that are part of the server; PL/pgSQL's defines the plpgsql.* settings
+  and reserves the prefix, also at the language's first use in a session.
+- **LISTEN / NOTIFY / UNLISTEN** (commands/asynccmds.loup, storage/lmgr/notify_state.loup; `async` is a Loup keyword),
+  pg_notify, pg_listening_channels, pg_notification_queue_usage. No queue file: a committed notification goes straight
+  to the listening sessions' inboxes, so the queue usage is always 0. Idle sessions get theirs at once.
+- **DISCARD TEMP / ALL** drop the temporary objects; DISCARD, LISTEN, ... refuse a security-restricted operation.
+- **Settings' check hooks**: log_min_messages (per process type), default_text_search_config, output_plugin_libraries,
+  plpgsql.extra_*; placeholders become real settings when PL/pgSQL is loaded.
+- NOTICE "type reference %s converted to %s" for %TYPE in CREATE FUNCTION.
+- **The search path** as preprocessNamespacePath / finalNamespacePath build it (namespaces.loup): pg_temp where it is
+  listed, "$user" is the current role, schemas without USAGE are left out, a leading pg_temp is the creation schema;
+  functions, operators, operator classes, collations, conversions and text search objects are never looked up in the
+  temporary schema.
+- VACUUM FULL / CLUSTER rebuild indexes without checking constraints (an index left invalid stays so); ALTER COLUMN TYPE
+  timestamp <-> timestamptz needs no rewrite in a UTC session.
+- Wire cases to compare after the next native build: create-privileges.cases, composite-values.cases, tablespaces.cases,
+  toast.cases, listen-notify.cases, search-path.cases.
 - Wire cases: event-triggers.cases, maintenance.cases (reference output taken; not yet compared with a native build).
 
 ## Left
 
-- Tablespaces: DROP / ALTER TABLESPACE, options, reltablespace, default_tablespace, REINDEX (TABLESPACE).
+- A tablespace at a real directory (LOCATION '/dir'): only in-place ones (allow_in_place_tablespaces) work.
+  temp_tablespaces is accepted but temporary relations stay in the database's own tablespace.
 - CLUSTER on a GiST index keeps the physical order.
 
 - DROP TYPE ... CASCADE lists dependents in another order than upstream (create_type).

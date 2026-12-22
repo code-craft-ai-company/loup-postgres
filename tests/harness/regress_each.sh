@@ -42,6 +42,7 @@ deps_of() {
         join|alter_table|brin|brin_bloom|brin_multi|create_am) echo "point create_misc create_index" ;;
         select_parallel|with) echo "create_misc" ;;
         select_views) echo "create_view" ;;
+        multirangetypes) echo "rangetypes" ;;
     esac
 }
 for t in "$@"; do
