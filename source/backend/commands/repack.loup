@@ -1,0 +1,354 @@
+@mode(host.dual)
+
+# REPACK and CLUSTER: which tables to rewrite and by which index; the rewrite is repack_rewrite.loup's cluster_rel.
+# Upstream: src/backend/commands/repack.c (ExecRepack, process_single_relation, get_tables_to_repack,
+# get_tables_to_repack_partitioned, repack_is_permitted_for_relation, cluster_rel_recheck,
+# check_concurrent_repack_requirements), tablecmds.c (RangeVarCallbackMaintainsTable).
+#
+# REPACK (CONCURRENTLY) makes upstream's checks and then rewrites the table as REPACK does: statements of other
+# sessions do not run while one runs, so there are no concurrent changes to decode and apply.
+
+from backend.nodes.list import (listCells);
+from backend.nodes.generated.parsenodes import (RepackStmt, VacuumRelation, DefElem);
+from backend.nodes.generated.primnodes import (RangeVar);
+from backend.nodes.generated.node_enums import (REPACK_COMMAND_CLUSTER, REPACK_COMMAND_REPACK);
+from backend.nodes.generated.value import (StringValue);
+from backend.parser.parse_node import (ParseEnv, parseError, make_parsestate);
+from backend.commands.define import (defGetBoolean);
+from backend.commands.tablecmds import (rangeVarGetRelidOrError, myTempNamespace);
+from backend.commands.repack_index import (check_index_is_clusterable, determine_clustered_index, indexIsClustered);
+from backend.commands.repack_rewrite import (cluster_rel, RepackCommandAsString);
+from backend.commands.analyze import (analyze_rel);
+from backend.catalog.catstore import (CatTuple, Datum);
+from backend.catalog.heap import (classTuple, catalogTuples, RelationRelationId, IndexRelationId, PG_TOAST_NAMESPACE);
+from backend.catalog.pg_inherits import (find_all_inheritors);
+from backend.catalog.aclchk import (ACL_MAINTAIN);
+from backend.catalog.aclchk_check import (pg_class_aclcheck, aclcheck_error, get_relkind_objtype, ACLCHECK_OK);
+from backend.catalog.generated.syscache_ids import (RELOID, INDEXRELID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_oid, Anum_pg_class_relname, Anum_pg_class_relkind,
+    Anum_pg_class_relnamespace, Anum_pg_class_relpersistence, Anum_pg_class_relreplident);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indexrelid, Anum_pg_index_indrelid,
+    Anum_pg_index_indisclustered, Anum_pg_index_indisprimary, Anum_pg_index_indimmediate);
+from backend.access.transam.xact import (Xact, CommitAndRestartTransaction, CommandCounterIncrement);
+from backend.executor.execReplication import (RelationGetReplicaIndex);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.lsyscache import (get_rel_relkind);
+from backend.utils.cache.relcache_index import (RelationGetIndexList);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.misc.guc import (GucSession);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.notices import (NoticeSink, makeWarning);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_SYNTAX_ERROR, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WARNING);
+
+const REPACK_CONCURRENTLY: string = "REPACK (CONCURRENTLY)";
+
+## The options of the statement (ClusterParams).
+class RepackParams {
+    pub var verbose: bool = false;
+    pub var analyze: bool = false;
+    pub var concurrently: bool = false;
+    pub var allowSystemTableMods: bool = false;
+    pub var statsTarget: int = 100;
+
+    pub func constructor() { }
+}
+
+## A table to rewrite and the index to order it by (RelToCluster).
+class RepackTarget {
+    pub let tableOid: int;
+    pub let indexOid: int;
+
+    pub func constructor(tableOid: int, indexOid: int) {
+        self.tableOid = tableOid;
+        self.indexOid = indexOid;
+    }
+}
+
+func repackError(sqlstate: string, message: string, detail: string, hint: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "repack.c", line = line, routine = routine));
+}
+
+## repack_is_permitted_for_relation: a table the user may not maintain is skipped with a WARNING.
+safe func repackIsPermitted(cache: SysCache, cmd: int, relid: int, notices: NoticeSink): bool {
+    match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+        Some(ct) => {
+            if (pg_class_aclcheck(cache, relid, GetUserId(), ACL_MAINTAIN) == ACLCHECK_OK) { return true; }
+            var ns = notices;
+            ns.emit(makeWarning(ERRCODE_WARNING, "permission denied to execute " + RepackCommandAsString(cmd) +
+                " on \"" + ct.getText(Anum_pg_class_relname) + "\", skipping it", "repack.c", 2539,
+                "repack_is_permitted_for_relation"));
+            return false;
+        }
+        None => { return false; }
+    }
+}
+
+## check_concurrent_repack_requirements.
+safe func checkConcurrentRequirements(cache: SysCache, relid: int): void {
+    let ct = classTuple(cache, relid);
+    let relname = ct.getText(Anum_pg_class_relname);
+    let what = "cannot execute " + REPACK_CONCURRENTLY + " on relation \"" + relname + "\"";
+    let routine = "check_concurrent_repack_requirements";
+    if (relid < 16384) {
+        throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, what, "This operation is not supported for system catalogs.",
+            "", 1003, routine);
+    }
+    if (ct.getOid(Anum_pg_class_relnamespace) == PG_TOAST_NAMESPACE) {
+        throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, what, "This operation is not supported for TOAST tables.", "",
+            1027, routine);
+    }
+    if (ct.getText(Anum_pg_class_relpersistence) != "p") {
+        throw repackError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, what,
+            "This operation is only supported for permanent relations.", "", 1035, routine);
+    }
+    if (ct.getText(Anum_pg_class_relkind) == "m") {
+        throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, what,
+            "This operation is not supported for materialized views.", "", 1043, routine);
+    }
+    let replident = ct.getText(Anum_pg_class_relreplident);
+    if (replident == "n" or replident == "f") {
+        var id = "REPLICA IDENTITY FULL";
+        if (replident == "n") { id = "REPLICA IDENTITY NOTHING"; }
+        throw repackError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, what, "This operation does not support tables with " +
+            id + ".", "", 1056, routine);
+    }
+    if (RelationGetReplicaIndex(cache, relid, replident) != 0) { return; }
+    for (ix in RelationGetIndexList(cache, relid)) {
+        match (SearchSysCache1(cache, INDEXRELID, Datum.Int(ix))) {
+            Some(t) => {
+                if (t.getBool(Anum_pg_index_indisprimary) and not t.getBool(Anum_pg_index_indimmediate)) {
+                    throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, what,
+                        "This operation does not support deferrable primary keys.",
+                        "Use ALTER TABLE ... REPLICA IDENTITY USING INDEX to designate another index as replica identity.",
+                        1074, routine);
+                }
+            }
+            None => {}
+        }
+    }
+    throw repackError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, what, "Relation \"" + relname +
+        "\" has no identity index.", "", 1082, routine);
+}
+
+safe func repackOne(cache: SysCache, cmd: int, relid: int, indexOid: int, params: RepackParams,
+        notices: NoticeSink): void {
+    if (params.concurrently) { checkConcurrentRequirements(cache, relid); }
+    cluster_rel(cache, cmd, relid, indexOid, params.verbose, params.allowSystemTableMods, notices);
+}
+
+## process_single_relation: the named table rewritten (and analyzed); a partitioned table is left to the caller,
+## which gets its OID. Otherwise 0.
+safe func processSingleRelation(env: ParseEnv, stmt: RepackStmt, vr: VacuumRelation, params: RepackParams,
+        notices: NoticeSink): int {
+    let cache = env.cache;
+    var cols: list[string] = [];
+    for (c in listCells(vr.va_cols)) {
+        let s: StringValue = c! as StringValue;
+        cols.push(s.sval ?? "");
+    }
+    if (not params.analyze and cols.length() > 0) {
+        throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "ANALYZE option must be specified when a column list is provided", "", "", 2575,
+            "process_single_relation");
+    }
+    let rv: RangeVar = vr.relation! as RangeVar;
+    let relid = rangeVarGetRelidOrError(env, rv);
+    # RangeVarCallbackMaintainsTable
+    let relname = rv.relname ?? "";
+    let kind = get_rel_relkind(cache, relid);
+    if (kind != "r" and kind != "t" and kind != "m" and kind != "p") {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_WRONG_OBJECT_TYPE, message = "\"" + relname +
+            "\" is not a table or materialized view", file = "tablecmds.c", line = 20838,
+            routine = "RangeVarCallbackMaintainsTable"));
+    }
+    let acl = pg_class_aclcheck(cache, relid, GetUserId(), ACL_MAINTAIN);
+    if (acl != ACLCHECK_OK) { aclcheck_error(acl, get_relkind_objtype(kind), relname); }
+    if (kind == "p") { return relid; }
+    let indexOid = determine_clustered_index(cache, relid, stmt.usingindex, stmt.indexname);
+    if (indexOid != 0) { check_index_is_clusterable(cache, relid, indexOid); }
+    repackOne(cache, stmt.command, relid, indexOid, params, notices);
+    if (params.analyze) {
+        CommitAndRestartTransaction();
+        analyze_rel(env, relid, cols, true, params.verbose, params.statsTarget, false, notices);
+        CommandCounterIncrement();
+    }
+    return 0;
+}
+
+## get_tables_to_repack: every table with a clustered index, or (without an index) every table; those of other
+## sessions and those the user may not maintain are left out.
+safe func getTablesToRepack(cache: SysCache, cmd: int, usingindex: bool, notices: NoticeSink): list[RepackTarget] {
+    var out: list[RepackTarget] = [];
+    let myTemp = myTempNamespace(cache);
+    if (usingindex) {
+        for (ix in catalogTuples(cache, IndexRelationId)) {
+            if (not ix.getBool(Anum_pg_index_indisclustered)) { continue; }
+            let relid = ix.getOid(Anum_pg_index_indrelid);
+            match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+                Some(ct) => {
+                    if (isOtherTempRow(ct, myTemp) or not repackIsPermitted(cache, cmd, relid, notices)) { continue; }
+                    let t = RepackTarget(relid, ix.getOid(Anum_pg_index_indexrelid));
+                    out.push(t);
+                }
+                None => {}
+            }
+        }
+        return out;
+    }
+    for (ct in catalogTuples(cache, RelationRelationId)) {
+        let kind = ct.getText(Anum_pg_class_relkind);
+        if ((kind != "r" and kind != "m") or isOtherTempRow(ct, myTemp)) { continue; }
+        let relid = ct.getOid(Anum_pg_class_oid);
+        if (not repackIsPermitted(cache, cmd, relid, notices)) { continue; }
+        let t = RepackTarget(relid, 0);
+        out.push(t);
+    }
+    return out;
+}
+
+## Whether the pg_class row `ct` is a temporary table of another session.
+func isOtherTempRow(ct: CatTuple, myTemp: int): bool {
+    return ct.getText(Anum_pg_class_relpersistence) == "t" and ct.getOid(Anum_pg_class_relnamespace) != myTemp;
+}
+
+## get_tables_to_repack_partitioned: the leaf tables of partitioned table `relid`, with their partitions of the
+## index named.
+safe func getPartitionsToRepack(cache: SysCache, stmt: RepackStmt, relid: int, notices: NoticeSink): list[RepackTarget] {
+    var out: list[RepackTarget] = [];
+    var root = relid;
+    if (stmt.usingindex) {
+        if (stmt.indexname == None) {
+            let relname = classTuple(cache, relid).getText(Anum_pg_class_relname);
+            if (stmt.command == REPACK_COMMAND_CLUSTER) {
+                throw repackError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "there is no previously clustered index for table \"" + relname + "\"", "", "", 2405,
+                    "get_tables_to_repack_partitioned");
+            }
+            throw repackError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot execute " +
+                RepackCommandAsString(stmt.command) + " on partitioned table \"" + relname +
+                "\" USING INDEX with no index name", "", "", 2410, "get_tables_to_repack_partitioned");
+        }
+        root = determine_clustered_index(cache, relid, true, stmt.indexname);
+        check_index_is_clusterable(cache, relid, root);
+    }
+    for (child in find_all_inheritors(cache, root)) {
+        let kind = get_rel_relkind(cache, child);
+        var tableOid = child;
+        var indexOid = 0;
+        if (stmt.usingindex) {
+            if (kind != "i") { continue; }
+            indexOid = child;
+            match (SearchSysCache1(cache, INDEXRELID, Datum.Int(child))) {
+                Some(t) => { tableOid = t.getOid(Anum_pg_index_indrelid); }
+                None => { continue; }
+            }
+        } else if (kind != "r") {
+            continue;
+        }
+        if (not repackIsPermitted(cache, stmt.command, tableOid, notices)) { continue; }
+        let t = RepackTarget(tableOid, indexOid);
+        out.push(t);
+    }
+    return out;
+}
+
+## cluster_rel_recheck: whether `t` is still there to rewrite, now that its own transaction has begun.
+safe func recheckTarget(cache: SysCache, cmd: int, t: RepackTarget, recheckClustered: bool, notices: NoticeSink): bool {
+    match (SearchSysCache1(cache, RELOID, Datum.Int(t.tableOid))) {
+        Some(ct) => {
+            let kind = ct.getText(Anum_pg_class_relkind);
+            if (kind != "r" and kind != "m") { return false; }
+        }
+        None => { return false; }
+    }
+    if (not repackIsPermitted(cache, cmd, t.tableOid, notices)) { return false; }
+    if (t.indexOid == 0) { return true; }
+    match (SearchSysCache1(cache, RELOID, Datum.Int(t.indexOid))) {
+        Some(ic) => { return not recheckClustered or indexIsClustered(cache, t.indexOid); }
+        None => { return false; }
+    }
+}
+
+safe func repackParams(env: ParseEnv, sourceText: string, stmt: RepackStmt): RepackParams {
+    var params = RepackParams();
+    let command = RepackCommandAsString(stmt.command);
+    for (o in listCells(stmt.params)) {
+        let opt: DefElem = o! as DefElem;
+        let name = opt.defname ?? "";
+        if (name == "verbose") {
+            params.verbose = defGetBoolean(opt);
+        } else if (name == "analyze" or name == "analyse") {
+            if (stmt.command != REPACK_COMMAND_REPACK) {
+                throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, "ANALYZE option not supported for " + command, "", "",
+                    280, "ExecRepack");
+            }
+            params.analyze = defGetBoolean(opt);
+        } else if (name == "concurrently") {
+            if (stmt.command != REPACK_COMMAND_REPACK) {
+                throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, "CONCURRENTLY option not supported for " + command, "",
+                    "", 289, "ExecRepack");
+            }
+            params.concurrently = defGetBoolean(opt);
+        } else {
+            let pstate = make_parsestate(None, env);
+            pstate.p_sourcetext = Some(sourceText);
+            throw parseError(Some(pstate), ERRCODE_SYNTAX_ERROR, "unrecognized " + command + " option \"" + name + "\"",
+                opt.location, "repack.c", 296, "ExecRepack");
+        }
+    }
+    return params;
+}
+
+## ExecRepack: REPACK and CLUSTER.
+pub safe func ExecRepack(env: ParseEnv, sourceText: string, stmt: RepackStmt, isTopLevel: bool, xact: Xact,
+        gucs: GucSession, notices: NoticeSink): void {
+    let cache = env.cache;
+    let params = repackParams(env, sourceText, stmt);
+    params.allowSystemTableMods = gucs.boolValue("allow_system_table_mods");
+    params.statsTarget = gucs.intValue("default_statistics_target");
+    var x = xact;
+    if (params.concurrently) {
+        x.PreventInTransactionBlock(isTopLevel, REPACK_CONCURRENTLY);
+    } else if (params.analyze) {
+        x.PreventInTransactionBlock(isTopLevel, "REPACK (ANALYZE)");
+    }
+    var partitioned = 0;
+    match (stmt.relation) {
+        Some(r) => {
+            let vr: VacuumRelation = r as VacuumRelation;
+            partitioned = processSingleRelation(env, stmt, vr, params, notices);
+            if (partitioned == 0) { return; }
+        }
+        None => {}
+    }
+    if (params.analyze) {
+        throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot execute REPACK (ANALYZE) on multiple tables", "", "",
+            354, "ExecRepack");
+    }
+    if (params.concurrently) {
+        if (partitioned != 0) {
+            throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, REPACK_CONCURRENTLY +
+                " is not supported for partitioned tables", "",
+                "Consider running the command on individual partitions.", 370, "ExecRepack");
+        }
+        throw repackError(ERRCODE_FEATURE_NOT_SUPPORTED, REPACK_CONCURRENTLY + " requires an explicit table name", "",
+            "", 377, "ExecRepack");
+    }
+    x.PreventInTransactionBlock(isTopLevel, RepackCommandAsString(stmt.command));
+    var targets: list[RepackTarget] = [];
+    if (partitioned == 0) {
+        targets = getTablesToRepack(cache, stmt.command, stmt.usingindex, notices);
+    } else {
+        targets = getPartitionsToRepack(cache, stmt, partitioned, notices);
+    }
+    # each table in a transaction of its own
+    CommitAndRestartTransaction();
+    for (t in targets) {
+        if (recheckTarget(cache, stmt.command, t, partitioned == 0, notices)) {
+            repackOne(cache, stmt.command, t.tableOid, t.indexOid, params, notices);
+        }
+        CommitAndRestartTransaction();
+    }
+}

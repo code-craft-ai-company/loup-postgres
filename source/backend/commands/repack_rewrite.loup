@@ -1,0 +1,410 @@
+@mode(host.dual)
+
+# One table copied into new storage, in physical order or in an index's order, for CLUSTER, REPACK and VACUUM FULL.
+# Upstream: src/backend/commands/repack.c (cluster_rel, rebuild_relation, copy_table_data, finish_heap_swap,
+# check_index_requirements), src/backend/access/heap/heapam_handler.c (heapam_relation_copy_for_cluster,
+# reform_and_rewrite_tuple), src/backend/access/heap/rewriteheap.c (rewrite_heap_tuple, raw_heap_insert).
+#
+# As ALTER TABLE's rewrites do here, the table's own pg_class row is given the new storage: there is no transient
+# table whose files are swapped. Every row version that some snapshot may still see is copied with its transaction
+# information (xmin, xmax, command id, update chain), so the rewrite is invisible to older snapshots.
+# The rows are always read in physical order and sorted; a GiST index gives no sort order, so clustering on one
+# keeps the physical order. The system catalogs live in the catalog store (specs/catalog-store.md): their rewrite
+# checks and marks as upstream and moves nothing.
+
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.catxact import (CatalogTupleUpdate);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.index_form import (IndexExprState, BuildIndexExprState, FormIndexDatum, IndexValues);
+from backend.catalog.generated.syscache_ids import (INDEXRELID);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relkind, Anum_pg_class_relowner,
+    Anum_pg_class_relpages, Anum_pg_class_reltuples, Anum_pg_class_relfrozenxid, Anum_pg_class_relminmxid,
+    Anum_pg_class_relnamespace, Anum_pg_class_relisshared, Anum_pg_class_relispopulated, Anum_pg_class_relam,
+    Anum_pg_class_relhasindex);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indisvalid);
+from backend.commands.repack_index import (check_index_is_clusterable, mark_index_clustered, indexIsClustered,
+    RelationClearMissing);
+from backend.commands.tablecmds_truncate import (RelationSetNewRelfilenumber, reindex_relation);
+from backend.commands.trigger_exec import (AfterTriggerPendingOnRel);
+from backend.access.common.heaptuple import (HeapTuple, heap_form_tuple, htXmin, htRawXmax, htRawCid, htInfomask,
+    htInfomask2, htSetXmin, htSetXmax, htSetCid, htSetCtid, htSetInfomask, htSetInfomask2, htCtidBlock, htCtidPos,
+    HEAP_XACT_MASK, HEAP2_XACT_MASK, HEAP_XMAX_INVALID, HEAP_XMAX_BITS, HEAP_XMIN_FROZEN);
+from backend.access.heap.heapam import (HeapSlotDeformer, PageSetPrunable);
+from backend.access.heap.heapam_visibility import (HeapTupleSatisfiesVacuum, HeapTupleHeaderGetUpdateXid,
+    XmaxIsLockedOnly, XminCommitted, HEAPTUPLE_DEAD, HEAPTUPLE_LIVE, HEAPTUPLE_RECENTLY_DEAD,
+    HEAPTUPLE_INSERT_IN_PROGRESS, HEAPTUPLE_DELETE_IN_PROGRESS);
+from backend.access.heap.hio import (RelationGetBufferForTuple, RelationPutHeapTuple, BulkInsertState,
+    FreeBulkInsertState, HEAP_INSERT_SKIP_FSM);
+from backend.access.nbtree.nbtpage import (BTRel);
+from backend.access.nbtree.nbtsort import (btClusterOrder);
+from backend.access.index.indexam import (indexEntryDesc);
+from backend.access.table.tableam import (heapTupleDesc, isCatalogStoreRelation);
+from backend.access.transam.transam import (TransactionIdIsNormal, TransactionIdPrecedes);
+from backend.access.transam.xact import (CommandCounterIncrement);
+from backend.executor.execnodes import (EState, TupleTableSlot, slot_getallattrs);
+from backend.storage.page.bufpage import (PageGetMaxOffsetNumber, ItemIdIsNormal, ItemIdGetOffset);
+from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, BufferGetBlockNumber,
+    MarkBufferDirty, InvalidBuffer);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexList, RelationGetIndexInfo);
+from backend.utils.cache.relcache_refcnt import (RelationIsPinnedOpen);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.init.miscinit import (GetUserId, GetSecurityRestrictionContext, SetUserIdAndSecContext,
+    SECURITY_RESTRICTED_OPERATION);
+from backend.utils.time.snapmgr import (MyProc, OldestNonRemovableXid);
+from backend.utils.fmgr.datum import (Datum, noRef);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_OBJECT_IN_USE, ERRCODE_SUCCESSFUL_COMPLETION);
+
+## RepackCommandAsString of the RepackCommand values (REPACK_COMMAND_CLUSTER is 1, _REPACK 2, _VACUUMFULL 3).
+pub func RepackCommandAsString(cmd: int): string {
+    if (cmd == 1) { return "CLUSTER"; }
+    if (cmd == 2) { return "REPACK"; }
+    if (cmd == 3) { return "VACUUM"; }
+    return "???";
+}
+
+func repackErrorFull(sqlstate: string, message: string, detail: string, hint: string, file: string, line: int,
+        routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = file, line = line, routine = routine));
+}
+
+## CheckTableNotInUse for these commands.
+safe func repackCheckNotInUse(relid: int, relname: string, stmt: string): void {
+    var why = "";
+    var line = 0;
+    if (RelationIsPinnedOpen(relid)) {
+        why = "it is being used by active queries in this session";
+        line = 4468;
+    } else if (AfterTriggerPendingOnRel(relid)) {
+        why = "it has pending trigger events";
+        line = 4477;
+    }
+    if (line == 0) { return; }
+    throw repackErrorFull(ERRCODE_OBJECT_IN_USE, "cannot " + stmt + " \"" + relname + "\" because " + why, "", "",
+        "tablecmds.c", line, "CheckTableNotInUse");
+}
+
+## check_index_requirements: REPACK refuses a table with an invalid index.
+safe func check_index_requirements(cache: SysCache, relid: int, relname: string, cmd: int): void {
+    var names = "";
+    var n = 0;
+    for (ix in RelationGetIndexList(cache, relid)) {
+        match (SearchSysCache1(cache, INDEXRELID, CatDatum.Int(ix))) {
+            Some(t) => {
+                if (not t.getBool(Anum_pg_index_indisvalid)) {
+                    if (n > 0) { names = names + ", "; }
+                    names = names + "\"" + classTuple(cache, ix).getText(Anum_pg_class_relname) + "\"";
+                    n = n + 1;
+                }
+            }
+            None => {}
+        }
+    }
+    if (n == 0) { return; }
+    var detail = "An invalid index cannot be processed correctly: " + names + ".";
+    if (n > 1) { detail = "Some invalid indexes cannot be processed correctly: " + names + "."; }
+    throw repackErrorFull(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot execute " + RepackCommandAsString(cmd) +
+        " on relation \"" + relname + "\"", detail, "Use DROP INDEX or REINDEX.", "repack.c", 957,
+        "check_index_requirements");
+}
+
+## The writer of the new heap: rows go in with the transaction information they had, and the update chains are
+## linked again once every row has its new place (RewriteState).
+class HeapRewrite {
+    pub let rel: Relation;
+    pub let bistate: BulkInsertState;
+    pub var newTid: dict[int, int] = {};
+    ## Rows that point to a newer version: their new place, and the version's old one.
+    pub var chainFrom: list[int] = [];
+    pub var chainTo: list[int] = [];
+
+    pub func constructor(rel: Relation) {
+        self.rel = rel;
+        self.bistate = BulkInsertState();
+    }
+
+    ## rewrite_heap_tuple + raw_heap_insert: `tup` (header filled in) was at `oldTid` and its t_ctid was `oldCtid`.
+    pub safe modifier func write(tup: HeapTuple, oldTid: int, oldCtid: int): void {
+        let rel = self.rel;
+        let bi = self.bistate;
+        let buffer = RelationGetBufferForTuple(rel, tup.len, InvalidBuffer, HEAP_INSERT_SKIP_FSM, Some(bi), 0);
+        RelationPutHeapTuple(rel, buffer, tup);
+        var page = BufferGetPage(buffer);
+        let im = htInfomask(tup.buf, tup.off);
+        let tid = tup.blk * 65536 + tup.posid;
+        if ((im & HEAP_XMAX_INVALID) == 0 and not XmaxIsLockedOnly(im)) {
+            let xmax = htRawXmax(tup.buf, tup.off);
+            if (TransactionIdIsNormal(xmax)) { PageSetPrunable(edits: page, xmax); }
+            self.newTid[oldTid] = tid;
+            if (oldCtid != oldTid) {
+                self.chainFrom.push(tid);
+                self.chainTo.push(oldCtid);
+            }
+        } else {
+            self.newTid[oldTid] = tid;
+        }
+        MarkBufferDirty(buffer);
+        ReleaseBuffer(buffer);
+    }
+
+    ## end_heap_rewrite: a row whose newer version was not copied keeps pointing to itself.
+    pub safe modifier func finish(): void {
+        for (var i = 0; i < self.chainFrom.length(); i = i + 1) {
+            let to = self.chainTo[i];
+            if (not self.newTid.contains(to)) { continue; }
+            let newTo = self.newTid[to];
+            let at = self.chainFrom[i];
+            let buffer = ReadBuffer(self.rel.br, at >> 16);
+            var page = BufferGetPage(buffer);
+            htSetCtid(edits: page, ItemIdGetOffset(page, at & 65535), newTo >> 16, newTo & 65535);
+            MarkBufferDirty(buffer);
+            ReleaseBuffer(buffer);
+        }
+        let bi = self.bistate;
+        FreeBulkInsertState(bi);
+    }
+}
+
+## What a copy counted (copy_table_data's num_tuples, tups_vacuumed, tups_recently_dead).
+class RewriteCounts {
+    pub var tuples: float = 0.0;
+    pub var vacuumed: float = 0.0;
+    pub var recentlyDead: float = 0.0;
+
+    pub func constructor() { }
+}
+
+## The rows waiting to be written in the order of a btree index, with their index column values.
+class ClusterSort {
+    pub let info: IndexRelInfo;
+    pub var ixst: IndexExprState;
+    pub var tups: list[HeapTuple] = [];
+    pub var keys: list[IndexValues] = [];
+    pub var tids: list[int] = [];
+    pub var ctids: list[int] = [];
+
+    pub func constructor(info: IndexRelInfo, ixst: IndexExprState) {
+        self.info = info;
+        self.ixst = ixst;
+    }
+
+    pub safe modifier func add(edits slot: TupleTableSlot, tup: HeapTuple, tid: int, ctid: int): void {
+        let kv = FormIndexDatum(edits: self.ixst, edits: slot);
+        self.tups.push(tup);
+        self.keys.push(kv);
+        self.tids.push(tid);
+        self.ctids.push(ctid);
+    }
+}
+
+safe func beginClusterSort(cache: SysCache, indexOid: int): ClusterSort? {
+    if (indexOid == 0) { return None; }
+    let info = RelationGetIndexInfo(cache, indexOid);
+    let estate = EState(cache);
+    let ixst = BuildIndexExprState(cache, info, estate);
+    let s = ClusterSort(info, ixst);
+    return Some(s);
+}
+
+## heapam_relation_copy_for_cluster: every row version of `old` that is not dead copied into `new_`, in the order of
+## index `indexOid` (0: as they are). Rows every snapshot sees are frozen, as with VACUUM's FREEZE.
+safe func copyForCluster(cache: SysCache, old: Relation, new_: Relation, indexOid: int, oldestXmin: int): RewriteCounts {
+    var counts = RewriteCounts();
+    let tdesc = heapTupleDesc(old);
+    var slot = TupleTableSlot(tdesc);
+    var hd = HeapSlotDeformer(old.desc, old.relid);
+    slot.setDeformer(hd);
+    var w = HeapRewrite(new_);
+    let sorter = beginClusterSort(cache, indexOid);
+    let nblocks = old.br.nblocks;
+    for (var blk = 0; blk < nblocks; blk = blk + 1) {
+        let buf = ReadBuffer(old.br, blk);
+        var page = BufferGetPage(buf);
+        let maxoff = PageGetMaxOffsetNumber(page);
+        for (var offnum = 1; offnum <= maxoff; offnum = offnum + 1) {
+            if (not ItemIdIsNormal(page, offnum)) { continue; }
+            let off = ItemIdGetOffset(page, offnum);
+            let htsv = HeapTupleSatisfiesVacuum(edits: page, off, oldestXmin);
+            if (htsv == HEAPTUPLE_DEAD) {
+                counts.vacuumed = counts.vacuumed + 1.0;
+                continue;
+            }
+            if (htsv == HEAPTUPLE_RECENTLY_DEAD or htsv == HEAPTUPLE_DELETE_IN_PROGRESS) {
+                counts.recentlyDead = counts.recentlyDead + 1.0;
+            }
+            counts.tuples = counts.tuples + 1.0;
+            hd.setTuple(page, off, blk, offnum);
+            slot.storeDeformable();
+            slot_getallattrs(edits: slot);
+            # reform_and_rewrite_tuple: dropped columns become NULL
+            var values: list[int] = [];
+            var refs: list[Datum] = [];
+            var nulls: list[bool] = [];
+            for (var i = 0; i < new_.desc.natts; i = i + 1) {
+                if (new_.desc.attisdropped[i]) {
+                    values.push(0);
+                    refs.push(noRef());
+                    nulls.push(true);
+                } else {
+                    values.push(slot.values[i]);
+                    refs.push(slot.refs[i]);
+                    nulls.push(slot.isnull[i]);
+                }
+            }
+            let tup = heap_form_tuple(new_.desc, values, refs, nulls);
+            var tb = tup.buf;
+            let o = tup.off;
+            var im = htInfomask(page, off) & HEAP_XACT_MASK;
+            var xmax = htRawXmax(page, off);
+            # heap_freeze_tuple
+            if (XminCommitted(page, off) and TransactionIdPrecedes(htXmin(page, off), oldestXmin)) {
+                im = im | HEAP_XMIN_FROZEN;
+            }
+            if (htsv == HEAPTUPLE_LIVE and xmax != 0 and TransactionIdPrecedes(xmax, oldestXmin)) {
+                im = (im & (65535 - HEAP_XMAX_BITS)) | HEAP_XMAX_INVALID;
+                xmax = 0;
+            }
+            htSetInfomask(edits: tb, o, (htInfomask(tb, o) & (65535 - HEAP_XACT_MASK)) | im);
+            htSetInfomask2(edits: tb, o, htInfomask2(tb, o) & (65535 - HEAP2_XACT_MASK));
+            htSetXmin(edits: tb, o, htXmin(page, off));
+            htSetXmax(edits: tb, o, xmax);
+            htSetCid(edits: tb, o, htRawCid(page, off));
+            let tid = blk * 65536 + offnum;
+            let ctid = htCtidBlock(page, off) * 65536 + htCtidPos(page, off);
+            match (sorter) {
+                Some(s) => { s.add(edits: slot, tup, tid, ctid); }
+                None => { w.write(tup, tid, ctid); }
+            }
+        }
+        ReleaseBuffer(buf);
+    }
+    match (sorter) {
+        Some(s) => {
+            let index = RelationIdGetRelation(cache, indexOid);
+            let info = s.info;
+            let idesc = indexEntryDesc(cache, info);
+            var bt = BTRel(index, old, info, idesc);
+            let keys = s.keys;
+            let tids = s.tids;
+            let order = btClusterOrder(edits: bt, keys, tids);
+            for (k in order) {
+                let tup = s.tups[k];
+                w.write(tup, tids[k], s.ctids[k]);
+            }
+        }
+        None => {}
+    }
+    w.finish();
+    return counts;
+}
+
+## copy_table_data's pg_class update, and swap_relation_files' relfrozenxid and relminmxid.
+safe func setRewrittenStats(cache: SysCache, relid: int, pages: int, tuples: float, frozenXid: int): void {
+    let ct = classTuple(cache, relid);
+    var vals: list[CatDatum] = [];
+    var n = 1;
+    for (x in ct.values) {
+        var v = x;
+        if (n == Anum_pg_class_relpages) { v = CatDatum.Int(pages); }
+        if (n == Anum_pg_class_reltuples) { v = CatDatum.Float(tuples); }
+        if (n == Anum_pg_class_relfrozenxid) { v = CatDatum.Int(frozenXid); }
+        if (n == Anum_pg_class_relminmxid) { v = CatDatum.Int(1); }
+        vals.push(v);
+        n = n + 1;
+    }
+    CatalogTupleUpdate(cache, MyProc().pid, ct, vals);
+    CommandCounterIncrement();
+}
+
+## An INFO report of the VERBOSE option.
+safe func repackInfo(notices: NoticeSink, message: string, detail: string, line: int): void {
+    var ns = notices;
+    ns.emit(ErrorData(severity = "INFO", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION, message = message, detail = detail,
+        file = "repack.c", line = line, routine = "copy_table_data"));
+}
+
+## rebuild_relation: the copy, then the indexes.
+safe func rebuildRelation(cache: SysCache, relid: int, indexOid: int, verbose: bool, notices: NoticeSink): void {
+    if (indexOid != 0) { mark_index_clustered(cache, relid, indexOid); }
+    if (isCatalogStoreRelation(cache, relid)) { return; }
+    let old = RelationIdGetRelation(cache, relid);
+    let nsp = get_namespace_name(cache, classTuple(cache, relid).getOid(Anum_pg_class_relnamespace)) ?? "";
+    let qname = "\"" + nsp + "." + old.relname + "\"";
+    var sortIndex = 0;
+    var how = " in physical order";
+    var howLine = 1561;
+    if (indexOid != 0) {
+        let ic = classTuple(cache, indexOid);
+        if (ic.getOid(Anum_pg_class_relam) == 403) {
+            sortIndex = indexOid;
+            how = " using sequential scan and sort";
+            howLine = 1556;
+        } else {
+            how = " using index scan on \"" + ic.getText(Anum_pg_class_relname) + "\"";
+            howLine = 1550;
+        }
+    }
+    if (verbose) { repackInfo(notices, "repacking " + qname + how, "", howLine); }
+    let oldestXmin = OldestNonRemovableXid(old.dbOid, old.isTemp());
+    let oldPages = old.br.nblocks;
+    RelationSetNewRelfilenumber(cache, relid);
+    let new_ = RelationIdGetRelation(cache, relid);
+    let c = copyForCluster(cache, old, new_, sortIndex, oldestXmin);
+    if (verbose) {
+        repackInfo(notices, qname + ": found " + (c.vacuumed as int).to_string() + " removable, " +
+            (c.tuples as int).to_string() + " nonremovable row versions in " + oldPages.to_string() + " pages",
+            (c.recentlyDead as int).to_string() +
+            " dead row versions cannot be removed yet.\nCPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s.", 1593);
+    }
+    setRewrittenStats(cache, relid, new_.br.nblocks, c.tuples, oldestXmin);
+    reindex_relation(cache, relid);
+    RelationClearMissing(cache, relid);
+}
+
+safe func clusterRelGuts(cache: SysCache, cmd: int, relid: int, indexOid: int, verbose: bool, allowSystemTableMods: bool,
+        notices: NoticeSink): void {
+    let ct = classTuple(cache, relid);
+    let relname = ct.getText(Anum_pg_class_relname);
+    if (indexOid != 0 and ct.getBool(Anum_pg_class_relisshared)) {
+        var what = "CLUSTER";
+        if (cmd == 2) { what = "REPACK ... USING INDEX"; }
+        throw repackErrorFull(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot execute " + what + " on a shared catalog",
+            "Marking an index as clustered on a shared catalog would only take effect in the current database.", "",
+            "repack.c", 594, "cluster_rel");
+    }
+    repackCheckNotInUse(relid, relname, RepackCommandAsString(cmd));
+    if (indexOid != 0) {
+        check_index_is_clusterable(cache, relid, indexOid);
+        if (cmd != 1 and not allowSystemTableMods and relid < 16384 and not indexIsClustered(cache, indexOid)) {
+            throw repackErrorFull(ERRCODE_INSUFFICIENT_PRIVILEGE, "permission denied: \"" + relname +
+                "\" is a system catalog", "System catalogs can only be clustered by the index they're already " +
+                "clustered on, if any, unless \"allow_system_table_mods\" is enabled.", "", "repack.c", 646,
+                "cluster_rel");
+        }
+    }
+    # an unpopulated materialized view has nothing to rewrite
+    if (ct.getText(Anum_pg_class_relkind) == "m" and not ct.getBool(Anum_pg_class_relispopulated)) { return; }
+    rebuildRelation(cache, relid, indexOid, verbose, notices);
+}
+
+## cluster_rel: rewrite table `relid`, in the order of index `indexOid` unless that is 0, as the table's owner.
+pub safe func cluster_rel(cache: SysCache, cmd: int, relid: int, indexOid: int, verbose: bool,
+        allowSystemTableMods: bool, notices: NoticeSink): void {
+    let ct = classTuple(cache, relid);
+    if (cmd == 2) { check_index_requirements(cache, relid, ct.getText(Anum_pg_class_relname), cmd); }
+    let saveUserid = GetUserId();
+    let saveSec = GetSecurityRestrictionContext();
+    SetUserIdAndSecContext(ct.getOid(Anum_pg_class_relowner), saveSec | SECURITY_RESTRICTED_OPERATION);
+    try {
+        clusterRelGuts(cache, cmd, relid, indexOid, verbose, allowSystemTableMods, notices);
+    } catch (PgError as e) {
+        SetUserIdAndSecContext(saveUserid, saveSec);
+        throw e;
+    }
+    SetUserIdAndSecContext(saveUserid, saveSec);
+}

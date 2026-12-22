@@ -53,7 +53,7 @@ FMGR = os.path.join(UTILS, "fmgr")
 
 # family -> the ADT modules whose functions its adapter module wraps (first module wins on a duplicate name)
 FAMILIES = [
-    ("int", ["bool", "int", "int8", "oid", "oid8", "xid", "pg_lsn"]),
+    ("int", ["bool", "int", "int8", "oid", "oid8", "xid", "pg_lsn", "backend.access.transam.xlogfuncs"]),
     ("float", ["float", "pseudorandomfuncs"]),
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
               "backend.utils.mb.mbutils_sql", "pseudotypes"]),
@@ -69,7 +69,7 @@ FAMILIES = [
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
     # aggregate support functions (transition, final, inverse, combine)
-    ("agg", ["float_agg", "numeric_agg", "aggstate"]),
+    ("agg", ["float_agg", "numeric_agg", "aggstate", "interval_agg"]),
     # json and jsonb (E09.15)
     ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs", "jsonfuncs_populate"]),
     # jsonpath (E09.16)
@@ -81,7 +81,8 @@ FAMILIES = [
     # network types (E09.13)
     ("network", ["network", "mac", "mac8"]),
     # composite values (rowtypes.c) and the functions on configuration parameters (guc_funcs.c)
-    ("record", ["rowtypes", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "backend.utils.mmgr.portalmem_fmgr", "lockfuncs"]),
+    ("record", ["rowtypes", "rowtypes_image", "backend.utils.misc.guc_fmgr", "backend.commands.prepare_fmgr", "backend.utils.mmgr.portalmem_fmgr", "lockfuncs",
+        "backend.commands.event_trigger_state"]),
     # full text search (tsvector.c, tsquery*.c, tsvector_op.c, tsrank.c, src/backend/tsearch)
     ("tsearch", ["tsvector", "tsquery", "tsvector_op", "tsquery_op", "tsrank", "tsquery_rewrite",
         "backend.tsearch.to_tsany", "backend.tsearch.wparser", "backend.tsearch.ts_stat"]),

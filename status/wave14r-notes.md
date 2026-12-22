@@ -33,9 +33,24 @@ work was not on origin): expect small merge conflicts in functioncmds, utility a
 - current_schema, current_schemas, CURRENT_SCHEMA; the whole row of a function that returns a domain over a composite
   type.
 
+- **CREATE COLLATION / ALTER COLLATION**, ALTER/CREATE TABLE features, more built-ins (see git log).
+- **CLUSTER, REPACK, VACUUM FULL** (commands/repack*.loup, vacuum.loup), **ON COMMIT** (oncommit*.loup), **advisory
+  locks** (storage/lmgr/advisorylock.loup, utils/adt/lockfuncs.loup), `*=` record image operators, interval aggregates,
+  WAL file name functions.
+- **Event triggers** (commands/event_trigger.loup, event_trigger_state.loup, event_trigger_address.loup): the four DDL
+  events and login, pg_event_trigger_*. utility.loup's ProcessUtility wraps ProcessUtilityCommand; the commands' object
+  addresses are looked up around the command, not returned by it. The command tags' event trigger flags are generated
+  from cmdtaglist.h (`tools/tcop/gen_cmdtags.py`).
+- **ALTER DATABASE** RENAME / options / SET TABLESPACE / REFRESH COLLATION VERSION (dbcommands_alter.loup), SECURITY
+  LABEL's errors (seclabel.loup).
+- Wire cases: event-triggers.cases, maintenance.cases (reference output taken; not yet compared with a native build).
+
 ## Left
 
+- Tablespaces: DROP / ALTER TABLESPACE, options, reltablespace, default_tablespace, REINDEX (TABLESPACE).
+- CLUSTER on a GiST index keeps the physical order.
+
 - DROP TYPE ... CASCADE lists dependents in another order than upstream (create_type).
-- CREATE COLLATION, CREATE TRANSFORM, regress.so's test_enc_conversion and the encoding conversion functions.
+- CREATE TRANSFORM, regress.so's test_enc_conversion and the encoding conversion functions.
 - COMMIT inside a loop over a non-read-only cursor is not refused (HoldPinnedPortals); FOR loops over queries read
   their rows first, so they are not affected.
