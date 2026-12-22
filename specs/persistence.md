@@ -96,6 +96,7 @@ files' settings before its next command.
 | `storage/smgr/md.loup` | relation files; pages are read when first needed and written only by checkpoints |
 | `access/transam/xlog.loup` | commit records, checkpoints, `pg_control`, recovery |
 | `access/transam/xlogarchive.loup`, `timeline.loup`, `postmaster/pgarch.loup` | status files, restoring, timeline histories; the archiver |
+| `common/controldata_utils.loup` | `pg_control`, in upstream's layout: upstream's `pg_ctl` and `pg_controldata` read it |
 | `access/transam/xlogrecovery.loup`, `postmaster/startup.loup` | recovery targets, `backup_label`; the settings that ask for them |
 | `access/transam/xlogbackup.loup` | what a running backup covers, its label and history file |
 | `utils/init/datadir.loup`, `postmaster/postmaster.loup` | the directory, `postmaster.pid`, signals, shutdown |
@@ -131,6 +132,20 @@ with `hot_standby = off`.
 ## Not done
 
 Standby mode (`standby.signal` is refused; E13.1), `archive_library`, `archive_cleanup_command`, tablespace maps in
-backups, the `recovery_target_*` functions of hot standby, WAL summaries (E06.6), a walwriter, `wal_compression`; the
+backups, the `recovery_target_*` functions of hot standby, a walwriter, `wal_compression`; the
 sizes `pg_relation_size` gives for system catalogs restart from initdb's; temporary relations of sessions cut off by a
 shutdown keep their catalog rows.
+
+## WAL summaries (E06.6)
+
+With `summarize_wal` on, `postmaster/walsummarizer.loup` reads the WAL from the postmaster's loop, as it becomes
+durable, and at every checkpoint record writes `pg_wal/summaries/TLI START END.summary` for the WAL since the one before.
+The files are upstream's, byte for byte (`common/blkreftable.loup`): upstream's `pg_walsummary` reads ours and ours
+reads upstream's. A fork's limit block comes from the "created or made shorter" bit of a PAGES record, from the
+relations a transaction's end removes, and from CREATE and DROP DATABASE. WAL that is not summarized yet is kept, and
+`wal_summary_keep_time` removes old files.
+
+Differences: without an earlier summary the summarizer starts at the last checkpoint, not at the oldest segment; after
+a switch to a new timeline the end of the old one is not summarized; `pg_get_wal_summarizer_state()` gives the
+server's own pid. System catalogs do not appear, because their changes are not page changes here. Incremental backup
+(`BASE_BACKUP INCREMENTAL`, `pg_combinebackup`) waits for the replication protocol.

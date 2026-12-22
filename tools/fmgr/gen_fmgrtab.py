@@ -65,7 +65,7 @@ FAMILIES = [
              "backend.catalog.pg_publication", "backend.foreign.foreign",
              "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "backend.libpq.be_fsstubs",
              "dbsize", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
-             "backend.utils.misc.pg_controldata"]),
+             "backend.utils.misc.pg_controldata", "backend.backup.walsummary"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),

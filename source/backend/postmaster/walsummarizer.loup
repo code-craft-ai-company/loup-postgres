@@ -1,0 +1,264 @@
+@mode(host.dual)
+
+# The WAL summarizer: reads the WAL as it is written and keeps, for every stretch from one checkpoint to the next, a
+# file that says which blocks changed (summarize_wal). Upstream: src/backend/postmaster/walsummarizer.c. No process
+# of its own: the postmaster's loop calls tick().
+#
+# Where no summary says how far the WAL is summarized, upstream starts at the oldest segment; this starts at the last
+# checkpoint, the first place where a record is known to begin.
+
+from backend.access.transam.xlogshared import (xlogShared, XLogShared);
+from backend.access.transam.xlogstream import (XLogReader, XLogRecord, WAL_SEGMENT_BYTES, segmentStartOf, XLR_PAGES,
+    XLR_SMGR, XLR_XACT, XLR_CHECKPOINT);
+from backend.backup.walsummary import (GetWalSummaries, SUMMARY_DIR, WalSummaryFile, WalSummarizerState,
+    walSummarizerState, walSummaryPath);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.error.elog import (ErrorData);
+from backend.utils.error.server_log import (logReport);
+from backend.utils.misc.guc import (GucSession);
+from common.blkreftable import (BlockRefTable);
+from port.filestore import (FileStore, errnoText);
+
+const WS_LOW32: int = 4294967295;
+## BLCKSZ less the page header, times the heap blocks whose bits fit in a byte (HEAPBLOCKS_PER_PAGE).
+const HEAPBLOCKS_PER_VM_PAGE: int = 32672;
+const VM_FORKNUM: int = 2;
+const INIT_FORKNUM: int = 3;
+const DEFAULTTABLESPACE: int = 1663;
+## How much WAL one tick reads at most.
+const TICK_BYTES: int = 8388608;
+
+## The body of a PAGES record (access/transam/xlogpages.loup).
+safe func summarizePages(tab: BlockRefTable, body: list[int]): void {
+    var t = tab;
+    var locs: list[int] = [];
+    var at = 1;
+    for (var k = 0; k < body[0]; k = k + 1) {
+        let spc = body[at] & WS_LOW32;
+        let db = (body[at] >> 32) & WS_LOW32;
+        let rel = body[at + 1] & WS_LOW32;
+        let fork = (body[at + 1] >> 32) & 255;
+        let shorter = ((body[at + 1] >> 40) & 1) != 0;
+        locs.push(spc);
+        locs.push(db);
+        locs.push(rel);
+        locs.push(fork);
+        if (shorter) {
+            let shortest = body[at + 2] & WS_LOW32;
+            t.setLimitBlock(spc, db, rel, fork, shortest);
+            if (fork == 0 and shortest > 0) {
+                let vmLimit = (shortest + HEAPBLOCKS_PER_VM_PAGE - 1) / HEAPBLOCKS_PER_VM_PAGE;
+                t.setLimitBlock(spc, db, rel, VM_FORKNUM, vmLimit);
+                t.markBlock(spc, db, rel, VM_FORKNUM, vmLimit - 1);
+            }
+        }
+        let nvm = body[at + 3];
+        at = at + 4;
+        for (var i = 0; i < nvm; i = i + 1) {
+            t.markBlock(spc, db, rel, VM_FORKNUM, (body[at] & WS_LOW32) / HEAPBLOCKS_PER_VM_PAGE);
+            at = at + 1;
+        }
+    }
+    let npages = body[at];
+    at = at + 1;
+    for (var k = 0; k < npages; k = k + 1) {
+        let f = (body[at] & WS_LOW32) * 4;
+        t.markBlock(locs[f], locs[f + 1], locs[f + 2], locs[f + 3], (body[at] >> 32) & WS_LOW32);
+        let nranges = body[at + 1];
+        at = at + 2;
+        if (nranges < 0) { at = at + 1024; }
+        for (var r = 0; r < nranges; r = r + 1) { at = at + 1 + ((body[at] >> 32) & WS_LOW32); }
+    }
+}
+
+## The relations that a transaction's end removes: no fork but the free space map's keeps a block.
+safe func summarizeXactEnd(tab: BlockRefTable, body: list[int]): void {
+    var t = tab;
+    # kind, time, database, children, storage (xlog.loup's logXactEnd); a PREPARE record removes nothing
+    if (body[0] == 2) { return; }
+    var at = 4 + body[3];
+    let n = body[at];
+    at = at + 1;
+    for (var i = 0; i < n; i = i + 1) {
+        let spc = body[at] & WS_LOW32;
+        let db = (body[at] >> 32) & WS_LOW32;
+        let rel = body[at + 1];
+        at = at + 2;
+        t.setLimitBlock(spc, db, rel, 0, 0);
+        t.setLimitBlock(spc, db, rel, VM_FORKNUM, 0);
+        t.setLimitBlock(spc, db, rel, INIT_FORKNUM, 0);
+    }
+}
+
+## CREATE DATABASE (0, source, database) and DROP DATABASE (1, database, ...): relation 0 stands for all of it.
+safe func summarizeDatabase(tab: BlockRefTable, body: list[int]): void {
+    var t = tab;
+    var db = body[1];
+    if (body[0] == 0) { db = body[2]; }
+    t.setLimitBlock(DEFAULTTABLESPACE, db, 0, 0, 0);
+}
+
+pub safe func summarizeRecord(tab: BlockRefTable, r: XLogRecord): void {
+    let body = r.body;
+    if (r.rtype == XLR_PAGES) { summarizePages(tab, body); }
+    if (r.rtype == XLR_XACT) { summarizeXactEnd(tab, body); }
+    if (r.rtype == XLR_SMGR) { summarizeDatabase(tab, body); }
+}
+
+func summarizerLog(message: string): void {
+    logReport("walsummarizer", ErrorData(severity = "ERROR", sqlstate = "58030", message = message));
+}
+
+pub class WalSummarizer {
+    let gucs: GucSession;
+    let pid: int;
+    ## The record reader, none before the start; the table since `startLsn`.
+    var readers: list[XLogReader] = [];
+    var table: BlockRefTable;
+    var startLsn: int = 0;
+    var nextTry: int = 0;
+    var redoAtRemoval: int = 0;
+
+    pub func constructor(gucs: GucSession, pid: int) {
+        self.gucs = gucs;
+        self.pid = pid;
+        self.table = BlockRefTable();
+    }
+
+    ## GetOldestUnsummarizedLSN: go on after the newest summary of this timeline whose WAL is still there.
+    safe modifier func begin(): void {
+        let x = xlogShared();
+        let store = x.store;
+        var st = store;
+        let tli = x.stream.timeline;
+        var oldest = -1;
+        let names = st.list_("pg_wal");
+        for (n in names) {
+            let s = segmentStartOf(n);
+            if (s >= 0 and (oldest < 0 or s < oldest)) { oldest = s; }
+        }
+        var from = x.control.checkPoint;
+        var newest = 0;
+        let files = GetWalSummaries(store);
+        for (f in files) { if (f.tli == tli and f.endLsn > newest) { newest = f.endLsn; } }
+        if (newest >= oldest and newest > 0) { from = newest; }
+        self.startAt(tli, from);
+    }
+
+    safe modifier func startAt(tli: int, from_: int): void {
+        self.startLsn = from_;
+        self.table = BlockRefTable();
+        let r = XLogReader(xlogShared().store, tli, from_, -1);
+        self.readers = [r];
+        var s = walSummarizerState();
+        s.tli = tli;
+        s.summarizedLsn = from_;
+        s.pendingLsn = from_;
+    }
+
+    ## The summarizer ends or begins anew (after an error).
+    safe modifier func stop(): void {
+        let rs = self.readers;
+        for (r in rs) {
+            var g = r;
+            g.close();
+        }
+        self.readers = [];
+        self.table = BlockRefTable();
+    }
+
+    ## SummarizeWAL's end: the file for the WAL up to `end`. False when it cannot be written.
+    safe modifier func finishFile(end: int): bool {
+        var st = xlogShared().store;
+        var s = walSummarizerState();
+        let ws = WalSummaryFile(tli = s.tli, startLsn = self.startLsn, endLsn = end);
+        let tmp = SUMMARY_DIR + "/temp.summary";
+        let bytes = self.table.fileBytes();
+        st.unlink(tmp);
+        var r = st.writeBytes(tmp, bytes);
+        if (r < 0) {
+            summarizerLog("could not create file \"" + tmp + "\": " + errnoText(r));
+            return false;
+        }
+        let path = walSummaryPath(ws);
+        r = st.rename(tmp, path);
+        if (r < 0) {
+            summarizerLog("could not rename file \"" + tmp + "\" to \"" + path + "\": " + errnoText(r));
+            return false;
+        }
+        st.fsyncDir(SUMMARY_DIR);
+        self.startLsn = end;
+        self.table = BlockRefTable();
+        s.summarizedLsn = end;
+        s.pendingLsn = end;
+        return true;
+    }
+
+    ## One step at Unix time `now`.
+    pub safe modifier func tick(now: int): void {
+        var s = walSummarizerState();
+        var stream = xlogShared().stream;
+        if (not self.gucs.boolValue("summarize_wal")) {
+            if (self.readers.length() > 0) { self.stop(); }
+            s.pid = -1;
+            stream.unsummarizedLsn = -1;
+            return;
+        }
+        s.pid = self.pid;
+        if (now < self.nextTry) { return; }
+        if (self.readers.length() == 0) { self.begin(); }
+        self.removeOld(now);
+        var ok = true;
+        let limit = s.pendingLsn + TICK_BYTES;
+        var r = self.readers[0];
+        while (ok and r.at < stream.flushedLsn and r.at < limit) {
+            match r.next() {
+                Some(rec) => {
+                    # upstream's files end where a checkpoint begins
+                    if (rec.rtype == XLR_CHECKPOINT and rec.lsn > self.startLsn) { ok = self.finishFile(rec.lsn); }
+                    summarizeRecord(self.table, rec);
+                    s.pendingLsn = rec.endLsn;
+                }
+                None => {
+                    summarizerLog("could not read WAL from timeline " + s.tli.to_string() + " at " + pg_lsn_out(r.at) +
+                        ": " + r.why);
+                    ok = false;
+                }
+            }
+        }
+        if (not ok) {
+            self.stop();
+            self.nextTry = now + 10;
+        }
+        stream.unsummarizedLsn = self.startLsn;
+    }
+
+    ## MaybeRemoveOldWalSummaries: once per checkpoint, the files older than wal_summary_keep_time whose WAL is gone.
+    safe modifier func removeOld(now: int): void {
+        let x = xlogShared();
+        let keep = self.gucs.intValue("wal_summary_keep_time");
+        let redo = x.control.checkPoint;
+        if (keep == 0 or redo == self.redoAtRemoval) { return; }
+        self.redoAtRemoval = redo;
+        let store = x.store;
+        var st = store;
+        var oldest: dict[string, int] = {};
+        let names = st.list_("pg_wal");
+        for (n in names) {
+            let start = segmentStartOf(n);
+            if (start < 0) { continue; }
+            let k = n.substring(0, 8);
+            if (not oldest.contains(k)) { oldest[k] = start; }
+            if (start < oldest[k]) { oldest[k] = start; }
+        }
+        let files = GetWalSummaries(store);
+        for (f in files) {
+            let path = walSummaryPath(f);
+            let k = path.substring(SUMMARY_DIR.length() + 1, SUMMARY_DIR.length() + 9);
+            if (oldest.contains(k)) { if (f.endLsn > oldest[k]) { continue; } }
+            let info = st.stat(path);
+            if (info.length() < 3) { continue; }
+            if (info[2] < now - keep * 60) { st.unlink(path); }
+        }
+    }
+}
