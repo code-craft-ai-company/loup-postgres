@@ -1,0 +1,520 @@
+@mode(host.dual)
+
+# Where the data of a base backup goes: each sink does its part and hands the data to the next one. Upstream:
+# src/backend/backup/basebackup_sink.c, _copy.c, _throttle.c, _gzip.c, _progress.c, _server.c, _target.c.
+
+import system.time;
+from backend.access.transam.xlogbackup import (BackupHost);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.libpq.pqformat import (OutMsg);
+from backend.replication.walsender import (endReplicationCommand, simpleDataRow, simpleRowDescription);
+from backend.utils.adt.genfile import (fileErrcode);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.errcodes import (ERRCODE_DUPLICATE_FILE, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_NAME);
+from backend.utils.error.elog import (ErrorData, PgError);
+from common.deflate import (DEFLATE_GZIP, Deflater);
+from port.filestore import (EEXIST, ENOENT, errnoText);
+
+## SINK_BUFFER_LENGTH.
+pub const SINK_BUFFER_LENGTH: int = 32768;
+
+const PROGRESS_REPORT_BYTE_INTERVAL: int = 65536;
+const PROGRESS_REPORT_THRESHOLD_NS: int = 1000000000;
+## How often in a second the transfer rate is looked at.
+const THROTTLING_FREQUENCY: int = 8;
+## The client gets its messages, and other sessions a turn, whenever this much was read.
+const PAUSE_BYTES: int = 1048576;
+
+## tablespaceinfo; the data directory itself has no path.
+pub class TablespaceInfo {
+    pub let oid: int;
+    pub let path: string;
+    ## The path inside the data directory, or empty.
+    pub let rpath: string;
+    pub var size: int = -1;
+
+    pub func constructor(oid: int, path: string, rpath: string) {
+        self.oid = oid;
+        self.path = path;
+        self.rpath = rpath;
+    }
+}
+
+## bbsink_state.
+pub class SinkState {
+    pub var tablespaces: list[TablespaceInfo] = [];
+    pub var tablespaceNum: int = 0;
+    pub var bytesDone: int = 0;
+    ## -1: not known.
+    pub var bytesTotal: int = -1;
+    pub var startptr: int = 0;
+    pub var starttli: int = 0;
+
+    pub func constructor() { }
+}
+
+## bbsink: passes everything on. The last sink has no next one.
+pub class BackupSink {
+    pub let next: list[BackupSink];
+
+    pub func constructor(next: list[BackupSink]) { self.next = next; }
+
+    pub safe modifier func beginBackup(state: SinkState): void {
+        for (n in self.next) {
+            var s = n;
+            s.beginBackup(state);
+        }
+    }
+    pub safe modifier func beginArchive(name: string): void {
+        for (n in self.next) {
+            var s = n;
+            s.beginArchive(name);
+        }
+    }
+    pub safe modifier func archiveContents(data: list[int]): void { self.passArchive(data); }
+    pub safe modifier func passArchive(data: list[int]): void {
+        for (n in self.next) {
+            var s = n;
+            s.archiveContents(data);
+        }
+    }
+    pub safe modifier func endArchive(): void { self.passEndArchive(); }
+    pub safe modifier func passEndArchive(): void {
+        for (n in self.next) {
+            var s = n;
+            s.endArchive();
+        }
+    }
+    pub safe modifier func beginManifest(): void {
+        for (n in self.next) {
+            var s = n;
+            s.beginManifest();
+        }
+    }
+    pub safe modifier func manifestContents(data: list[int]): void { self.passManifest(data); }
+    pub safe modifier func passManifest(data: list[int]): void {
+        for (n in self.next) {
+            var s = n;
+            s.manifestContents(data);
+        }
+    }
+    pub safe modifier func endManifest(): void {
+        for (n in self.next) {
+            var s = n;
+            s.endManifest();
+        }
+    }
+    pub safe modifier func endBackup(endptr: int, endtli: int): void {
+        for (n in self.next) {
+            var s = n;
+            s.endBackup(endptr, endtli);
+        }
+    }
+}
+
+# ---------------------------------------------------------------- to the client (basebackup_copy.c)
+
+## A CopyData message whose body is `data` after the byte `kind`.
+func backupDataMessage(kind: int, data: list[int]): bytes {
+    let d = data;
+    let n = d.length();
+    let len = n + 5;
+    var out: list[int] = [100, (len >> 24) & 255, (len >> 16) & 255, (len >> 8) & 255, len & 255, kind];
+    for (var i = 0; i < n; i = i + 1) { out.push(d[i]); }
+    return bytesFromInts(out);
+}
+
+func progressMessage(bytesDone: int): bytes {
+    var body: list[int] = [];
+    for (var shift = 56; shift >= 0; shift = shift - 8) { body.push((bytesDone >> shift) & 255); }
+    return backupDataMessage(112, body);
+}
+
+pub class CopyStreamSink : BackupSink {
+    let host: BackupHost;
+    let toClient: bool;
+    var state: SinkState;
+    var lastReport: int;
+    var bytesAtLastCheck: int = 0;
+
+    pub func constructor(host: BackupHost, toClient: bool) {
+        let none: list[BackupSink] = [];
+        super(none);
+        self.host = host;
+        self.toClient = toClient;
+        self.state = SinkState();
+        self.lastReport = system.time.monotonicNs();
+    }
+
+    safe modifier func send(b: bytes): void {
+        var h = self.host;
+        h.emit(b);
+    }
+
+    safe modifier func sendPosition(ptr: int, tli: int): void {
+        let names = ["recptr", "tli"];
+        # int8 has an output function in printsimple.c, int4 would do
+        let types = [25, 20];
+        let values = [[pg_lsn_out(ptr)], [tli.to_string()]];
+        self.send(simpleRowDescription(names, types));
+        self.send(simpleDataRow(values));
+        self.send(endReplicationCommand("SELECT"));
+    }
+
+    override pub safe modifier func beginBackup(state: SinkState): void {
+        self.state = state;
+        self.sendPosition(state.startptr, state.starttli);
+        # SendTablespaceList
+        let names = ["spcoid", "spclocation", "size"];
+        let types = [26, 25, 20];
+        self.send(simpleRowDescription(names, types));
+        for (ti in state.tablespaces) {
+            var row: list[list[string]] = [[], [], []];
+            if (ti.path != "") {
+                row[0] = [ti.oid.to_string()];
+                row[1] = [ti.path];
+            }
+            if (ti.size >= 0) { row[2] = [(ti.size / 1024).to_string()]; }
+            self.send(simpleDataRow(row));
+        }
+        self.send(endReplicationCommand("SELECT"));
+        # CopyOutResponse
+        let m = OutMsg("H");
+        m.byte1(0);
+        m.int16(0);
+        self.send(m.finish());
+    }
+
+    override pub safe modifier func beginArchive(name: string): void {
+        let ti = self.state.tablespaces[self.state.tablespaceNum];
+        let m = OutMsg("d");
+        m.byte1(110);
+        m.cstring(name);
+        m.cstring(ti.path);
+        self.send(m.finish());
+    }
+
+    override pub safe modifier func archiveContents(data: list[int]): void {
+        if (self.toClient) { self.send(backupDataMessage(100, data)); }
+        let done = self.state.bytesDone;
+        if (self.bytesAtLastCheck + PROGRESS_REPORT_BYTE_INTERVAL <= done) {
+            self.bytesAtLastCheck = done;
+            let now = system.time.monotonicNs();
+            if (now - self.lastReport >= PROGRESS_REPORT_THRESHOLD_NS) {
+                self.lastReport = now;
+                self.send(progressMessage(done));
+            }
+        }
+    }
+
+    override pub safe modifier func endArchive(): void {
+        self.bytesAtLastCheck = self.state.bytesDone;
+        self.lastReport = system.time.monotonicNs();
+        self.send(progressMessage(self.state.bytesDone));
+    }
+
+    override pub safe modifier func beginManifest(): void {
+        let none: list[int] = [];
+        self.send(backupDataMessage(109, none));
+    }
+
+    override pub safe modifier func manifestContents(data: list[int]): void {
+        if (self.toClient) { self.send(backupDataMessage(100, data)); }
+    }
+
+    override pub safe modifier func endBackup(endptr: int, endtli: int): void {
+        # CopyDone
+        self.send(bytesFromInts([99, 0, 0, 0, 4]));
+        self.sendPosition(endptr, endtli);
+    }
+}
+
+# ---------------------------------------------------------------- basebackup_throttle.c
+
+pub class ThrottleSink : BackupSink {
+    let host: BackupHost;
+    let sample: int;
+    var counter: int = 0;
+    var last: int = 0;
+
+    ## `maxrate`: kB/s.
+    pub func constructor(next: list[BackupSink], host: BackupHost, maxrate: int) {
+        super(next);
+        self.host = host;
+        self.sample = maxrate * 1024 / THROTTLING_FREQUENCY;
+    }
+
+    override pub safe modifier func beginBackup(state: SinkState): void {
+        for (n in self.next) {
+            var s = n;
+            s.beginBackup(state);
+        }
+        self.last = system.time.monotonicNs();
+    }
+
+    override pub safe modifier func archiveContents(data: list[int]): void {
+        self.throttle(data.length());
+        self.passArchive(data);
+    }
+
+    override pub safe modifier func manifestContents(data: list[int]): void {
+        self.throttle(data.length());
+        self.passManifest(data);
+    }
+
+    safe modifier func throttle(increment: int): void {
+        self.counter = self.counter + increment;
+        if (self.counter < self.sample) { return; }
+        let least = (1000000000 / THROTTLING_FREQUENCY) * (self.counter / self.sample);
+        while (true) {
+            let left = least - (system.time.monotonicNs() - self.last);
+            if (left <= 0) { break; }
+            var h = self.host;
+            h.pause(left / 1000000 + 1, "BaseBackupThrottle");
+        }
+        self.counter = self.counter % self.sample;
+        self.last = system.time.monotonicNs();
+    }
+}
+
+# ---------------------------------------------------------------- basebackup_gzip.c
+
+pub class GzipSink : BackupSink {
+    let level: int;
+    ## The compressor of the current archive.
+    var z: list[Deflater] = [];
+
+    pub func constructor(next: list[BackupSink], level: int) {
+        super(next);
+        self.level = level;
+    }
+
+    override pub safe modifier func beginArchive(name: string): void {
+        let d = Deflater(self.level, DEFLATE_GZIP);
+        self.z = [d];
+        for (n in self.next) {
+            var s = n;
+            s.beginArchive(name + ".gz");
+        }
+    }
+
+    ## What the compressor has ready, in pieces of the buffer's size; the rest too when `all`.
+    safe modifier func passCompressed(all: bool): void {
+        for (z0 in self.z) {
+            var z = z0;
+            if (not all and z.out.length() < SINK_BUFFER_LENGTH) { return; }
+            let ready = z.take();
+            let n = ready.length();
+            var at = 0;
+            while (at < n) {
+                var end = at + SINK_BUFFER_LENGTH;
+                if (end > n) { end = n; }
+                let piece = ready.slice(at, end);
+                self.passArchive(piece);
+                at = end;
+            }
+        }
+    }
+
+    override pub safe modifier func archiveContents(data: list[int]): void {
+        for (z0 in self.z) {
+            var z = z0;
+            z.write(data);
+        }
+        self.passCompressed(false);
+    }
+
+    override pub safe modifier func endArchive(): void {
+        for (z0 in self.z) {
+            var z = z0;
+            z.finish();
+        }
+        self.passCompressed(true);
+        self.z = [];
+        self.passEndArchive();
+    }
+}
+
+# ---------------------------------------------------------------- basebackup_progress.c
+
+## Counts what was sent, uncompressed. (pg_stat_progress_basebackup comes with the statistics.)
+pub class ProgressSink : BackupSink {
+    let host: BackupHost;
+    var state: SinkState;
+    var sincePause: int = 0;
+
+    pub func constructor(next: list[BackupSink], host: BackupHost) {
+        super(next);
+        self.host = host;
+        self.state = SinkState();
+    }
+
+    override pub safe modifier func beginBackup(state: SinkState): void {
+        self.state = state;
+        for (n in self.next) {
+            var s = n;
+            s.beginBackup(state);
+        }
+    }
+
+    override pub safe modifier func archiveContents(data: list[int]): void {
+        let n = data.length();
+        var st = self.state;
+        st.bytesDone = st.bytesDone + n;
+        self.passArchive(data);
+        self.sincePause = self.sincePause + n;
+        if (self.sincePause >= PAUSE_BYTES) {
+            self.sincePause = 0;
+            var h = self.host;
+            h.pause(1, "WalSenderWriteData");
+        }
+    }
+
+    override pub safe modifier func endArchive(): void {
+        self.passEndArchive();
+        var st = self.state;
+        st.tablespaceNum = st.tablespaceNum + 1;
+    }
+}
+
+# ---------------------------------------------------------------- basebackup_server.c
+
+func serverSinkError(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "basebackup_server.c", line = line, routine = routine));
+}
+
+pub class ServerSink : BackupSink {
+    let directory: string;
+    ## The file being written; "" when none is.
+    var path: string = "";
+
+    ## `mayWrite`: the user has the privileges of pg_write_server_files.
+    pub func constructor(next: list[BackupSink], directory: string, mayWrite: bool) {
+        super(next);
+        self.directory = directory;
+        if (not mayWrite) {
+            throw serverSinkError(ERRCODE_INSUFFICIENT_PRIVILEGE,
+                "permission denied to create backup stored on server", 71, "bbsink_server_new",
+                "Only roles with privileges of the \"pg_write_server_files\" role may create a backup stored on " +
+                "the server.");
+        }
+        if (not directory.startsWith("/")) {
+            throw serverSinkError(ERRCODE_INVALID_NAME, "relative path not allowed for backup stored on server", 87,
+                "bbsink_server_new");
+        }
+        prepareServerDirectory(directory);
+    }
+
+    safe modifier func openNew(path: string, line: int, routine: string): void {
+        var st = xlogShared().store;
+        let there = st.stat(path);
+        if (there.length() > 1) {
+            throw serverSinkError(ERRCODE_DUPLICATE_FILE, "could not create file \"" + path + "\": " +
+                errnoText(EEXIST), line, routine);
+        }
+        let none: list[int] = [];
+        let r = st.writeBytes(path, none);
+        if (r < 0) {
+            throw serverSinkError(fileErrcode(r), "could not create file \"" + path + "\": " + errnoText(r), line,
+                routine);
+        }
+        self.path = path;
+    }
+
+    safe modifier func append(data: list[int], line: int, routine: string): void {
+        var st = xlogShared().store;
+        let r = st.appendBytes(self.path, data, 384);
+        if (r < 0) {
+            throw serverSinkError(fileErrcode(r), "could not write file \"" + self.path + "\": " + errnoText(r), line,
+                routine, "", "Check free disk space.");
+        }
+    }
+
+    safe modifier func syncFile(line: int, routine: string): void {
+        var st = xlogShared().store;
+        let h = st.open(self.path, false);
+        var r = h;
+        if (h >= 0) {
+            r = st.fsync(h);
+            st.close(h);
+        }
+        if (r < 0) {
+            throw serverSinkError(fileErrcode(r), "could not fsync file \"" + self.path + "\": " + errnoText(r), line,
+                routine);
+        }
+    }
+
+    override pub safe modifier func beginArchive(name: string): void {
+        self.openNew(self.directory + "/" + name, 147, "bbsink_server_begin_archive");
+        for (n in self.next) {
+            var s = n;
+            s.beginArchive(name);
+        }
+    }
+
+    override pub safe modifier func archiveContents(data: list[int]): void {
+        self.append(data, 171, "bbsink_server_archive_contents");
+        self.passArchive(data);
+    }
+
+    override pub safe modifier func endArchive(): void {
+        self.syncFile(205, "bbsink_server_end_archive");
+        self.path = "";
+        self.passEndArchive();
+    }
+
+    override pub safe modifier func beginManifest(): void {
+        self.openNew(self.directory + "/backup_manifest.tmp", 240, "bbsink_server_begin_manifest");
+        for (n in self.next) {
+            var s = n;
+            s.beginManifest();
+        }
+    }
+
+    override pub safe modifier func manifestContents(data: list[int]): void {
+        self.append(data, 264, "bbsink_server_manifest_contents");
+        self.passManifest(data);
+    }
+
+    override pub safe modifier func endManifest(): void {
+        self.syncFile(205, "bbsink_server_end_archive");
+        var st = xlogShared().store;
+        let wanted = self.directory + "/backup_manifest";
+        let r = st.rename(self.path, wanted);
+        if (r < 0) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = fileErrcode(r),
+                message = "could not rename file \"" + self.path + "\" to \"" + wanted + "\": " + errnoText(r),
+                file = "fd.c", line = 840, routine = "durable_rename"));
+        }
+        st.fsyncDir(self.directory);
+        self.path = "";
+        for (n in self.next) {
+            var s = n;
+            s.endManifest();
+        }
+    }
+}
+
+## The directory is made, or must be empty.
+safe func prepareServerDirectory(directory: string): void {
+    var st = xlogShared().store;
+    let s = st.stat(directory);
+    if (s.length() < 2) {
+        if (s[0] != ENOENT) {
+            throw serverSinkError(fileErrcode(s[0]), "could not access directory \"" + directory + "\": " +
+                errnoText(s[0]), 121, "bbsink_server_new");
+        }
+        let r = st.mkdir(directory);
+        if (r < 0) {
+            throw serverSinkError(fileErrcode(r), "could not create directory \"" + directory + "\": " + errnoText(r),
+                100, "bbsink_server_new");
+        }
+        return;
+    }
+    if (st.list_(directory).length() > 0) {
+        throw serverSinkError(ERRCODE_DUPLICATE_FILE, "directory \"" + directory + "\" exists but is not empty", 113,
+            "bbsink_server_new");
+    }
+}

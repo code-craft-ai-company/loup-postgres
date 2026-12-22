@@ -1,0 +1,359 @@
+@mode(host.dual)
+
+# Reads a backup manifest. Upstream: src/common/parse_manifest.c. The whole manifest is in memory; what is in it comes
+# back as lists, and the first thing wrong with it as a text (upstream calls error_cb).
+
+from common.checksum_helper import (CHECKSUM_TYPE_NONE, pg_checksum_parse_type);
+from common.jsonapi import (JSON_SEM_ACTION_FAILED, JSON_SUCCESS, json_errdetail, makeJsonLexContext);
+from common.jsonapi_sem import (JsonSemHandler, pg_parse_json_sem);
+from common.sha2 import (ShaStream);
+
+# JsonManifestSemanticState
+const JM_TOPLEVEL_START: int = 0;
+const JM_TOPLEVEL_END: int = 1;
+const JM_TOPLEVEL_FIELD: int = 2;
+const JM_VERSION_VALUE: int = 3;
+const JM_SYSTEM_IDENTIFIER_VALUE: int = 4;
+const JM_FILES_START: int = 5;
+const JM_FILES_NEXT: int = 6;
+const JM_FILE_FIELD: int = 7;
+const JM_FILE_VALUE: int = 8;
+const JM_WAL_RANGES_START: int = 9;
+const JM_WAL_RANGES_NEXT: int = 10;
+const JM_WAL_RANGE_FIELD: int = 11;
+const JM_WAL_RANGE_VALUE: int = 12;
+const JM_MANIFEST_CHECKSUM_VALUE: int = 13;
+const JM_EOF: int = 14;
+
+const FILE_FIELDS: list[string] = ["Path", "Encoded-Path", "Size", "Last-Modified", "Checksum-Algorithm", "Checksum"];
+const WAL_FIELDS: list[string] = ["Timeline", "Start-LSN", "End-LSN"];
+const SHA256_BYTES: int = 32;
+
+pub class ManifestFile {
+    pub let path: string;
+    pub let size: int;
+    ## CHECKSUM_TYPE_... and the checksum's bytes.
+    pub let checksumType: int;
+    pub let checksum: list[int];
+
+    pub func constructor(path: string, size: int, checksumType: int, checksum: list[int]) {
+        self.path = path;
+        self.size = size;
+        self.checksumType = checksumType;
+        self.checksum = checksum;
+    }
+}
+
+pub struct ManifestWalRange {
+    pub let tli: int;
+    pub let startLsn: int;
+    pub let endLsn: int;
+}
+
+func manifestHexDigit(c: int): int {
+    if (c >= 48 and c <= 57) { return c - 48; }
+    if (c >= 97 and c <= 102) { return c - 87; }
+    if (c >= 65 and c <= 70) { return c - 55; }
+    return -1;
+}
+
+## hexdecode_string over the whole text: [1 or 0 for a wrong one, then the bytes].
+func hexDecoded(s: string): list[int] {
+    var out: list[int] = [1];
+    let n = s.byteLength();
+    if (n % 2 != 0) { return [0]; }
+    for (var i = 0; i < n; i = i + 2) {
+        let a = manifestHexDigit(s.byteAt(i) as int);
+        let b = manifestHexDigit(s.byteAt(i + 1) as int);
+        if (a < 0 or b < 0) { return [0]; }
+        out.push(a * 16 + b);
+    }
+    return out;
+}
+
+## The number in a text of digits, -1 for any other text.
+func manifestDigits(s: string): int {
+    let n = s.byteLength();
+    if (n > 18) {
+        # an unsigned 64-bit number
+        var big = 0;
+        for (var i = 0; i < n; i = i + 1) {
+            let c = s.byteAt(i) as int;
+            if (c < 48 or c > 57 or big > 922337203685477579) { return -1; }
+            big = big * 10 + c - 48;
+        }
+        return big;
+    }
+    var v = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) { return -1; }
+        v = v * 10 + c - 48;
+    }
+    return v;
+}
+
+## parse_xlogrecptr: -1 when it is none.
+func manifestLsn(s: string): int {
+    let slash = s.indexOf("/");
+    if (slash < 1) { return -1; }
+    var v = 0;
+    for (part in [s.substring(0, slash), s.substring(slash + 1, s.length())]) {
+        if (part.byteLength() == 0 or part.byteLength() > 8) { return -1; }
+        var x = 0;
+        for (var i = 0; i < part.byteLength(); i = i + 1) {
+            let d = manifestHexDigit(part.byteAt(i) as int);
+            if (d < 0) { return -1; }
+            x = x * 16 + d;
+        }
+        v = (v << 32) | x;
+    }
+    return v;
+}
+
+## JsonManifestParseState. A program overrides the two methods that judge the version and the system identifier.
+pub class ManifestReader : JsonSemHandler {
+    pub var version: int = 0;
+    pub var files: list[ManifestFile] = [];
+    pub var walRanges: list[ManifestWalRange] = [];
+    ## The first thing wrong; empty: nothing.
+    pub var problem: string = "";
+    var state: int = JM_TOPLEVEL_START;
+    var sawVersion: bool = false;
+    var field: int = 0;
+    ## The values of the current file or WAL range, by field; [] for one not given.
+    var values: list[list[string]] = [];
+    pub var manifestChecksum: list[string] = [];
+
+    pub func constructor() { super(); }
+
+    ## What is wrong with the version or the system identifier for the caller; empty: nothing.
+    pub func versionProblem(version: int): string { return ""; }
+    pub func identifierProblem(identifier: int): string { return ""; }
+
+    modifier func fail(message: string): int {
+        self.problem = message;
+        return JSON_SEM_ACTION_FAILED;
+    }
+
+    modifier func failParse(message: string): int { return self.fail("could not parse backup manifest: " + message); }
+
+    override pub modifier func objectStart(): int {
+        let s = self.state;
+        if (s == JM_TOPLEVEL_START) {
+            self.state = JM_TOPLEVEL_FIELD;
+        } else if (s == JM_FILES_NEXT) {
+            self.state = JM_FILE_FIELD;
+            self.values = [[], [], [], [], [], []];
+        } else if (s == JM_WAL_RANGES_NEXT) {
+            self.state = JM_WAL_RANGE_FIELD;
+            self.values = [[], [], []];
+        } else {
+            return self.failParse("unexpected object start");
+        }
+        return JSON_SUCCESS;
+    }
+
+    override pub modifier func objectEnd(): int {
+        let s = self.state;
+        if (s == JM_TOPLEVEL_END) {
+            self.state = JM_EOF;
+            return JSON_SUCCESS;
+        }
+        if (s == JM_FILE_FIELD) {
+            self.state = JM_FILES_NEXT;
+            return self.finishFile();
+        }
+        if (s == JM_WAL_RANGE_FIELD) {
+            self.state = JM_WAL_RANGES_NEXT;
+            return self.finishWalRange();
+        }
+        return self.failParse("unexpected object end");
+    }
+
+    override pub modifier func arrayStart(): int {
+        if (self.state == JM_FILES_START) {
+            self.state = JM_FILES_NEXT;
+        } else if (self.state == JM_WAL_RANGES_START) {
+            self.state = JM_WAL_RANGES_NEXT;
+        } else {
+            return self.failParse("unexpected array start");
+        }
+        return JSON_SUCCESS;
+    }
+
+    override pub modifier func arrayEnd(): int {
+        if (self.state != JM_FILES_NEXT and self.state != JM_WAL_RANGES_NEXT) {
+            return self.failParse("unexpected array end");
+        }
+        self.state = JM_TOPLEVEL_FIELD;
+        return JSON_SUCCESS;
+    }
+
+    modifier func fieldAmong(names: list[string], fname: string, next: int, wrong: string): int {
+        for ((i, n) in names.enumerate()) {
+            if (n == fname) {
+                self.field = i;
+                self.state = next;
+                return JSON_SUCCESS;
+            }
+        }
+        return self.failParse(wrong);
+    }
+
+    override pub modifier func fieldStart(fname: string, isnull: bool): int {
+        if (self.state == JM_FILE_FIELD) {
+            return self.fieldAmong(FILE_FIELDS, fname, JM_FILE_VALUE, "unexpected file field");
+        }
+        if (self.state == JM_WAL_RANGE_FIELD) {
+            return self.fieldAmong(WAL_FIELDS, fname, JM_WAL_RANGE_VALUE, "unexpected WAL range field");
+        }
+        if (self.state != JM_TOPLEVEL_FIELD) { return self.failParse("unexpected object field"); }
+        # the version comes first, so that it can decide what else there may be
+        if (not self.sawVersion) {
+            if (fname != "PostgreSQL-Backup-Manifest-Version") { return self.failParse("expected version indicator"); }
+            self.state = JM_VERSION_VALUE;
+            self.sawVersion = true;
+        } else if (fname == "System-Identifier") {
+            self.state = JM_SYSTEM_IDENTIFIER_VALUE;
+        } else if (fname == "Files") {
+            self.state = JM_FILES_START;
+        } else if (fname == "WAL-Ranges") {
+            self.state = JM_WAL_RANGES_START;
+        } else if (fname == "Manifest-Checksum") {
+            self.state = JM_MANIFEST_CHECKSUM_VALUE;
+        } else {
+            return self.failParse("unrecognized top-level field");
+        }
+        return JSON_SUCCESS;
+    }
+
+    override pub modifier func scalar(token: string, tokentype: int): int {
+        let s = self.state;
+        if (s == JM_VERSION_VALUE) {
+            self.state = JM_TOPLEVEL_FIELD;
+            let v = manifestDigits(token);
+            if (v < 0) { return self.failParse("manifest version not an integer"); }
+            if (v != 1 and v != 2) { return self.failParse("unexpected manifest version"); }
+            self.version = v;
+            let wrong = self.versionProblem(v);
+            if (wrong != "") { return self.fail(wrong); }
+        } else if (s == JM_SYSTEM_IDENTIFIER_VALUE) {
+            self.state = JM_TOPLEVEL_FIELD;
+            let id = manifestDigits(token);
+            if (id < 0) { return self.failParse("system identifier in manifest not an integer"); }
+            let wrong = self.identifierProblem(id);
+            if (wrong != "") { return self.fail(wrong); }
+        } else if (s == JM_FILE_VALUE or s == JM_WAL_RANGE_VALUE) {
+            self.values[self.field] = [token];
+            if (s == JM_FILE_VALUE) { self.state = JM_FILE_FIELD; } else { self.state = JM_WAL_RANGE_FIELD; }
+        } else if (s == JM_MANIFEST_CHECKSUM_VALUE) {
+            self.state = JM_TOPLEVEL_END;
+            self.manifestChecksum = [token];
+        } else {
+            return self.failParse("unexpected scalar");
+        }
+        return JSON_SUCCESS;
+    }
+
+    func value(i: int): string {
+        let v = self.values[i];
+        if (v.length() == 0) { return ""; }
+        return v[0];
+    }
+
+    func given(i: int): bool { return self.values[i].length() > 0; }
+
+    ## json_manifest_finalize_file.
+    modifier func finishFile(): int {
+        if (not self.given(0) and not self.given(1)) { return self.failParse("missing path name"); }
+        if (self.given(0) and self.given(1)) { return self.failParse("both path name and encoded path name"); }
+        if (not self.given(2)) { return self.failParse("missing size"); }
+        if (not self.given(4) and self.given(5)) { return self.failParse("checksum without algorithm"); }
+        var path = self.value(0);
+        if (self.given(1)) {
+            let raw = hexDecoded(self.value(1));
+            if (raw[0] == 0) { return self.failParse("could not decode file name"); }
+            path = bytesFromInts(raw.slice(1, raw.length())).toString();
+        }
+        let size = manifestDigits(self.value(2));
+        if (size < 0) { return self.failParse("file size is not an integer"); }
+        var kind = CHECKSUM_TYPE_NONE;
+        if (self.given(4)) {
+            kind = pg_checksum_parse_type(self.value(4));
+            if (kind < 0) { return self.fail("unrecognized checksum algorithm: \"" + self.value(4) + "\""); }
+        }
+        let sum = hexDecoded(self.value(5));
+        if (sum[0] == 0) {
+            return self.fail("invalid checksum for file \"" + path + "\": \"" + self.value(5) + "\"");
+        }
+        let f = ManifestFile(path, size, kind, sum.slice(1, sum.length()));
+        self.files.push(f);
+        return JSON_SUCCESS;
+    }
+
+    ## json_manifest_finalize_wal_range.
+    modifier func finishWalRange(): int {
+        if (not self.given(0)) { return self.failParse("missing timeline"); }
+        if (not self.given(1)) { return self.failParse("missing start LSN"); }
+        if (not self.given(2)) { return self.failParse("missing end LSN"); }
+        let tli = manifestDigits(self.value(0));
+        if (tli < 0) { return self.failParse("timeline is not an integer"); }
+        let start = manifestLsn(self.value(1));
+        if (start < 0) { return self.failParse("could not parse start LSN"); }
+        let end = manifestLsn(self.value(2));
+        if (end < 0) { return self.failParse("could not parse end LSN"); }
+        self.walRanges.push(ManifestWalRange(tli = tli, startLsn = start, endLsn = end));
+        return JSON_SUCCESS;
+    }
+
+    pub func complete(): bool { return self.state == JM_EOF; }
+}
+
+## json_parse_manifest: reads `data` into `reader`; whether that went well (else reader.problem says why not).
+pub safe func json_parse_manifest(edits reader: ManifestReader, data: list[int]): bool {
+    let prefix = "could not parse backup manifest: ";
+    var lex = makeJsonLexContext(bytesFromInts(data).toString(), true, true);
+    let result = pg_parse_json_sem(edits: lex, edits: reader);
+    if (result != JSON_SUCCESS) {
+        if (result != JSON_SEM_ACTION_FAILED) { reader.problem = prefix + json_errdetail(result, lex); }
+        return false;
+    }
+    if (not reader.complete()) {
+        reader.problem = prefix + "manifest ended unexpectedly";
+        return false;
+    }
+    reader.problem = manifestChecksumProblem(reader.manifestChecksum, data);
+    return reader.problem == "";
+}
+
+## verify_manifest_checksum: the checksum covers all lines but the last.
+safe func manifestChecksumProblem(given: list[string], data: list[int]): string {
+    let d = data;
+    let n = d.length();
+    var newlines = 0;
+    var last = 0;
+    var before = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (d[i] == 10) {
+            newlines = newlines + 1;
+            before = last;
+            last = i;
+        }
+    }
+    if (newlines < 2) { return "could not parse backup manifest: expected at least 2 lines"; }
+    if (last != n - 1) { return "could not parse backup manifest: last line not newline-terminated"; }
+    var sum = ShaStream(256);
+    sum.update(d.slice(0, before + 1));
+    let actual = sum.digest();
+    if (given.length() == 0) { return "manifest has no checksum"; }
+    let text = given[0];
+    let expected = hexDecoded(text);
+    if (expected[0] == 0 or expected.length() != SHA256_BYTES + 1) {
+        return "invalid manifest checksum: \"" + text + "\"";
+    }
+    for (var i = 0; i < SHA256_BYTES; i = i + 1) {
+        if (expected[i + 1] != actual[i]) { return "manifest checksum mismatch"; }
+    }
+    return "";
+}

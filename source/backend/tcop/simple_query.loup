@@ -45,7 +45,7 @@ from backend.libpq.be_fe_helpers import (forgetClient);
 from backend.storage.ipc.proc_exit import (runErrorCleanups, runProcExits);
 from backend.storage.lmgr.lock import (LockReleaseSession);
 from port.session_env import (forgetSessionEnv);
-from backend.storage.lmgr.proc import (checkForInterrupts, sleepOnLatch, waitClock);
+from backend.storage.lmgr.proc import (checkForInterrupts, sleepOnLatch, waitClock, waitForLatch);
 from backend.storage.page.verify import (PageReporter);
 from backend.commands.oncommit import (PreCommit_on_commit_actions);
 from backend.commands.tablecmds import (myTempNamespace, RemoveTempRelations);
@@ -95,6 +95,11 @@ from backend.utils.error.notices import (NoticeFlusher, NoticeSink, sentToClient
 from backend.utils.adt.datetime_settings import (DateTimeSettings, setSessionDateTimeSettings);
 from backend.utils.adt.float import (set_extra_float_digits);
 from backend.utils.misc.guc import (GucSession);
+from backend.access.transam.xlogbackup import (BackupHost);
+from backend.backup.basebackup import (SendBaseBackup);
+from backend.backup.basebackup_incremental import (IncrementalBackupInfo);
+from backend.catalog.generated.pg_authid_d import (ROLE_PG_WRITE_SERVER_FILES);
+from backend.utils.adt.acl_roles import (has_privs_of_role);
 from backend.utils.init.miscinit import (setRunningIdentity, GetUserId);
 from backend.utils.misc.rls import (setRunningRowSecurity);
 from backend.utils.misc.guc_funcs import (GucXactState, ExecSetVariableStmt);
@@ -164,7 +169,7 @@ from backend.replication.walsender import (AlterReplicationSlot, CreateReplicati
     IdentifySystem, ReadReplicationSlot, SendTimeLineHistory, StartReplication, StreamRequest, checkStartpoint,
     copyBothResponse, endReplicationCommand, endStreaming);
 from backend.replication.walsender_logical import (startLogicalStream);
-from backend.replication.walsender_state import (walSndControl);
+from backend.replication.walsender_state import (WALSNDSTATE_BACKUP, WALSNDSTATE_STARTUP, findWalSender, walSndControl);
 
 const CURSOR_OPT_PARALLEL_OK: int = 2048;
 # Which timeout ends a session that waits for its client.
@@ -770,6 +775,9 @@ pub class BackendSession {
     pub var walsender: int = 0;
     var streams: list[StreamRequest] = [];
     var streaming: list[StreamRequest] = [];
+    ## The manifest that UPLOAD_MANIFEST is receiving, and the last one received.
+    var uploading: list[IncrementalBackupInfo] = [];
+    var uploaded: list[IncrementalBackupInfo] = [];
     pub var streamFailure: list[ErrorData] = [];
     ## CREATE_REPLICATION_SLOT exported a snapshot: its transaction lasts until the next command.
     var exportsSnapshot: bool = false;
@@ -1250,8 +1258,8 @@ pub class BackendSession {
             self.recoverFromError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR,
                 message = "internal error: " + x.message));
         }
-        # (a stream answers when it is over)
-        if (self.streams.length() == 0) { self.sendReadyForQuery(); }
+        # (a stream and an upload answer when they are over)
+        if (self.streams.length() == 0 and self.uploading.length() == 0) { self.sendReadyForQuery(); }
         return true;
     }
 
@@ -1307,11 +1315,53 @@ pub class BackendSession {
             self.streams = [r];
             self.streaming = [r];
         } else if (k == REPL_BASE_BACKUP) {
-            throw walSenderError(ERRCODE_FEATURE_NOT_SUPPORTED, "BASE_BACKUP is not supported yet", 0);
+            self.xact.PreventInTransactionBlock(true, "BASE_BACKUP");
+            self.baseBackup(cmd, pid);
+            out.push(endReplicationCommand("BASE_BACKUP"));
         } else {
-            throw walSenderError(ERRCODE_FEATURE_NOT_SUPPORTED, "UPLOAD_MANIFEST is not supported yet", 0);
+            self.xact.PreventInTransactionBlock(true, "UPLOAD_MANIFEST");
+            let ib = IncrementalBackupInfo();
+            self.uploading = [ib];
+            # CopyInResponse
+            emitMessage(bytesFromInts([71, 0, 0, 0, 7, 0, 0, 0]));
         }
         return out;
+    }
+
+    safe modifier func baseBackup(cmd: ReplicationCommand, pid: int): void {
+        var mayWrite = false;
+        for (o in cmd.options) {
+            if ((o.defname ?? "") == "target") {
+                let cache = self.enterStreamTransaction();
+                mayWrite = has_privs_of_role(cache, GetUserId(), ROLE_PG_WRITE_SERVER_FILES);
+                self.finishXactCommand();
+            }
+        }
+        let host = SessionBackupHost(self);
+        self.setWalSenderState(pid, WALSNDSTATE_BACKUP);
+        try {
+            SendBaseBackup(pid, cmd.options, self.gucs, host, self.uploaded, mayWrite);
+        } catch (PgError as e) {
+            self.setWalSenderState(pid, WALSNDSTATE_STARTUP);
+            throw e;
+        }
+        self.setWalSenderState(pid, WALSNDSTATE_STARTUP);
+    }
+
+    safe modifier func setWalSenderState(pid: int, state: int): void {
+        match (findWalSender(pid)) {
+            Some(w0) => {
+                var w = w0;
+                w.state = state;
+            }
+            None => {}
+        }
+    }
+
+    ## A notice that goes to the client now, not at the end of the command.
+    pub safe modifier func noticeNow(e: ErrorData): void {
+        self.notices.emit(e);
+        self.flushNotices();
     }
 
     ## The stream that the last command started ([]: none).
@@ -1464,8 +1514,9 @@ pub class BackendSession {
         return false;
     }
 
-    ## In the COPY FROM STDIN sub-protocol.
+    ## In the COPY FROM STDIN sub-protocol, or in that of UPLOAD_MANIFEST.
     pub func inCopyIn(): bool {
+        if (self.uploading.length() > 0) { return true; }
         match (self.suspended) {
             Some(s) => { return true; }
             None => { return false; }
@@ -1474,6 +1525,11 @@ pub class BackendSession {
 
     ## CopyData.
     pub safe modifier func copyData(body: bytes): void {
+        for (ib0 in self.uploading) {
+            var ib = ib0;
+            ib.append(body);
+            return;
+        }
         match (self.ctx.pendingCopy) {
             Some(p) => {
                 var b = p.buffer;
@@ -1485,6 +1541,10 @@ pub class BackendSession {
 
     ## CopyDone: insert the rows, finish the statement, run the rest of the Query message.
     pub safe modifier func copyDone(): void {
+        if (self.uploading.length() > 0) {
+            self.finishUpload();
+            return;
+        }
         let sq: SuspendedQuery = self.suspended!;
         self.suspended = None;
         try {
@@ -1519,8 +1579,35 @@ pub class BackendSession {
         self.sendReadyForQuery();
     }
 
+    ## The end of UPLOAD_MANIFEST.
+    safe modifier func finishUpload(): void {
+        let got = self.uploading;
+        self.uploading = [];
+        if (self.xact.attached) { self.xact.activate(); }
+        try {
+            for (ib0 in got) {
+                var ib = ib0;
+                ib.finalize();
+            }
+            self.uploaded = got;
+            emitMessage(endReplicationCommand("UPLOAD_MANIFEST"));
+        } catch (PgError as e) {
+            self.recoverFromError(e.edata);
+        }
+        self.sendReadyForQuery();
+    }
+
     ## CopyFail: the COPY fails with the client's message.
     pub safe modifier func copyFail(message: string): void {
+        if (self.uploading.length() > 0) {
+            self.uploading = [];
+            if (self.xact.attached) { self.xact.activate(); }
+            self.recoverFromError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_QUERY_CANCELED,
+                message = "COPY from stdin failed: " + message, file = "walsender.c", line = 829,
+                routine = "HandleUploadManifestPacket"));
+            self.sendReadyForQuery();
+            return;
+        }
         self.pendingUtility = None;
         self.suspended = None;
         var uctx = self.ctx;
@@ -3059,6 +3146,30 @@ class SessionExplainExecute : ExplainExecuteHook {
         var plans = ExplainExecutePlan(none, None, 0.0);
         safe { plans = s.explainExecutePlans(self.env, stmt, pstate); }
         return plans;
+    }
+}
+
+## The session of a base backup.
+class SessionBackupHost : BackupHost {
+    let sess: BackendSession;
+
+    pub func constructor(sess: BackendSession) {
+        super();
+        self.sess = sess;
+    }
+
+    override pub safe modifier func notice(e: ErrorData): void {
+        var s = self.sess;
+        s.noticeNow(e);
+    }
+
+    override pub safe modifier func emit(b: bytes): void { emitMessage(b); }
+
+    override pub safe modifier func pause(ms: int, event: string): void {
+        # as if there were a report among them: the wait sends the messages first
+        OUT_REPORTS = OUT_REPORTS + 1;
+        let be = lockBackend(MyProc().pid);
+        waitForLatch(be, ms, "Timeout", event);
     }
 }
 

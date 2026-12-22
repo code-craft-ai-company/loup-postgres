@@ -1,0 +1,363 @@
+@mode(host.dual)
+
+# Which blocks of which files an incremental backup needs: from the manifest of an earlier backup and the WAL
+# summaries written since. Upstream: src/backend/backup/basebackup_incremental.c.
+
+import system.time;
+from backend.access.transam.timeline import (TimeLineHistoryEntry, readTimeLineHistory);
+from backend.access.transam.xlogarchive import (ArchiveSource);
+from backend.access.transam.xlogbackup import (BackupHost, BackupState);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.backup.walsummary import (GetWalSummaries, WalSummaryFile, summaryBytes, walSummarizerState,
+    walSummaryPath);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.errcodes import (ERRCODE_DATA_CORRUPTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.misc.guc import (GucSession);
+from common.blkreftable import (BlockRefTable, InvalidBlockNumber32, readBlockRefFile);
+from common.parse_manifest import (ManifestReader, ManifestWalRange, json_parse_manifest);
+
+const SEGMENT_BLOCKS: int = 131072;
+const PAGE_BYTES: int = 8192;
+const FSM_FORK: int = 1;
+
+func incrementalError(message: string, line: int, detail: string = "", hint: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        message = message, detail = detail, hint = hint, file = "basebackup_incremental.c", line = line,
+        routine = "PrepareForIncrementalBackup"));
+}
+
+## The manifest as the server reads it.
+class ServerManifestReader : ManifestReader {
+    let identifier: int;
+
+    pub func constructor(identifier: int) {
+        super();
+        self.identifier = identifier;
+    }
+
+    override pub func versionProblem(version: int): string {
+        if (version == 1) { return "backup manifest version 1 does not support incremental backup"; }
+        return "";
+    }
+
+    override pub func identifierProblem(identifier: int): string {
+        if (identifier == self.identifier) { return ""; }
+        return "system identifier in backup manifest is " + identifier.to_string() +
+            ", but database system identifier is " + self.identifier.to_string();
+    }
+}
+
+## GetFileBackupMethod's answer: the whole file, or the blocks `blocks` (within the segment) of it.
+pub class FileBackupPlan {
+    pub let whole: bool;
+    pub var blocks: list[int] = [];
+    pub var truncationLength: int = 0;
+
+    pub func constructor(whole: bool) { self.whole = whole; }
+}
+
+## IncrementalBackupInfo.
+pub class IncrementalBackupInfo {
+    var data: list[int] = [];
+    var files: dict[string, bool] = {};
+    var ranges: list[ManifestWalRange] = [];
+    var table: BlockRefTable = BlockRefTable();
+
+    pub func constructor() { }
+
+    ## AppendIncrementalManifestData.
+    pub modifier func append(body: bytes): void {
+        let n = body.length();
+        for (var i = 0; i < n; i = i + 1) { self.data.push(body[i] as int); }
+    }
+
+    ## FinalizeIncrementalManifest.
+    pub safe modifier func finalize(): void {
+        var reader = ServerManifestReader(xlogShared().control.systemIdentifier);
+        let data = self.data;
+        self.data = [];
+        if (not json_parse_manifest(edits: reader, data)) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR, message = reader.problem,
+                file = "basebackup_incremental.c", line = 1064, routine = "manifest_report_error"));
+        }
+        for (f in reader.files) { self.files[f.path] = true; }
+        self.ranges = reader.walRanges;
+    }
+
+    ## PrepareForIncrementalBackup.
+    pub safe modifier func prepare(b0: BackupState, gucs: GucSession, host: BackupHost): void {
+        var b = b0;
+        let ranges = self.ranges;
+        if (ranges.length() == 0) { throw incrementalError("manifest contains no required WAL ranges", 290); }
+        let store = xlogShared().store;
+        let src = ArchiveSource(store, "");
+        let history = readTimeLineHistory(store, src, b.startTimeline);
+        var entries: list[TimeLineHistoryEntry] = [];
+        var earliest = 0;
+        var earliestStart = 0;
+        var latest = 0;
+        for (r in ranges) {
+            var sawEarliest = false;
+            var sawLatest = false;
+            var found = false;
+            for (e in history) {
+                if (e.tli == r.tli) {
+                    entries.push(e);
+                    found = true;
+                    break;
+                }
+                if (e.tli == earliest) { sawEarliest = true; }
+                if (e.tli == latest) { sawLatest = true; }
+            }
+            if (not found) {
+                throw incrementalError("timeline " + r.tli.to_string() +
+                    " found in manifest, but not in this server's history", 345);
+            }
+            if (not sawLatest) { latest = r.tli; }
+            if (earliest == 0 or sawEarliest) {
+                earliest = r.tli;
+                earliestStart = r.startLsn;
+            }
+        }
+        b.incrementalStart = earliestStart;
+        b.incrementalTimeline = earliest;
+        for ((i, r) in ranges.enumerate()) { checkRange(r, entries[i], earliest, latest, b.startLsn); }
+        waitForSummaries(b.startLsn, gucs, host);
+        let needed = neededSummaries(history, b, earliest, earliestStart);
+        self.table = BlockRefTable();
+        for (ws in needed) { self.addSummary(ws); }
+    }
+
+    safe modifier func addSummary(ws: WalSummaryFile): void {
+        let path = walSummaryPath(ws);
+        let f = readBlockRefFile(path, summaryBytes(path));
+        if (f.problem != "") {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_DATA_CORRUPTED, message = f.problem,
+                file = "walsummary.c", line = 338, routine = "ReportWalSummaryError"));
+        }
+        var t = self.table;
+        for (e in f.entries) {
+            t.setLimitBlock(e.spcOid, e.dbOid, e.relNumber, e.fork, e.limit);
+            for (blk in e.blocks) { t.markBlock(e.spcOid, e.dbOid, e.relNumber, e.fork, blk); }
+        }
+    }
+
+    ## GetFileBackupMethod for a file of `size` bytes, whose path in the data directory is `path`.
+    pub func method(path: string, spcOid: int, dbOid: int, relNumber: int, fork: int, segment: int,
+            size: int): FileBackupPlan {
+        let whole = FileBackupPlan(true);
+        if (size % PAGE_BYTES != 0 or size / PAGE_BYTES > SEGMENT_BLOCKS) { return whole; }
+        # the FSM is not WAL-logged as it should be
+        if (fork == FSM_FORK) { return whole; }
+        # a file the earlier backup does not have, in full or as an increment
+        if (not self.files.contains(path)) {
+            let slash = path.lastIndexOf("/");
+            let increment = path.substring(0, slash + 1) + "INCREMENTAL." + path.substring(slash + 1, path.length());
+            if (not self.files.contains(increment)) { return whole; }
+        }
+        # relation 0 stands for the whole database, copied without a trace of its blocks
+        if (self.table.find(spcOid, dbOid, 0, 0).length() > 0) { return whole; }
+        var plan = FileBackupPlan(false);
+        let pages = size / PAGE_BYTES;
+        let found = self.table.find(spcOid, dbOid, relNumber, fork);
+        if (found.length() == 0) {
+            if (size == 0) { return whole; }
+            safe { plan.truncationLength = pages; }
+            return plan;
+        }
+        let e = found[0];
+        let first = segment * SEGMENT_BLOCKS;
+        if (e.limit <= first) { return whole; }
+        var blocks: list[int] = [];
+        for (blk in e.blocks) { if (blk >= first and blk < first + pages) { blocks.push(blk - first); } }
+        # (more than nine tenths of the file)
+        if (blocks.length() * PAGE_BYTES * 10 > size * 9) { return whole; }
+        var length = pages;
+        if (e.limit != InvalidBlockNumber32) {
+            let limit = e.limit - first;
+            if (length < limit) { length = limit; }
+            if (length > SEGMENT_BLOCKS) { length = SEGMENT_BLOCKS; }
+        }
+        let inOrder = blockOrder(blocks);
+        safe {
+            plan.blocks = inOrder;
+            plan.truncationLength = length;
+        }
+        return plan;
+    }
+}
+
+## The numbers of `xs` in ascending order, by merging.
+func blockOrder(xs: list[int]): list[int] {
+    let n = xs.length();
+    var a = xs;
+    var width = 1;
+    while (width < n) {
+        var out: list[int] = [];
+        for (var lo = 0; lo < n; lo = lo + 2 * width) {
+            var mid = lo + width;
+            if (mid > n) { mid = n; }
+            var hi = lo + 2 * width;
+            if (hi > n) { hi = n; }
+            var i = lo;
+            var j = mid;
+            while (i < mid or j < hi) {
+                var left = j >= hi;
+                if (i < mid and j < hi) { left = a[i] <= a[j]; }
+                if (left) {
+                    out.push(a[i]);
+                    i = i + 1;
+                } else {
+                    out.push(a[j]);
+                    j = j + 1;
+                }
+            }
+        }
+        a = out;
+        width = width * 2;
+    }
+    return a;
+}
+
+## GetIncrementalHeaderSize.
+pub func incrementalHeaderSize(blocks: int): int {
+    let n = 12 + 4 * blocks;
+    if (blocks > 0 and n % PAGE_BYTES != 0) { return n + PAGE_BYTES - n % PAGE_BYTES; }
+    return n;
+}
+
+## GetIncrementalFileSize.
+pub func incrementalFileSize(blocks: int): int { return incrementalHeaderSize(blocks) + PAGE_BYTES * blocks; }
+
+## Whether a WAL range of the manifest agrees with this server's history.
+func checkRange(r: ManifestWalRange, e: TimeLineHistoryEntry, earliest: int, latest: int, startLsn: int): void {
+    let starts = " starting at " + pg_lsn_out(r.startLsn) + ", but that timeline begins at " + pg_lsn_out(e.begin);
+    if (r.tli == earliest) {
+        if (r.startLsn < e.begin) {
+            throw incrementalError("manifest requires WAL from initial timeline " + r.tli.to_string() + starts, 410);
+        }
+    } else if (r.startLsn != e.begin) {
+        throw incrementalError("manifest requires WAL from continuation timeline " + r.tli.to_string() + starts, 420);
+    }
+    let ends = " ending at " + pg_lsn_out(r.endLsn);
+    let switched = ends + ", but this server switched timelines at " + pg_lsn_out(e.end);
+    if (r.tli != latest) {
+        if (r.endLsn != e.end) {
+            throw incrementalError("manifest requires WAL from non-final timeline " + r.tli.to_string() + switched,
+                455);
+        }
+        return;
+    }
+    let what = "manifest requires WAL from final timeline " + r.tli.to_string();
+    if (e.end != 0 and r.endLsn > e.end) { throw incrementalError(what + switched, 436); }
+    if (r.endLsn > startLsn) {
+        throw incrementalError(what + ends + ", but this backup starts at " + pg_lsn_out(startLsn), 444, "",
+            "This can happen for incremental backups on a standby if there was little activity since the " +
+            "previous backup.");
+    }
+}
+
+## FilterWalSummaries, in the order of their start.
+func summariesWithin(all: list[WalSummaryFile], tli: int, start: int, end: int): list[WalSummaryFile] {
+    var out: list[WalSummaryFile] = [];
+    for (ws in all) {
+        if (ws.tli != tli or (start != 0 and start >= ws.endLsn) or (end != 0 and end <= ws.startLsn)) { continue; }
+        var i = out.length();
+        out.push(ws);
+        while (i > 0 and out[i - 1].startLsn > ws.startLsn) {
+            out[i] = out[i - 1];
+            i = i - 1;
+        }
+        out[i] = ws;
+    }
+    return out;
+}
+
+## WalSummariesAreComplete: -1 when they are, else the first position without a summary (0: there is none at all).
+func missingSummary(sorted: list[WalSummaryFile], start: int, end: int): int {
+    if (sorted.length() == 0) { return 0; }
+    var at = start;
+    for (ws in sorted) {
+        if (ws.startLsn > at) { break; }
+        if (ws.endLsn > at) {
+            at = ws.endLsn;
+            if (at >= end) { return -1; }
+        }
+    }
+    return at;
+}
+
+## The summaries from the earlier backup's start to this backup's, along the timelines; the earliest first.
+safe func neededSummaries(history: list[TimeLineHistoryEntry], b: BackupState, earliest: int,
+        earliestStart: int): list[WalSummaryFile] {
+    let all = GetWalSummaries(xlogShared().store);
+    var out: list[WalSummaryFile] = [];
+    var found = false;
+    for (e in history) {
+        var start = e.begin;
+        var end = e.end;
+        if (e.tli == b.startTimeline) {
+            found = true;
+            end = b.startLsn;
+        } else if (not found) {
+            continue;
+        }
+        if (e.tli == earliest) { start = earliestStart; }
+        let mine = summariesWithin(all, e.tli, start, end);
+        let missing = missingSummary(mine, start, end);
+        let what = "WAL summaries are required on timeline " + e.tli.to_string() + " from " + pg_lsn_out(start) +
+            " to " + pg_lsn_out(end) + ", but ";
+        if (missing == 0) {
+            throw incrementalError(what + "no summaries for that timeline and LSN range exist", 536);
+        }
+        if (missing > 0) {
+            throw incrementalError(what + "the summaries for that timeline and LSN range are incomplete", 543,
+                "The first unsummarized LSN in this range is " + pg_lsn_out(missing) + ".");
+        }
+        out = mine + out;
+        if (e.tli == earliest) { break; }
+    }
+    return out;
+}
+
+## WaitForWalSummarization.
+safe func waitForSummaries(lsn: int, gucs: GucSession, host0: BackupHost): void {
+    var host = host0;
+    let began = system.time.monotonicNs() / 1000000;
+    var cycle = began;
+    var priorPending = 0;
+    var dead = 0;
+    while (gucs.boolValue("summarize_wal")) {
+        let s = walSummarizerState();
+        if (s.summarizedLsn >= lsn) { return; }
+        let now = system.time.monotonicNs() / 1000000;
+        if (now - cycle >= 10000) {
+            cycle = cycle + 10000;
+            if (s.pendingLsn > priorPending) {
+                priorPending = s.pendingLsn;
+                dead = 0;
+            } else {
+                dead = dead + 1;
+            }
+            if (dead >= 6) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    message = "WAL summarization is not progressing", detail = "Summarization is needed through " +
+                    pg_lsn_out(lsn) + ", but is stuck at " + pg_lsn_out(s.summarizedLsn) + " on disk and " +
+                    pg_lsn_out(s.pendingLsn) + " in memory.", file = "walsummarizer.c", line = 778,
+                    routine = "WaitForWalSummarization"));
+            }
+            let seconds = (now - began) / 1000;
+            var unit = " seconds";
+            if (seconds == 1) { unit = " second"; }
+            host.notice(ErrorData(severity = "WARNING", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                message = "still waiting for WAL summarization through " + pg_lsn_out(lsn) + " after " +
+                seconds.to_string() + unit, detail = "Summarization has reached " + pg_lsn_out(s.summarizedLsn) +
+                " on disk and " + pg_lsn_out(s.pendingLsn) + " in memory.", file = "walsummarizer.c", line = 793,
+                routine = "WaitForWalSummarization"));
+        }
+        # (upstream sleeps until the summarizer writes a file)
+        host.pause(100, "WalSummaryReady");
+    }
+}
