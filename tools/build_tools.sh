@@ -8,13 +8,19 @@ unset LOUPPATH
 mkdir -p build
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-[ $# -gt 0 ] || set -- $(for d in source/bin/*/main.lphc; do basename "$(dirname "$d")"; done)
+[ $# -gt 0 ] || set -- $(for d in source/bin/*/main.lphc; do basename "$(dirname "$d")"; done) \
+    pg_regress pg_isolation_regress isolationtester
 bad=0
 for tool in "$@"; do
     p="$work/$tool"
     mkdir -p "$p/source"
-    for d in backend bin common fe_utils interfaces port timezone; do ln -s "$root/source/$d" "$p/source/$d"; done
-    main="source/bin/$tool/main.lphc"
+    for d in backend bin common fe_utils interfaces port test timezone; do ln -s "$root/source/$d" "$p/source/$d"; done
+    case $tool in
+        pg_regress) main=source/test/regress/pg_regress_main.lphc ;;
+        pg_isolation_regress) main=source/test/isolation/isolation_main.lphc ;;
+        isolationtester) main=source/test/isolation/isolationtester.lphc ;;
+        *) main="source/bin/$tool/main.lphc" ;;
+    esac
     [ -f "$main" ] || main="source/test/modules/$tool/main.lphc"
     # modules are found from the entry file's directory
     cp "$main" "$p/source/main.lphc"

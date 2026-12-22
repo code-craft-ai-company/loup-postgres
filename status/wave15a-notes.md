@@ -89,3 +89,12 @@ Differences left:
   the conversion of version 18's multixacts. What only 9.x clusters need (hash indexes, `pg_clog`) is written but never ran.
 - This server cannot be the new cluster: it has its own file format (user decision 2026-12-06), no Unix-domain sockets
   (E01.2), and neither `--binary-upgrade` nor the `binary_upgrade_*` functions.
+
+## pg_regress, pg_isolation_regress and isolationtester (E14.9)
+- `source/test/{regress,isolation}`, built by `tools/build_tools.sh pg_regress pg_isolation_regress isolationtester`.
+  `tests/native/pg_regress.sh REFERENCE_BINDIR LOUP_BINDIR` compares them with the C programs (messages, regression.out,
+  regression.diffs, exit codes) and runs upstream's whole isolation schedule with them: 229 cases, none differs.
+  libpq has `PQprint` now (`source/interfaces/libpq/fe_print.loup`), without the pager.
+- A process that `pg_regress` starts removes the directory of a temporary instance's socket when `pg_regress` ends, also
+  by a signal (C uses signal handlers).
+- Not done: the harness scripts under `tests/harness` still call the C programs.

@@ -1,0 +1,618 @@
+@mode(host.native)
+
+# isolationtester: runs the steps of several sessions in the orders that a specification gives. Upstream:
+# src/test/isolation/isolationtester.c.
+
+import system.time;
+
+from common.leading_int import (leadingInt);
+from common.pg_version import (PG_VERSION);
+from fe_utils.query_utils import (putText);
+from interfaces.libpq.fe_cancel import (PQcancelBlocking, PQcancelCreate, PQcancelFinish);
+from interfaces.libpq.fe_connect import (PQbackendPID, PQconnectdb, PQerrorMessage, PQfinish, PQsetNoticeProcessor,
+    PQsocket, PQstatus);
+from interfaces.libpq.fe_exec import (PQconsumeInput, PQexec, PQexecParams, PQexecPrepared, PQgetResult, PQisBusy,
+    PQnotifies, PQprepare, PQsendQuery, PQtextParam);
+from interfaces.libpq.fe_print import (PQprintOpt, printedResult);
+from interfaces.libpq.fe_result import (PQgetvalue, PQntuples, PQresStatus, PQresultErrorField, PQresultErrorMessage,
+    PQresultStatus);
+from interfaces.libpq.libpq_int import (CONNECTION_OK, LibpqOut, PGRES_COMMAND_OK, PGRES_EMPTY_QUERY, PGRES_FATAL_ERROR,
+    PGRES_TUPLES_OK, PGconn, PGresult);
+from interfaces.libpq.libpq_sys import (SysSockets, writeStderr);
+from port.filestore import (errnoText);
+from port.getopt_long import (GetOpt);
+from port.process_sys import (getEnvironment, programPath, readFd, waitReadable);
+from test.isolation.specparse import (PermutationStep, SpecError, SpecStep, TestSpec, WAIT_NOTICES, WAIT_ONCE,
+    WAIT_OTHER_STEP, parseTestSpec);
+
+const PREP_WAITING: string = "isolationtester_waiting";
+const SECOND: int = 1000000000;
+## Letters of the error fields for the severity and the message.
+const DIAG_SEVERITY: int = 83;
+const DIAG_MESSAGE_PRIMARY: int = 77;
+
+## The notices of a session are shown with its name, those of the control connection are not.
+class SessionNotices : LibpqOut {
+    let session: string;
+    let isShown: bool;
+    pub var count: int = 0;
+
+    pub func constructor(session: string, isShown: bool) {
+        super();
+        self.session = session;
+        self.isShown = isShown;
+    }
+
+    override pub modifier func write(text: string): void {
+        if (not self.isShown) { return; }
+        putText(self.session + ": " + text);
+        # Record notices, since we may need this to decide to unblock a step.
+        self.count = self.count + 1;
+    }
+}
+
+## IsoConnInfo.
+class TestSession {
+    pub let name: string;
+    pub let conn: PGconn;
+    pub let notices: SessionNotices;
+    pub let backend: int;
+    ## The step that runs or waits.
+    pub var active: PermutationStep? = None;
+
+    pub func constructor(name: string, conn: PGconn, notices: SessionNotices) {
+        self.name = name;
+        self.conn = conn;
+        self.notices = notices;
+        self.backend = PQbackendPID(conn);
+    }
+}
+
+func nameBefore(a: string, b: string): bool {
+    for (var i = 0; i < a.byteLength() and i < b.byteLength(); i = i + 1) {
+        let x = a.byteAt(i) as int;
+        let y = b.byteAt(i) as int;
+        if (x != y) { return x < y; }
+    }
+    return a.byteLength() < b.byteLength();
+}
+
+func bySortedName(steps: list[SpecStep]): list[SpecStep] {
+    var out: list[SpecStep] = [];
+    for (s in steps) {
+        var next: list[SpecStep] = [];
+        var placed = false;
+        for (x in out) {
+            if (not placed and nameBefore(s.name, x.name)) {
+                next.push(s);
+                placed = true;
+            }
+            next.push(x);
+        }
+        if (not placed) { next.push(s); }
+        out = next;
+    }
+    return out;
+}
+
+func stepNamed(steps: list[SpecStep], name: string): SpecStep? {
+    for (s in steps) { if (s.name == name) { return Some(s); } }
+    return None;
+}
+
+func stepOf(p: PermutationStep): SpecStep {
+    let s: SpecStep = p.step!;
+    return s;
+}
+
+class IsolationTester {
+    let spec: TestSpec;
+    ## The first is the connection for the global setup and teardown, and for looking whether a session waits.
+    var sessions: list[TestSession] = [];
+    ## After this time a step is canceled, and after twice as much the program gives up.
+    let longest: int;
+    var waiting: list[PermutationStep] = [];
+
+    pub func constructor(spec: TestSpec, longest: int) {
+        self.spec = spec;
+        self.longest = longest;
+    }
+
+    safe func fail(m: string): void {
+        writeStderr(m);
+        self.close();
+        exit(1);
+    }
+
+    pub safe func close(): void {
+        for (s in self.sessions) {
+            var c = s.conn;
+            PQfinish(edits: c);
+        }
+    }
+
+    # ------------------------------------------------------------ Before the tests
+
+    ## check_testspec: links the names of steps.
+    pub safe func checkSpec(): void {
+        var all: list[SpecStep] = [];
+        for ((i, session) in self.spec.sessions.enumerate()) {
+            for (s in session.steps) {
+                var step = s;
+                step.session = i;
+                all.push(s);
+            }
+        }
+        all = bySortedName(all);
+        # Verify that all step names are unique.
+        for (var i = 1; i < all.length(); i = i + 1) {
+            if (all[i - 1].name == all[i].name) { self.fail("duplicate step name: " + all[i].name + "\n"); }
+        }
+        for (p in self.spec.permutations) {
+            for (ps in p.steps) {
+                let found = stepNamed(all, ps.name);
+                if (found == None) {
+                    self.fail("undefined step \"" + ps.name + "\" specified in permutation\n");
+                }
+                var step: SpecStep = found!;
+                var link = ps;
+                link.step = found;
+                # Mark the step used, for check below
+                step.used = true;
+            }
+            # We search only the current permutation, since steps not used there couldn't be concurrent.
+            for (ps in p.steps) { self.linkBlockers(p.steps, ps); }
+        }
+        # If we have manually-specified permutations, verify that all steps have been used
+        if (self.spec.permutations.length() == 0) { return; }
+        for (s in all) { if (not s.used) { writeStderr("unused step name: " + s.name + "\n"); } }
+    }
+
+    safe func linkBlockers(steps: list[PermutationStep], ps: PermutationStep): void {
+        for (b in ps.blockers) {
+            if (b.kind == WAIT_ONCE) { continue; }
+            var found: SpecStep? = None;
+            for (other in steps) {
+                if (other.name == b.name) {
+                    found = other.step;
+                    break;
+                }
+            }
+            if (found == None) {
+                self.fail("undefined blocking step \"" + b.name + "\" referenced in permutation step \"" + ps.name +
+                    "\"\n");
+            }
+            let step: SpecStep = found!;
+            # can't block on completion of step of own session
+            if (step.session == stepOf(ps).session) {
+                self.fail("permutation step \"" + ps.name + "\" cannot block on its own session\n");
+            }
+            var link = b;
+            link.step = found;
+        }
+    }
+
+    pub safe func connect(conninfo: string): void {
+        var me = self;
+        var names = ["control connection"];
+        for (s in self.spec.sessions) { names.push(s.name); }
+        var pids: list[string] = [];
+        for ((i, name) in names.enumerate()) {
+            let made = PQconnectdb(SysSockets(), conninfo);
+            var c = made;
+            let notices = SessionNotices(name, i > 0);
+            me.sessions.push(TestSession(name, made, notices));
+            if (PQstatus(c) != CONNECTION_OK) {
+                self.fail("Connection " + i.to_string() + " failed: " + PQerrorMessage(c));
+            }
+            let out: LibpqOut = notices;
+            PQsetNoticeProcessor(edits: c, out);
+            # Append the session name to application_name to make it easier to map spec file sessions to log output and
+            # pg_stat_activity.
+            let res = PQexecParams(edits: c, "SELECT set_config('application_name',\n" +
+                "  current_setting('application_name') || '/' || $1,\n  false)", [], [PQtextParam(name)], 0);
+            if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+                self.fail("setting of application name failed: " + PQerrorMessage(c));
+            }
+            if (i > 0) { pids.push(PQbackendPID(c).to_string()); }
+        }
+        # The query we'll use to detect lock contention among sessions in the test specification.
+        var control = self.sessions[0].conn;
+        let res = PQprepare(edits: control, PREP_WAITING,
+            "SELECT pg_catalog.pg_isolation_test_session_is_blocked($1, '{" + pids.join(",") + "}')", []);
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            self.fail("prepare of lock wait query failed: " + PQerrorMessage(control));
+        }
+    }
+
+    # ------------------------------------------------------------ Permutations
+
+    ## run_testspec.
+    pub safe func run(): void {
+        for (p in self.spec.permutations) { self.runPermutation(p.steps); }
+        if (self.spec.permutations.length() > 0) { return; }
+        var taken: list[int] = [];
+        for (s in self.spec.sessions) { taken.push(0); }
+        self.runAll(taken, []);
+    }
+
+    ## run_all_permutations_recurse: `taken` steps of each session were taken, in the order of `steps`.
+    safe func runAll(taken: list[int], steps: list[PermutationStep]): void {
+        var found = false;
+        for ((i, session) in self.spec.sessions.enumerate()) {
+            if (taken[i] >= session.steps.length()) { continue; }
+            # If there's any more steps in this pile, pick it and recurse
+            let step = session.steps[taken[i]];
+            let ps = PermutationStep(step.name);
+            var link = ps;
+            link.step = Some(step);
+            var more = steps.slice(0, steps.length());
+            more.push(ps);
+            var next = taken.slice(0, taken.length());
+            next[i] = next[i] + 1;
+            self.runAll(next, more);
+            found = true;
+        }
+        # If all the piles were empty, this permutation is completed. Run it
+        if (not found) { self.runPermutation(steps); }
+    }
+
+    ## Runs SQL of a setup or teardown; the text of an error.
+    safe func runSql(session: TestSession, sql: string): string {
+        var c = session.conn;
+        let res = PQexec(edits: c, sql);
+        let status = PQresultStatus(res);
+        if (status == PGRES_TUPLES_OK) {
+            let rows: PGresult = res!;
+            printRows(rows);
+        } else if (status != PGRES_COMMAND_OK) {
+            return PQerrorMessage(c);
+        }
+        return "";
+    }
+
+    ## Removes a step from those that wait.
+    modifier func forgetWaiting(step: PermutationStep): void {
+        var rest: list[PermutationStep] = [];
+        for (w in self.waiting) { if (not (w == step)) { rest.push(w); } }
+        self.waiting = rest;
+    }
+
+    ## run_permutation.
+    safe func runPermutation(steps: list[PermutationStep]): void {
+        var me = self;
+        var line = "\nstarting permutation:";
+        for (s in steps) { line = line + " " + s.name; }
+        putText(line + "\n");
+        me.waiting = [];
+        # Perform setup
+        for (sql in self.spec.setups) {
+            let bad = self.runSql(self.sessions[0], sql);
+            if (bad != "") { self.fail("setup failed: " + bad); }
+        }
+        # Perform per-session setup
+        for ((i, s) in self.spec.sessions.enumerate()) {
+            match (s.setup) {
+                Some(sql) => {
+                    let bad = self.runSql(self.sessions[i + 1], sql);
+                    if (bad != "") { self.fail("setup of session " + s.name + " failed: " + bad); }
+                }
+                None => { }
+            }
+        }
+        # Perform steps
+        for (ps in steps) {
+            let step = stepOf(ps);
+            let session = self.sessions[step.session + 1];
+            self.waitForSession(session);
+            # Send the query for this step.
+            var c = session.conn;
+            if (not PQsendQuery(edits: c, step.sql)) {
+                putText("failed to send query for step " + step.name + ": " + PQerrorMessage(c) + "\n");
+                self.close();
+                exit(1);
+            }
+            # Remember we launched a step.
+            var s = session;
+            s.active = Some(ps);
+            # Remember target number of NOTICEs for any blocker conditions.
+            for (b in ps.blockers) {
+                if (b.kind != WAIT_NOTICES) { continue; }
+                let other: SpecStep = b.step!;
+                var link = b;
+                link.target = b.notices + self.sessions[other.session + 1].notices.count;
+            }
+            # Try to complete this step without blocking.
+            let mustWait = self.tryStep(ps, true, false);
+            # Check for completion of any steps that were previously waiting.
+            self.tryWaiting(true);
+            # If this step is waiting, add it to the array of waiters.
+            if (mustWait) { me.waiting.push(ps); }
+        }
+        # Wait for any remaining queries.
+        self.tryWaiting(false);
+        if (self.waiting.length() != 0) {
+            self.fail("failed to complete permutation due to mutually-blocking steps\n");
+        }
+        # Perform per-session teardown; don't exit on teardown failure
+        for ((i, s) in self.spec.sessions.enumerate()) {
+            match (s.teardown) {
+                Some(sql) => {
+                    let bad = self.runSql(self.sessions[i + 1], sql);
+                    if (bad != "") { writeStderr("teardown of session " + s.name + " failed: " + bad); }
+                }
+                None => { }
+            }
+        }
+        # Perform teardown
+        match (self.spec.teardown) {
+            Some(sql) => {
+                let bad = self.runSql(self.sessions[0], sql);
+                if (bad != "") { writeStderr("teardown failed: " + bad); }
+            }
+            None => { }
+        }
+    }
+
+    ## The session that needs to perform the next step may still be blocked on an earlier step: waits for that.
+    safe func waitForSession(session: TestSession): void {
+        var me = self;
+        let start = system.time.monotonicNs();
+        while (session.active != None) {
+            let old: PermutationStep = session.active!;
+            # Wait for the old step. It might not complete because of blocker conditions.
+            if (not self.tryStep(old, false, true)) { me.forgetWaiting(old); }
+            # Check for other steps that have finished: the old step may have unblocked something, or needs one of them
+            self.tryWaiting(true);
+            if (session.active == None) { break; }
+            # If the target session is still busy, apply a timeout to keep from hanging indefinitely, which could
+            # happen with incorrect blocker annotations.
+            let passed = system.time.monotonicNs() - start;
+            if (passed > 2 * self.longest) {
+                var text = "step " + old.name + " timed out after " + (passed / SECOND).to_string() + " seconds\n" +
+                    "active steps are:";
+                for (s in self.sessions) {
+                    match (s.active) {
+                        Some(a) => { text = text + " " + a.name; }
+                        None => { }
+                    }
+                }
+                self.fail(text + "\n");
+            }
+        }
+    }
+
+    func noticeCount(): int {
+        var n = 0;
+        for (s in self.sessions) { n = n + s.notices.count; }
+        return n;
+    }
+
+    ## try_complete_steps: removes completed steps from those that wait.
+    safe func tryWaiting(mayBlock: bool): void {
+        var me = self;
+        while (true) {
+            let notices = self.noticeCount();
+            let before = self.waiting.length();
+            var hasBlocker = false;
+            for (ps in self.waiting.slice(0, before)) {
+                if (self.tryStep(ps, mayBlock, true)) {
+                    # Still blocked, leave it alone.
+                    if (ps.blockers.length() > 0) { hasBlocker = true; }
+                } else {
+                    # Done, remove it.
+                    me.forgetWaiting(ps);
+                }
+            }
+            # If any of the still-waiting steps have blocker conditions attached, it's possible that one of the steps
+            # we examined afterwards has released them. If any step completions or NOTICEs happened, repeat the loop
+            # until none occurs.
+            if (not hasBlocker or (self.waiting.length() == before and self.noticeCount() == notices)) { return; }
+        }
+    }
+
+    ## step_has_blocker: whether a step has any unsatisfied blocker conditions.
+    func hasBlocker(ps: PermutationStep): bool {
+        for (b in ps.blockers) {
+            # (WAIT_ONCE is tryStep's business)
+            if (b.kind == WAIT_ONCE) { continue; }
+            let step: SpecStep = b.step!;
+            let session = self.sessions[step.session + 1];
+            if (b.kind == WAIT_NOTICES) {
+                # Block if not enough notices received yet
+                if (session.notices.count < b.target) { return true; }
+                continue;
+            }
+            # Block if referenced step is active
+            match (session.active) {
+                Some(a) => { if (stepOf(a) == step) { return true; } }
+                None => { }
+            }
+        }
+        return false;
+    }
+
+    ## Whether a session waits for a lock that another one holds.
+    safe func isBlocked(session: TestSession): bool {
+        var control = self.sessions[0].conn;
+        let res = PQexecPrepared(edits: control, PREP_WAITING, [PQtextParam(session.backend.to_string())], 0);
+        var good = PQresultStatus(res) == PGRES_TUPLES_OK;
+        if (good) { good = PQntuples(res!) == 1; }
+        if (not good) { self.fail("lock wait query failed: " + PQerrorMessage(control)); }
+        return PQgetvalue(res!, 0, 0) == "t";
+    }
+
+    ## try_complete_step: waits for a step to end, or to hit a blocking condition; true if it was not completed. With
+    ## `mayBlock` a step that waits for a lock is one that has not ended. `isRetry`: it waited before.
+    safe func tryStep(ps: PermutationStep, mayBlock: bool, isRetry: bool): bool {
+        let step = stepOf(ps);
+        let session = self.sessions[step.session + 1];
+        var c = session.conn;
+        let shown = "step " + step.name + ": " + step.sql;
+        # If the step is annotated with (*), then on the first call, force it to wait.
+        if (not isRetry) {
+            for (b in ps.blockers) {
+                if (b.kind == WAIT_ONCE) {
+                    putText(shown + " <waiting ...>\n");
+                    return true;
+                }
+            }
+        }
+        let sock = PQsocket(c);
+        if (sock < 0) { self.fail("invalid socket: " + PQerrorMessage(c)); }
+        let start = system.time.monotonicNs();
+        var canceled = false;
+        while (PQisBusy(edits: c)) {
+            # Check for lock waits every 10ms.
+            let r = waitReadable(sock, 1, 10);
+            if (r == -4) { continue; }
+            if (r < 0) { self.fail("select failed: " + errnoText(r) + "\n"); }
+            if (r > 0) {
+                if (not PQconsumeInput(edits: c)) { self.fail("PQconsumeInput failed: " + PQerrorMessage(c) + "\n"); }
+                continue;
+            }
+            # If it's OK for the step to block, check whether it has.
+            if (mayBlock and self.isBlocked(session)) {
+                # Since it takes time to perform the lock-check query, some data --- notably, NOTICE messages --- might
+                # have arrived since we looked.
+                if (not PQconsumeInput(edits: c)) { self.fail("PQconsumeInput failed: " + PQerrorMessage(c) + "\n"); }
+                if (not PQisBusy(edits: c)) { break; }
+                # conn is still busy, so conclude that the step really is waiting.
+                if (not isRetry) { putText(shown + " <waiting ...>\n"); }
+                return true;
+            }
+            # Figure out how long we've been waiting for this step.
+            let passed = system.time.monotonicNs() - start;
+            let seconds = (passed / SECOND).to_string();
+            if (passed > self.longest and not canceled) {
+                var cancel = PQcancelCreate(c);
+                if (PQcancelBlocking(edits: cancel)) {
+                    # print to stdout not stderr, as this should appear in the test case's results
+                    putText("isolationtester: canceling step " + step.name + " after " + seconds + " seconds\n");
+                    canceled = true;
+                } else {
+                    writeStderr("PQcancel failed: " + PQerrorMessage(cancel) + "\n");
+                }
+                PQcancelFinish(edits: cancel);
+            }
+            # After twice that time, just give up and die.
+            if (passed > 2 * self.longest) {
+                self.fail("step " + step.name + " timed out after " + seconds + " seconds\n");
+            }
+        }
+        # The step is done, but we won't report it as complete so long as there are blockers.
+        if (self.hasBlocker(ps)) {
+            if (not isRetry) { putText(shown + " <waiting ...>\n"); }
+            return true;
+        }
+        # Otherwise, go ahead and complete it.
+        if (isRetry) { putText("step " + step.name + ": <... completed>\n"); } else { putText(shown + "\n"); }
+        self.showResults(session);
+        self.showNotifications(session);
+        # Connection is now idle.
+        var s = session;
+        s.active = None;
+        return false;
+    }
+
+    safe func showResults(session: TestSession): void {
+        var c = session.conn;
+        while (true) {
+            let next = PQgetResult(edits: c);
+            if (next == None) { return; }
+            let res: PGresult = next!;
+            let status = PQresultStatus(next);
+            if (status == PGRES_COMMAND_OK or status == PGRES_EMPTY_QUERY) { continue; }
+            if (status == PGRES_TUPLES_OK) {
+                printRows(res);
+            } else if (status == PGRES_FATAL_ERROR) {
+                # Detail may contain XID values, so we want to just show primary. Beware however that libpq-generated
+                # error results may not contain subfields, only an old-style message.
+                let severity = PQresultErrorField(res, DIAG_SEVERITY) ?? "";
+                let text = PQresultErrorField(res, DIAG_MESSAGE_PRIMARY) ?? "";
+                if (severity != "") { putText(severity + ":  " + text + "\n"); } else {
+                    putText(PQresultErrorMessage(next) + "\n");
+                }
+            } else {
+                putText("unexpected result status: " + PQresStatus(status) + "\n");
+            }
+        }
+    }
+
+    ## Report any available NOTIFY messages, too
+    safe func showNotifications(session: TestSession): void {
+        var c = session.conn;
+        PQconsumeInput(edits: c);
+        while (true) {
+            match (PQnotifies(edits: c)) {
+                Some(n) => {
+                    # Try to identify which session it came from
+                    var sender = "PID " + n.bePid.to_string();
+                    for ((i, s) in self.sessions.enumerate()) {
+                        if (i > 0 and s.backend == n.bePid) {
+                            sender = s.name;
+                            break;
+                        }
+                    }
+                    putText(session.name + ": NOTIFY \"" + n.relname + "\" with payload \"" + n.extra + "\" from " +
+                        sender + "\n");
+                }
+                None => { return; }
+            }
+            PQconsumeInput(edits: c);
+        }
+    }
+}
+
+safe func printRows(res: PGresult): void {
+    let po = PQprintOpt();
+    var options = po;
+    options.header = true;
+    options.align = true;
+    options.fieldSep = "|";
+    putText(printedResult(res, po));
+}
+
+safe func runTester(argv: list[string]): void {
+    var g = GetOpt(programPath("isolationtester"), argv, "V", []);
+    while (true) {
+        let c = g.next();
+        if (c == "") { break; }
+        if (c == "V") {
+            putText("isolationtester (PostgreSQL) " + PG_VERSION + "\n");
+            exit(0);
+        }
+        if (g.complaint != "") { printErr(g.complaint); }
+        writeStderr("Usage: isolationtester [CONNINFO]\n");
+        exit(1);
+    }
+    var conninfo = "dbname = postgres";
+    let rest = g.rest;
+    if (rest.length() > 0) { conninfo = rest[0]; }
+    # If PG_TEST_TIMEOUT_DEFAULT is set, adopt its value (given in seconds) as half the max time to wait for any one
+    # step to complete.
+    var longest = 360 * SECOND;
+    match (getEnvironment("PG_TEST_TIMEOUT_DEFAULT")) {
+        Some(v) => { longest = 2 * leadingInt(v) * SECOND; }
+        None => { }
+    }
+    # Read the test spec from stdin
+    var text: list[int] = [];
+    while (readFd(0, edits: text, 65536) > 0) { }
+    var spec = TestSpec();
+    try { spec = parseTestSpec(text); } catch (SpecError as e) {
+        writeStderr(e.text + "\n");
+        exit(1);
+    }
+    let tester = IsolationTester(spec, longest);
+    tester.checkSpec();
+    putText("Parsed test spec with " + spec.sessions.length().to_string() + " sessions\n");
+    tester.connect(conninfo);
+    tester.run();
+    tester.close();
+}
+
+func main(): int {
+    safe { runTester(args()); }
+    return 0;
+}
