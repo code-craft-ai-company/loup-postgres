@@ -1,0 +1,459 @@
+@mode(host.dual)
+
+# The size and cost of what postgres_fdw could send to the other server. Upstream: contrib/postgres_fdw/postgres_fdw.c
+# (estimate_path_cost_size, get_remote_estimate, adjust_foreign_grouping_path_cost), deparse.c (build_tlist_to_deparse).
+
+from backend.nodes.generated.node_enums import (JOIN_INNER, RELOPT_BASEREL, RELOPT_JOINREL, RELOPT_OTHER_JOINREL,
+    RELOPT_OTHER_MEMBER_REL);
+from backend.nodes.generated.pathnodes import (PathTarget, RelOptInfo, RestrictInfo, SortPath);
+from backend.nodes.list import (listCells, list_length);
+from backend.nodes.nodes import (NodeList);
+from backend.optimizer.path.clausesel import (clauselist_selectivity);
+from backend.optimizer.path.costsize import (AggClauseCosts, cost_qual_eval, cost_sort);
+from backend.optimizer.plan.grouping import (grouping_is_sortable);
+from backend.optimizer.prep.prepagg import (get_agg_clause_costs);
+from backend.optimizer.util.clauses import (clamp_row_est);
+from backend.optimizer.util.optnodes import (nodeList);
+from backend.optimizer.util.pathnode import (adjust_limit_rows_costs, listNode, pathkeys_contained_in);
+from backend.optimizer.util.plancore import (PRoot);
+from backend.optimizer.util.tlist import (add_to_flat_tlist, get_sortgrouplist_exprs);
+from backend.optimizer.util.vars import (PVC_RECURSE_PLACEHOLDERS, pull_var_clause);
+from backend.utils.adt.selfuncs_groups import (estimate_num_groups);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.fmgrsession import (FmgrSession, runningFmgrSession);
+from contrib.postgres_fdw.connection import (GetConnection, pgfdw_exec_query, pgfdw_report_error);
+from contrib.postgres_fdw.deparse import (RemoteParams, SelectSpec, deparseSelectStmtForRel);
+from contrib.postgres_fdw.foreign_expr import (classifyConditions, isUpperRel);
+from contrib.postgres_fdw.pgfdw_info import (innerOf, outerOf, pgfdwInfo);
+from interfaces.libpq.fe_result import (PQgetvalue, PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_TUPLES_OK, PGconn);
+from common.ryu_common import (bits_to_double);
+from port.strtod import (strtod);
+
+## If no remote estimates, assume a sort costs 20% extra
+const DEFAULT_FDW_SORT_MULTIPLIER: float = 1.2;
+
+pub func pgfdwError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "postgres_fdw.c", line, routine));
+}
+
+## The session whose statement is planned or run.
+pub func fdwSession(): FmgrSession {
+    match (runningFmgrSession()) {
+        Some(s) => { return s; }
+        None => { throw pgfdwError("postgres_fdw needs a session", 0, "fdwSession"); }
+    }
+}
+
+pub func isJoinRelation(rel: RelOptInfo): bool {
+    return rel.reloptkind == RELOPT_JOINREL or rel.reloptkind == RELOPT_OTHER_JOINREL;
+}
+
+pub func isSimpleRelation(rel: RelOptInfo): bool {
+    return rel.reloptkind == RELOPT_BASEREL or rel.reloptkind == RELOPT_OTHER_MEMBER_REL;
+}
+
+pub func reltargetOf(rel: RelOptInfo): PathTarget {
+    let t: PathTarget = rel.reltarget! as PathTarget;
+    return t;
+}
+
+## build_tlist_to_deparse: the columns to fetch for a join or upper relation, local conditions' included.
+pub safe func build_tlist_to_deparse(foreignrel: RelOptInfo): NodeList? {
+    let fpinfo = pgfdwInfo(foreignrel);
+    if (isUpperRel(foreignrel)) { return fpinfo.grouped_tlist; }
+    var tlist = add_to_flat_tlist(None,
+        pull_var_clause(listNode(reltargetOf(foreignrel).exprs), PVC_RECURSE_PLACEHOLDERS));
+    for (c in listCells(fpinfo.local_conds)) {
+        let ri: RestrictInfo = c! as RestrictInfo;
+        tlist = add_to_flat_tlist(tlist, pull_var_clause(ri.clause, PVC_RECURSE_PLACEHOLDERS));
+    }
+    return tlist;
+}
+
+## PgFdwPathExtraData: the steps above the scan, join or aggregation that a path has the other server do.
+pub class PathExtra {
+    pub let target: PathTarget;
+    pub var has_final_sort: bool = false;
+    pub var has_limit: bool = false;
+    pub var limit_tuples: float = 0.0;
+    pub var count_est: int = 0;
+    pub var offset_est: int = 0;
+
+    pub func constructor(target: PathTarget) { self.target = target; }
+}
+
+pub class RemoteCost {
+    pub var rows: float = 0.0;
+    pub var width: int = 0;
+    pub var disabled_nodes: int = 0;
+    pub var startup_cost: float = 0.0;
+    pub var total_cost: float = 0.0;
+
+    pub func constructor() {}
+}
+
+## Reads EXPLAIN's "(cost=0.00..1.01 rows=1 width=4)" after the last '(' of `line`.
+class EstimateScanner {
+    let text: string;
+    var at: int;
+
+    pub func constructor(text: string, at: int) {
+        self.text = text;
+        self.at = at;
+    }
+
+    pub modifier func skip(word: string): bool {
+        for (var i = 0; i < word.byteLength(); i = i + 1) {
+            if (self.at >= self.text.byteLength() or self.text.byteAt(self.at) != word.byteAt(i)) { return false; }
+            self.at = self.at + 1;
+        }
+        return true;
+    }
+
+    ## The number here; negative when there is none (EXPLAIN prints no negative ones).
+    pub modifier func number(): float {
+        let r = strtod(self.text, self.at);
+        if (r.end <= self.at) { return -1.0; }
+        self.at = r.end;
+        return bits_to_double(r.bits);
+    }
+}
+
+func noEstimate(line: string, at: int): PgError {
+    return pgfdwError("could not interpret EXPLAIN output: \"" + line + "\"", at, "get_remote_estimate");
+}
+
+## get_remote_estimate: `sql` is an EXPLAIN command.
+safe func get_remote_estimate(sql: string, conn: PGconn): RemoteCost {
+    let res = pgfdw_exec_query(conn, sql);
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) { throw pgfdw_report_error(res, conn, sql); }
+    let line = PQgetvalue(res!, 0, 0);
+    # search from the end, not to be confused by other parentheses
+    var p = line.byteLength() - 1;
+    while (p >= 0 and line.byteAt(p) != 40) { p = p - 1; }
+    if (p < 0) { throw noEstimate(line, 3717); }
+    var scan = EstimateScanner(line, p);
+    var out = RemoteCost();
+    if (not scan.skip("(cost=")) { throw noEstimate(line, 3721); }
+    out.startup_cost = scan.number();
+    if (out.startup_cost < 0.0 or not scan.skip("..")) { throw noEstimate(line, 3721); }
+    out.total_cost = scan.number();
+    if (out.total_cost < 0.0 or not scan.skip(" rows=")) { throw noEstimate(line, 3721); }
+    out.rows = scan.number();
+    if (out.rows < 0.0 or not scan.skip(" width=")) { throw noEstimate(line, 3721); }
+    let width = scan.number();
+    if (width < 0.0) { throw noEstimate(line, 3721); }
+    out.width = width as int;
+    return out;
+}
+
+## adjust_foreign_grouping_path_cost: the cost of sorting the groups. `c.total_cost` is the run cost here.
+safe func adjust_foreign_grouping_path_cost(root: PRoot, pathkeys: NodeList?, retrieved_rows: float,
+        limit_tuples: float, edits c: RemoteCost): void {
+    if (not grouping_is_sortable(root.processed_groupClause) or
+            not pathkeys_contained_in(pathkeys, root.group_pathkeys)) {
+        # the other server is unlikely to have the groups in that order, so it would need an explicit sort
+        let sort_path = SortPath();
+        cost_sort(sort_path, root, pathkeys, 0, c.startup_cost + c.total_cost, retrieved_rows, c.width, 0.0,
+            root.env.settings.work_mem, limit_tuples);
+        c.startup_cost = sort_path.startup_cost;
+        c.total_cost = sort_path.total_cost - sort_path.startup_cost;
+        return;
+    }
+    # The default extra cost seems too large for foreign-grouping cases; add 1/4th of that default
+    let sort_multiplier = 1.0 + (DEFAULT_FDW_SORT_MULTIPLIER - 1.0) * 0.25;
+    c.startup_cost = c.startup_cost * sort_multiplier;
+    c.total_cost = c.total_cost * sort_multiplier;
+}
+
+func lesser(a: float, b: float): float {
+    if (a < b) { return a; }
+    return b;
+}
+
+## An estimate and the number of rows that come over the network for it.
+class Estimate {
+    pub var cost: RemoteCost = RemoteCost();
+    pub var retrieved_rows: float = 0.0;
+
+    pub func constructor() {}
+}
+
+## With use_remote_estimate: what the other server's EXPLAIN says, and the cost of what is done here.
+safe func remoteEstimate(root: PRoot, foreignrel: RelOptInfo, param_join_conds: NodeList?, pathkeys: NodeList?,
+        fpextra: PathExtra?): Estimate {
+    let fpinfo = pgfdwInfo(foreignrel);
+    # param_join_conds might contain both clauses that are safe to send across, and clauses that aren't
+    let conds = classifyConditions(root, foreignrel, param_join_conds);
+    var spec = SelectSpec();
+    if (isJoinRelation(foreignrel) or isUpperRel(foreignrel)) { spec.tlist = build_tlist_to_deparse(foreignrel); }
+    var remote = listCells(conds.remote_conds);
+    for (c in listCells(fpinfo.remote_conds)) { remote.push(c); }
+    spec.remote_conds = nodeList(remote);
+    spec.pathkeys = pathkeys;
+    if (fpextra != None) {
+        let x: PathExtra = fpextra!;
+        spec.has_final_sort = x.has_final_sort;
+        spec.has_limit = x.has_limit;
+    }
+    # Params and other relations' Vars become dummy values
+    let sql = "EXPLAIN " + deparseSelectStmtForRel(root, foreignrel, spec, RemoteParams(false)).sql;
+    let user = fpinfo.user[0];
+    let conn = GetConnection(fdwSession(), user, false);
+    var out = Estimate();
+    var c = get_remote_estimate(sql, conn);
+    out.retrieved_rows = c.rows;
+    let retrieved_rows = c.rows;
+    # Factor in the selectivity of the locally-checked quals
+    var local_sel = clauselist_selectivity(root, conds.local_conds, foreignrel.relid, JOIN_INNER, None);
+    local_sel = local_sel * fpinfo.local_conds_sel;
+    let rows = clamp_row_est(c.rows * local_sel);
+    c.rows = rows;
+    # Add in the eval cost of the locally-checked quals
+    let conds_cost = fpinfo.local_conds_cost;
+    c.startup_cost = c.startup_cost + conds_cost.startup;
+    c.total_cost = c.total_cost + conds_cost.per_tuple * retrieved_rows;
+    let local_cost = cost_qual_eval(root.env, Some(root), conds.local_conds);
+    c.startup_cost = c.startup_cost + local_cost.startup;
+    c.total_cost = c.total_cost + local_cost.per_tuple * retrieved_rows;
+    # Add in tlist eval cost for each output row
+    let tcost = reltargetOf(foreignrel).cost;
+    c.startup_cost = c.startup_cost + tcost.startup;
+    c.total_cost = c.total_cost + tcost.startup;
+    c.total_cost = c.total_cost + tcost.per_tuple * rows;
+    if (isUpperRel(foreignrel)) {
+        # some of the tlist expressions, such as grouping expressions, will be evaluated remotely
+        let tlist_cost = cost_qual_eval(root.env, Some(root), spec.tlist);
+        c.startup_cost = c.startup_cost - tlist_cost.startup;
+        c.total_cost = c.total_cost - tlist_cost.startup;
+        c.total_cost = c.total_cost - tlist_cost.per_tuple * rows;
+    }
+    out.cost = c;
+    return out;
+}
+
+## A join's local estimate; `total_cost` of the answer is the run cost, as for the next two.
+safe func joinEstimate(root: PRoot, foreignrel: RelOptInfo): Estimate {
+    let fpinfo = pgfdwInfo(foreignrel);
+    let fi = pgfdwInfo(innerOf(fpinfo));
+    let fo = pgfdwInfo(outerOf(fpinfo));
+    let target = reltargetOf(foreignrel);
+    var out = Estimate();
+    # Use rows/width estimates made by the core code
+    let rows = foreignrel.rows;
+    # the rows of the cross product
+    var nrows = fi.rows * fo.rows;
+    let retrieved_rows = lesser(clamp_row_est(rows / fpinfo.local_conds_sel), nrows);
+    out.retrieved_rows = retrieved_rows;
+    let remote_conds_cost = cost_qual_eval(root.env, Some(root), fpinfo.remote_conds);
+    let join_cost = cost_qual_eval(root.env, Some(root), fpinfo.joinclauses);
+    # Startup cost: that of the joined relations, of the join clauses and of the other clauses, not that of a join
+    # strategy, which is not known
+    var startup = fi.rel_startup_cost + fo.rel_startup_cost;
+    startup = startup + join_cost.startup;
+    startup = startup + remote_conds_cost.startup;
+    startup = startup + fpinfo.local_conds_cost.startup;
+    # Run cost: that of the joined relations, the join clauses on the cross product, the other clauses on the result
+    # of the join, and the local ones on the rows that arrive
+    var run_cost = fi.rel_total_cost - fi.rel_startup_cost;
+    run_cost = run_cost + (fo.rel_total_cost - fo.rel_startup_cost);
+    run_cost = run_cost + nrows * join_cost.per_tuple;
+    nrows = clamp_row_est(nrows * fpinfo.joinclause_sel);
+    run_cost = run_cost + nrows * remote_conds_cost.per_tuple;
+    run_cost = run_cost + fpinfo.local_conds_cost.per_tuple * retrieved_rows;
+    # Add in tlist eval cost for each output row
+    startup = startup + target.cost.startup;
+    run_cost = run_cost + target.cost.per_tuple * rows;
+    var c = RemoteCost();
+    c.rows = rows;
+    c.width = target.width;
+    c.startup_cost = startup;
+    c.total_cost = run_cost;
+    out.cost = c;
+    return out;
+}
+
+## Grouping or aggregation: a mixture of the costs of sorted and hashed aggregates in cost_agg(), as the strategy is
+## not known.
+safe func groupingEstimate(root: PRoot, foreignrel: RelOptInfo): Estimate {
+    let fpinfo = pgfdwInfo(foreignrel);
+    let outerrel = outerOf(fpinfo);
+    let ofpinfo = pgfdwInfo(outerrel);
+    let outertarget = reltargetOf(outerrel);
+    let target = reltargetOf(foreignrel);
+    let s = root.env.settings;
+    var out = Estimate();
+    let input_rows = ofpinfo.rows;
+    var aggcosts = AggClauseCosts();
+    if (root.q.hasAggs) { aggcosts = get_agg_clause_costs(root); }
+    let numGroupCols = list_length(root.processed_groupClause) as float;
+    let groupExprs = get_sortgrouplist_exprs(root.processed_groupClause, fpinfo.grouped_tlist);
+    let numGroups = estimate_num_groups(root, nodeList(groupExprs), input_rows, None);
+    var rows = numGroups;
+    var retrieved_rows = numGroups;
+    if (root.hasHavingQual) {
+        # Factor in the selectivity of the remotely-checked quals, then that of the local ones
+        retrieved_rows = clamp_row_est(numGroups *
+            clauselist_selectivity(root, fpinfo.remote_conds, 0, JOIN_INNER, None));
+        rows = clamp_row_est(retrieved_rows * fpinfo.local_conds_sel);
+    }
+    out.retrieved_rows = retrieved_rows;
+    # Startup cost: that of the input, adjusted for apply_scanjoin_target_to_paths(), and of the aggregation
+    var startup = ofpinfo.rel_startup_cost;
+    startup = startup + outertarget.cost.startup;
+    startup = startup + aggcosts.transCost.startup;
+    startup = startup + aggcosts.transCost.per_tuple * input_rows;
+    startup = startup + aggcosts.finalCost.startup;
+    startup = startup + (s.cpu_operator_cost * numGroupCols) * input_rows;
+    # Run cost, likewise
+    var run_cost = ofpinfo.rel_total_cost - ofpinfo.rel_startup_cost;
+    run_cost = run_cost + outertarget.cost.per_tuple * input_rows;
+    run_cost = run_cost + aggcosts.finalCost.per_tuple * numGroups;
+    run_cost = run_cost + s.cpu_tuple_cost * numGroups;
+    if (root.hasHavingQual) {
+        let remote_cost = cost_qual_eval(root.env, Some(root), fpinfo.remote_conds);
+        startup = startup + remote_cost.startup;
+        run_cost = run_cost + remote_cost.per_tuple * numGroups;
+        startup = startup + fpinfo.local_conds_cost.startup;
+        run_cost = run_cost + fpinfo.local_conds_cost.per_tuple * retrieved_rows;
+    }
+    # Add in tlist eval cost for each output row
+    startup = startup + target.cost.startup;
+    run_cost = run_cost + target.cost.per_tuple * rows;
+    var c = RemoteCost();
+    c.rows = rows;
+    c.width = target.width;
+    c.startup_cost = startup;
+    c.total_cost = run_cost;
+    out.cost = c;
+    return out;
+}
+
+## A foreign table: as though this were a seqscan, with the local conditions evaluated remotely too.
+safe func scanEstimate(root: PRoot, foreignrel: RelOptInfo): Estimate {
+    let fpinfo = pgfdwInfo(foreignrel);
+    let target = reltargetOf(foreignrel);
+    let s = root.env.settings;
+    var out = Estimate();
+    let rows = foreignrel.rows;
+    # Back into an estimate of the number of retrieved rows
+    out.retrieved_rows = lesser(clamp_row_est(rows / fpinfo.local_conds_sel), foreignrel.tuples);
+    var run_cost = s.seq_page_cost * (foreignrel.pages as float);
+    let cpu_per_tuple = s.cpu_tuple_cost + foreignrel.baserestrictcost.per_tuple;
+    run_cost = run_cost + cpu_per_tuple * foreignrel.tuples;
+    var c = RemoteCost();
+    c.rows = rows;
+    c.width = target.width;
+    c.startup_cost = foreignrel.baserestrictcost.startup + target.cost.startup;
+    c.total_cost = run_cost + target.cost.per_tuple * rows;
+    out.cost = c;
+    return out;
+}
+
+## Without remote estimates.
+safe func localEstimate(root: PRoot, foreignrel: RelOptInfo, pathkeys: NodeList?, fpextra: PathExtra?): Estimate {
+    let fpinfo = pgfdwInfo(foreignrel);
+    let upper = isUpperRel(foreignrel);
+    let known = fpinfo.rel_startup_cost >= 0.0 and fpinfo.rel_total_cost >= 0.0;
+    var e = Estimate();
+    if (known) {
+        # The estimate of the underlying scan, join or grouping has been cached
+        var k = RemoteCost();
+        k.rows = fpinfo.rows;
+        k.width = fpinfo.width;
+        k.startup_cost = fpinfo.rel_startup_cost;
+        k.total_cost = fpinfo.rel_total_cost - fpinfo.rel_startup_cost;
+        if (fpextra != None and not upper) {
+            # without the eval costs of the final scan/join target, which has been changed since
+            let tcost = reltargetOf(foreignrel).cost;
+            k.startup_cost = k.startup_cost + tcost.startup;
+            k.total_cost = k.total_cost + tcost.per_tuple * k.rows;
+        }
+        e.cost = k;
+        e.retrieved_rows = fpinfo.retrieved_rows;
+    } else if (isJoinRelation(foreignrel)) {
+        e = joinEstimate(root, foreignrel);
+    } else if (upper) {
+        e = groupingEstimate(root, foreignrel);
+    } else {
+        e = scanEstimate(root, foreignrel);
+    }
+    var c = e.cost;
+    # There is no real way to estimate the cost of generating sorted output. Estimate a value high enough that we won't
+    # pick the sorted path when the ordering isn't locally useful, but low enough that we'll err on the side of pushing
+    # down the ORDER BY clause when it's useful to do so.
+    if (list_length(pathkeys) > 0) {
+        if (upper) {
+            var limit_tuples = 0.0;
+            if (fpextra != None) {
+                let x: PathExtra = fpextra!;
+                limit_tuples = x.limit_tuples;
+            }
+            adjust_foreign_grouping_path_cost(root, pathkeys, e.retrieved_rows, limit_tuples, edits: c);
+        } else {
+            c.startup_cost = c.startup_cost * DEFAULT_FDW_SORT_MULTIPLIER;
+            c.total_cost = c.total_cost * DEFAULT_FDW_SORT_MULTIPLIER;
+        }
+    }
+    c.total_cost = c.startup_cost + c.total_cost;
+    if (fpextra != None) {
+        let x: PathExtra = fpextra!;
+        if (x.has_limit) {
+            let r = adjust_limit_rows_costs(c.rows, c.startup_cost, c.total_cost, x.offset_est, x.count_est);
+            c.rows = r[0];
+            c.startup_cost = r[1];
+            c.total_cost = r[2];
+            e.retrieved_rows = r[0];
+        }
+    }
+    return e;
+}
+
+## estimate_path_cost_size: `param_join_conds` are the join clauses of a parameterized path, `fpextra` the steps above.
+pub safe func estimate_path_cost_size(root: PRoot, foreignrel: RelOptInfo, param_join_conds: NodeList?,
+        pathkeys: NodeList?, fpextra: PathExtra?): RemoteCost {
+    var fpinfo = pgfdwInfo(foreignrel);
+    var e = Estimate();
+    if (fpinfo.use_remote_estimate) {
+        e = remoteEstimate(root, foreignrel, param_join_conds, pathkeys, fpextra);
+    } else {
+        e = localEstimate(root, foreignrel, pathkeys, fpextra);
+    }
+    var c = e.cost;
+    let retrieved_rows = e.retrieved_rows;
+    if (fpextra != None) {
+        let x: PathExtra = fpextra!;
+        let target = reltargetOf(foreignrel);
+        # The target of the final sort might have different expressions from the relation's
+        if (x.has_final_sort and x.target != target) {
+            let oldcost = target.cost;
+            let newcost = x.target.cost;
+            c.startup_cost = c.startup_cost + (newcost.startup - oldcost.startup);
+            c.total_cost = c.total_cost + (newcost.startup - oldcost.startup);
+            c.total_cost = c.total_cost + (newcost.per_tuple - oldcost.per_tuple) * c.rows;
+        }
+    }
+    # Cache the estimates of the plain scan, join or grouping, before the costs of transferring data are added
+    if (list_length(pathkeys) == 0 and list_length(param_join_conds) == 0 and fpextra == None) {
+        fpinfo.retrieved_rows = retrieved_rows;
+        fpinfo.rel_startup_cost = c.startup_cost;
+        fpinfo.rel_total_cost = c.total_cost;
+    }
+    # connection overhead, the transfer of the rows and their handling here
+    let cpu_tuple_cost = root.env.settings.cpu_tuple_cost;
+    c.startup_cost = c.startup_cost + fpinfo.fdw_startup_cost;
+    c.total_cost = c.total_cost + fpinfo.fdw_startup_cost;
+    c.total_cost = c.total_cost + fpinfo.fdw_tuple_cost * retrieved_rows;
+    c.total_cost = c.total_cost + cpu_tuple_cost * retrieved_rows;
+    # Prefer a remote LIMIT to a local one, which might cause extra fetches that the core code doesn't account for
+    if (fpextra != None and not fpinfo.use_remote_estimate) {
+        let x: PathExtra = fpextra!;
+        if (x.has_limit and x.limit_tuples > 0.0 and x.limit_tuples < fpinfo.rows) {
+            c.total_cost = c.total_cost - (c.total_cost - c.startup_cost) * 0.05 * (fpinfo.rows - x.limit_tuples) /
+                fpinfo.rows;
+        }
+    }
+    return c;
+}

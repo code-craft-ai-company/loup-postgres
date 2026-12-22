@@ -1,0 +1,1068 @@
+@mode(host.dual)
+
+# postgres_fdw's connections to other servers, one for each user mapping, and the transactions on them, which begin and
+# end with the local one. Upstream: contrib/postgres_fdw/connection.c.
+#
+# Upstream hears of changed servers and user mappings from the system caches. Here a connection keeps the identity of the
+# catalog rows it was made with: the session's own changes come through onCatalogRowGone, those of others show when the
+# rows are looked up again.
+
+from backend.access.transam.xact import (GetCurrentTransactionNestLevel, GetTopReadOnlyTransactionNestLevel,
+    RegisterSubXactCallback, RegisterXactCallback, SUBXACT_EVENT_ABORT_SUB, SUBXACT_EVENT_PRE_COMMIT_SUB,
+    XACT_EVENT_ABORT, XACT_EVENT_PRE_COMMIT, XACT_EVENT_PRE_PREPARE, currentXact);
+from backend.catalog.catstore import (CatTuple, Datum as CatDatum);
+from backend.catalog.catxact import (onCatalogRowGone);
+from backend.catalog.generated.pg_foreign_server_d import (Anum_pg_foreign_server_oid);
+from backend.catalog.generated.pg_user_mapping_d import (Anum_pg_user_mapping_oid);
+from backend.catalog.generated.syscache_ids import (FOREIGNSERVEROID, USERMAPPINGOID);
+
+from backend.libpq.be_fe_helpers import (libpqsrvWaitReadable, libpqsrv_cancel, libpqsrv_connect_params,
+    libpqsrv_disconnect, libpqsrv_get_result_last, libpqsrv_is_valid_proxy_option, myClientIdentity, myScramKeys,
+    pchomp);
+from backend.storage.ipc.proc_exit import (on_every_proc_exit);
+from backend.utils.adt.acl_roles import (superuser_arg);
+from backend.utils.cache.syscache import (SearchSysCache1, SysCache);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_EXCEPTION, ERRCODE_CONNECTION_FAILURE,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.fmgr.fmgrsession import (FmgrSession);
+from backend.utils.time.snapmgr import (MyProc);
+from common.scram_common import (pg_b64_encode);
+from contrib.postgres_fdw.option import (AppnameValues, ExtractConnectionOptions, process_pgfdw_appname);
+from contrib.postgres_fdw.pgfdw_info import (RemoteServer, RemoteUser, booleanOption, hasOption, remoteServer);
+from interfaces.libpq.fe_connect import (PQconnectionUsedPassword, PQerrorMessage, PQserverVersion, PQstatus,
+    PQtransactionStatus);
+from interfaces.libpq.fe_exec import (PQconsumeInput, PQgetResult, PQisBusy, PQsendQuery);
+from interfaces.libpq.fe_result import (PG_DIAG_CONTEXT, PG_DIAG_MESSAGE_DETAIL, PG_DIAG_MESSAGE_HINT,
+    PG_DIAG_MESSAGE_PRIMARY, PG_DIAG_SQLSTATE, PQresultErrorField, PQresultStatus);
+from interfaces.libpq.libpq_int import (CONNECTION_BAD, CONNECTION_OK, PGRES_COMMAND_OK, PGconn, PGresult,
+    PQTRANS_ACTIVE, PQTRANS_IDLE);
+
+const CONNECTION_FILE: string = "connection.c";
+
+## Milliseconds to wait for a cleanup command and before a cancel request is sent again.
+const CONNECTION_CLEANUP_TIMEOUT: int = 30000;
+const RETRY_CANCEL_TIMEOUT: int = 1000;
+
+const FOREIGN_SERVER_RELID: int = 1417;
+const USER_MAPPING_RELID: int = 1418;
+
+## A FETCH that was sent and whose result nobody has read (PgFdwConnState.pendingAreq); see scan.loup.
+pub class PendingFetch {
+    pub func constructor() {}
+
+    ## process_pending_request: reads the result.
+    pub safe func finish(): void {}
+}
+
+## ConnCacheEntry.
+pub class ConnCacheEntry {
+    ## the user mapping's OID
+    pub let key: int;
+    ## the connection: no element, or one
+    pub var conn: list[PGconn] = [];
+    ## 0 = no transaction open, 1 = the main one, 2 = one level of subtransaction, ...
+    pub var xact_depth: int = 0;
+    pub var xact_read_only: bool = false;
+    pub var have_prep_stmt: bool = false;
+    ## have any subtransactions aborted in this transaction?
+    pub var have_error: bool = false;
+    pub var changing_xact_state: bool = false;
+    ## no element, or one
+    pub var pending: list[PendingFetch] = [];
+    pub var parallel_commit: bool = false;
+    pub var parallel_abort: bool = false;
+    ## a reconnect is pending
+    pub var invalidated: bool = false;
+    pub var keep_connections: bool = true;
+    pub var serverid: int = 0;
+    ## The identities of the catalog rows it was made with.
+    pub var serverRow: int = 0;
+    pub var mappingRow: int = 0;
+
+    pub func constructor(key: int) { self.key = key; }
+
+    pub func isOpen(): bool { return self.conn.length() > 0; }
+}
+
+## One session's connections, and what connection.c keeps in static variables.
+class PgfdwSession {
+    pub let sess: FmgrSession;
+    pub var entries: list[ConnCacheEntry] = [];
+    pub var xact_got_connection: bool = false;
+    ## The topmost read-only local transaction's nesting level.
+    pub var read_only_level: int = 0;
+    pub var cursor_number: int = 0;
+    pub var prep_stmt_number: int = 0;
+
+    pub func constructor(sess: FmgrSession) { self.sess = sess; }
+
+    pub func cache(): SysCache { return self.sess.cache; }
+}
+
+var PGFDW_SESSIONS: dict[int, PgfdwSession] = {};
+var PGFDW_HOOKS_SET: bool = false;
+
+func pgfdwSessionEnds(pid: int): void {
+    match (PGFDW_SESSIONS.get(pid)) {
+        Some(s) => {
+            PGFDW_SESSIONS.remove(pid);
+            let entries = s.entries;
+            safe { for (e in entries) { disconnect_pg_server(e); } }
+        }
+        None => {}
+    }
+}
+
+safe func mySession(): Option[PgfdwSession] { return PGFDW_SESSIONS.get(MyProc().pid); }
+
+safe func startSession(sess: FmgrSession): PgfdwSession {
+    match (mySession()) {
+        Some(s) => { return s; }
+        None => {}
+    }
+    if (not PGFDW_HOOKS_SET) {
+        PGFDW_HOOKS_SET = true;
+        on_every_proc_exit(pgfdwSessionEnds);
+        RegisterXactCallback(pgfdw_xact_callback);
+        RegisterSubXactCallback(pgfdw_subxact_callback);
+        onCatalogRowGone(pgfdwRowGone);
+    }
+    let s = PgfdwSession(sess);
+    PGFDW_SESSIONS[MyProc().pid] = s;
+    return s;
+}
+
+# ---------------------------------------------------------------- errors
+
+func connectionError(sqlstate: string, message: string, detail: string, hint: string, line: int,
+        routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = CONNECTION_FILE, line = line, routine = routine));
+}
+
+func remoteField(res: PGresult?, code: int): string {
+    if (res == None) { return ""; }
+    let r: PGresult = res!;
+    return PQresultErrorField(r, code) ?? "";
+}
+
+## pgfdw_report_internal's report of the error in `res`, or of the connection; `sql` is the command, "" for none.
+func remoteErrorData(severity: string, res: PGresult?, conn: PGconn, sql: string): ErrorData {
+    var sqlstate = remoteField(res, PG_DIAG_SQLSTATE);
+    if (sqlstate == "") { sqlstate = ERRCODE_CONNECTION_FAILURE; }
+    # for connection-level failures, there may be no result at all
+    var message = remoteField(res, PG_DIAG_MESSAGE_PRIMARY);
+    if (message == "") { message = pchomp(PQerrorMessage(conn)); }
+    if (message == "") { message = "could not obtain message string for remote error"; }
+    var context = remoteField(res, PG_DIAG_CONTEXT);
+    if (sql != "") {
+        if (context != "") { context = context + "\n"; }
+        context = context + "remote SQL command: " + sql;
+    }
+    return ErrorData(severity = severity, sqlstate = sqlstate, message = message,
+        detail = remoteField(res, PG_DIAG_MESSAGE_DETAIL), hint = remoteField(res, PG_DIAG_MESSAGE_HINT),
+        context = context, file = CONNECTION_FILE, line = 1180, routine = "pgfdw_report_internal");
+}
+
+## pgfdw_report_error, for the caller to throw.
+pub func pgfdw_report_error(res: PGresult?, conn: PGconn, sql: string): PgError {
+    return PgError(remoteErrorData("ERROR", res, conn, sql));
+}
+
+safe func pgfdwWarning(sqlstate: string, message: string, context: string, line: int, routine: string): void {
+    match (mySession()) {
+        Some(s) => {
+            let sess = s.sess;
+            sess.emitNotice(ErrorData(severity = "WARNING", sqlstate = sqlstate, message = message, context = context,
+                file = CONNECTION_FILE, line = line, routine = routine));
+        }
+        None => {}
+    }
+}
+
+## pgfdw_report(WARNING, ...).
+safe func warnRemote(res: PGresult?, conn: PGconn, sql: string): void {
+    match (mySession()) {
+        Some(s) => {
+            let sess = s.sess;
+            sess.emitNotice(remoteErrorData("WARNING", res, conn, sql));
+        }
+        None => {}
+    }
+}
+
+# ---------------------------------------------------------------- the catalog rows
+
+## The identity of the row of `cacheId` with that OID; 0 when it is gone.
+func rowIdentity(cache: SysCache, cacheId: int, oid: int): int {
+    match (SearchSysCache1(cache, cacheId, CatDatum.Int(oid))) {
+        Some(t) => { return t.tid; }
+        None => { return 0; }
+    }
+}
+
+## pgfdw_inval_callback for a row that this session changes or deletes.
+func pgfdwRowGone(t: CatTuple): void {
+    if (t.relid != FOREIGN_SERVER_RELID and t.relid != USER_MAPPING_RELID) { return; }
+    safe {
+        match (mySession()) {
+            Some(s) => {
+                for (e in s.entries) {
+                    if (t.relid == FOREIGN_SERVER_RELID) {
+                        if (t.getOid(Anum_pg_foreign_server_oid) == e.serverid) { invalidateEntry(e); }
+                    } else if (t.getOid(Anum_pg_user_mapping_oid) == e.key) {
+                        invalidateEntry(e);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+## Closes the connection if this transaction has not used it yet, else at the transaction's end.
+safe func invalidateEntry(e: ConnCacheEntry): void {
+    var entry = e;
+    if (not entry.isOpen()) { return; }
+    if (entry.xact_depth == 0) { disconnect_pg_server(entry); } else { entry.invalidated = true; }
+}
+
+## The changes that other sessions have committed.
+safe func acceptInvalidations(s: PgfdwSession): void {
+    let cache = s.cache();
+    for (e in s.entries) {
+        if (not e.isOpen() or e.invalidated) { continue; }
+        if (rowIdentity(cache, FOREIGNSERVEROID, e.serverid) != e.serverRow or
+                rowIdentity(cache, USERMAPPINGOID, e.key) != e.mappingRow) {
+            invalidateEntry(e);
+        }
+    }
+}
+
+# ---------------------------------------------------------------- connecting
+
+safe func entryFor(s0: PgfdwSession, key: int): ConnCacheEntry {
+    var s = s0;
+    for (e in s.entries) { if (e.key == key) { return e; } }
+    let made = ConnCacheEntry(key);
+    s.entries.push(made);
+    return made;
+}
+
+## GetConnection: the connection for that user mapping, made if need be, with a transaction open as deep as the local
+## one. `will_prep_stmt`: the caller will prepare statements on it.
+pub safe func GetConnection(sess: FmgrSession, user: RemoteUser, will_prep_stmt: bool): PGconn {
+    var s = startSession(sess);
+    s.xact_got_connection = true;
+    var entry = entryFor(s, user.umid);
+    # Reject further use of connections which failed abort cleanup.
+    pgfdw_reject_incomplete_xact_state_change(s, entry);
+    acceptInvalidations(s);
+    if (not entry.isOpen()) { make_new_connection(s, entry, user); }
+    var retry = false;
+    try {
+        finishPendingOf(entry);
+        begin_remote_xact(s, entry);
+    } catch (PgError as e) {
+        # Only a broken connection that has no transaction open can be made again
+        if (e.edata.sqlstate != ERRCODE_CONNECTION_FAILURE or PQstatus(entry.conn[0]) != CONNECTION_BAD or
+                entry.xact_depth > 0) {
+            throw e;
+        }
+        retry = true;
+    }
+    if (retry) {
+        disconnect_pg_server(entry);
+        make_new_connection(s, entry, user);
+        begin_remote_xact(s, entry);
+    }
+    if (will_prep_stmt) { entry.have_prep_stmt = true; }
+    return entry.conn[0];
+}
+
+safe func make_new_connection(s: PgfdwSession, e: ConnCacheEntry, user: RemoteUser): void {
+    var entry = e;
+    let cache = s.cache();
+    let server = remoteServer(cache, user.serverid);
+    # Reset all transient state fields, to be sure all are clean
+    entry.xact_depth = 0;
+    entry.xact_read_only = false;
+    entry.have_prep_stmt = false;
+    entry.have_error = false;
+    entry.changing_xact_state = false;
+    entry.pending = [];
+    entry.invalidated = false;
+    entry.serverid = server.serverid;
+    entry.serverRow = rowIdentity(cache, FOREIGNSERVEROID, server.serverid);
+    entry.mappingRow = rowIdentity(cache, USERMAPPINGOID, user.umid);
+    entry.keep_connections = booleanOption(server.options, "keep_connections", true);
+    entry.parallel_commit = booleanOption(server.options, "parallel_commit", false);
+    entry.parallel_abort = booleanOption(server.options, "parallel_abort", false);
+    let conn = connect_pg_server(s, server, user);
+    entry.conn = [conn];
+}
+
+func UserMappingPasswordRequired(user: RemoteUser): bool {
+    return booleanOption(user.options, "password_required", true);
+}
+
+## UseScramPassthrough: the user mapping's setting goes before the server's.
+pub func usesScramPassthrough(server: RemoteServer, user: RemoteUser): bool {
+    if (hasOption(user.options, "use_scram_passthrough")) {
+        return booleanOption(user.options, "use_scram_passthrough", false);
+    }
+    return booleanOption(server.options, "use_scram_passthrough", false);
+}
+
+## Connection options, in their order; a keyword that comes again overrides.
+pub class ConnParams {
+    pub var keywords: list[string] = [];
+    pub var values: list[string] = [];
+
+    pub func constructor() {}
+
+    pub modifier func add(keyword: string, value: string): void {
+        self.keywords.push(keyword);
+        self.values.push(value);
+    }
+
+    pub func hasNonEmpty(keyword: string): bool {
+        for (var i = 0; i < self.keywords.length(); i = i + 1) {
+            if (self.keywords[i] == keyword and self.values[i] != "") { return true; }
+        }
+        return false;
+    }
+
+    ## The last value of `keyword`.
+    pub func last(keyword: string): string {
+        var v = "";
+        for (var i = 0; i < self.keywords.length(); i = i + 1) {
+            if (self.keywords[i] == keyword) { v = self.values[i]; }
+        }
+        return v;
+    }
+}
+
+safe func appnameValues(sess: FmgrSession): AppnameValues {
+    let who = myClientIdentity();
+    return AppnameValues(application_name = sess.gucShow("application_name", true) ?? "",
+        session_id = who.sessionId, cluster_name = sess.gucShow("cluster_name", true) ?? "",
+        database = sess.dbname, pid = MyProc().pid, user = who.userName);
+}
+
+## construct_connection_params. Checks the parameters for who gives them.
+pub safe func construct_connection_params(sess: FmgrSession, server: RemoteServer, user: RemoteUser): ConnParams {
+    var given: list[string] = [];
+    var texts: list[string] = [];
+    for (o in ExtractConnectionOptions(server.options)) {
+        given.push(o.name);
+        texts.push(o.value ?? "");
+    }
+    for (o in ExtractConnectionOptions(user.options)) {
+        given.push(o.name);
+        texts.push(o.value ?? "");
+    }
+    # The setting overrides an application_name of the server's
+    let own = sess.gucShow("postgres_fdw.application_name", true) ?? "";
+    if (own != "") {
+        given.push("application_name");
+        texts.push(own);
+    }
+    # The last application_name that is not empty after its escapes are replaced; empty ones after it are left out
+    let v = appnameValues(sess);
+    var skip: list[int] = [];
+    var i = given.length() - 1;
+    while (i >= 0) {
+        if (given[i] == "application_name" and texts[i] != "") {
+            let appname = process_pgfdw_appname(texts[i], v);
+            if (appname != "") {
+                texts[i] = appname;
+                break;
+            }
+            skip.push(i);
+        }
+        i = i - 1;
+    }
+    var out = ConnParams();
+    for (var k = 0; k < given.length(); k = k + 1) { if (not skip.contains(k)) { out.add(given[k], texts[k]); } }
+    out.add("fallback_application_name", "postgres_fdw");
+    # Set client_encoding so that libpq can convert encoding properly.
+    out.add("client_encoding", sess.gucShow("server_encoding", true) ?? "UTF8");
+    match (myScramKeys()) {
+        Some(keys) => {
+            if (usesScramPassthrough(server, user)) {
+                out.add("scram_client_key", pg_b64_encode(keys.clientKey));
+                out.add("scram_server_key", pg_b64_encode(keys.serverKey));
+                # so that no other method is used
+                out.add("require_auth", "scram-sha-256");
+            }
+        }
+        None => {}
+    }
+    check_conn_params(sess.cache, out, user);
+    return out;
+}
+
+## MyProcPort->has_scram_keys and pgfdw_has_required_scram_options.
+safe func scramPassedOn(p: ConnParams): bool {
+    if (myScramKeys() == None) { return false; }
+    return p.hasNonEmpty("scram_client_key") and p.hasNonEmpty("scram_server_key") and
+        p.last("require_auth") == "scram-sha-256";
+}
+
+const FDW_CREDENTIALS_NEEDED: string = "password or GSSAPI delegated credentials required";
+
+## check_conn_params: a user who is no superuser must give a password, so that none is taken from the server's own files
+## or environment.
+safe func check_conn_params(cache: SysCache, p: ConnParams, user: RemoteUser): void {
+    if (superuser_arg(cache, user.userid)) { return; }
+    if (p.hasNonEmpty("password") or not UserMappingPasswordRequired(user) or scramPassedOn(p)) { return; }
+    throw connectionError(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, FDW_CREDENTIALS_NEEDED,
+        "Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user " +
+        "mapping.", "", 820, "check_conn_params");
+}
+
+## pgfdw_security_check: the credentials that were used came from the user.
+safe func pgfdw_security_check(cache: SysCache, p: ConnParams, user: RemoteUser, conn: PGconn): void {
+    if (superuser_arg(cache, user.userid) or not UserMappingPasswordRequired(user)) { return; }
+    if (PQconnectionUsedPassword(conn) and p.hasNonEmpty("password")) { return; }
+    if (scramPassedOn(p)) { return; }
+    throw connectionError(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, FDW_CREDENTIALS_NEEDED,
+        "Non-superuser cannot connect if the server does not request a password or use GSSAPI with delegated " +
+        "credentials.",
+        "Target server's authentication method must be changed or password_required=false set in the user mapping " +
+        "attributes.", 496, "pgfdw_security_check");
+}
+
+safe func connect_pg_server(s: PgfdwSession, server: RemoteServer, user: RemoteUser): PGconn {
+    let sess = s.sess;
+    let p = construct_connection_params(sess, server, user);
+    for (k in p.keywords) {
+        if (not libpqsrv_is_valid_proxy_option(k)) {
+            throw connectionError(ERRCODE_INSUFFICIENT_PRIVILEGE, "permission denied to set connection option \"" + k +
+                "\"", "", "", 666, "connect_pg_server");
+        }
+    }
+    let conn = libpqsrv_connect_params(p.keywords, p.values, sess, "received message via remote connection",
+        "PostgresFdwConnect");
+    try {
+        if (PQstatus(conn) != CONNECTION_OK) {
+            throw connectionError(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
+                "could not connect to server \"" + server.servername + "\"", pchomp(PQerrorMessage(conn)), "", 686,
+                "connect_pg_server");
+        }
+        pgfdw_security_check(s.cache(), p, user, conn);
+        configure_remote_session(conn);
+    } catch (PgError as e) {
+        libpqsrv_disconnect(conn);
+        throw e;
+    }
+    return conn;
+}
+
+safe func disconnect_pg_server(e: ConnCacheEntry): void {
+    var entry = e;
+    if (not entry.isOpen()) { return; }
+    let conn = entry.conn[0];
+    entry.conn = [];
+    libpqsrv_disconnect(conn);
+}
+
+## configure_remote_session: values and names must mean the same on both sides.
+safe func configure_remote_session(conn: PGconn): void {
+    let v = PQserverVersion(conn);
+    do_sql_command(conn, "SET search_path = pg_catalog");
+    do_sql_command(conn, "SET timezone = 'GMT'");
+    do_sql_command(conn, "SET datestyle = ISO");
+    if (v >= 80400) { do_sql_command(conn, "SET intervalstyle = postgres"); }
+    if (v >= 90000) {
+        do_sql_command(conn, "SET extra_float_digits = 3");
+    } else {
+        do_sql_command(conn, "SET extra_float_digits = 2");
+    }
+}
+
+# ---------------------------------------------------------------- commands
+
+safe func entryOf(conn: PGconn): ConnCacheEntry? {
+    match (mySession()) {
+        Some(s) => { for (e in s.entries) { if (e.isOpen()) { if (e.conn[0] == conn) { return Some(e); } } } }
+        None => {}
+    }
+    return None;
+}
+
+pub safe func pendingFetch(conn: PGconn): PendingFetch? {
+    match (entryOf(conn)) {
+        Some(e) => { if (e.pending.length() > 0) { return Some(e.pending[0]); } }
+        None => {}
+    }
+    return None;
+}
+
+pub safe func setPendingFetch(conn: PGconn, pending: list[PendingFetch]): void {
+    match (entryOf(conn)) {
+        Some(e) => {
+            var entry = e;
+            entry.pending = pending;
+        }
+        None => {}
+    }
+}
+
+safe func finishPendingOf(entry: ConnCacheEntry): void {
+    if (entry.pending.length() == 0) { return; }
+    let p = entry.pending[0];
+    p.finish();
+}
+
+## Has to come before any other command on the connection.
+pub safe func finishPendingFetch(conn: PGconn): void {
+    match (entryOf(conn)) {
+        Some(e) => { finishPendingOf(e); }
+        None => {}
+    }
+}
+
+## pgfdw_exec_query: the command's last result; the caller looks at it for errors.
+pub safe func pgfdw_exec_query(conn0: PGconn, query: string): PGresult? {
+    var conn = conn0;
+    finishPendingFetch(conn);
+    if (not PQsendQuery(edits: conn, query)) { return None; }
+    return pgfdw_get_result(conn);
+}
+
+pub safe func pgfdw_get_result(conn: PGconn): PGresult? {
+    return libpqsrv_get_result_last(conn, "PostgresFdwGetResult");
+}
+
+## do_sql_command: a command that returns no rows.
+pub safe func do_sql_command(conn: PGconn, sql: string): void {
+    do_sql_command_begin(conn, sql);
+    do_sql_command_end(conn, sql, false);
+}
+
+safe func do_sql_command_begin(conn0: PGconn, sql: string): void {
+    var conn = conn0;
+    if (not PQsendQuery(edits: conn, sql)) { throw pgfdw_report_error(None, conn, sql); }
+}
+
+safe func do_sql_command_end(conn0: PGconn, sql: string, consume_input: bool): void {
+    var conn = conn0;
+    if (consume_input) {
+        if (not PQconsumeInput(edits: conn)) { throw pgfdw_report_error(None, conn, sql); }
+    }
+    let res = pgfdw_get_result(conn);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) { throw pgfdw_report_error(res, conn, sql); }
+}
+
+## GetCursorNumber: unique within the transaction.
+pub safe func GetCursorNumber(sess: FmgrSession): int {
+    var s = startSession(sess);
+    s.cursor_number = s.cursor_number + 1;
+    return s.cursor_number;
+}
+
+## GetPrepStmtNumber: unique within the session.
+pub safe func GetPrepStmtNumber(sess: FmgrSession): int {
+    var s = startSession(sess);
+    s.prep_stmt_number = s.prep_stmt_number + 1;
+    return s.prep_stmt_number;
+}
+
+# ---------------------------------------------------------------- remote transactions
+
+## begin_remote_xact: at least REPEATABLE READ, so that all scans of one query see the same.
+safe func begin_remote_xact(s0: PgfdwSession, e: ConnCacheEntry): void {
+    var s = s0;
+    var entry = e;
+    let conn = entry.conn[0];
+    let curlevel = GetCurrentTransactionNestLevel();
+    let mode = currentXact().callbacks.serializableMode();
+    if (mode.readOnly and s.read_only_level == 0) { s.read_only_level = GetTopReadOnlyTransactionNestLevel(); }
+    let level = s.read_only_level;
+    if (entry.xact_depth <= 0) {
+        var sql = "START TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+        if (mode.serializable) { sql = "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"; }
+        if (level == 1) { sql = sql + " READ ONLY"; }
+        if (mode.deferrable and PQserverVersion(conn) >= 90100) { sql = sql + " DEFERRABLE"; }
+        entry.changing_xact_state = true;
+        do_sql_command(conn, sql);
+        entry.xact_depth = 1;
+        if (level == 1) { entry.xact_read_only = true; }
+        entry.changing_xact_state = false;
+    } else if (not entry.xact_read_only and entry.xact_depth == level) {
+        # the local (sub)transaction that opened it has become read-only since
+        entry.changing_xact_state = true;
+        do_sql_command(conn, "SET TRANSACTION READ ONLY");
+        entry.xact_read_only = true;
+        entry.changing_xact_state = false;
+    }
+    # Stack up savepoints to match our level, so that just the effects of a subtransaction can be rolled back
+    while (entry.xact_depth < curlevel) {
+        let next = entry.xact_depth + 1;
+        var sql = "SAVEPOINT s" + next.to_string();
+        if (next == level) { sql = sql + "; SET TRANSACTION READ ONLY"; }
+        entry.changing_xact_state = true;
+        do_sql_command(conn, sql);
+        entry.xact_depth = next;
+        if (next == level) { entry.xact_read_only = true; }
+        entry.changing_xact_state = false;
+    }
+}
+
+## CONSTRUCT_COMMIT_COMMAND.
+func commitCommand(s: PgfdwSession, entry: ConnCacheEntry): string {
+    # a transaction that became read-only after the last remote operation
+    if (s.read_only_level > 0 and not entry.xact_read_only) { return "SET TRANSACTION READ ONLY; COMMIT TRANSACTION"; }
+    return "COMMIT TRANSACTION";
+}
+
+## CONSTRUCT_ABORT_COMMAND.
+func abortCommand(entry: ConnCacheEntry, toplevel: bool): string {
+    if (toplevel) { return "ABORT TRANSACTION"; }
+    let d = entry.xact_depth.to_string();
+    return "ROLLBACK TO SAVEPOINT s" + d + "; RELEASE SAVEPOINT s" + d;
+}
+
+## pgfdw_xact_callback: ends the remote transactions with the local one.
+func pgfdw_xact_callback(event: int): void {
+    safe {
+        match (mySession()) {
+            Some(s) => { if (s.xact_got_connection) { endRemoteXacts(s, event); } }
+            None => {}
+        }
+    }
+}
+
+safe func endRemoteXacts(s0: PgfdwSession, event: int): void {
+    var s = s0;
+    var pending: list[ConnCacheEntry] = [];
+    var cancelled: list[ConnCacheEntry] = [];
+    if (event == XACT_EVENT_PRE_COMMIT) {
+        # it may have become read-only since the last remote operation
+        if (currentXact().callbacks.serializableMode().readOnly and s.read_only_level == 0) { s.read_only_level = 1; }
+        acceptInvalidations(s);
+    }
+    for (e in s.entries) {
+        var entry = e;
+        if (not entry.isOpen()) { continue; }
+        if (entry.xact_depth > 0) {
+            if (event == XACT_EVENT_PRE_COMMIT) {
+                pgfdw_reject_incomplete_xact_state_change(s, entry);
+                let conn = entry.conn[0];
+                let sql = commitCommand(s, entry);
+                entry.changing_xact_state = true;
+                if (entry.parallel_commit) {
+                    do_sql_command_begin(conn, sql);
+                    pending.push(entry);
+                    continue;
+                }
+                do_sql_command(conn, sql);
+                if (s.read_only_level > 0) { entry.xact_read_only = true; }
+                entry.changing_xact_state = false;
+                # Prepared statements of failed subtransactions would stay behind; errors do not matter
+                if (entry.have_prep_stmt and entry.have_error) { pgfdw_exec_query(conn, "DEALLOCATE ALL"); }
+                entry.have_prep_stmt = false;
+                entry.have_error = false;
+            } else if (event == XACT_EVENT_PRE_PREPARE) {
+                throw connectionError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "cannot PREPARE a transaction that has operated on postgres_fdw foreign tables", "", "", 1310,
+                    "pgfdw_xact_callback");
+            } else if (event == XACT_EVENT_ABORT) {
+                if (entry.parallel_abort) {
+                    if (pgfdw_abort_cleanup_begin(entry, true, edits: pending, edits: cancelled)) { continue; }
+                } else {
+                    pgfdw_abort_cleanup(entry, true);
+                }
+            } else {
+                throw connectionError(ERRCODE_INTERNAL_ERROR, "missed cleaning up connection during pre-commit", "", "",
+                    1318, "pgfdw_xact_callback");
+            }
+        }
+        pgfdw_reset_xact_state(s, entry, true);
+    }
+    if (pending.length() > 0 or cancelled.length() > 0) {
+        if (event == XACT_EVENT_PRE_COMMIT) {
+            pgfdw_finish_pre_commit_cleanup(s, pending);
+        } else {
+            pgfdw_finish_abort_cleanup(s, pending, cancelled, true);
+        }
+    }
+    s.xact_got_connection = false;
+    s.cursor_number = 0;
+    s.read_only_level = 0;
+}
+
+## pgfdw_subxact_callback: ends the remote subtransactions of the current level.
+func pgfdw_subxact_callback(event: int): void {
+    safe {
+        match (mySession()) {
+            Some(s) => { if (s.xact_got_connection) { endRemoteSubXacts(s, event); } }
+            None => {}
+        }
+    }
+}
+
+safe func endRemoteSubXacts(s0: PgfdwSession, event: int): void {
+    var s = s0;
+    if (event != SUBXACT_EVENT_PRE_COMMIT_SUB and event != SUBXACT_EVENT_ABORT_SUB) { return; }
+    var pending: list[ConnCacheEntry] = [];
+    var cancelled: list[ConnCacheEntry] = [];
+    let curlevel = GetCurrentTransactionNestLevel();
+    for (e in s.entries) {
+        var entry = e;
+        if (not entry.isOpen() or entry.xact_depth < curlevel) { continue; }
+        if (entry.xact_depth > curlevel) {
+            throw connectionError(ERRCODE_INTERNAL_ERROR, "missed cleaning up remote subtransaction at level " +
+                entry.xact_depth.to_string(), "", "", 1412, "pgfdw_subxact_callback");
+        }
+        if (event == SUBXACT_EVENT_PRE_COMMIT_SUB) {
+            pgfdw_reject_incomplete_xact_state_change(s, entry);
+            let sql = "RELEASE SAVEPOINT s" + curlevel.to_string();
+            entry.changing_xact_state = true;
+            if (entry.parallel_commit) {
+                do_sql_command_begin(entry.conn[0], sql);
+                pending.push(entry);
+                continue;
+            }
+            do_sql_command(entry.conn[0], sql);
+            entry.changing_xact_state = false;
+        } else if (entry.parallel_abort) {
+            if (pgfdw_abort_cleanup_begin(entry, false, edits: pending, edits: cancelled)) { continue; }
+        } else {
+            pgfdw_abort_cleanup(entry, false);
+        }
+        pgfdw_reset_xact_state(s, entry, false);
+    }
+    if (pending.length() > 0 or cancelled.length() > 0) {
+        if (event == SUBXACT_EVENT_PRE_COMMIT_SUB) {
+            pgfdw_finish_pre_subcommit_cleanup(s, pending, curlevel);
+        } else {
+            pgfdw_finish_abort_cleanup(s, pending, cancelled, false);
+        }
+    }
+    if (curlevel == s.read_only_level) { s.read_only_level = 0; }
+}
+
+## pgfdw_reject_incomplete_xact_state_change: a state change that was interrupted leaves the remote transaction's state
+## unknown, so nothing but the end of the local transaction is possible.
+safe func pgfdw_reject_incomplete_xact_state_change(s: PgfdwSession, entry: ConnCacheEntry): void {
+    if (not entry.isOpen() or not entry.changing_xact_state) { return; }
+    let server = remoteServer(s.cache(), entry.serverid);
+    throw connectionError(ERRCODE_CONNECTION_EXCEPTION, "connection to server \"" + server.servername +
+        "\" cannot be used due to abort cleanup failure", "", "", 1559, "pgfdw_reject_incomplete_xact_state_change");
+}
+
+safe func pgfdw_reset_xact_state(s: PgfdwSession, e: ConnCacheEntry, toplevel: bool): void {
+    var entry = e;
+    if (toplevel) {
+        entry.xact_depth = 0;
+        entry.xact_read_only = false;
+        let conn = entry.conn[0];
+        # Discard a connection that isn't in a good idle state, that is out of date or that is not to be kept
+        if (PQstatus(conn) != CONNECTION_OK or PQtransactionStatus(conn) != PQTRANS_IDLE or
+                entry.changing_xact_state or entry.invalidated or not entry.keep_connections) {
+            disconnect_pg_server(entry);
+        }
+        return;
+    }
+    entry.xact_depth = entry.xact_depth - 1;
+    if (entry.xact_depth + 1 == s.read_only_level) { entry.xact_read_only = false; }
+}
+
+# ---------------------------------------------------------------- cleanup after errors
+
+func nowMs(conn: PGconn): int { return conn.io.nowUs() / 1000; }
+
+## pgfdw_cancel_query: cancels the query in progress and drops its result. False when that fails.
+safe func pgfdw_cancel_query(conn: PGconn): bool {
+    let now = nowMs(conn);
+    if (not pgfdw_cancel_query_begin(conn)) { return false; }
+    return pgfdw_cancel_query_end(conn, now + CONNECTION_CLEANUP_TIMEOUT, now + RETRY_CANCEL_TIMEOUT, false);
+}
+
+safe func pgfdw_cancel_query_begin(conn: PGconn): bool {
+    let problem = libpqsrv_cancel(conn, CONNECTION_CLEANUP_TIMEOUT);
+    if (problem == "") { return true; }
+    pgfdwWarning(ERRCODE_CONNECTION_FAILURE, "could not send cancel request: " + problem, "", 1659,
+        "pgfdw_cancel_query_begin");
+    return false;
+}
+
+const CANCEL_END: string = "pgfdw_cancel_query_end";
+
+safe func pgfdw_cancel_query_end(conn0: PGconn, endtime: int, retrycanceltime: int, consume_input: bool): bool {
+    var conn = conn0;
+    if (consume_input) {
+        if (not PQconsumeInput(edits: conn)) {
+            pgfdwWarning(ERRCODE_CONNECTION_FAILURE, "could not get result of cancel request: " +
+                pchomp(PQerrorMessage(conn)), "", 1681, CANCEL_END);
+            return false;
+        }
+    }
+    let got = pgfdw_get_cleanup_result(conn, endtime, retrycanceltime);
+    if (not got.failed) { return true; }
+    if (got.timed_out) {
+        pgfdwWarning("01000", "could not get result of cancel request due to timeout", "", 1693, CANCEL_END);
+    } else {
+        pgfdwWarning(ERRCODE_CONNECTION_FAILURE, "could not get result of cancel request: " +
+            pchomp(PQerrorMessage(conn)), "", 1696, CANCEL_END);
+    }
+    return false;
+}
+
+## pgfdw_exec_cleanup_query: false when the command can't be sent, takes too long or, without `ignore_errors`, fails.
+safe func pgfdw_exec_cleanup_query(conn: PGconn, query: string, ignore_errors: bool): bool {
+    let endtime = nowMs(conn) + CONNECTION_CLEANUP_TIMEOUT;
+    if (not pgfdw_exec_cleanup_query_begin(conn, query)) { return false; }
+    return pgfdw_exec_cleanup_query_end(conn, query, endtime, false, ignore_errors);
+}
+
+safe func pgfdw_exec_cleanup_query_begin(conn0: PGconn, query: string): bool {
+    var conn = conn0;
+    if (PQsendQuery(edits: conn, query)) { return true; }
+    warnRemote(None, conn, query);
+    return false;
+}
+
+safe func pgfdw_exec_cleanup_query_end(conn0: PGconn, query: string, endtime: int, consume_input: bool,
+        ignore_errors: bool): bool {
+    var conn = conn0;
+    if (consume_input) {
+        if (not PQconsumeInput(edits: conn)) {
+            warnRemote(None, conn, query);
+            return false;
+        }
+    }
+    let got = pgfdw_get_cleanup_result(conn, endtime, endtime);
+    if (got.failed) {
+        if (got.timed_out) {
+            pgfdwWarning("01000", "could not get query result due to timeout", "remote SQL command: " + query, 1784,
+                "pgfdw_exec_cleanup_query_end");
+        } else {
+            warnRemote(None, conn, query);
+        }
+        return false;
+    }
+    let res = got.result;
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        warnRemote(res, conn, query);
+        return ignore_errors;
+    }
+    return true;
+}
+
+class CleanupResult {
+    pub var result: PGresult? = None;
+    ## the timeout expired, or there was trouble with the connection
+    pub var failed: bool = false;
+    pub var timed_out: bool = false;
+
+    pub func constructor() {}
+}
+
+## pgfdw_get_cleanup_result: the result of the query in progress; asks again to cancel it from `retrycanceltime` on.
+safe func pgfdw_get_cleanup_result(conn0: PGconn, endtime: int, retrycanceltime: int): CleanupResult {
+    var conn = conn0;
+    var out = CleanupResult();
+    var retryAt = retrycanceltime;
+    var canceldelta = RETRY_CANCEL_TIMEOUT * 2;
+    while (true) {
+        while (PQisBusy(edits: conn)) {
+            var now = nowMs(conn);
+            if (now < endtime and now >= retryAt) {
+                # We ignore failure to issue the repeated request.
+                libpqsrv_cancel(conn, endtime - now);
+                now = nowMs(conn);
+                retryAt = now + canceldelta;
+                canceldelta = canceldelta * 2;
+            }
+            if (now >= endtime) {
+                out.failed = true;
+                out.timed_out = true;
+                return out;
+            }
+            var until = endtime;
+            if (retryAt < until) { until = retryAt; }
+            if (libpqsrvWaitReadable(conn, "PostgresFdwCleanupResult", until - now)) {
+                if (not PQconsumeInput(edits: conn)) {
+                    out.failed = true;
+                    return out;
+                }
+            }
+        }
+        let res = PQgetResult(edits: conn);
+        if (res == None) { return out; }
+        out.result = res;
+    }
+    return out;
+}
+
+## pgfdw_abort_cleanup: ends the remote (sub)transaction. changing_xact_state stays true when that fails.
+safe func pgfdw_abort_cleanup(e: ConnCacheEntry, toplevel: bool): void {
+    var entry = e;
+    # If connection is already unsalvageable, don't touch it further.
+    if (entry.changing_xact_state) { return; }
+    entry.changing_xact_state = true;
+    # Assume we might have lost track of prepared statements
+    entry.have_error = true;
+    let conn = entry.conn[0];
+    if (PQtransactionStatus(conn) == PQTRANS_ACTIVE) {
+        if (not pgfdw_cancel_query(conn)) { return; }
+    }
+    if (not pgfdw_exec_cleanup_query(conn, abortCommand(entry, toplevel), false)) { return; }
+    if (toplevel) {
+        if (entry.have_prep_stmt) {
+            if (not pgfdw_exec_cleanup_query(conn, "DEALLOCATE ALL", true)) { return; }
+        }
+        entry.have_prep_stmt = false;
+        entry.have_error = false;
+    }
+    entry.pending = [];
+    entry.changing_xact_state = false;
+}
+
+## pgfdw_abort_cleanup_begin: the same without waiting for the answer; true when the entry is in one of the lists.
+safe func pgfdw_abort_cleanup_begin(e: ConnCacheEntry, toplevel: bool, edits pending: list[ConnCacheEntry],
+        edits cancelled: list[ConnCacheEntry]): bool {
+    var entry = e;
+    if (entry.changing_xact_state) { return false; }
+    entry.changing_xact_state = true;
+    entry.have_error = true;
+    let conn = entry.conn[0];
+    if (PQtransactionStatus(conn) == PQTRANS_ACTIVE) {
+        if (not pgfdw_cancel_query_begin(conn)) { return false; }
+        cancelled.push(entry);
+        return true;
+    }
+    if (not pgfdw_exec_cleanup_query_begin(conn, abortCommand(entry, toplevel))) { return false; }
+    pending.push(entry);
+    return true;
+}
+
+## pgfdw_finish_pre_commit_cleanup.
+safe func pgfdw_finish_pre_commit_cleanup(s: PgfdwSession, pending: list[ConnCacheEntry]): void {
+    var deallocs: list[ConnCacheEntry] = [];
+    for (e in pending) {
+        var entry = e;
+        var conn = entry.conn[0];
+        do_sql_command_end(conn, commitCommand(s, entry), true);
+        if (s.read_only_level > 0) { entry.xact_read_only = true; }
+        entry.changing_xact_state = false;
+        if (entry.have_prep_stmt and entry.have_error) {
+            if (PQsendQuery(edits: conn, "DEALLOCATE ALL")) {
+                deallocs.push(entry);
+                continue;
+            }
+        }
+        entry.have_prep_stmt = false;
+        entry.have_error = false;
+        pgfdw_reset_xact_state(s, entry, true);
+    }
+    for (e in deallocs) {
+        var entry = e;
+        # errors do not matter
+        pgfdw_get_result(entry.conn[0]);
+        entry.have_prep_stmt = false;
+        entry.have_error = false;
+        pgfdw_reset_xact_state(s, entry, true);
+    }
+}
+
+## pgfdw_finish_pre_subcommit_cleanup.
+safe func pgfdw_finish_pre_subcommit_cleanup(s: PgfdwSession, pending: list[ConnCacheEntry], curlevel: int): void {
+    for (e in pending) {
+        var entry = e;
+        do_sql_command_end(entry.conn[0], "RELEASE SAVEPOINT s" + curlevel.to_string(), true);
+        entry.changing_xact_state = false;
+        pgfdw_reset_xact_state(s, entry, false);
+    }
+}
+
+## pgfdw_finish_abort_cleanup.
+safe func pgfdw_finish_abort_cleanup(s: PgfdwSession, begun: list[ConnCacheEntry], cancelled: list[ConnCacheEntry],
+        toplevel: bool): void {
+    var pending = begun;
+    for (e in cancelled) {
+        let conn = e.conn[0];
+        # The time starts now: the earlier entries of the list may have taken long
+        let now = nowMs(conn);
+        var sent = pgfdw_cancel_query_end(conn, now + CONNECTION_CLEANUP_TIMEOUT, now + RETRY_CANCEL_TIMEOUT, true);
+        if (sent) { sent = pgfdw_exec_cleanup_query_begin(conn, abortCommand(e, toplevel)); }
+        if (sent) { pending.push(e); } else { pgfdw_reset_xact_state(s, e, toplevel); }
+    }
+    var deallocs: list[ConnCacheEntry] = [];
+    for (e in pending) {
+        var entry = e;
+        let conn = entry.conn[0];
+        let endtime = nowMs(conn) + CONNECTION_CLEANUP_TIMEOUT;
+        if (not pgfdw_exec_cleanup_query_end(conn, abortCommand(entry, toplevel), endtime, true, false)) {
+            pgfdw_reset_xact_state(s, entry, toplevel);
+            continue;
+        }
+        if (toplevel) {
+            if (entry.have_prep_stmt and entry.have_error) {
+                if (pgfdw_exec_cleanup_query_begin(conn, "DEALLOCATE ALL")) {
+                    deallocs.push(entry);
+                } else {
+                    pgfdw_reset_xact_state(s, entry, toplevel);
+                }
+                continue;
+            }
+            entry.have_prep_stmt = false;
+            entry.have_error = false;
+        }
+        entry.pending = [];
+        entry.changing_xact_state = false;
+        pgfdw_reset_xact_state(s, entry, toplevel);
+    }
+    for (e in deallocs) {
+        var entry = e;
+        let conn = entry.conn[0];
+        let endtime = nowMs(conn) + CONNECTION_CLEANUP_TIMEOUT;
+        if (pgfdw_exec_cleanup_query_end(conn, "DEALLOCATE ALL", endtime, true, true)) {
+            entry.have_prep_stmt = false;
+            entry.have_error = false;
+            entry.pending = [];
+            entry.changing_xact_state = false;
+        }
+        pgfdw_reset_xact_state(s, entry, toplevel);
+    }
+}
+
+# ---------------------------------------------------------------- for the SQL functions
+
+## The session's open connections.
+pub safe func openConnections(): list[ConnCacheEntry] {
+    var out: list[ConnCacheEntry] = [];
+    match (mySession()) {
+        Some(s) => {
+            acceptInvalidations(s);
+            for (e in s.entries) { if (e.isOpen()) { out.push(e); } }
+        }
+        None => {}
+    }
+    return out;
+}
+
+## disconnect_cached_connections: those to that server, or all with 0. Whether one was closed.
+pub safe func disconnect_cached_connections(cache: SysCache, serverid: int): bool {
+    var result = false;
+    for (e in openConnections()) {
+        if (serverid != 0 and e.serverid != serverid) { continue; }
+        if (e.xact_depth == 0) {
+            disconnect_pg_server(e);
+            result = true;
+        } else if (rowIdentity(cache, FOREIGNSERVEROID, e.serverid) == 0) {
+            pgfdwWarning("01000", "cannot close dropped server connection because it is still in use", "", 2698,
+                "disconnect_cached_connections");
+        } else {
+            pgfdwWarning("01000", "cannot close connection for server \"" + remoteServer(cache, e.serverid).servername +
+                "\" because it is still in use", "", 2702, "disconnect_cached_connections");
+        }
+    }
+    return result;
+}

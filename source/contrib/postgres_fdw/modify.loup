@@ -1,0 +1,439 @@
+@mode(host.dual)
+
+# Changes of a foreign table row by row, through a prepared statement on the other server, and TRUNCATE. Upstream:
+# contrib/postgres_fdw/postgres_fdw.c.
+
+from backend.catalog.generated.pg_type_d import (TIDOID);
+from backend.executor.execEPQ import (tidWordOf);
+from backend.executor.execTypes import (typByVal);
+from backend.executor.execnodes import (EXEC_FLAG_EXPLAIN_ONLY, TupleTableSlot);
+from backend.foreign.fdwapi import (ExplainField, ForeignExplain);
+from backend.foreign.foreign_target import (FdwModifyState, ForeignRow, ForeignTarget);
+from backend.nodes.generated.node_enums import (CMD_DELETE, CMD_INSERT, CMD_UPDATE, ONCONFLICT_NONE,
+    ONCONFLICT_NOTHING);
+from backend.nodes.generated.plannodes import (ModifyTable);
+from backend.nodes.generated.primnodes import (TargetEntry);
+from backend.nodes.generated.value import (Integer);
+from backend.nodes.list import (listCells, list_length, list_nth);
+from backend.nodes.nodes import (NodeList);
+from backend.nodes.value import (makeBoolean, makeInteger, makeString);
+from backend.optimizer.plan.modify_foreign import (get_rel_all_updated_cols);
+from backend.optimizer.util.appendinfo_rowid import (add_row_identity_var);
+from backend.optimizer.util.optnodes import (makeVar, nodeList);
+from backend.optimizer.util.plancat_triggers import (rowTriggersFor);
+from backend.optimizer.util.plancore import (PRoot, rtFetch);
+from backend.utils.cache.lsyscache import (get_rel_name);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.fmgr import (fmgr_info, getTypeOutputInfo);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.misc.guc import (parseIntPlain);
+from contrib.postgres_fdw.connection import (GetConnection, GetPrepStmtNumber, do_sql_command, finishPendingFetch,
+    pgfdw_exec_query, pgfdw_get_result, pgfdw_report_error);
+from contrib.postgres_fdw.cost import (pgfdwError, fdwSession);
+from contrib.postgres_fdw.deparse import (RemoteSql);
+from contrib.postgres_fdw.deparse_modify import (NeededRows, deparseDeleteSql, deparseInsertSql, deparseTruncateSql,
+    deparseUpdateSql, rebuildInsertSql);
+from contrib.postgres_fdw.pgfdw_info import (booleanOption, optionValue, remoteServer, remoteTable,
+    remoteUser);
+from contrib.postgres_fdw.remote_name import (remoteColumns, reset_transmission_modes, set_transmission_modes);
+from contrib.postgres_fdw.result_rows import (RowReader, TableRowReader, transmitText);
+from contrib.postgres_fdw.scan import (attrsNode, privateBool, privateInts, privateString, textField);
+from backend.rewrite.rewriteGenerated import (relationGeneratedKinds);
+from interfaces.libpq.fe_exec import (PQParam, PQnullParam, PQsendPrepare, PQsendQueryPrepared, PQtextParam);
+from interfaces.libpq.fe_result import (PQcmdTuples, PQntuples, PQresultStatus, pqAtoi);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGconn, PGresult, PQ_QUERY_PARAM_MAX_LIMIT);
+
+# FdwModifyPrivateIndex: the items of a result relation's fdw_private
+const MODIFY_SQL: int = 0;
+const MODIFY_TARGET_ATTNUMS: int = 1;
+const MODIFY_VALUES_END: int = 2;
+const MODIFY_HAS_RETURNING: int = 3;
+const MODIFY_RETRIEVED_ATTRS: int = 4;
+
+# ---------------------------------------------------------------- the plan
+
+## postgresAddForeignUpdateTargets: what is needed is the ctid, same as for a regular table.
+pub safe func postgresAddForeignUpdateTargets(root: PRoot, rtindex: int): void {
+    add_row_identity_var(root, makeVar(rtindex, -1, TIDOID, -1, 0, 0), rtindex, "ctid");
+}
+
+safe func listAt(l: NodeList?, i: int): NodeList? {
+    if (l == None) { return None; }
+    let n = list_nth(l, i);
+    if (n == None) { return None; }
+    let sub: NodeList = n! as NodeList;
+    return Some(sub);
+}
+
+func allColumns(cache: SysCache, relid: int): list[int] {
+    var out: list[int] = [];
+    for (c in remoteColumns(cache, relid)) { out.push(c.attnum); }
+    return out;
+}
+
+## Whether the remote INSERT gets an ON CONFLICT DO NOTHING clause. The optimizer has rejected what has an inference
+## specification, as there is no way to recognize an arbiter index on a foreign table.
+func doesNothingOnConflict(action: int, line: int, routine: string): bool {
+    if (action == ONCONFLICT_NOTHING) { return true; }
+    if (action != ONCONFLICT_NONE) {
+        throw pgfdwError("unexpected ON CONFLICT specification: " + action.to_string(), line, routine);
+    }
+    return false;
+}
+
+## postgresPlanForeignModify.
+pub safe func postgresPlanForeignModify(root: PRoot, plan: ModifyTable, resultRelation: int,
+        subplan_index: int): NodeList? {
+    let cache = root.env.cache;
+    let relid = rtFetch(root, resultRelation).relid;
+    let operation = plan.operation;
+    let triggers = rowTriggersFor(cache, relid, operation);
+    # An INSERT transmits all columns, lest the defaults of those that the statement does not name be missed; so does
+    # an UPDATE with BEFORE ROW triggers, which might change any. Other UPDATEs transmit only what they set.
+    var targetAttrs: list[int] = [];
+    if (operation == CMD_INSERT or (operation == CMD_UPDATE and triggers.before)) {
+        targetAttrs = allColumns(cache, relid);
+    } else if (operation == CMD_UPDATE) {
+        targetAttrs = get_rel_all_updated_cols(root, resultRelation);
+        for (a in targetAttrs) {
+            if (a <= 0) {
+                throw pgfdwError("system-column update is not supported", 1930, "postgresPlanForeignModify");
+            }
+        }
+    }
+    var needed = NeededRows();
+    needed.afterTriggers = triggers.after;
+    needed.withCheckOptions = listAt(plan.withCheckOptionLists, subplan_index);
+    needed.returningList = listAt(plan.returningLists, subplan_index);
+    needed.varno = resultRelation;
+    let doNothing = doesNothingOnConflict(plan.onConflictAction, 1957, "postgresPlanForeignModify");
+    var sql = RemoteSql();
+    var values_end = -1;
+    if (operation == CMD_INSERT) {
+        let ins = deparseInsertSql(cache, relid, targetAttrs, doNothing, needed);
+        values_end = ins.values_end;
+        sql = ins;
+    } else if (operation == CMD_UPDATE) {
+        sql = deparseUpdateSql(cache, relid, targetAttrs, needed);
+    } else if (operation == CMD_DELETE) {
+        needed.withCheckOptions = None;
+        sql = deparseDeleteSql(cache, relid, needed);
+    } else {
+        throw pgfdwError("unexpected operation: " + operation.to_string(), 1983, "postgresPlanForeignModify");
+    }
+    return nodeList([Some(makeString(sql.sql)), attrsNode(targetAttrs), Some(makeInteger(values_end)),
+        Some(makeBoolean(sql.retrieved_attrs.length() > 0)), attrsNode(sql.retrieved_attrs)]);
+}
+
+# ---------------------------------------------------------------- execution
+
+## PgFdwModifyState.
+class PgFdwModifyState : FdwModifyState {
+    pub let conn: PGconn;
+    ## The prepared statement's name, "" when there is none yet.
+    pub var p_name: string = "";
+    ## The command, and for an INSERT the one for a single row.
+    pub var query: string;
+    pub let orig_query: string;
+    pub let target_attrs: list[int];
+    pub let values_end: int;
+    pub let has_returning: bool;
+    pub var reader: RowReader;
+    ## The place of the junk ctid column in the plan's rows, -1 for an INSERT.
+    pub var ctidAttno: int = -1;
+    ## The columns that are parameters, and their types' output functions; the ctid comes before them.
+    pub var sent: list[int] = [];
+    pub var fns: list[FmgrInfo] = [];
+    pub var byval: list[bool] = [];
+    pub var batch_size: int = 1;
+    ## The number of rows that `query` is for.
+    pub var num_slots: int = 1;
+
+    pub func constructor(conn: PGconn, query: string, target_attrs: list[int], values_end: int, has_returning: bool,
+            reader: RowReader) {
+        super();
+        self.conn = conn;
+        self.query = query;
+        self.orig_query = query;
+        self.target_attrs = target_attrs;
+        self.values_end = values_end;
+        self.has_returning = has_returning;
+        self.reader = reader;
+    }
+
+    ## p_nums: the parameters of a row.
+    pub func paramCount(): int {
+        if (self.ctidAttno >= 0) { return self.sent.length() + 1; }
+        return self.sent.length();
+    }
+}
+
+safe func modifyStateOf(target: ForeignTarget): PgFdwModifyState? {
+    if (target.fdwState == None) { return None; }
+    let s: PgFdwModifyState = target.fdwState! as PgFdwModifyState;
+    return Some(s);
+}
+
+## get_batch_size_option: a table's option has precedence; 1 means "no batching".
+func get_batch_size_option(cache: SysCache, relid: int): int {
+    let table = remoteTable(cache, relid);
+    var text = optionValue(table.options, "batch_size");
+    if (text == "") { text = optionValue(remoteServer(cache, table.serverid).options, "batch_size"); }
+    if (text == "") { return 1; }
+    return parseIntPlain(text) ?? 1;
+}
+
+func junkCtid(tlist: NodeList?): int {
+    var i = 0;
+    for (n in listCells(tlist)) {
+        let tle: TargetEntry = n! as TargetEntry;
+        if (tle.resjunk and (tle.resname ?? "") == "ctid") { return i; }
+        i = i + 1;
+    }
+    throw pgfdwError("could not find junk ctid column", 4118, "create_foreign_modify");
+}
+
+## create_foreign_modify.
+safe func create_foreign_modify(target0: ForeignTarget, operation: int, query: string, target_attrs: list[int],
+        values_end: int, has_returning: bool, retrieved_attrs: list[int]): void {
+    var target = target0;
+    let cache = target.estate.es_catalog;
+    let relid = target.rel.relid;
+    let serverid = remoteTable(cache, relid).serverid;
+    # Open connection; report that we'll create a prepared statement
+    let conn = GetConnection(fdwSession(), remoteUser(cache, target.userid, serverid), true);
+    let desc = target.desc;
+    let reader = TableRowReader(desc, retrieved_attrs, target.rel.relname);
+    var st = PgFdwModifyState(conn, query, target_attrs, values_end, has_returning, reader);
+    if (operation != CMD_INSERT) { st.ctidAttno = junkCtid(target.subplanTlist); }
+    if (operation != CMD_DELETE) {
+        let kinds = relationGeneratedKinds(cache, relid);
+        for (a in target_attrs) {
+            # Ignore generated columns; they are set to DEFAULT
+            if (kinds[a - 1] != "") { continue; }
+            let t = desc.atttypid[a - 1];
+            st.sent.push(a);
+            st.fns.push(fmgr_info(getTypeOutputInfo(t).procOid));
+            st.byval.push(typByVal(t));
+        }
+    }
+    if (operation == CMD_INSERT) { st.batch_size = get_batch_size_option(cache, relid); }
+    target.fdwState = Some(st);
+}
+
+## postgresBeginForeignModify.
+pub safe func postgresBeginForeignModify(target: ForeignTarget, fdw_private: NodeList?, eflags: int): void {
+    # fdwState stays None in EXPLAIN without ANALYZE
+    if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0) { return; }
+    let valuesEnd: Integer = list_nth(fdw_private, MODIFY_VALUES_END)! as Integer;
+    create_foreign_modify(target, target.operation, privateString(fdw_private, MODIFY_SQL),
+        privateInts(fdw_private, MODIFY_TARGET_ATTNUMS), valuesEnd.ival,
+        privateBool(fdw_private, MODIFY_HAS_RETURNING), privateInts(fdw_private, MODIFY_RETRIEVED_ATTRS));
+}
+
+## postgresBeginForeignInsert.
+pub safe func postgresBeginForeignInsert(target: ForeignTarget): void {
+    let cache = target.estate.es_catalog;
+    let relid = target.rel.relid;
+    # The later UPDATE would incorrectly modify the routed rows
+    if (target.alsoUpdated) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "cannot route tuples into foreign table to be updated \"" + target.rel.relname + "\"", "postgres_fdw.c", 2274,
+            "postgresBeginForeignInsert"));
+    }
+    let targetAttrs = allColumns(cache, relid);
+    let doNothing = doesNothingOnConflict(target.onConflictAction, 2299, "postgresBeginForeignInsert");
+    var needed = NeededRows();
+    needed.afterTriggers = rowTriggersFor(cache, relid, CMD_INSERT).after;
+    needed.withCheckOptions = target.withCheckOptions;
+    needed.returningList = target.returningList;
+    needed.varno = target.exprVarno;
+    needed.attrMap = target.exprAttrMap;
+    let sql = deparseInsertSql(cache, relid, targetAttrs, doNothing, needed);
+    create_foreign_modify(target, CMD_INSERT, sql.sql, targetAttrs, sql.values_end, sql.retrieved_attrs.length() > 0,
+        sql.retrieved_attrs);
+}
+
+func batchLimit(cache: SysCache, relid: int, needsRows: bool, size: int): int {
+    # Triggers might query the table and act differently if the rows before are not there
+    if (needsRows or rowTriggersFor(cache, relid, CMD_INSERT).any()) { return 1; }
+    return size;
+}
+
+## postgresGetForeignModifyBatchSize.
+pub safe func postgresGetForeignModifyBatchSize(target: ForeignTarget): int {
+    let cache = target.estate.es_catalog;
+    let relid = target.rel.relid;
+    let have = modifyStateOf(target);
+    let needsRows = target.hasReturning or list_length(target.withCheckOptions) > 0;
+    if (have == None) { return batchLimit(cache, relid, needsRows, get_batch_size_option(cache, relid)); }
+    let st: PgFdwModifyState = have!;
+    # The INSERT syntax doesn't allow batching rows into a zero-column table
+    if (st.target_attrs.length() == 0) { return 1; }
+    var size = st.batch_size;
+    let n = st.paramCount();
+    # The number of parameters is limited
+    if (n > 0 and size > PQ_QUERY_PARAM_MAX_LIMIT / n) { size = PQ_QUERY_PARAM_MAX_LIMIT / n; }
+    return batchLimit(cache, relid, needsRows, size);
+}
+
+## prepare_foreign_modify: the remote server derives the types of the parameters, as its type OIDs may be different.
+safe func prepare_foreign_modify(st0: PgFdwModifyState): void {
+    var st = st0;
+    var conn = st.conn;
+    let name = "pgsql_fdw_prep_" + GetPrepStmtNumber(fdwSession()).to_string();
+    if (not PQsendPrepare(edits: conn, name, st.query, [])) { throw pgfdw_report_error(None, conn, st.query); }
+    let res = pgfdw_get_result(conn);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) { throw pgfdw_report_error(res, conn, st.query); }
+    st.p_name = name;
+}
+
+## deallocate_query.
+safe func deallocate_query(st0: PgFdwModifyState): void {
+    var st = st0;
+    if (st.p_name == "") { return; }
+    let conn = st.conn;
+    let sql = "DEALLOCATE " + st.p_name;
+    let res = pgfdw_exec_query(conn, sql);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) { throw pgfdw_report_error(res, conn, sql); }
+    st.p_name = "";
+}
+
+func tidText(word: int): string { return "(" + (word / 65536).to_string() + "," + (word % 65536).to_string() + ")"; }
+
+## convert_prep_stmt_params: `ctid` is "" when there is none.
+safe func convert_prep_stmt_params(st: PgFdwModifyState, ctid: string, rows: list[ForeignRow]): list[PQParam] {
+    var out: list[PQParam] = [];
+    if (ctid != "") { out.push(PQtextParam(ctid)); }
+    if (st.sent.length() == 0) { return out; }
+    let nestlevel = set_transmission_modes();
+    for (row in rows) {
+        for (var j = 0; j < st.sent.length(); j = j + 1) {
+            let i = st.sent[j] - 1;
+            if (row.nulls[i]) {
+                out.push(PQnullParam());
+            } else {
+                out.push(PQtextParam(transmitText(st.fns[j], st.byval[j], row.values[i], row.refs[i])));
+            }
+        }
+    }
+    reset_transmission_modes(nestlevel);
+    return out;
+}
+
+## The number of rows in a command's result.
+pub func affectedRows(res: PGresult): int { safe { return pqAtoi(PQcmdTuples(res)); } }
+
+## execute_foreign_modify: the number of rows changed; the row of RETURNING takes the place of the first of `rows`.
+safe func execute_foreign_modify(target: ForeignTarget, rows: list[ForeignRow], ctid: string): int {
+    let have = modifyStateOf(target);
+    var st: PgFdwModifyState = have!;
+    if (st.ctidAttno < 0 and st.num_slots != rows.length()) {
+        # The query was made for a different number of rows
+        deallocate_query(st);
+        st.query = rebuildInsertSql(target.estate.es_catalog, target.rel.relid, st.orig_query, st.target_attrs,
+            st.values_end, st.paramCount(), rows.length() - 1);
+        st.num_slots = rows.length();
+    }
+    finishPendingFetch(st.conn);
+    if (st.p_name == "") { prepare_foreign_modify(st); }
+    let params = convert_prep_stmt_params(st, ctid, rows);
+    var conn = st.conn;
+    if (not PQsendQueryPrepared(edits: conn, st.p_name, params, 0)) {
+        throw pgfdw_report_error(None, conn, st.query);
+    }
+    let got = pgfdw_get_result(conn);
+    var want = PGRES_COMMAND_OK;
+    if (st.has_returning) { want = PGRES_TUPLES_OK; }
+    if (PQresultStatus(got) != want) { throw pgfdw_report_error(got, conn, st.query); }
+    let res: PGresult = got!;
+    if (not st.has_returning) { return affectedRows(res); }
+    let n = PQntuples(res);
+    if (n > 0) {
+        # store_returning_result
+        var reader = st.reader;
+        let back = reader.readAll(res);
+        var row = rows[0];
+        for (var i = 0; i < back.natts; i = i + 1) {
+            row.values[i] = back.words[i];
+            row.refs[i] = back.refs[i];
+            row.nulls[i] = back.nulls[i];
+        }
+        row.ctid = back.ctids[0];
+    }
+    return n;
+}
+
+## postgresExecForeignInsert and postgresExecForeignBatchInsert.
+pub safe func postgresInsertRows(target: ForeignTarget, rows: list[ForeignRow]): int {
+    return execute_foreign_modify(target, rows, "");
+}
+
+## postgresExecForeignUpdate and postgresExecForeignDelete.
+pub safe func postgresChangeRow(target: ForeignTarget, row: ForeignRow, planSlot: TupleTableSlot): bool {
+    let have = modifyStateOf(target);
+    let st: PgFdwModifyState = have!;
+    let i = st.ctidAttno;
+    # shouldn't ever get a null result...
+    if (planSlot.isnull[i]) { throw pgfdwError("ctid is NULL", 4228, "execute_foreign_modify"); }
+    let rows = [row];
+    return execute_foreign_modify(target, rows, tidText(tidWordOf(planSlot.refs[i]))) > 0;
+}
+
+## postgresEndForeignModify and postgresEndForeignInsert.
+pub safe func postgresEndForeignModify(target: ForeignTarget): void {
+    let have = modifyStateOf(target);
+    # we are in EXPLAIN; nothing to do
+    if (have == None) { return; }
+    let st: PgFdwModifyState = have!;
+    deallocate_query(st);
+}
+
+## postgresExplainForeignModify. (Under ANALYZE upstream shows a batch size reduced to what the limit on the number of
+## parameters allows.)
+pub safe func postgresExplainForeignModify(cache: SysCache, plan: ModifyTable, subplan_index: int, relid: int,
+        about: ForeignExplain): list[ExplainField] {
+    var out: list[ExplainField] = [];
+    if (not about.verbose) { return out; }
+    let given = listAt(plan.fdwPrivLists, subplan_index);
+    out.push(textField("Remote SQL", privateString(given, MODIFY_SQL)));
+    if (plan.operation == CMD_INSERT) {
+        let needsRows = list_length(plan.returningLists) > 0 or list_length(plan.withCheckOptionLists) > 0;
+        let size = batchLimit(cache, relid, needsRows, get_batch_size_option(cache, relid));
+        out.push(ExplainField(label = "Batch Size", text = "", isNumber = true, number = size));
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------- options and TRUNCATE
+
+## A boolean option of a table, else its server's, else true.
+func tableAllows(cache: SysCache, relid: int, option: string): bool {
+    let table = remoteTable(cache, relid);
+    let server = remoteServer(cache, table.serverid);
+    return booleanOption(table.options, option, booleanOption(server.options, option, true));
+}
+
+## postgresIsForeignRelUpdatable: "updatable" means support for INSERT, UPDATE and DELETE.
+pub safe func postgresIsForeignRelUpdatable(cache: SysCache, relid: int): int {
+    if (not tableAllows(cache, relid, "updatable")) { return 0; }
+    return (1 << CMD_INSERT) | (1 << CMD_UPDATE) | (1 << CMD_DELETE);
+}
+
+## postgresExecForeignTruncate: the tables are of one server.
+pub safe func postgresExecForeignTruncate(cache: SysCache, relids: list[int], behavior: int,
+        restart_seqs: bool): void {
+    for (r in relids) {
+        if (not tableAllows(cache, r, "truncatable")) {
+            throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "foreign table \"" +
+                (get_rel_name(cache, r) ?? "") + "\" does not allow truncates", "postgres_fdw.c", 3140,
+                "postgresExecForeignTruncate"));
+        }
+    }
+    let serverid = remoteTable(cache, relids[0]).serverid;
+    let conn = GetConnection(fdwSession(), remoteUser(cache, GetUserId(), serverid), false);
+    do_sql_command(conn, deparseTruncateSql(cache, relids, behavior, restart_seqs));
+}

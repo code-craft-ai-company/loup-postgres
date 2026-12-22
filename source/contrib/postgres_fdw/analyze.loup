@@ -1,0 +1,490 @@
+@mode(host.dual)
+
+# ANALYZE of a foreign table: a sample of its rows, or the statistics that the other server has. Upstream:
+# contrib/postgres_fdw/postgres_fdw.c (postgresAnalyzeForeignTable, postgresAcquireSampleRowsFunc,
+# postgresImportForeignStatistics and what they call), deparse.c (deparseAnalyze*Sql).
+
+from backend.catalog.catstore import (CatTuple);
+from backend.catalog.generated.pg_attribute_d import (Anum_pg_attribute_attgenerated, Anum_pg_attribute_attisdropped,
+    Anum_pg_attribute_attname, Anum_pg_attribute_attstattarget);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relname, Anum_pg_class_relnamespace,
+    Anum_pg_class_relnatts, Anum_pg_class_relowner);
+from backend.catalog.heap import (classTuple);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from backend.foreign.fdwapi import (ForeignSample);
+from backend.statistics.attribute_stats import (delete_attribute_statistics, import_attribute_statistics);
+from backend.statistics.extended_stats import (HasRelationExtStatistics);
+from backend.statistics.relation_stats import (import_relation_statistics);
+from backend.utils.adt.ruleutils_quote import (quote_identifier);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_SUCCESSFUL_COMPLETION, ERRCODE_WARNING);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.misc.guc import (parseIntPlain);
+from backend.utils.misc.sampling import (ReservoirState, sampler_random_fract);
+from contrib.postgres_fdw.connection import (GetConnection, GetCursorNumber, do_sql_command, pgfdw_exec_query,
+    pgfdw_report_error);
+from contrib.postgres_fdw.cost import (pgfdwError, fdwSession);
+from contrib.postgres_fdw.pgfdw_info import (RemoteServer, RemoteTable, booleanOption, hasOption, optionValue,
+    remoteServer, remoteTable, remoteUser);
+from contrib.postgres_fdw.remote_name import (attributeRow, deparseRelation, deparseStringLiteral, remoteColumnName,
+    remoteColumns);
+from contrib.postgres_fdw.result_rows import (ResultRows, TableRowReader);
+from common.ryu_common import (bits_to_double);
+from interfaces.libpq.fe_connect import (PQserverVersion);
+from interfaces.libpq.fe_result import (PQgetisnull, PQgetvalue, PQnfields, PQntuples, PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_TUPLES_OK, PGconn, PGresult);
+from port.libm import (rint);
+from port.snprintf import (pg_snprintf_fixed);
+from port.strtod import (strtod);
+
+## Columns of the query for a table's own statistics.
+const RELSTATS_RELPAGES: int = 0;
+const RELSTATS_RELTUPLES: int = 1;
+const RELSTATS_RELKIND: int = 2;
+const RELSTATS_RELHASSUBCLASS: int = 3;
+const RELSTATS_NUM_FIELDS: int = 4;
+
+## Columns of the query for the columns' statistics: attname, then what import_attribute_statistics takes.
+const ATTSTATS_ATTNAME: int = 0;
+const ATTSTATS_NUM_FIELDS: int = 14;
+
+safe func tuplesOf(conn: PGconn, sql: string): PGresult {
+    let res = pgfdw_exec_query(conn, sql);
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) { throw pgfdw_report_error(res, conn, sql); }
+    let r: PGresult = res!;
+    return r;
+}
+
+## A number that the other server wrote.
+func remoteNumber(text: string): float {
+    let r = strtod(text, 0);
+    return bits_to_double(r.bits);
+}
+
+## The connection for the table, as its owner: even if some other user started the ANALYZE.
+safe func ownersConnection(cache: SysCache, relid: int): PGconn {
+    let owner = classTuple(cache, relid).getOid(Anum_pg_class_relowner);
+    let serverid = remoteTable(cache, relid).serverid;
+    return GetConnection(fdwSession(), remoteUser(cache, owner, serverid), false);
+}
+
+## postgresAnalyzeForeignTable: the table's size in pages.
+pub safe func postgresAnalyzeForeignTable(cache: SysCache, relid: int): int {
+    let conn = ownersConnection(cache, relid);
+    let sql = "SELECT pg_catalog.pg_relation_size(" + deparseStringLiteral(deparseRelation(cache, relid)) +
+        "::pg_catalog.regclass) / 8192";
+    let res = tuplesOf(conn, sql);
+    if (PQntuples(res) != 1 or PQnfields(res) != 1) {
+        throw pgfdwError("unexpected result from deparseAnalyzeSizeSql query", 5019, "postgresAnalyzeForeignTable");
+    }
+    return remoteNumber(PQgetvalue(res, 0, 0)) as int;
+}
+
+## The other server's pg_class row for the table. Its figures may be out of date.
+safe func remoteClassRow(cache: SysCache, conn: PGconn, relid: int, line: int, routine: string): PGresult {
+    let res = tuplesOf(conn, "SELECT relpages, reltuples, relkind, relhassubclass FROM pg_catalog.pg_class " +
+        "WHERE oid = " + deparseStringLiteral(deparseRelation(cache, relid)) + "::pg_catalog.regclass");
+    if (PQntuples(res) != 1 or PQnfields(res) != RELSTATS_NUM_FIELDS) {
+        throw pgfdwError("unexpected result from deparseAnalyzeInfoSql query", line, routine);
+    }
+    return res;
+}
+
+# ---------------------------------------------------------------- the sample
+
+class PgFdwSample : ForeignSample {
+    ## All rows that were in the sample at some time, and where those are that still are in it.
+    pub var rows: ResultRows;
+    pub var places: list[int] = [];
+
+    pub func constructor(natts: int) {
+        super();
+        self.rows = ResultRows(natts);
+    }
+
+    override pub func length(): int { return self.places.length(); }
+
+    override pub safe func fill(i: int, edits slot: TupleTableSlot): void {
+        let rows = self.rows;
+        rows.fill(self.places[i], edits: slot);
+    }
+}
+
+## The rows that ANALYZE reads: the sampling method "off", "random", "system" or "bernoulli", and its rate.
+safe func deparseAnalyzeSql(cache: SysCache, relid: int, method: string, sample_frac: float): string {
+    var names: list[string] = [];
+    for (c in remoteColumns(cache, relid)) { names.push(quote_identifier(c.name)); }
+    # Don't generate bad syntax for zero-column relation
+    if (names.length() == 0) { names.push("NULL"); }
+    let sql = "SELECT " + names.join(", ") + " FROM " + deparseRelation(cache, relid);
+    if (method == "random") { return sql + " WHERE pg_catalog.random() < " + pg_snprintf_fixed(6, sample_frac); }
+    if (method == "system") { return sql + " TABLESAMPLE SYSTEM(" + pg_snprintf_fixed(6, 100.0 * sample_frac) + ")"; }
+    if (method == "bernoulli") {
+        return sql + " TABLESAMPLE BERNOULLI(" + pg_snprintf_fixed(6, 100.0 * sample_frac) + ")";
+    }
+    return sql;
+}
+
+## The table's option, else the server's, else `missing`.
+func tableOption(table: RemoteTable, server: RemoteServer, name: string, missing: string): string {
+    if (hasOption(table.options, name)) { return optionValue(table.options, name); }
+    if (hasOption(server.options, name)) { return optionValue(server.options, name); }
+    return missing;
+}
+
+## postgresAcquireSampleRowsFunc. The rows are not always in the order of the table, so estimates of correlation mean
+## nothing; the planner only looks at them for index scans.
+pub safe func postgresAcquireSampleRows(cache: SysCache, relid: int, desc: TupleDesc, targrows: int,
+        verbose: bool): ForeignSample {
+    let sess = fdwSession();
+    let table = remoteTable(cache, relid);
+    let server = remoteServer(cache, table.serverid);
+    let relname = classTuple(cache, relid).getText(Anum_pg_class_relname);
+    let conn = ownersConnection(cache, relid);
+    let version = PQserverVersion(conn);
+    var method = tableOption(table, server, "analyze_sampling", "auto");
+    # Error-out if explicitly required one of the TABLESAMPLE methods, but the server does not support it
+    if (version < 90500 and (method == "system" or method == "bernoulli")) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "remote server does not support TABLESAMPLE feature",
+            "postgres_fdw.c", 5205, "postgresAcquireSampleRowsFunc"));
+    }
+    # The sampling rate comes from the other server's row count, which may be off: the sample that arrives is sampled
+    # again below
+    var reltuples = -1.0;
+    var sample_frac = -1.0;
+    if (method != "off") {
+        let row = remoteClassRow(cache, conn, relid, 5068, "postgresGetAnalyzeInfoForForeignTable");
+        reltuples = remoteNumber(PQgetvalue(row, 0, RELSTATS_RELTUPLES));
+        let relkind = PQgetvalue(row, 0, RELSTATS_RELKIND);
+        # TABLESAMPLE is supported only for regular tables and matviews
+        let can_tablesample = relkind == "r" or relkind == "m" or relkind == "p";
+        if (method == "auto") {
+            method = "bernoulli";
+            if (not can_tablesample or version < 90500) { method = "random"; }
+        }
+        # The count is 0 or -1 if the table has never been vacuumed or analyzed
+        if (reltuples <= 0.0 or (targrows as float) >= reltuples) {
+            method = "off";
+        } else {
+            sample_frac = (targrows as float) / reltuples;
+        }
+    }
+    let cursor = "c" + GetCursorNumber(sess).to_string();
+    let sql = "DECLARE " + cursor + " CURSOR FOR " + deparseAnalyzeSql(cache, relid, method, sample_frac);
+    do_sql_command(conn, sql);
+    let fetch_size = parseIntPlain(tableOption(table, server, "fetch_size", "100")) ?? 100;
+    let fetch_sql = "FETCH " + fetch_size.to_string() + " FROM " + cursor;
+    var attrs: list[int] = [];
+    for (c in remoteColumns(cache, relid)) { attrs.push(c.attnum); }
+    var reader = TableRowReader(desc, attrs, relname);
+    var s = PgFdwSample(desc.natts);
+    var rstate = ReservoirState(targrows);
+    var samplerows = 0.0;
+    var rowstoskip = -1.0;
+    while (true) {
+        let res = pgfdw_exec_query(conn, fetch_sql);
+        # On error, report the original query, not the FETCH
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) { throw pgfdw_report_error(res, conn, sql); }
+        let r: PGresult = res!;
+        let numrows = PQntuples(r);
+        for (var i = 0; i < numrows; i = i + 1) {
+            # analyze_row_processor: the first targrows rows, which later ones replace at random
+            samplerows = samplerows + 1.0;
+            var rows = s.rows;
+            if (s.places.length() < targrows) {
+                s.places.push(rows.ntuples);
+                reader.readOne(r, i, edits: rows);
+                continue;
+            }
+            if (rowstoskip < 0.0) { rowstoskip = rstate.getNextS(samplerows, targrows); }
+            if (rowstoskip <= 0.0) {
+                let pos = ((targrows as float) * sampler_random_fract(rstate.randstate)) as int;
+                s.places[pos] = rows.ntuples;
+                reader.readOne(r, i, edits: rows);
+            }
+            rowstoskip = rowstoskip - 1.0;
+        }
+        # Must be EOF if we didn't get all the rows requested
+        if (numrows < fetch_size) { break; }
+    }
+    do_sql_command(conn, "CLOSE " + cursor);
+    # Without sampling these were all rows of the table
+    s.totalrows = reltuples;
+    if (method == "off") { s.totalrows = samplerows; }
+    if (verbose) {
+        fdwInfo("\"" + relname + "\": table contains " + (rint(s.totalrows) as int).to_string() + " rows, " +
+            s.places.length().to_string() + " rows in sample", 5383, "postgresAcquireSampleRowsFunc");
+    }
+    return s;
+}
+
+safe func fdwInfo(message: string, line: int, routine: string): void {
+    fdwSession().emitNotice(ErrorData(severity = "INFO", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION, message = message,
+        file = "postgres_fdw.c", line = line, routine = routine));
+}
+
+safe func fdwWarning(sqlstate: string, message: string, line: int, routine: string): void {
+    fdwSession().emitNotice(ErrorData(severity = "WARNING", sqlstate = sqlstate, message = message,
+        file = "postgres_fdw.c", line = line, routine = routine));
+}
+
+# ---------------------------------------------------------------- the other server's statistics
+
+## A column to analyze (RemoteAttributeMapping).
+class ColumnToImport {
+    pub let attnum: int;
+    pub let name: string;
+    pub let remoteName: string;
+    ## Its row in the result with the statistics.
+    pub var row: int = -1;
+
+    pub func constructor(attnum: int, name: string, remoteName: string) {
+        self.attnum = attnum;
+        self.name = name;
+        self.remoteName = remoteName;
+    }
+}
+
+## The names of the table here and there, for messages.
+class ImportNames {
+    pub let nspname: string;
+    pub let relname: string;
+    pub let there: string;
+    pub let remoteSchema: string;
+    pub let remoteTable: string;
+
+    pub func constructor(cache: SysCache, table: RemoteTable) {
+        let ct = classTuple(cache, table.relid);
+        let nspname = get_namespace_name(cache, ct.getOid(Anum_pg_class_relnamespace)) ?? "";
+        let relname = ct.getText(Anum_pg_class_relname);
+        var schema = nspname;
+        var name = relname;
+        if (hasOption(table.options, "schema_name")) { schema = optionValue(table.options, "schema_name"); }
+        if (hasOption(table.options, "table_name")) { name = optionValue(table.options, "table_name"); }
+        self.nspname = nspname;
+        self.relname = relname;
+        self.remoteSchema = schema;
+        self.remoteTable = name;
+        self.there = "remote table \"" + schema + "." + name + "\"";
+    }
+
+    pub func quoted(): string { return "\"" + self.nspname + "." + self.relname + "\""; }
+
+    pub func failure(reason: string): string {
+        return "could not import statistics for foreign table " + self.quoted() + " --- " + reason;
+    }
+}
+
+## attribute_is_analyzable.
+func isAnalyzable(row: CatTuple): bool {
+    if (row.getBool(Anum_pg_attribute_attisdropped)) { return false; }
+    if (row.getText(Anum_pg_attribute_attgenerated) == "v") { return false; }
+    return row.isNull(Anum_pg_attribute_attstattarget) or row.getInt(Anum_pg_attribute_attstattarget) != 0;
+}
+
+## build_remattrmap: the columns to analyze, by their names on the other server.
+safe func columnsToImport(cache: SysCache, relid: int, vaCols: list[string]): list[ColumnToImport] {
+    var out: list[ColumnToImport] = [];
+    let natts = classTuple(cache, relid).getInt(Anum_pg_class_relnatts);
+    for (var i = 1; i <= natts; i = i + 1) {
+        let row = attributeRow(cache, relid, i);
+        let name = row.getText(Anum_pg_attribute_attname);
+        if (vaCols.length() > 0 and not vaCols.contains(name)) { continue; }
+        if (not isAnalyzable(row)) { continue; }
+        let c = ColumnToImport(i, name, remoteColumnName(cache, relid, i));
+        # insertion sort: there are few columns
+        var sorted: list[ColumnToImport] = [];
+        var placed = false;
+        for (o in out) {
+            if (not placed and c.remoteName < o.remoteName) {
+                sorted.push(c);
+                placed = true;
+            }
+            sorted.push(o);
+        }
+        if (not placed) { sorted.push(c); }
+        out = sorted;
+    }
+    return out;
+}
+
+## fetch_attstats' query. The other server is at least 9.1, which has COLLATE "C".
+func attstatsQuery(version: int, names: ImportNames, columns: list[ColumnToImport]): string {
+    # Type name is collatable since Postgres 12
+    var key = "attname::text COLLATE \"C\"";
+    if (version >= 120000) { key = "attname COLLATE \"C\""; }
+    var sql = "SELECT DISTINCT ON (" + key + ") attname, null_frac, avg_width, n_distinct, most_common_vals, " +
+        "most_common_freqs, histogram_bounds, correlation,";
+    # Elements stats are supported since Postgres 9.2
+    if (version >= 90200) {
+        sql = sql + " most_common_elems, most_common_elem_freqs, elem_count_histogram,";
+    } else {
+        sql = sql + " NULL, NULL, NULL,";
+    }
+    # Range stats are supported since Postgres 17
+    if (version >= 170000) {
+        sql = sql + " range_length_histogram, range_empty_frac, range_bounds_histogram";
+    } else {
+        sql = sql + " NULL, NULL, NULL";
+    }
+    var wanted: list[string] = [];
+    for (c in columns) { wanted.push(deparseStringLiteral(c.remoteName)); }
+    return sql + " FROM pg_catalog.pg_stats WHERE schemaname = " + deparseStringLiteral(names.remoteSchema) +
+        " AND tablename = " + deparseStringLiteral(names.remoteTable) + " AND attname = ANY(ARRAY[" +
+        wanted.join(", ") + "]) ORDER BY " + key + ", inherited DESC";
+}
+
+## match_attrmap: each column's row, by merging the two sorted lists. False when a column has none.
+safe func match_attrmap(res: PGresult, names: ImportNames, columns: list[ColumnToImport]): bool {
+    let numrows = PQntuples(res);
+    if (numrows == 0) {
+        fdwWarning(ERRCODE_WARNING, names.failure(names.there + " has no attribute statistics to import"), 6003,
+            "match_attrmap");
+        return false;
+    }
+    var row = -1;
+    for (c0 in columns) {
+        var c = c0;
+        if (row >= 0 and c.remoteName == PQgetvalue(res, row, ATTSTATS_ATTNAME)) {
+            c.row = row;
+            continue;
+        }
+        let missing = names.failure("no attribute statistics found for column \"" + c.remoteName + "\" of " +
+            names.there);
+        if (row >= numrows - 1) {
+            fdwWarning(ERRCODE_WARNING, missing, 6031, "match_attrmap");
+            return false;
+        }
+        row = row + 1;
+        let found = PQgetvalue(res, row, ATTSTATS_ATTNAME);
+        if (c.remoteName < found) {
+            fdwWarning(ERRCODE_WARNING, missing, 6049, "match_attrmap");
+            return false;
+        }
+        # We should not have got a stats row we didn't expect
+        if (c.remoteName != found) {
+            throw pgfdwError("unexpected result from fetch_attstats query", 6060, "match_attrmap");
+        }
+        c.row = row;
+    }
+    if (row < numrows - 1) { throw pgfdwError("unexpected result from fetch_attstats query", 6070, "match_attrmap"); }
+    return true;
+}
+
+## What was fetched (RemoteStatsResults).
+class RemoteStats {
+    pub var relpages: int = 0;
+    pub var reltuples: float = 0.0;
+    pub var columns: list[ColumnToImport] = [];
+    ## The columns' statistics, when there are columns.
+    pub var att: PGresult? = None;
+
+    pub func constructor() {}
+}
+
+## fetch_remote_statistics; None when the table has to be sampled after all.
+safe func fetch_remote_statistics(cache: SysCache, table: RemoteTable, server: RemoteServer, names: ImportNames,
+        vaCols: list[string]): RemoteStats? {
+    let routine = "fetch_remote_statistics";
+    # The core has switched to the table's owner
+    let conn = GetConnection(fdwSession(), remoteUser(cache, GetUserId(), table.serverid), false);
+    let version = PQserverVersion(conn);
+    let rel = remoteClassRow(cache, conn, table.relid, 5761, "fetch_relstats");
+    let relkind = PQgetvalue(rel, 0, RELSTATS_RELKIND);
+    if (relkind != "r" and relkind != "f" and relkind != "m" and relkind != "p") {
+        fdwWarning(ERRCODE_WARNING, names.failure(names.there + " is of relkind \"" + relkind +
+            "\" which cannot have statistics"), 5633, routine);
+        return None;
+    }
+    if ((relkind == "r" or relkind == "f") and PQgetvalue(rel, 0, RELSTATS_RELHASSUBCLASS) == "t") {
+        fdwWarning(ERRCODE_FEATURE_NOT_SUPPORTED, names.failure(names.there + " is (or was once) inherited"), 5649,
+            routine);
+        return None;
+    }
+    var out = RemoteStats();
+    # A partitioned table gets relpages 0, as when it is sampled
+    if (relkind != "p") { out.relpages = remoteNumber(PQgetvalue(rel, 0, RELSTATS_RELPAGES)) as int; }
+    out.reltuples = remoteNumber(PQgetvalue(rel, 0, RELSTATS_RELTUPLES));
+    # Since v14 a table that was never analyzed has -1 rows; before, it looked like an empty one
+    var never = -1.0;
+    if (version < 140000) { never = 0.0; }
+    if (out.reltuples > 0.0) {
+        let columns = columnsToImport(cache, table.relid, vaCols);
+        out.columns = columns;
+        if (columns.length() > 0) {
+            if (version < 90100) {
+                fdwWarning(ERRCODE_WARNING, names.failure("foreign server \"" + server.servername +
+                    "\" is too old to support attribute statistics import"), 5692, routine);
+                return None;
+            }
+            let att = tuplesOf(conn, attstatsQuery(version, names, columns));
+            if (PQnfields(att) != ATTSTATS_NUM_FIELDS) {
+                throw pgfdwError("unexpected result from fetch_attstats query", 5849, "fetch_attstats");
+            }
+            if (not match_attrmap(att, names, columns)) { return None; }
+            out.att = Some(att);
+        }
+    } else if (out.reltuples == never) {
+        fdwWarning(ERRCODE_WARNING, names.failure(names.there + " has no relation statistics to import"), 5717,
+            routine);
+        return None;
+    }
+    return Some(out);
+}
+
+## import_fetched_statistics. The columns come first: they are more prone to errors.
+safe func import_fetched_statistics(relid: int, names: ImportNames, stats: RemoteStats): bool {
+    let sess = fdwSession();
+    let routine = "import_fetched_statistics";
+    if (stats.att != None) {
+        let att: PGresult = stats.att!;
+        let columns = stats.columns;
+        for (c in columns) {
+            delete_attribute_statistics(sess, relid, c.attnum, false);
+            var texts: list[string?] = [];
+            for (var i = 1; i < ATTSTATS_NUM_FIELDS; i = i + 1) {
+                if (PQgetisnull(att, c.row, i)) {
+                    texts.push(None);
+                } else {
+                    texts.push(Some(PQgetvalue(att, c.row, i)));
+                }
+            }
+            if (not import_attribute_statistics(sess, relid, c.attnum, false, texts)) {
+                fdwWarning(ERRCODE_WARNING, names.failure("attribute statistics import failed for column \"" + c.name +
+                    "\" of this foreign table"), 6160, routine);
+                return false;
+            }
+        }
+    }
+    if (not import_relation_statistics(sess, relid, stats.relpages, stats.reltuples)) {
+        fdwWarning(ERRCODE_WARNING, names.failure("relation statistics import failed for this foreign table"), 6188,
+            routine);
+        return false;
+    }
+    return true;
+}
+
+## postgresImportForeignStatistics.
+pub safe func postgresImportForeignStatistics(cache: SysCache, relid: int, vaCols: list[string], verbose: bool): bool {
+    let routine = "postgresImportForeignStatistics";
+    let table = remoteTable(cache, relid);
+    let server = remoteServer(cache, table.serverid);
+    if (not booleanOption(table.options, "import_stats", booleanOption(server.options, "import_stats", false))) {
+        return false;
+    }
+    let names = ImportNames(cache, table);
+    if (HasRelationExtStatistics(cache, relid)) {
+        fdwWarning(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot import statistics for foreign table " + names.quoted() +
+            " --- this foreign table has extended statistics objects", 5520, routine);
+        return false;
+    }
+    if (verbose) { fdwInfo("importing statistics for foreign table " + names.quoted(), 5530, routine); }
+    match (fetch_remote_statistics(cache, table, server, names, vaCols)) {
+        Some(stats) => { if (not import_fetched_statistics(relid, names, stats)) { return false; } }
+        None => { return false; }
+    }
+    if (verbose) { fdwInfo("finished importing statistics for foreign table " + names.quoted(), 5549, routine); }
+    return true;
+}

@@ -1,0 +1,359 @@
+@mode(host.dual)
+
+# UPDATE and DELETE statements that the other server executes by itself: the foreign scan below the ModifyTable sends
+# them and returns the rows of RETURNING. Upstream: contrib/postgres_fdw/postgres_fdw.c.
+
+from backend.executor.execnodes import (EXEC_FLAG_EXPLAIN_ONLY, TupleDesc, TupleTableSlot);
+from backend.executor.nodeSeqscan import (scanRelid);
+from backend.foreign.fdwapi import (FdwScanState, ForeignRowDeformer, ForeignScanState);
+from backend.foreign.foreign_target import (ForeignTarget);
+from backend.nodes.bitmapset import (bms_is_member);
+from backend.nodes.generated.node_enums import (CMD_DELETE, CMD_UPDATE);
+from backend.nodes.generated.nodetags import (T_Append, T_ForeignScan, T_Result, T_Var);
+from backend.nodes.generated.pathnodes import (RelOptInfo);
+from backend.nodes.generated.plannodes import (Append, ForeignScan, ModifyTable, Plan);
+from backend.nodes.generated.primnodes import (TargetEntry, Var);
+from backend.nodes.list import (listCells, list_length, list_nth);
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.value import (makeBoolean, makeString);
+from backend.optimizer.plan.modify_foreign import (UpdateTargets, get_translated_update_targetlist);
+from backend.optimizer.util.joinrel import (find_join_rel);
+from backend.optimizer.util.optnodes import (makeTargetEntry, makeVar, nodeList);
+from backend.optimizer.util.plancore import (PRoot, rtFetch);
+from backend.optimizer.util.tlist import (tlist_member);
+from backend.optimizer.util.vars import (PVC_INCLUDE_PLACEHOLDERS, pull_var_clause);
+from backend.utils.fmgr.datum import (noRef);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.executor.execEPQ import (tidWordOf);
+from backend.utils.cache.relcache import (RelationIdGetRelation);
+from contrib.postgres_fdw.connection import (GetConnection, finishPendingFetch, pgfdw_get_result,
+    pgfdw_report_error);
+from contrib.postgres_fdw.cost import (pgfdwError, fdwSession);
+from contrib.postgres_fdw.deparse import (RemoteParams, RemoteSql, deparseDirectDeleteSql, deparseDirectUpdateSql);
+from contrib.postgres_fdw.foreign_expr import (is_foreign_expr);
+from contrib.postgres_fdw.modify import (affectedRows);
+from contrib.postgres_fdw.pgfdw_info import (pgfdwInfo, remoteTable, remoteUser);
+from contrib.postgres_fdw.remote_name import (remoteColumns);
+from contrib.postgres_fdw.result_rows import (QueryParams, ResultRows, RowReader);
+from contrib.postgres_fdw.scan import (ScanRowReader, attrsNode, joinScanDesc, privateBool, privateInts, privateString);
+from interfaces.libpq.fe_exec import (PQsendQueryParams);
+from interfaces.libpq.fe_result import (PQntuples, PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGconn, PGresult);
+
+# FdwDirectModifyPrivateIndex: the items of the ForeignScan's fdw_private
+const DIRECT_SQL: int = 0;
+const DIRECT_HAS_RETURNING: int = 1;
+const DIRECT_RETRIEVED_ATTRS: int = 2;
+const DIRECT_SET_PROCESSED: int = 3;
+
+# ---------------------------------------------------------------- the plan
+
+## The `i`th plan of an Append, else the Append.
+safe func appendChild(p: Plan, i: int): Plan {
+    let a: Append = p as Append;
+    if (i >= list_length(a.appendplans)) { return p; }
+    let child: Plan = list_nth(a.appendplans, i)! as Plan;
+    return child;
+}
+
+## find_modifytable_subplan: the scan of `rtindex` that is immediately below the ModifyTable, or below an Append there.
+## (Upstream doesn't look among the Append's other plans; here the caller has the same rule.)
+safe func find_modifytable_subplan(plan: ModifyTable, rtindex: int, subplan_index: int): ForeignScan? {
+    let asPlan: Plan = plan;
+    var sub: Plan = asPlan.lefttree! as Plan;
+    if (sub.tag == T_Append) {
+        let c = appendChild(sub, subplan_index);
+        sub = c;
+    } else if (sub.tag == T_Result and sub.lefttree != None) {
+        let below: Plan = sub.lefttree! as Plan;
+        if (below.tag == T_Append) {
+            let c = appendChild(below, subplan_index);
+            sub = c;
+        }
+    }
+    if (sub.tag != T_ForeignScan) { return None; }
+    let fscan: ForeignScan = sub as ForeignScan;
+    if (not bms_is_member(rtindex, fscan.fs_base_relids)) { return None; }
+    return Some(fscan);
+}
+
+func addExpr(tlist: NodeList?, expr: Node?): NodeList? {
+    var items = listCells(tlist);
+    let tle: Node = makeTargetEntry(expr, items.length() + 1, None, false);
+    items.push(Some(tle));
+    return nodeList(items);
+}
+
+## build_remote_returning: what a direct change of a join has to return, the Vars in `returningList`.
+safe func build_remote_returning(root: PRoot, rtindex: int, returningList: NodeList?): NodeList? {
+    var tlist: NodeList? = None;
+    let l: Node = returningList!;
+    let vars = pull_var_clause(Some(l), PVC_INCLUDE_PLACEHOLDERS);
+    var wholerow = false;
+    for (x in vars) {
+        if (x!.tag != T_Var) { continue; }
+        let v: Var = x! as Var;
+        if (v.varno == rtindex and v.varattno == 0) { wholerow = true; }
+    }
+    if (wholerow) {
+        # we need all the columns of the relation
+        let cache = root.env.cache;
+        let relid = rtFetch(root, rtindex).relid;
+        let desc = heapTupleDesc(RelationIdGetRelation(cache, relid));
+        for (c in remoteColumns(cache, relid)) {
+            let i = c.attnum - 1;
+            let v: Node = makeVar(rtindex, c.attnum, desc.atttypid[i], desc.atttypmod[i], desc.attcollation[i], 0);
+            tlist = addExpr(tlist, Some(v));
+        }
+    }
+    for (x in vars) {
+        if (x!.tag == T_Var) {
+            # No need for whole-row references to the target, nor for system columns that are set locally
+            let v: Var = x! as Var;
+            if (v.varno == rtindex and v.varattno <= 0 and v.varattno != -1) { continue; }
+        }
+        if (tlist_member(x, tlist) != None) { continue; }
+        tlist = addExpr(tlist, x);
+    }
+    return tlist;
+}
+
+## rebuild_fdw_scan_tlist: `tlist` and what else the scan's list has, else setrefs will get confused.
+safe func rebuild_fdw_scan_tlist(fscan0: ForeignScan, given: NodeList?): void {
+    var fscan = fscan0;
+    var tlist = given;
+    for (n in listCells(fscan.fdw_scan_tlist)) {
+        let tle: TargetEntry = n! as TargetEntry;
+        if (tlist_member(tle.expr, tlist) == None) { tlist = addExpr(tlist, tle.expr); }
+    }
+    fscan.fdw_scan_tlist = tlist;
+}
+
+func returningOf(plan: ModifyTable, i: int): NodeList? {
+    if (plan.returningLists == None) { return None; }
+    let l: NodeList = list_nth(plan.returningLists, i)! as NodeList;
+    return Some(l);
+}
+
+## postgresPlanDirectModify.
+pub safe func postgresPlanDirectModify(root: PRoot, plan: ModifyTable, resultRelation: int, subplan_index: int): bool {
+    let operation = plan.operation;
+    if (operation != CMD_UPDATE and operation != CMD_DELETE) { return false; }
+    let found = find_modifytable_subplan(plan, resultRelation, subplan_index);
+    if (found == None) { return false; }
+    var fscan: ForeignScan = found!;
+    # It's unsafe if there are any quals that should be evaluated locally
+    if (fscan.qual != None) { return false; }
+    let isJoin = fscan.scanrelid == 0;
+    var have: RelOptInfo? = None;
+    if (isJoin) { have = find_join_rel(root, fscan.fs_relids); } else { have = root.rels[resultRelation]; }
+    let foreignrel: RelOptInfo = have!;
+    let fpinfo = pgfdwInfo(foreignrel);
+    var update = UpdateTargets();
+    if (operation == CMD_UPDATE) {
+        # The expressions of concern are the first columns of the list, one for each target column
+        update = get_translated_update_targetlist(root, resultRelation);
+        let tles = listCells(update.tlist);
+        for (var i = 0; i < update.colnos.length() and i < tles.length(); i = i + 1) {
+            if (update.colnos[i] <= 0) {
+                throw pgfdwError("system-column update is not supported", 2617, "postgresPlanDirectModify");
+            }
+            let tle: TargetEntry = tles[i]! as TargetEntry;
+            if (not is_foreign_expr(root, foreignrel, tle.expr)) { return false; }
+        }
+    }
+    # Ok, rewrite the scan so as to modify the foreign table directly
+    let remote_exprs = fpinfo.final_remote_exprs;
+    var returningList = returningOf(plan, subplan_index);
+    if (isJoin and returningList != None) {
+        # Get what RETURNING needs of the other relations too
+        returningList = build_remote_returning(root, resultRelation, returningList);
+    }
+    var params = RemoteParams(true);
+    var sql = RemoteSql();
+    if (operation == CMD_UPDATE) {
+        sql = deparseDirectUpdateSql(root, resultRelation, foreignrel, update.tlist, update.colnos, remote_exprs, params,
+            returningList);
+    } else {
+        sql = deparseDirectDeleteSql(root, resultRelation, foreignrel, remote_exprs, params, returningList);
+    }
+    fscan.operation = operation;
+    # A direct change is not executed asynchronously
+    fscan.async_capable = false;
+    fscan.resultRelation = resultRelation;
+    fscan.fdw_exprs = nodeList(params.exprs);
+    fscan.fdw_private = nodeList([Some(makeString(sql.sql)), Some(makeBoolean(sql.retrieved_attrs.length() > 0)),
+        attrsNode(sql.retrieved_attrs), Some(makeBoolean(plan.canSetTag))]);
+    if (isJoin) {
+        # No need for the outer subplan
+        fscan.lefttree = None;
+        if (returningList != None) { rebuild_fdw_scan_tlist(fscan, returningList); }
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- execution
+
+## init_returning_filter: where the target's row is in the rows of a join: for each of its columns the place in the
+## scan's list, 0 when it was not fetched (it becomes NULL); likewise the ctid.
+class TargetColumns {
+    pub var places: list[int] = [];
+    pub var ctid: int = 0;
+
+    pub safe func constructor(natts: int, tlist: NodeList?, rtindex: int, retrieved: list[int]) {
+        for (var i = 0; i < natts; i = i + 1) { self.places.push(0); }
+        var i = 0;
+        for (n in listCells(tlist)) {
+            i = i + 1;
+            let tle: TargetEntry = n! as TargetEntry;
+            if (tle.expr!.tag != T_Var or not retrieved.contains(i)) { continue; }
+            let v: Var = tle.expr! as Var;
+            if (v.varno != rtindex) { continue; }
+            if (v.varattno == -1) { self.ctid = i; }
+            if (v.varattno > 0) { self.places[v.varattno - 1] = i; }
+        }
+    }
+}
+
+## PgFdwDirectModifyState.
+class PgFdwDirectModifyState : FdwScanState {
+    pub let conn: PGconn;
+    pub let query: string;
+    pub let has_returning: bool;
+    pub let set_processed: bool;
+    pub let params: QueryParams;
+    pub var reader: RowReader;
+    ## For a join.
+    pub let columns: TargetColumns?;
+    ## The number of rows changed, -1 before the statement was sent, and what it returned.
+    pub var num_tuples: int = -1;
+    pub var rows: ResultRows;
+    pub var next_tuple: int = 0;
+
+    pub func constructor(conn: PGconn, query: string, has_returning: bool, set_processed: bool, params: QueryParams,
+            reader: RowReader, columns: TargetColumns?) {
+        super();
+        self.conn = conn;
+        self.query = query;
+        self.has_returning = has_returning;
+        self.set_processed = set_processed;
+        self.params = params;
+        self.reader = reader;
+        self.columns = columns;
+        self.rows = ResultRows(0);
+    }
+}
+
+## postgresBeginDirectModify.
+pub safe func postgresBeginDirectModify(node0: ForeignScanState, eflags: int): void {
+    # fdw_state stays None in EXPLAIN without ANALYZE
+    if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0) { return; }
+    var node = node0;
+    let plan = node.scan;
+    let cache = node.state.es_catalog;
+    # The user should match what ExecCheckPermissions() does
+    var userid = plan.checkAsUser;
+    if (userid == 0) { userid = GetUserId(); }
+    let rtindex = plan.resultRelation;
+    let relid = scanRelid(node.state, rtindex);
+    let conn = GetConnection(fdwSession(), remoteUser(cache, userid, remoteTable(cache, relid).serverid), false);
+    let attrs = privateInts(plan.fdw_private, DIRECT_RETRIEVED_ATTRS);
+    var desc: TupleDesc = node.ss_ScanTupleDesc;
+    var columns: TargetColumns? = None;
+    if (plan.scanrelid == 0) {
+        desc = joinScanDesc(node);
+        let natts = heapTupleDesc(RelationIdGetRelation(cache, relid)).natts;
+        let c = TargetColumns(natts, plan.fdw_scan_tlist, rtindex, attrs);
+        columns = Some(c);
+    }
+    let reader = ScanRowReader(desc, attrs, plan, node.state.es_range_table);
+    let st = PgFdwDirectModifyState(conn, privateString(plan.fdw_private, DIRECT_SQL),
+        privateBool(plan.fdw_private, DIRECT_HAS_RETURNING), privateBool(plan.fdw_private, DIRECT_SET_PROCESSED),
+        QueryParams(node, plan.fdw_exprs), reader, columns);
+    node.fdw_state = Some(st);
+}
+
+## execute_dml_stmt.
+safe func execute_dml_stmt(node: ForeignScanState, st0: PgFdwDirectModifyState): void {
+    var st = st0;
+    var conn = st.conn;
+    finishPendingFetch(conn);
+    let values = st.params.values(node.ps_ExprContext);
+    # The remote server infers the types of the parameters, each of which has an explicit cast (see deparse.loup)
+    if (not PQsendQueryParams(edits: conn, st.query, [], values, 0)) { throw pgfdw_report_error(None, conn, st.query); }
+    let got = pgfdw_get_result(conn);
+    var want = PGRES_COMMAND_OK;
+    if (st.has_returning) { want = PGRES_TUPLES_OK; }
+    if (PQresultStatus(got) != want) { throw pgfdw_report_error(got, conn, st.query); }
+    let res: PGresult = got!;
+    if (st.has_returning) {
+        st.num_tuples = PQntuples(res);
+        var reader = st.reader;
+        st.rows = reader.readAll(res);
+    } else {
+        st.num_tuples = affectedRows(res);
+    }
+}
+
+## apply_returning_filter: the target's row, out of a row of the join, in the target's slot for RETURNING.
+safe func targetRow(target: ForeignTarget, columns: TargetColumns, slot: TupleTableSlot): TupleTableSlot {
+    var out = TupleTableSlot(target.desc);
+    for (var i = 0; i < columns.places.length(); i = i + 1) {
+        let j = columns.places[i];
+        if (j == 0) {
+            out.setValue(i, 0, noRef(), true);
+        } else {
+            out.setValue(i, slot.values[j - 1], slot.refs[j - 1], slot.isnull[j - 1]);
+        }
+    }
+    var d = ForeignRowDeformer();
+    d.relid = target.rel.relid;
+    if (columns.ctid > 0) { d.ctid = tidWordOf(slot.refs[columns.ctid - 1]); }
+    out.setDeformer(d);
+    out.storeVirtual();
+    out.tableOid = target.rel.relid;
+    return out;
+}
+
+## postgresIterateDirectModify, get_returning_data.
+pub safe func postgresIterateDirectModify(node0: ForeignScanState): TupleTableSlot {
+    var node = node0;
+    var st: PgFdwDirectModifyState = node.fdw_state! as PgFdwDirectModifyState;
+    # If this is the first call after Begin, execute the statement
+    if (st.num_tuples == -1) { execute_dml_stmt(node, st); }
+    var target: ForeignTarget = node.target!;
+    var estate = node.state;
+    var slot = node.ss_ScanTupleSlot;
+    if (not target.hasReturning) {
+        if (st.set_processed) { estate.es_processed = estate.es_processed + st.num_tuples; }
+        if (node.instrumented) { node.instr_tuplecount = node.instr_tuplecount + (st.num_tuples as float); }
+        slot.clear();
+        return slot;
+    }
+    if (st.next_tuple >= st.num_tuples) {
+        slot.clear();
+        return slot;
+    }
+    if (st.set_processed) { estate.es_processed = estate.es_processed + 1; }
+    let i = st.next_tuple;
+    st.next_tuple = i + 1;
+    if (not st.has_returning) {
+        # "RETURNING 1" for example: a dummy row
+        for (var a = 0; a < node.ss_ScanTupleDesc.natts; a = a + 1) { slot.setValue(a, 0, noRef(), true); }
+        node.storeRow(-1);
+        target.returned = node.ss_ScanTupleSlot;
+        return node.ss_ScanTupleSlot;
+    }
+    let rows = st.rows;
+    rows.fill(i, edits: slot);
+    node.storeRow(rows.ctids[i]);
+    if (st.columns == None) {
+        target.returned = node.ss_ScanTupleSlot;
+    } else {
+        let cols: TargetColumns = st.columns!;
+        let row = targetRow(target, cols, node.ss_ScanTupleSlot);
+        target.returned = row;
+    }
+    return node.ss_ScanTupleSlot;
+}

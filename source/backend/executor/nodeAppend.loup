@@ -1,17 +1,22 @@
 @mode(host.dual)
 
-# The Append node: its subplans' rows one subplan after the other (UNION ALL), without asynchronous subplans.
+# The Append node: its subplans' rows one subplan after the other (UNION ALL), or, for foreign scans that can do so,
+# from several of them at the same time (execAsync.loup).
 # With run-time partition pruning (a PartitionPruneInfo), initial pruning leaves out subplans before they are
 # initialized, and exec pruning picks the subplans to scan on the first call after each (re)scan.
 # Upstream: src/backend/executor/nodeAppend.c (ExecInitAppend, ExecAppend, choose_next_subplan_locally,
-# ExecReScanAppend, ExecEndAppend).
+# ExecReScanAppend, ExecEndAppend, ExecAppendAsync*, classify_matching_subplans).
 
 from backend.nodes.nodes import (Node, Bitmapset);
 from backend.nodes.list import (listCells, list_nth);
 from backend.nodes.bitmapset import (bms_is_member, bms_members);
-from backend.nodes.generated.plannodes import (Append);
+from backend.foreign.fdwapi import (AsyncQueue, AsyncRequest, AsyncWaitSet, ForeignScanState);
+from backend.nodes.generated.plannodes import (Append, Plan);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (PgError, makeError);
 from backend.executor.execnodes import (PlanState, EState, TupleTableSlot, ExecProcNode, ExecReScanChild,
     UpdateChangedParamSet);
+from backend.executor.execAsync import (ExecAsyncConfigureWait, ExecAsyncNotify, ExecAsyncRequest, waitForAsyncEvents);
 from backend.executor.execScan import (ExecInitResultTupleSlotTL);
 from backend.executor.execPartitionPrune import (PartitionPruneState, ExecInitPartitionExecPruning,
     ExecFindMatchingSubPlans);
@@ -23,6 +28,14 @@ pub class AppendState : PlanState {
     var validIdentified: bool = true;
     var validPos: int = -1;
     var prune: PartitionPruneState?;
+    ## The asynchronous subplans' requests, by subplan; `valid` has only the others when there are any.
+    var requests: list[AsyncRequest] = [];
+    ## The subplans among them that are to be scanned (as_valid_asyncplans).
+    var validAsync: list[int] = [];
+    var queue: AsyncQueue = AsyncQueue();
+    ## as_begun, as_syncdone
+    var begun: bool = false;
+    var syncdone: bool = false;
 
     pub func constructor(plan: Node?, estate: EState) {
         super(plan, estate);
@@ -35,6 +48,28 @@ pub class AppendState : PlanState {
     pub modifier func addPlan(p: PlanState): void { self.appendplans.push(p); }
 
     pub modifier func setValid(v: list[int]): void { self.valid = v; }
+
+    ## The subplan `index` will be scanned asynchronously.
+    pub safe modifier func addAsync(index: int): void {
+        let p = self.appendplans[index];
+        let requestee: ForeignScanState = p as ForeignScanState;
+        let q = self.queue;
+        self.requests.push(AsyncRequest(q, requestee, index));
+    }
+
+    ## classify_matching_subplans, once the subplans to scan are known.
+    pub modifier func classify(): void {
+        if (self.requests.length() == 0 or not self.validIdentified) { return; }
+        var sync: list[int] = [];
+        var concurrent: list[int] = [];
+        for (v in self.valid) {
+            var found = false;
+            for (r in self.requests) { if (r.index == v) { found = true; } }
+            if (found) { concurrent.push(v); } else { sync.push(v); }
+        }
+        self.valid = sync;
+        self.validAsync = concurrent;
+    }
 
     pub modifier func setPrune(ps: PartitionPruneState, identified: bool): void {
         self.prune = Some(ps);
@@ -56,8 +91,136 @@ pub class AppendState : PlanState {
         self.validPos = 0;
     }
 
+    safe func request(index: int): AsyncRequest {
+        for (r in self.requests) { if (r.index == index) { return r; } }
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "subplan " + index.to_string() + " is not asynchronous",
+            "nodeAppend.loup", 0, "request"));
+    }
+
+    ## ExecAppendAsyncBegin.
+    safe modifier func asyncBegin(): void {
+        if (not self.validIdentified) {
+            self.identifyValid();
+            self.classify();
+        }
+        self.syncdone = self.valid.length() == 0;
+        var q = self.queue;
+        q.nremain = self.validAsync.length();
+        for (i in self.validAsync) { ExecAsyncRequest(self.request(i)); }
+    }
+
+    ## choose_next_subplan_locally; false when there is none left.
+    safe modifier func nextSync(): bool {
+        if (self.syncdone) { return false; }
+        self.validPos = self.validPos + 1;
+        if (self.validPos < self.valid.length()) { return true; }
+        self.syncdone = true;
+        return false;
+    }
+
+    ## ExecAppendAsyncRequest: a row that has arrived, or arrives at once.
+    safe modifier func asyncRequest(): TupleTableSlot? {
+        var q = self.queue;
+        if (q.needrequest.length() == 0) { return None; }
+        # Rows that have not been returned yet go first
+        if (q.results.length() == 0) {
+            let need = q.needrequest;
+            q.needrequest = [];
+            for (i in need) { ExecAsyncRequest(self.request(i)); }
+        }
+        return self.takeResult();
+    }
+
+    safe modifier func takeResult(): TupleTableSlot? {
+        var q = self.queue;
+        let n = q.results.length();
+        if (n == 0) { return None; }
+        let slot = q.results[n - 1];
+        var rest: list[TupleTableSlot] = [];
+        for (var i = 0; i < n - 1; i = i + 1) { rest.push(q.results[i]); }
+        q.results = rest;
+        return Some(slot);
+    }
+
+    ## ExecAppendAsyncGetNext; None when a synchronous subplan is next.
+    safe modifier func asyncGetNext(): TupleTableSlot? {
+        let first = self.asyncRequest();
+        if (first != None) { return first; }
+        let q = self.queue;
+        while (q.nremain > 0) {
+            self.asyncEventWait();
+            let r = self.asyncRequest();
+            if (r != None) { return r; }
+            if (not self.syncdone) { return None; }
+        }
+        if (not self.syncdone) { return None; }
+        self.ps_ResultTupleSlot.clear();
+        return Some(self.ps_ResultTupleSlot);
+    }
+
+    ## ExecAppendAsyncEventWait: waits when there is nothing else to do, else only looks.
+    safe modifier func asyncEventWait(): void {
+        let set = AsyncWaitSet();
+        for (r in self.requests) { if (r.callback_pending) { ExecAsyncConfigureWait(r, set); } }
+        for (a in waitForAsyncEvents(set, self.syncdone)) {
+            var areq = a;
+            if (areq.callback_pending) {
+                # before the callback, which may set it again
+                areq.callback_pending = false;
+                ExecAsyncNotify(areq);
+            }
+        }
+    }
+
+    ## ExecAppendAsyncReset: finishes the requests that are pending, and forgets their rows.
+    safe modifier func asyncReset(): void {
+        self.syncdone = true;
+        var q = self.queue;
+        while (true) {
+            # Rows that we have would keep postgres_fdw from waiting for the others
+            q.results = [];
+            q.needrequest = [];
+            var found = false;
+            for (r in self.requests) { if (r.callback_pending) { found = true; } }
+            if (not found) { break; }
+            self.asyncEventWait();
+        }
+        for (r in self.requests) {
+            var areq = r;
+            areq.request_complete = false;
+            areq.result = None;
+        }
+        q.nremain = 0;
+    }
+
+    ## ExecAppend with asynchronous subplans.
+    safe modifier func execAsync(): TupleTableSlot {
+        let q = self.queue;
+        if (not self.begun) {
+            self.begun = true;
+            self.asyncBegin();
+            self.validPos = -1;
+            self.nextSync();
+        }
+        while (true) {
+            if (self.syncdone or q.needrequest.length() > 0) {
+                match (self.asyncGetNext()) {
+                    Some(slot) => { return slot; }
+                    None => {}
+                }
+            }
+            let slot = ExecProcNode(self.appendplans[self.valid[self.validPos]]);
+            if (not slot.empty) { return slot; }
+            # This may drain the remaining asynchronous subplans, so it comes before the test for the end
+            if (q.nremain > 0) { self.asyncEventWait(); }
+            self.nextSync();
+        }
+        return self.ps_ResultTupleSlot;
+    }
+
     ## ExecAppend.
     override pub safe modifier func exec(): TupleTableSlot {
+        if (self.requests.length() > 0) { return self.execAsync(); }
         if (self.appendplans.length() > 0) {
             if (self.validPos < 0) { self.identifyValid(); }
             while (self.validPos < self.valid.length()) {
@@ -71,6 +234,7 @@ pub class AppendState : PlanState {
     }
 
     override pub safe modifier func rescan(): void {
+        if (self.requests.length() > 0) { self.asyncReset(); }
         # the Params exec pruning used changed: pick the subplans again
         match (self.prune) {
             Some(ps) => {
@@ -79,6 +243,7 @@ pub class AppendState : PlanState {
                 if (overlap) {
                     self.validIdentified = false;
                     self.valid = [];
+                    self.validAsync = [];
                 }
             }
             None => { }
@@ -89,6 +254,8 @@ pub class AppendState : PlanState {
             ExecReScanChild(sub);
         }
         self.validPos = -1;
+        self.begun = false;
+        self.syncdone = false;
     }
 
     override pub safe modifier func setTupleBound(n: int): void {
@@ -98,6 +265,14 @@ pub class AppendState : PlanState {
     override pub safe modifier func end(): void {
         for (var i = 0; i < self.appendplans.length(); i = i + 1) { self.appendplans[i].end(); }
     }
+}
+
+## EvalPlanQual treats asynchronous subplans as the others.
+safe func addSubplan(st0: AppendState, node: Node?, ps: PlanState): void {
+    var st = st0;
+    st.addPlan(ps);
+    let plan: Plan = node! as Plan;
+    if (plan.async_capable and st.state.es_epq == None) { st.addAsync(st.subplans().length() - 1); }
 }
 
 ## ExecInitAppend.
@@ -111,7 +286,7 @@ pub safe func ExecInitAppend(node: Node, estate: EState, eflags: int): PlanState
         # (EXPLAIN (GENERIC_PLAN) never runs the executor here)
         let r = ExecInitPartitionExecPruning(st, estate, plans.length(), a.part_prune_index, false);
         let ps = r.state;
-        for (i in r.validsubplans) { st.addPlan(f(plans[i], estate, eflags)); }
+        for (i in r.validsubplans) { addSubplan(st, plans[i], f(plans[i], estate, eflags)); }
         var valid: list[int] = [];
         for (var i = 0; i < r.validsubplans.length(); i = i + 1) { valid.push(i); }
         st.setValid(valid);
@@ -120,11 +295,12 @@ pub safe func ExecInitAppend(node: Node, estate: EState, eflags: int): PlanState
         var valid: list[int] = [];
         var i = 0;
         for (p in plans) {
-            st.addPlan(f(p, estate, eflags));
+            addSubplan(st, p, f(p, estate, eflags));
             valid.push(i);
             i = i + 1;
         }
         st.setValid(valid);
     }
+    st.classify();
     return st;
 }

@@ -1,0 +1,659 @@
+@mode(host.dual)
+
+# The scan of a foreign table, join or aggregation: its plan node, its execution through a remote cursor and its lines
+# in EXPLAIN. Upstream: contrib/postgres_fdw/postgres_fdw.c. Not done: asynchronous execution.
+
+from backend.catalog.generated.pg_type_d import (RECORDOID);
+from backend.executor.execAsync import (ExecAsyncRequestDone, ExecAsyncRequestPending, ExecAsyncResponse);
+from backend.executor.execnodes import (EXEC_FLAG_EXPLAIN_ONLY, ExecCopySlot, ExecProcNode, PlanState, TupleDesc,
+    TupleTableSlot);
+from backend.executor.nodeSeqscan import (scanRelid);
+from backend.foreign.fdwapi import (AsyncEvent, AsyncRequest, AsyncWaitSet, ExplainField, FdwScanState, ForeignExplain,
+    ForeignScanState);
+from backend.libpq.be_fe_helpers import (libpqsrvWaitReadable);
+from backend.nodes.bitmapset import (bms_next_member);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.generated.node_enums import (CMD_SELECT, JOIN_INNER, RTE_RELATION);
+from backend.nodes.generated.nodetags import (T_HashJoin, T_IntList, T_MergeJoin, T_NestLoop, T_Var);
+from backend.nodes.generated.parsenodes import (RangeTblEntry);
+from backend.nodes.generated.pathnodes import (ForeignPath, RelOptInfo);
+from backend.nodes.generated.plannodes import (ForeignScan, Join, Plan);
+from backend.nodes.generated.primnodes import (Alias, TargetEntry, Var);
+from backend.nodes.generated.value import (Boolean, Integer, StringValue);
+from backend.nodes.list import (listCells, listInts, list_length, list_nth, makeScalarList);
+from backend.nodes.nodes import (Node, NodeList);
+from backend.nodes.value import (makeInteger, makeString);
+from backend.optimizer.plan.createplan import (change_plan_targetlist, extract_actual_clauses);
+from backend.optimizer.util.optnodes import (nodeList);
+from backend.optimizer.util.pathnode_foreign import (make_foreignscan);
+from backend.optimizer.util.plancore import (PRoot);
+from backend.optimizer.util.restrictinfo import (rinfos);
+from backend.utils.adt.ruleutils import (get_namespace_name_or_temp);
+from backend.utils.adt.ruleutils_quote import (quote_identifier);
+from backend.utils.cache.lsyscache import (get_rel_name, get_rel_namespace, get_rel_type_id);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.init.miscinit import (GetUserId);
+from contrib.postgres_fdw.connection import (GetConnection, GetCursorNumber, PendingFetch, finishPendingFetch, pendingFetch,
+    pgfdw_exec_query, pgfdw_get_result, pgfdw_report_error, setPendingFetch);
+from contrib.postgres_fdw.cost import (build_tlist_to_deparse, fdwSession, isJoinRelation, isSimpleRelation);
+from contrib.postgres_fdw.deparse import (RemoteParams, SelectSpec, deparseSelectStmtForRel);
+from contrib.postgres_fdw.foreign_expr import (isUpperRel, is_foreign_expr);
+from contrib.postgres_fdw.pgfdw_info import (pgfdwInfo, remoteTable, remoteUser);
+from contrib.postgres_fdw.result_rows import (QueryParams, ResultRows, RowReader, columnPlace, expressionPlace,
+    wholeRowPlace);
+from interfaces.libpq.fe_connect import (PQserverVersion);
+from interfaces.libpq.fe_exec import (PQconsumeInput, PQsendQuery, PQsendQueryParams);
+from interfaces.libpq.fe_result import (PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGconn, PGresult);
+
+# FdwScanPrivateIndex: the items of a ForeignScan's fdw_private
+const SCAN_SELECT_SQL: int = 0;
+const SCAN_RETRIEVED_ATTRS: int = 1;
+const SCAN_FETCH_SIZE: int = 2;
+const SCAN_RELATIONS: int = 3;
+
+# ---------------------------------------------------------------- the plan
+
+pub safe func privateString(l: NodeList?, i: int): string {
+    let s: StringValue = list_nth(l, i)! as StringValue;
+    return s.sval ?? "";
+}
+
+pub safe func privateBool(l: NodeList?, i: int): bool {
+    let b: Boolean = list_nth(l, i)! as Boolean;
+    return b.boolval;
+}
+
+pub safe func privateInts(l: NodeList?, i: int): list[int] {
+    let n = list_nth(l, i);
+    if (n == None) { return []; }
+    let ints: NodeList = n! as NodeList;
+    return listInts(Some(ints));
+}
+
+## An integer list as a list's element.
+pub safe func attrsNode(ints: list[int]): Node? {
+    let l = makeScalarList(T_IntList, ints);
+    if (l == None) { return None; }
+    let n: Node = l!;
+    return Some(n);
+}
+
+func hasMember(l: NodeList?, n: Node): bool {
+    for (x in listCells(l)) { if (x! == n) { return true; } }
+    return false;
+}
+
+## list_delete: without the first member that is equal to `n`.
+func listWithout(l: NodeList?, n: Node?): NodeList? {
+    var out: list[Node?] = [];
+    var gone = false;
+    for (x in listCells(l)) {
+        if (gone) {
+            out.push(x);
+        } else if (equal(x, n)) {
+            gone = true;
+        } else {
+            out.push(x);
+        }
+    }
+    return nodeList(out);
+}
+
+## Takes the local conditions out of the outer plan's quals, lest they be evaluated twice.
+safe func removeLocalQuals(outer: Plan, local_exprs: NodeList?): void {
+    var o = outer;
+    for (q in listCells(local_exprs)) {
+        o.qual = listWithout(o.qual, q);
+        if (o.tag == T_NestLoop or o.tag == T_MergeJoin or o.tag == T_HashJoin) {
+            var j: Join = o as Join;
+            if (j.jointype == JOIN_INNER) { j.joinqual = listWithout(j.joinqual, q); }
+        }
+    }
+}
+
+## postgresGetForeignPlan.
+pub safe func postgresGetForeignPlan(root: PRoot, foreignrel: RelOptInfo, best_path: ForeignPath, tlist: NodeList?,
+        scan_clauses: NodeList?, outer_plan0: Plan?): ForeignScan {
+    var fpinfo = pgfdwInfo(foreignrel);
+    var spec = SelectSpec();
+    # from postgresGetForeignUpperPaths
+    if (list_length(best_path.fdw_private) > 0) {
+        spec.has_final_sort = privateBool(best_path.fdw_private, 0);
+        spec.has_limit = privateBool(best_path.fdw_private, 1);
+    }
+    var scan_relid = 0;
+    var remote_exprs: NodeList? = None;
+    var local_exprs: NodeList? = None;
+    var recheck: NodeList? = None;
+    var outer_plan: Plan? = outer_plan0;
+    if (isSimpleRelation(foreignrel)) {
+        scan_relid = foreignrel.relid;
+        # What is in neither of the lists that classifyConditions made is a join clause
+        var remote: list[Node?] = [];
+        var here: list[Node?] = [];
+        for (ri in rinfos(scan_clauses)) {
+            # Ignore any pseudoconstants, they're dealt with elsewhere
+            if (ri.pseudoconstant) { continue; }
+            if (hasMember(fpinfo.remote_conds, ri)) {
+                remote.push(ri.clause);
+            } else if (hasMember(fpinfo.local_conds, ri)) {
+                here.push(ri.clause);
+            } else if (is_foreign_expr(root, foreignrel, ri.clause)) {
+                remote.push(ri.clause);
+            } else {
+                here.push(ri.clause);
+            }
+        }
+        remote_exprs = nodeList(remote);
+        local_exprs = nodeList(here);
+        # An EvalPlanQual recheck should recheck all the remote quals
+        recheck = remote_exprs;
+    } else {
+        # A join or upper relation has no scan_clauses. It needs no recheck quals either: a join's is handled by its
+        # outer plan, and SELECT FOR UPDATE is not allowed with grouping.
+        remote_exprs = extract_actual_clauses(fpinfo.remote_conds, false);
+        local_exprs = extract_actual_clauses(fpinfo.local_conds, false);
+        spec.tlist = build_tlist_to_deparse(foreignrel);
+        # The outer plan has to produce the scan tuple
+        if (outer_plan0 != None) {
+            let o: Plan = outer_plan0!;
+            removeLocalQuals(o, local_exprs);
+            let changed: Plan = change_plan_targetlist(o, spec.tlist, best_path.parallel_safe);
+            outer_plan = keptPlan(changed);
+        }
+    }
+    spec.remote_conds = remote_exprs;
+    spec.pathkeys = best_path.pathkeys;
+    var params = RemoteParams(true);
+    let sql = deparseSelectStmtForRel(root, foreignrel, spec, params);
+    # for postgresPlanDirectModify
+    fpinfo.final_remote_exprs = remote_exprs;
+    var items: list[Node?] = [Some(makeString(sql.sql)), attrsNode(sql.retrieved_attrs),
+        Some(makeInteger(fpinfo.fetch_size))];
+    if (isJoinRelation(foreignrel) or isUpperRel(foreignrel)) { items.push(Some(makeString(fpinfo.relation_name))); }
+    return make_foreignscan(tlist, local_exprs, scan_relid, nodeList(params.exprs), nodeList(items), spec.tlist,
+        recheck, outer_plan);
+}
+
+func keptPlan(p: Plan): Plan? { return Some(p); }
+
+# ---------------------------------------------------------------- execution
+
+## PgFdwScanState.
+class PgFdwScanState : FdwScanState {
+    ## The SELECT command.
+    pub let query: string;
+    pub let fetch_size: int;
+    pub let conn: PGconn;
+    pub let cursor_number: int;
+    pub var cursor_exists: bool = false;
+    pub let params: QueryParams;
+    pub var reader: RowReader;
+    ## The rows of the last fetch, and the next one to return.
+    pub var tuples: ResultRows;
+    pub var next_tuple: int = 0;
+    ## Min(# of fetches done, 2)
+    pub var fetch_ct_2: int = 0;
+    ## true if last fetch reached EOF
+    pub var eof_reached: bool = false;
+    pub var async_capable: bool = false;
+
+    pub func constructor(query: string, fetch_size: int, conn: PGconn, cursor_number: int, params: QueryParams,
+            reader: RowReader) {
+        super();
+        self.query = query;
+        self.fetch_size = fetch_size;
+        self.conn = conn;
+        self.cursor_number = cursor_number;
+        self.params = params;
+        self.reader = reader;
+        self.tuples = ResultRows(0);
+    }
+
+    ## Before the first fetch from a cursor.
+    pub safe modifier func forgetRows(): void {
+        self.tuples = ResultRows(0);
+        self.next_tuple = 0;
+        self.fetch_ct_2 = 0;
+        self.eof_reached = false;
+    }
+
+    pub func fetchCommand(): string { return "FETCH " + self.fetch_size.to_string() + " FROM " + self.cursorName(); }
+
+    ## Whether all rows of the last fetch have been returned.
+    pub func empty(): bool { return self.next_tuple >= self.tuples.ntuples; }
+
+    pub func cursorName(): string { return "c" + self.cursor_number.to_string(); }
+}
+
+safe func scanStateOf(node: ForeignScanState): PgFdwScanState? {
+    if (node.fdw_state == None) { return None; }
+    let s: PgFdwScanState = node.fdw_state! as PgFdwScanState;
+    return Some(s);
+}
+
+## The rows of a scan: errors name the query's aliases.
+pub class ScanRowReader : RowReader {
+    let scan: ForeignScan;
+    let rtable: NodeList?;
+
+    pub func constructor(desc: TupleDesc, retrieved_attrs: list[int], scan: ForeignScan, rtable: NodeList?) {
+        super(desc, retrieved_attrs);
+        self.scan = scan;
+        self.rtable = rtable;
+    }
+
+    override pub safe func place(attno: int): string {
+        var varno = 0;
+        var colno = 0;
+        if (self.scan.scanrelid > 0) {
+            varno = self.scan.scanrelid;
+            colno = attno;
+        } else {
+            # a foreign join; there is nothing to tell about an expression
+            let tle: TargetEntry = list_nth(self.scan.fdw_scan_tlist, attno - 1)! as TargetEntry;
+            if (tle.expr!.tag == T_Var) {
+                let v: Var = tle.expr! as Var;
+                varno = v.varno;
+                colno = v.varattno;
+            }
+        }
+        if (varno > 0) {
+            let rte: RangeTblEntry = list_nth(self.rtable, varno - 1)! as RangeTblEntry;
+            let eref: Alias = rte.eref! as Alias;
+            let relname = eref.aliasname ?? "";
+            if (colno == 0) { return wholeRowPlace(relname); }
+            if (colno > 0 and colno <= list_length(eref.colnames)) {
+                return columnPlace(privateString(eref.colnames, colno - 1), relname);
+            }
+            if (colno == -1) { return columnPlace("ctid", relname); }
+        }
+        return expressionPlace(attno);
+    }
+}
+
+## get_tupdesc_for_join_scan_tuples: the scan slot's row type, with the tables' types in place of RECORD for whole-row
+## Vars, so that their values can be read.
+pub safe func joinScanDesc(node: ForeignScanState): TupleDesc {
+    let have = node.ss_ScanTupleDesc;
+    let cells = listCells(node.scan.fdw_scan_tlist);
+    var desc = TupleDesc();
+    for (var i = 0; i < have.natts; i = i + 1) {
+        var typid = have.atttypid[i];
+        if (typid == RECORDOID and have.atttypmod[i] < 0) {
+            let tle: TargetEntry = cells[i]! as TargetEntry;
+            if (tle.expr!.tag == T_Var) {
+                let v: Var = tle.expr! as Var;
+                if (v.varattno == 0) {
+                    let rte: RangeTblEntry = list_nth(node.state.es_range_table, v.varno - 1)! as RangeTblEntry;
+                    if (rte.rtekind == RTE_RELATION) {
+                        let t = get_rel_type_id(node.state.es_catalog, rte.relid);
+                        if (t != 0) { typid = t; }
+                    }
+                }
+            }
+        }
+        desc.addAttr(have.attname[i], typid, have.atttypmod[i], have.attcollation[i]);
+    }
+    return desc;
+}
+
+## postgresBeginForeignScan.
+pub safe func postgresBeginForeignScan(node0: ForeignScanState, eflags: int): void {
+    # fdw_state stays None in EXPLAIN without ANALYZE
+    if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0) { return; }
+    var node = node0;
+    let plan = node.scan;
+    let cache = node.state.es_catalog;
+    # The user should match what ExecCheckPermissions() does
+    var userid = plan.checkAsUser;
+    if (userid == 0) { userid = GetUserId(); }
+    var rtindex = plan.scanrelid;
+    if (rtindex == 0) { rtindex = bms_next_member(plan.fs_base_relids, -1); }
+    let table = remoteTable(cache, scanRelid(node.state, rtindex));
+    let sess = fdwSession();
+    let conn = GetConnection(sess, remoteUser(cache, userid, table.serverid), false);
+    let attrs = privateInts(plan.fdw_private, SCAN_RETRIEVED_ATTRS);
+    var desc = node.ss_ScanTupleDesc;
+    if (plan.scanrelid == 0) { desc = joinScanDesc(node); }
+    let reader = ScanRowReader(desc, attrs, plan, node.state.es_range_table);
+    let size: Integer = list_nth(plan.fdw_private, SCAN_FETCH_SIZE)! as Integer;
+    var st = PgFdwScanState(privateString(plan.fdw_private, SCAN_SELECT_SQL), size.ival, conn, GetCursorNumber(sess),
+        QueryParams(node, plan.fdw_exprs), reader);
+    st.async_capable = node.async_capable;
+    node.fdw_state = Some(st);
+}
+
+## create_cursor: with the current parameter values.
+safe func create_cursor(node: ForeignScanState, st0: PgFdwScanState): void {
+    var st = st0;
+    var conn = st.conn;
+    finishPendingFetch(conn);
+    let values = st.params.values(node.ps_ExprContext);
+    let sql = "DECLARE " + st.cursorName() + " CURSOR FOR\n" + st.query;
+    # The remote server infers the types of the parameters, each of which has an explicit cast (see deparse.loup)
+    if (not PQsendQueryParams(edits: conn, sql, [], values, 0)) { throw pgfdw_report_error(None, conn, sql); }
+    let res = pgfdw_get_result(conn);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) { throw pgfdw_report_error(res, conn, st.query); }
+    st.cursor_exists = true;
+    st.forgetRows();
+}
+
+## fetch_more_data.
+safe func fetch_more_data(st0: PgFdwScanState): void {
+    var st = st0;
+    let conn = st.conn;
+    var res: PGresult? = None;
+    # An asynchronous scan has sent its FETCH already (fetch_more_data_begin)
+    if (st.async_capable) { res = pgfdw_get_result(conn); } else { res = pgfdw_exec_query(conn, st.fetchCommand()); }
+    # On error, report the original query, not the FETCH
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) { throw pgfdw_report_error(res, conn, st.query); }
+    if (st.async_capable) { setPendingFetch(conn, []); }
+    var reader = st.reader;
+    let rows = reader.readAll(res!);
+    st.tuples = rows;
+    st.next_tuple = 0;
+    if (st.fetch_ct_2 < 2) { st.fetch_ct_2 = st.fetch_ct_2 + 1; }
+    # Must be EOF if we didn't get as many tuples as we asked for
+    st.eof_reached = rows.ntuples < st.fetch_size;
+}
+
+## postgresIterateForeignScan.
+pub safe func postgresIterateForeignScan(node0: ForeignScanState): TupleTableSlot {
+    var node = node0;
+    var st: PgFdwScanState = node.fdw_state! as PgFdwScanState;
+    if (not st.cursor_exists) { create_cursor(node, st); }
+    var slot = node.ss_ScanTupleSlot;
+    if (st.next_tuple >= st.tuples.ntuples) {
+        # No point in another fetch if we already detected EOF, though
+        if (not st.eof_reached) { fetch_more_data(st); }
+        if (st.next_tuple >= st.tuples.ntuples) {
+            slot.clear();
+            return slot;
+        }
+    }
+    let i = st.next_tuple;
+    let rows = st.tuples;
+    rows.fill(i, edits: slot);
+    st.next_tuple = i + 1;
+    node.storeRow(rows.ctids[i]);
+    return node.ss_ScanTupleSlot;
+}
+
+## A command on the cursor.
+safe func cursorCommand(st: PgFdwScanState, command: string): void {
+    let conn = st.conn;
+    let sql = command + " " + st.cursorName();
+    let res = pgfdw_exec_query(conn, sql);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) { throw pgfdw_report_error(res, conn, sql); }
+}
+
+## postgresReScanForeignScan.
+pub safe func postgresReScanForeignScan(node: ForeignScanState): void {
+    let have = scanStateOf(node);
+    if (have == None) { return; }
+    var st: PgFdwScanState = have!;
+    # If we haven't created the cursor yet, nothing to do
+    if (not st.cursor_exists) { return; }
+    if (node.chgParam.length() > 0) {
+        # parameters have changed: a new cursor
+        st.cursor_exists = false;
+        cursorCommand(st, "CLOSE");
+    } else if (st.fetch_ct_2 > 1) {
+        # From version 15 on rewind is only allowed for scrollable cursors, and we can't check whether it is one
+        if (PQserverVersion(st.conn) < 150000) {
+            cursorCommand(st, "MOVE BACKWARD ALL IN");
+        } else {
+            st.cursor_exists = false;
+            cursorCommand(st, "CLOSE");
+        }
+    } else {
+        # Easy: just rescan what we already have in memory, if anything
+        st.next_tuple = 0;
+        return;
+    }
+    # Now force a fresh FETCH
+    st.forgetRows();
+}
+
+## postgresEndForeignScan.
+pub safe func postgresEndForeignScan(node: ForeignScanState): void {
+    let have = scanStateOf(node);
+    # we are in EXPLAIN; nothing to do
+    if (have == None) { return; }
+    var st: PgFdwScanState = have!;
+    # Close the cursor if open, to prevent accumulation of cursors
+    if (st.cursor_exists) {
+        st.cursor_exists = false;
+        cursorCommand(st, "CLOSE");
+    }
+}
+
+## postgresRecheckForeignScan: a foreign join's local plan makes the row again.
+pub safe func postgresRecheckForeignScan(node: ForeignScanState, slot0: TupleTableSlot): bool {
+    # For base foreign relations, it suffices to set fdw_recheck_quals
+    if (node.scan.scanrelid > 0) { return true; }
+    let outer: PlanState = node.lefttree!;
+    var result = ExecProcNode(outer);
+    if (result.empty) { return false; }
+    var slot = slot0;
+    ExecCopySlot(edits: slot, edits: result);
+    return true;
+}
+
+# ---------------------------------------------------------------- asynchronous execution
+
+safe func requestState(areq: AsyncRequest): PgFdwScanState {
+    let node = areq.requestee;
+    let st: PgFdwScanState = node.fdw_state! as PgFdwScanState;
+    return st;
+}
+
+## process_pending_request.
+class PendingScan : PendingFetch {
+    pub let areq: AsyncRequest;
+
+    pub func constructor(areq: AsyncRequest) {
+        super();
+        self.areq = areq;
+    }
+
+    override pub safe func finish(): void {
+        var areq = self.areq;
+        let st = requestState(areq);
+        fetch_more_data(st);
+        # No rows means the end of the data. Else the request is completed when the Append asks for it
+        # (postgresForeignAsyncConfigureWait, postgresForeignAsyncNotify)
+        if (st.empty()) {
+            areq.callback_pending = false;
+            ExecAsyncRequestDone(areq, None);
+            ExecAsyncResponse(areq);
+        }
+    }
+}
+
+## The request whose FETCH is under way on the scan's connection.
+safe func requestUnderWay(st: PgFdwScanState): AsyncRequest? {
+    let have = pendingFetch(st.conn);
+    if (have == None) { return None; }
+    let p: PendingScan = have! as PendingScan;
+    let areq = p.areq;
+    return Some(areq);
+}
+
+## fetch_more_data_begin.
+safe func fetch_more_data_begin(areq: AsyncRequest): void {
+    let st = requestState(areq);
+    var conn = st.conn;
+    # Create the cursor synchronously
+    if (not st.cursor_exists) { create_cursor(areq.requestee, st); }
+    if (not PQsendQuery(edits: conn, st.fetchCommand())) { throw pgfdw_report_error(None, conn, st.query); }
+    let p: PendingFetch = PendingScan(areq);
+    setPendingFetch(conn, [p]);
+}
+
+## produce_tuple_asynchronously: the next row, or else a new FETCH if `fetch` says so and no other is under way.
+safe func produce_tuple_asynchronously(areq: AsyncRequest, fetch: bool): void {
+    let st = requestState(areq);
+    if (not st.empty()) {
+        var node = areq.requestee;
+        let slot = node.exec();
+        if (not slot.empty) {
+            ExecAsyncRequestDone(areq, Some(slot));
+            return;
+        }
+    }
+    # We have run out of rows
+    if (st.eof_reached) {
+        ExecAsyncRequestDone(areq, None);
+        return;
+    }
+    let busy = requestUnderWay(st) != None;
+    ExecAsyncRequestPending(areq);
+    if (fetch and not busy) { fetch_more_data_begin(areq); }
+}
+
+## complete_pending_request.
+safe func complete_pending_request(areq0: AsyncRequest): void {
+    var areq = areq0;
+    # Unlike for AsyncNotify, this is all done here
+    areq.callback_pending = false;
+    produce_tuple_asynchronously(areq, false);
+    ExecAsyncResponse(areq);
+    var node = areq.requestee;
+    if (node.instrumented and areq.hasRow()) { node.instr_tuplecount = node.instr_tuplecount + 1.0; }
+}
+
+## The connection's socket can be read.
+class ResultEvent : AsyncEvent {
+    let conn: PGconn;
+
+    pub func constructor(areq: AsyncRequest, conn: PGconn) {
+        super(areq);
+        self.conn = conn;
+    }
+
+    override pub safe func ready(timeoutMs: int): bool {
+        return libpqsrvWaitReadable(self.conn, "AppendReady", timeoutMs);
+    }
+}
+
+pub safe func postgresForeignAsyncRequest(areq: AsyncRequest): void { produce_tuple_asynchronously(areq, true); }
+
+## postgresForeignAsyncConfigureWait.
+pub safe func postgresForeignAsyncConfigureWait(areq: AsyncRequest, set0: AsyncWaitSet): void {
+    var set = set0;
+    let st = requestState(areq);
+    let queue = areq.queue;
+    # The request that was under way when we got here, as upstream
+    let pending = requestUnderWay(st);
+    # Another scan may have read our rows (PendingScan.finish)
+    if (not st.empty()) {
+        complete_pending_request(areq);
+        if (areq.request_complete) { return; }
+    }
+    if (pending == None) {
+        fetch_more_data_begin(areq);
+    } else {
+        let other: AsyncRequest = pending!;
+        if (other.queue != queue) {
+            # Another Append made it, and may not need its rows any more: leave it alone as long as this one has
+            # something else to do or to wait for
+            if (queue.needrequest.length() > 0 or set.events.length() > 0) { return; }
+            finishPendingFetch(st.conn);
+            fetch_more_data_begin(areq);
+        } else if (other != areq) {
+            # Another scan of the same Append made it, which waits for it
+            return;
+        }
+    }
+    let e: AsyncEvent = ResultEvent(areq, st.conn);
+    set.events.push(e);
+}
+
+## postgresForeignAsyncNotify.
+pub safe func postgresForeignAsyncNotify(areq: AsyncRequest): void {
+    let st = requestState(areq);
+    # Another scan may have read our rows
+    if (st.empty()) {
+        var conn = st.conn;
+        if (not PQconsumeInput(edits: conn)) { throw pgfdw_report_error(None, conn, st.query); }
+        fetch_more_data(st);
+    }
+    produce_tuple_asynchronously(areq, true);
+}
+
+# ---------------------------------------------------------------- EXPLAIN
+
+func isDecimalByte(c: int): bool { return c >= 48 and c <= 57; }
+
+## "(1) LEFT JOIN (2)" in parts: the texts between the numbers (one more than there are numbers), and the numbers.
+class RelationsText {
+    pub var texts: list[string] = [];
+    pub var numbers: list[int] = [];
+
+    pub func constructor(raw: string) {
+        var text = "";
+        var i = 0;
+        let n = raw.byteLength();
+        while (i < n) {
+            if (not isDecimalByte(raw.byteAt(i))) {
+                text = text + raw.substring(i, i + 1);
+                i = i + 1;
+                continue;
+            }
+            var v = 0;
+            while (i < n and isDecimalByte(raw.byteAt(i))) {
+                v = v * 10 + raw.byteAt(i) - 48;
+                i = i + 1;
+            }
+            self.texts.push(text);
+            self.numbers.push(v);
+            text = "";
+        }
+        self.texts.push(text);
+    }
+}
+
+## The relations of a foreign join or upper relation, with the names that EXPLAIN gave them.
+safe func explainRelations(cache: SysCache, plan: ForeignScan, about: ForeignExplain): string {
+    let parts = RelationsText(privateString(plan.fdw_private, SCAN_RELATIONS));
+    # setrefs.c doesn't update the string when flattening the rangetable: compare the smallest indexes to see by how
+    # much they have moved
+    var minrti = 0;
+    for (r in parts.numbers) { if (minrti == 0 or r < minrti) { minrti = r; } }
+    let rtoffset = bms_next_member(plan.fs_base_relids, -1) - minrti;
+    var out = parts.texts[0];
+    for (var i = 0; i < parts.numbers.length(); i = i + 1) {
+        let rti = parts.numbers[i] + rtoffset;
+        let rte: RangeTblEntry = list_nth(about.rtable, rti - 1)! as RangeTblEntry;
+        # This logic should agree with explain.c's ExplainTargetRel
+        let relname = get_rel_name(cache, rte.relid) ?? "";
+        if (about.verbose) {
+            out = out + quote_identifier(get_namespace_name_or_temp(cache, get_rel_namespace(cache, rte.relid))) + ".";
+        }
+        out = out + quote_identifier(relname);
+        var refname = about.rtable_names[rti - 1];
+        if (refname == None) {
+            let eref: Alias = rte.eref! as Alias;
+            refname = eref.aliasname;
+        }
+        let shown = refname ?? "";
+        if (shown != relname) { out = out + " " + quote_identifier(shown); }
+        out = out + parts.texts[i + 1];
+    }
+    return out;
+}
+
+pub func textField(label: string, text: string): ExplainField { return ExplainField(label = label, text = text); }
+
+## postgresExplainForeignScan, and postgresExplainDirectModify when the scan is an UPDATE or DELETE.
+pub safe func postgresExplainForeignScan(cache: SysCache, plan: ForeignScan, about: ForeignExplain): list[ExplainField] {
+    var out: list[ExplainField] = [];
+    if (plan.operation == CMD_SELECT and list_length(plan.fdw_private) > SCAN_RELATIONS) {
+        out.push(textField("Relations", explainRelations(cache, plan, about)));
+    }
+    if (about.verbose) { out.push(textField("Remote SQL", privateString(plan.fdw_private, SCAN_SELECT_SQL))); }
+    return out;
+}

@@ -24,10 +24,13 @@ from backend.nodes.list import (listCells, listInts, list_nth, makeList);
 from backend.nodes.generated.parsenodes import (WithCheckOption);
 from backend.nodes.generated.node_enums import (WCO_VIEW_CHECK, WCO_VIEW_CONFLICT_CHECK, WCO_RLS_INSERT_CHECK,
     WCO_RLS_UPDATE_CHECK, WCO_RLS_CONFLICT_CHECK, WCO_RLS_MERGE_UPDATE_CHECK, WCO_RLS_MERGE_DELETE_CHECK);
-from backend.nodes.generated.nodetags import (T_List);
+from backend.nodes.generated.nodetags import (T_Append, T_ForeignScan, T_List, T_Result);
 from backend.nodes.generated.plannodes import (ModifyTable, Plan, PlannedStmt);
 from backend.nodes.generated.parsenodes import (RTEPermissionInfo);
-from backend.nodes.bitmapset import (bms_members);
+from backend.executor.nodeAppend import (AppendState);
+from backend.foreign.fdwapi import (ForeignRowDeformer, ForeignScanState, GetFdwRoutineByRelId, checkForeignResultRel);
+from backend.foreign.foreign_target import (ForeignRow, ForeignTarget, nullForeignRow, resultRelCheckAsUser);
+from backend.nodes.bitmapset import (bms_is_member, bms_members);
 from backend.catalog.aclchk_check import (pg_class_aclcheck, pg_attribute_aclcheck, ACLCHECK_OK);
 from backend.utils.init.miscinit import (GetUserId);
 from backend.utils.misc.rls import (check_enable_rls, RLS_ENABLED);
@@ -379,6 +382,8 @@ class LeafTarget {
     pub var partCheck: PartitionCheckState;
     ## The partition's stored generated columns (its own generation expressions).
     pub var leafGen: Option[GeneratedState] = None;
+    ## Set when the partition is a foreign table.
+    pub var foreign: ForeignTarget? = None;
 
     pub func constructor(cache: SysCache, relid: int, rootRelid: int, rootDesc: TupleDesc, estate: EState) {
         self.relid = relid;
@@ -618,6 +623,9 @@ pub class ResultRel {
     ## with the first row.
     pub var genInsert: Option[GeneratedState] = None;
     pub var genUpdate: Option[GeneratedState] = None;
+    ## Set when the relation is a foreign table, with the subplan's column of its old rows (-1: it has none).
+    pub var foreign: ForeignTarget? = None;
+    pub var wholerowCol: int = -1;
 
     pub func constructor(cache: SysCache, rel: Relation, estate: EState) {
         self.relid = rel.relid;
@@ -792,6 +800,48 @@ func newRowDeformer(tup: HeapTuple, tableOid: int): SlotDeformer {
 }
 
 
+## The system columns of a row that a wrapper inserted, updated or deleted.
+func foreignRowSys(row: ForeignRow, relid: int): SlotDeformer {
+    var d = ForeignRowDeformer();
+    safe {
+        d.ctid = row.ctid;
+        d.relid = relid;
+    }
+    return d;
+}
+
+## ExecBatchInsert: the rows that wait go to the other server; how many it inserted. (Tables with AFTER ROW triggers,
+## WITH CHECK OPTIONs or RETURNING have no batches.)
+safe func insertPending(cache: SysCache, target: ForeignTarget): int {
+    let given = target.pending.length();
+    if (given == 0) { return 0; }
+    var n = GetFdwRoutineByRelId(cache, target.rel.relid).ExecForeignBatchInsert(target, target.pending);
+    if (n > given) { n = given; }
+    var t = target;
+    t.pending = [];
+    return n;
+}
+
+## The statement whose rows are routed.
+pub class RoutedStatement {
+    pub var userid: int = 0;
+    pub var onConflictAction: int = 0;
+    ## The lists of the statement's first result relation `exprRelid`, whose Vars have the number `exprVarno`.
+    pub var withCheckOptions: NodeList? = None;
+    pub var returningList: NodeList? = None;
+    pub var exprVarno: int = 0;
+    pub var exprRelid: int = 0;
+    ## The foreign tables that the statement (an UPDATE) also updates.
+    pub var updatedRels: list[int] = [];
+
+    pub func constructor() {}
+}
+
+func cannotCollect(line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED,
+        "cannot collect transition tuples from child foreign tables", "trigger.c", line, routine));
+}
+
 ## Rows inserted through a partitioned root (ExecFindPartition / ExecPrepareTupleRouting, then ExecInsert on the
 ## leaf's ResultRelInfo): the dispatch state, the leaves met so far and, when the root is a partition itself,
 ## its own partition constraint. COPY FROM into a partitioned table uses it too.
@@ -828,8 +878,14 @@ pub class PartitionRouter {
     pub var conflictTid: int = -1;
     pub var conflictLeaf: int = 0;
 
+    ## Rows that foreign partitions got in batches since the last flushPending.
+    var batched: int = 0;
+    ## The last routed row went into a foreign table.
+    pub var routedForeign: bool = false;
     ## The columns the statement sets in the root (attnums): failing-row descriptions show them.
     var permCols: list[int] = [];
+    ## What the wrappers of foreign partitions have to know about the statement, None for COPY.
+    pub var statement: RoutedStatement? = None;
 
     pub func constructor(cache: SysCache, estate: EState, rootRel: Relation, cid: int, permCols: list[int]) {
         self.cache = cache;
@@ -904,9 +960,103 @@ pub class PartitionRouter {
         let ltView = lt.view;
         let pcols = self.permCols;
         setViewPerms(ltView, self.rootRel.relid, pcols);
+        if (lt.rel.relkind == "f") { self.beginForeign(lt); }
         self.leafOids.push(relid);
         self.leaves.push(lt);
         return lt;
+    }
+
+    ## ExecInitRoutingInfo's part for a partition that is a foreign table.
+    safe modifier func beginForeign(leaf: LeafTarget): void {
+        let cache = self.cache;
+        checkForeignResultRel(cache, leaf.relid, leaf.rel.relname, CMD_INSERT);
+        let rel = leaf.rel;
+        let desc = leaf.desc;
+        var t = ForeignTarget(rel, desc, self.state);
+        t.userid = GetUserId();
+        match (self.statement) {
+            Some(st) => {
+                t.userid = st.userid;
+                t.onConflictAction = st.onConflictAction;
+                t.withCheckOptions = st.withCheckOptions;
+                t.returningList = st.returningList;
+                t.hasReturning = listLength(st.returningList) > 0;
+                t.exprVarno = st.exprVarno;
+                t.exprAttrMap = rowConversionMap(cache, leaf.relid, st.exprRelid);
+                t.alsoUpdated = st.updatedRels.contains(leaf.relid);
+            }
+            None => {}
+        }
+        let f = GetFdwRoutineByRelId(cache, leaf.relid);
+        f.BeginForeignInsert(t);
+        if (self.statement != None and f.has("ExecForeignBatchInsert")) {
+            t.batchSize = f.GetForeignModifyBatchSize(t);
+        }
+        var lt = leaf;
+        lt.foreign = Some(t);
+    }
+
+    ## ExecInsert's part for a foreign partition: false when the row was not inserted, or is to be inserted later.
+    safe modifier func insertIntoForeignLeaf(leaf: LeafTarget, target: ForeignTarget, lv: list[int], lr: list[Datum],
+            ln: list[bool]): bool {
+        let cache = self.cache;
+        let f = GetFdwRoutineByRelId(cache, leaf.relid);
+        var row = ForeignRow(lv, lr, ln);
+        if (target.batchSize > 1) {
+            var t = target;
+            if (t.pending.length() == t.batchSize) { self.batched = self.batched + insertPending(cache, t); }
+            t.pending.push(row);
+            return false;
+        }
+        if (not f.ExecForeignInsert(target, row)) { return false; }
+        match (leaf.triggers) {
+            Some(t) => {
+                var tt = t;
+                let none: list[int] = [];
+                tt.AfterTriggerSaveEvent(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT, tt.emptySlot(), -1, 0, 0,
+                    tt.newRowSlot(row.values, row.refs, row.nulls), -1, 0, none);
+            }
+            None => {}
+        }
+        if (not leaf.identity) {
+            let back = convertRow(leaf.view.toRoot, row.values, row.refs, row.nulls);
+            self.routedValues = back.values;
+            self.routedRefs = back.refs;
+            self.routedNulls = back.nulls;
+        } else {
+            self.routedValues = row.values;
+            self.routedRefs = row.refs;
+            self.routedNulls = row.nulls;
+        }
+        self.routedSys = Some(foreignRowSys(row, leaf.relid));
+        self.routedLeaf = leaf.relid;
+        self.routedForeign = true;
+        self.routedBlk = -1;
+        self.routedOff = 0;
+        return true;
+    }
+
+    ## ExecPendingInserts for the foreign partitions; the rows inserted since the last call.
+    pub safe modifier func flushPending(): int {
+        for (leaf in self.leaves) {
+            match (leaf.foreign) {
+                Some(t) => { self.batched = self.batched + insertPending(self.cache, t); }
+                None => {}
+            }
+        }
+        let n = self.batched;
+        self.batched = 0;
+        return n;
+    }
+
+    ## ExecCleanupTupleRouting.
+    pub safe modifier func finish(): void {
+        for (leaf in self.leaves) {
+            match (leaf.foreign) {
+                Some(t) => { GetFdwRoutineByRelId(self.cache, leaf.relid).EndForeignInsert(t); }
+                None => {}
+            }
+        }
     }
 
     ## ExecInsert of a row routed from the partitioned root (ExecPrepareTupleRouting and ExecInsert on the
@@ -939,10 +1089,13 @@ pub class PartitionRouter {
             lr = conv.refs;
             ln = conv.nulls;
         }
+        self.routedForeign = false;
         if (leaf.hasTriggers) {
             match (leaf.triggers) {
                 Some(t) => {
                     var tt = t;
+                    # the triggers see the rows inserted before this one
+                    if (tt.hasBeforeRow) { self.batched = self.flushPending(); }
                     if (not tt.ExecBRInsertTriggers(edits: lv, edits: lr, edits: ln)) { return false; }
                 }
                 None => {}
@@ -953,6 +1106,10 @@ pub class PartitionRouter {
                 var gs = g;
                 ExecComputeStoredGenerated(edits: gs, leafOid, edits: lv, edits: lr, edits: ln);
             }
+            None => {}
+        }
+        match (leaf.foreign) {
+            Some(t) => { return self.insertIntoForeignLeaf(leaf, t, lv, lr, ln); }
             None => {}
         }
         var checks = leaf.checks;
@@ -1094,6 +1251,8 @@ pub class ModifyTableState : PlanState {
     var ocLockStrength: int = 0;
     ## ModifyTable.canSetTag: only the statement's own ModifyTable counts its rows into es_processed.
     var canSetTag: bool = true;
+    ## What the router tells the wrappers of foreign partitions.
+    var routed: RoutedStatement = RoutedStatement();
     ## Tuple routing (an INSERT into a partitioned table, or an UPDATE moving rows between partitions).
     ## The root's triggers, for rows moving between partitions that foreign keys reference.
     var crossRootTriggers: Option[ResultRelTriggers] = None;
@@ -1803,6 +1962,13 @@ pub class ModifyTableState : PlanState {
 
     pub func firstRel(): ResultRel { return self.resultRels[0]; }
 
+    pub func targets(): list[ResultRel] { return self.resultRels; }
+
+    pub func allForeign(): bool {
+        for (r in self.resultRels) { if (r.foreign == None) { return false; } }
+        return true;
+    }
+
     ## The RETURNING projection of each result relation, built from its own list.
     pub safe modifier func initReturning(returningLists: NodeList?): void {
         let rl0 = list_nth(returningLists, 0) as NodeList?;
@@ -2033,6 +2199,8 @@ pub class ModifyTableState : PlanState {
             }
             let planSlot = ExecProcNode(self.subplan);
             if (planSlot.empty) {
+                # Insert remaining tuples for batch insert
+                self.flushPendingInserts();
                 self.done = true;
                 if (self.rootHasTriggers) {
                     # fireASTriggers
@@ -2061,7 +2229,16 @@ pub class ModifyTableState : PlanState {
             self.planRow = planSlot;
             let rr = self.resultRelFor(planSlot);
             var changed = false;
-            if (rr.isView and self.operation != CMD_MERGE) {
+            if (rr.foreign != None) {
+                let target: ForeignTarget = rr.foreign!;
+                if (target.directModify) {
+                    # The scan has changed the row and counted it; it stands ready for RETURNING
+                    self.ps_ExprContext.ecxt_scantuple = target.returned;
+                    if (rr.hasReturning) { return self.returningRow(rr, planSlot); }
+                    continue;
+                }
+                changed = self.execForeign(rr, target, planSlot);
+            } else if (rr.isView and self.operation != CMD_MERGE) {
                 changed = self.execViewRow(rr, planSlot);
             } else if (self.operation == CMD_INSERT) {
                 changed = self.execInsert(rr, planSlot);
@@ -2094,6 +2271,11 @@ pub class ModifyTableState : PlanState {
             }
         }
         if (not rr.hasReturning) { return self.ps_ResultTupleSlot; }
+        return self.returningRow(rr, planSlot);
+    }
+
+    ## ExecProcessReturning.
+    safe modifier func returningRow(rr: ResultRel, planSlot: TupleTableSlot): TupleTableSlot {
         self.ps_ExprContext.ecxt_outertuple = planSlot;
         self.setReturningRows(rr);
         if (self.operation == CMD_MERGE) {
@@ -2102,6 +2284,189 @@ pub class ModifyTableState : PlanState {
         }
         var ret = rr.returning;
         return ExecProject(edits: ret, edits: self.ps_ExprContext);
+    }
+
+    ## ExecPendingInserts.
+    safe modifier func flushPendingInserts(): void {
+        var n = 0;
+        for (rr in self.resultRels) {
+            match (rr.foreign) {
+                Some(t) => { n = n + insertPending(self.state.es_catalog, t); }
+                None => {}
+            }
+        }
+        match (self.router) {
+            Some(rt0) => {
+                var rt = rt0;
+                n = n + rt.flushPending();
+            }
+            None => {}
+        }
+        if (self.canSetTag) { self.state.es_processed = self.state.es_processed + n; }
+    }
+
+    ## Changes one row of a foreign table (ExecInsert, ExecUpdate and ExecDelete with an ri_FdwRoutine): the wrapper
+    ## takes the heap's place, and neither constraints nor partition bounds are checked here.
+    safe modifier func execForeign(rr: ResultRel, target: ForeignTarget, planSlot: TupleTableSlot): bool {
+        if (self.operation == CMD_INSERT) { return self.execForeignInsert(rr, target, planSlot); }
+        let natts = rr.desc.natts;
+        var values: list[int] = [];
+        var refs: list[Datum] = [];
+        var nulls: list[bool] = [];
+        if (rr.wholerowCol >= 0) {
+            # the old row
+            if (planSlot.isnull[rr.wholerowCol]) { throw notExpected("wholerow is NULL"); }
+            let old = wholeRowImage(planSlot.refs[rr.wholerowCol], natts);
+            values = old.values;
+            refs = old.refs;
+            nulls = old.nulls;
+            fillSlot(rr.oldSlot, values, refs, nulls, rr.relid);
+        }
+        if (self.operation == CMD_DELETE) { return self.execForeignDelete(rr, target, planSlot); }
+        var k = 0;
+        for (attno in rr.updateColnos) {
+            values[attno - 1] = planSlot.values[k];
+            refs[attno - 1] = planSlot.refs[k];
+            nulls[attno - 1] = planSlot.isnull[k];
+            k = k + 1;
+        }
+        let oldslot = rr.oldSlot;
+        let allColnos = self.allUpdatedCols(rr, rr.updateColnos, false);
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                if (tt.trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_UPDATE)) {
+                    self.flushPendingInserts();
+                }
+                if (not tt.ExecBRUpdateTriggers(oldslot, edits: values, edits: refs, edits: nulls, allColnos)) {
+                    return false;
+                }
+            }
+            None => {}
+        }
+        var r = rr;
+        if (rr.rel.desc.hasGeneratedStored) {
+            var gs = r.generated(self.state, true, true);
+            ExecComputeStoredGenerated(edits: gs, rr.relid, edits: values, edits: refs, edits: nulls);
+        }
+        var row = ForeignRow(values, refs, nulls);
+        let f = GetFdwRoutineByRelId(self.state.es_catalog, rr.relid);
+        if (not f.ExecForeignUpdate(target, row, planSlot)) { return false; }
+        match (self.tcs) {
+            Some(c) => {
+                if (c.capturesOld(TRIGGER_EVENT_UPDATE) or c.capturesNew(TRIGGER_EVENT_UPDATE)) {
+                    throw cannotCollect(3177, "ExecARUpdateTriggers");
+                }
+            }
+            None => {}
+        }
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                tt.AfterTriggerSaveEvent(TRIGGER_EVENT_UPDATE, TRIGGER_TYPE_UPDATE, oldslot, -1, 0, 0,
+                    tt.newRowSlot(row.values, row.refs, row.nulls), -1, 0, allColnos);
+            }
+            None => {}
+        }
+        self.foreignRowDone(rr, row);
+        return true;
+    }
+
+    ## A row was inserted or updated: WITH CHECK OPTION and RETURNING see what the other server stored.
+    safe modifier func foreignRowDone(rr: ResultRel, row: ForeignRow): void {
+        self.execWithCheckOptions(WCO_VIEW_CHECK, rr, row.values, row.refs, row.nulls);
+        if (not rr.hasReturning) { return; }
+        var r = rr;
+        r.adoptNewRow(Some(foreignRowSys(row, rr.relid)));
+        r.storeRow(row.values, row.refs, row.nulls, rr.relid);
+        self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+    }
+
+    safe modifier func execForeignInsert(rr: ResultRel, target: ForeignTarget, planSlot: TupleTableSlot): bool {
+        var values: list[int] = [];
+        var refs: list[Datum] = [];
+        var nulls: list[bool] = [];
+        for (var i = 0; i < rr.desc.natts; i = i + 1) {
+            values.push(planSlot.values[i]);
+            refs.push(planSlot.refs[i]);
+            nulls.push(planSlot.isnull[i]);
+        }
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                # Flush any pending inserts, so rows are visible to the triggers
+                if (tt.trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT)) {
+                    self.flushPendingInserts();
+                }
+                if (not tt.ExecBRInsertTriggers(edits: values, edits: refs, edits: nulls)) { return false; }
+            }
+            None => {}
+        }
+        var r = rr;
+        if (rr.rel.desc.hasGeneratedStored) {
+            var gs = r.generated(self.state, false, false);
+            ExecComputeStoredGenerated(edits: gs, rr.relid, edits: values, edits: refs, edits: nulls);
+        }
+        var row = ForeignRow(values, refs, nulls);
+        var t = target;
+        if (t.batchSize > 1) {
+            if (t.pending.length() == t.batchSize) { self.flushPendingInserts(); }
+            t.pending.push(row);
+            return false;
+        }
+        let f = GetFdwRoutineByRelId(self.state.es_catalog, rr.relid);
+        if (not f.ExecForeignInsert(target, row)) { return false; }
+        match (rr.triggers) {
+            Some(tr) => {
+                var tt = tr;
+                let none: list[int] = [];
+                tt.AfterTriggerSaveEvent(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT, tt.emptySlot(), -1, 0, 0,
+                    tt.newRowSlot(row.values, row.refs, row.nulls), -1, 0, none);
+            }
+            None => {}
+        }
+        self.foreignRowDone(rr, row);
+        return true;
+    }
+
+    ## Deletes the row that the subplan's junk columns name; its old image is in oldSlot when there is one.
+    safe modifier func execForeignDelete(rr: ResultRel, target: ForeignTarget, planSlot: TupleTableSlot): bool {
+        let oldslot = rr.oldSlot;
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                if (tt.trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_DELETE)) {
+                    self.flushPendingInserts();
+                }
+                if (not tt.ExecBRDeleteTriggers(oldslot)) { return false; }
+            }
+            None => {}
+        }
+        var row = nullForeignRow(rr.desc.natts);
+        let f = GetFdwRoutineByRelId(self.state.es_catalog, rr.relid);
+        if (not f.ExecForeignDelete(target, row, planSlot)) { return false; }
+        match (self.tcs) {
+            Some(c) => {
+                if (c.capturesOld(TRIGGER_EVENT_DELETE)) { throw cannotCollect(2830, "ExecARDeleteTriggers"); }
+            }
+            None => {}
+        }
+        match (rr.triggers) {
+            Some(t) => {
+                var tt = t;
+                let none: list[int] = [];
+                tt.AfterTriggerSaveEvent(TRIGGER_EVENT_DELETE, TRIGGER_TYPE_DELETE, oldslot, -1, 0, 0, tt.emptySlot(),
+                    -1, 0, none);
+            }
+            None => {}
+        }
+        if (rr.hasReturning) {
+            var r = rr;
+            r.adoptNewRow(Some(foreignRowSys(row, rr.relid)));
+            r.storeRow(row.values, row.refs, row.nulls, rr.relid);
+            self.ps_ExprContext.ecxt_scantuple = rr.rowSlot;
+        }
+        return true;
     }
 
     ## ExecInsert: the subplan's row is the new row.
@@ -2135,6 +2500,9 @@ pub class ModifyTableState : PlanState {
                 let rref = rt.routedRefs;
                 let rn = rt.routedNulls;
                 let itc = self.tcs;
+                if (rt.routedForeign and capturesNewRows(itc, TRIGGER_EVENT_INSERT)) {
+                    throw cannotCollect(2569, "ExecARInsertTriggers");
+                }
                 self.captureTransition(itc, TRIGGER_EVENT_INSERT, false, rr, rv, rref, rn, true);
                 self.execWithCheckOptions(WCO_VIEW_CHECK, rr, rv, rref, rn);
                 if (rr.hasReturning) {
@@ -2694,7 +3062,14 @@ pub class ModifyTableState : PlanState {
         }
         let rt0: PartitionRouter = self.router!;
         var rt = rt0;
+        if (rt.statement == None) {
+            let st = self.routed;
+            rt.statement = Some(st);
+        }
         if (not rt.execInsertRouted(conv.values, conv.refs, conv.nulls)) { return CHANGE_MOVED; }
+        if (rt.routedForeign and capturesNewRows(mtc, updateElseInsert(self.operation))) {
+            throw cannotCollect(2569, "ExecARInsertTriggers");
+        }
         if (rr.hasTriggers) { self.crossPartitionForeignKeys(rr, tid, rt); }
         # WITH CHECK OPTION and RETURNING see the row in the updated relation's layout
         var r = rr;
@@ -2819,24 +3194,7 @@ pub class ModifyTableState : PlanState {
     ## old row for DELETE).
     ## The view row of the junk "wholerow" column (the OLD row of a view changed through INSTEAD OF triggers).
     safe func viewOldRow(rr: ResultRel, planSlot: TupleTableSlot): RowImage {
-        let n = rr.desc.natts;
-        var out = RowImage();
-        let c = datumRow(planSlot.refs[self.ctidCol]);
-        let crefs = compositeRefs(c);
-        let cwords = c.words;
-        let cnulls = c.nulls;
-        for (var i = 0; i < n; i = i + 1) {
-            if (i < cwords.length() and not cnulls[i]) {
-                out.values.push(cwords[i]);
-                out.refs.push(crefs[i]);
-                out.nulls.push(false);
-            } else {
-                out.values.push(0);
-                out.refs.push(noRef());
-                out.nulls.push(true);
-            }
-        }
-        return out;
+        return wholeRowImage(planSlot.refs[self.ctidCol], rr.desc.natts);
     }
 
     ## ExecMerge of a view with INSTEAD OF triggers for its actions (ExecMergeMatched / ExecMergeNotMatched
@@ -3034,7 +3392,143 @@ pub class ModifyTableState : PlanState {
             }
             None => {}
         }
+        for (rr in self.resultRels) {
+            match (rr.foreign) {
+                Some(t) => {
+                    if (not t.directModify) { GetFdwRoutineByRelId(self.state.es_catalog, rr.relid).EndForeignModify(t); }
+                }
+                None => {}
+            }
+        }
+        match (self.router) {
+            Some(rt0) => {
+                var rt = rt0;
+                rt.finish();
+            }
+            None => {}
+        }
         self.subplan.end();
+    }
+
+    pub modifier func setRouted(st: RoutedStatement): void { self.routed = st; }
+}
+
+## A whole-row value as `natts` columns.
+safe func wholeRowImage(d: Datum, natts: int): RowImage {
+    var out = RowImage();
+    let c = datumRow(d);
+    let crefs = compositeRefs(c);
+    let cwords = c.words;
+    let cnulls = c.nulls;
+    for (var i = 0; i < natts; i = i + 1) {
+        if (i < cwords.length() and not cnulls[i]) {
+            out.values.push(cwords[i]);
+            out.refs.push(crefs[i]);
+            out.nulls.push(false);
+        } else {
+            out.values.push(0);
+            out.refs.push(noRef());
+            out.nulls.push(true);
+        }
+    }
+    return out;
+}
+
+safe func fillSlot(slot: TupleTableSlot, values: list[int], refs: list[Datum], nulls: list[bool], relid: int): void {
+    var s = slot;
+    s.clear();
+    for (var i = 0; i < values.length(); i = i + 1) {
+        s.values[i] = values[i];
+        s.refs[i] = refs[i];
+        s.isnull[i] = nulls[i];
+    }
+    s.storeVirtual();
+    s.tableOid = relid;
+    s.hasDeformer = false;
+}
+
+func updateElseInsert(operation: int): int {
+    if (operation == CMD_UPDATE) { return TRIGGER_EVENT_UPDATE; }
+    return TRIGGER_EVENT_INSERT;
+}
+
+func capturesNewRows(tc: Option[TransitionCaptureState], event: int): bool {
+    match (tc) {
+        Some(c) => { return c.capturesNew(event); }
+        None => { return false; }
+    }
+}
+
+## ExecInitModifyTable's part for the foreign table `rr`, the `k`th result relation, whose rows come from `sub`.
+safe func initForeignTarget(rr0: ResultRel, mt: ModifyTable, k: int, estate: EState, sub: PlanState,
+        eflags: int): void {
+    var rr = rr0;
+    let p = mt as Plan;
+    let tlist = (nodeOf(p.lefttree) as Plan).targetlist;
+    let rel = rr.rel;
+    let desc = rr.desc;
+    var t = ForeignTarget(rel, desc, estate);
+    t.operation = mt.operation;
+    t.onConflictAction = mt.onConflictAction;
+    t.userid = resultRelCheckAsUser(estate, targetPermRti(mt, rr.rti));
+    if (listLength(mt.withCheckOptionLists) > k) {
+        let wl = list_nth(mt.withCheckOptionLists, k) as NodeList?;
+        t.withCheckOptions = wl;
+    }
+    if (listLength(mt.returningLists) > k) {
+        let rl = list_nth(mt.returningLists, k) as NodeList?;
+        t.returningList = rl;
+        t.hasReturning = true;
+    }
+    t.exprVarno = rr.rti;
+    t.subplanTlist = tlist;
+    t.directModify = bms_is_member(k, mt.fdwDirectModifyPlans);
+    rr.foreign = Some(t);
+    if (t.directModify) {
+        connectDirectModify(sub, rr.rti, t);
+        return;
+    }
+    # With a row-level trigger there should be a wholerow attribute; UPDATE needs it for the unchanged columns
+    rr.wholerowCol = junkColumn(tlist, "wholerow");
+    if (mt.operation == CMD_UPDATE and rr.wholerowCol < 0) {
+        throw notExpected("could not find junk wholerow column");
+    }
+    let f = GetFdwRoutineByRelId(estate.es_catalog, rr.relid);
+    let given = list_nth(mt.fdwPrivLists, k) as NodeList?;
+    f.BeginForeignModify(t, given, eflags);
+    if (mt.operation == CMD_INSERT and f.has("ExecForeignBatchInsert")) { t.batchSize = f.GetForeignModifyBatchSize(t); }
+}
+
+## The range table entry whose permissions a result relation is changed with: the root's when there is one.
+func targetPermRti(mt: ModifyTable, rti: int): int {
+    if (mt.rootRelation > 0) { return mt.rootRelation; }
+    return rti;
+}
+
+func planTagOf(ps: PlanState): int {
+    match (ps.plan) {
+        Some(p) => { return p.tag; }
+        None => { return 0; }
+    }
+}
+
+## Gives the foreign scan that changes the table `rti` its target: `sub` or, for an inherited target, one of an
+## Append's plans, perhaps below a Result.
+safe func connectDirectModify(sub: PlanState, rti: int, target: ForeignTarget): void {
+    var top = sub;
+    if (planTagOf(top) == T_Result and top.lefttree != None) {
+        let below: PlanState = top.lefttree!;
+        top = below;
+    }
+    var scans: list[PlanState] = [top];
+    if (planTagOf(top) == T_Append) {
+        let a: AppendState = top as AppendState;
+        scans = a.subplans();
+    }
+    for (s in scans) {
+        if (planTagOf(s) != T_ForeignScan) { continue; }
+        var fs: ForeignScanState = s as ForeignScanState;
+        if (fs.scan.resultRelation == rti) { fs.target = Some(target); }
     }
 }
 
@@ -3150,6 +3644,10 @@ safe func checkResultRelKind(cache: SysCache, rel: Relation, operation: int): vo
         throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "cannot change materialized view \"" + rel.relname + "\"",
             "execMain.c", 1123, "CheckValidResultRel"));
     }
+    if (rel.relkind == "f") {
+        checkForeignResultRel(cache, rel.relid, rel.relname, operation);
+        return;
+    }
     if (rel.relkind != "r" and rel.relkind != "p") {
         throw execNotSupported("modifying a relation of kind " + rel.relkind);
     }
@@ -3169,6 +3667,25 @@ safe func checkResultRelReplicaIdentity(cache: SysCache, rel: Relation, mt: Modi
         CheckCmdReplicaIdentity(cache, rel.relid, mt.operation);
     }
     if (mt.onConflictAction == ONCONFLICT_UPDATE) { CheckCmdReplicaIdentity(cache, rel.relid, CMD_UPDATE); }
+}
+
+## What ExecInitPartitionInfo and the wrappers' BeginForeignInsert take from the ModifyTable node.
+safe func routedStatement(mt: ModifyTable, estate: EState, firstRelid: int): RoutedStatement {
+    var st = RoutedStatement();
+    let first = listInts(mt.resultRelations)[0];
+    st.userid = resultRelCheckAsUser(estate, targetPermRti(mt, first));
+    st.onConflictAction = mt.onConflictAction;
+    if (listLength(mt.withCheckOptionLists) > 0) {
+        let wl = list_nth(mt.withCheckOptionLists, 0) as NodeList?;
+        st.withCheckOptions = wl;
+    }
+    if (listLength(mt.returningLists) > 0) {
+        let rl = list_nth(mt.returningLists, 0) as NodeList?;
+        st.returningList = rl;
+    }
+    st.exprVarno = first;
+    st.exprRelid = firstRelid;
+    return st;
 }
 
 ## ExecInitModifyTable.
@@ -3224,6 +3741,7 @@ pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): Plan
             let wl = list_nth(mt.withCheckOptionLists, k) as NodeList?;
             initWithCheckOptions(rr, wl, estate);
         }
+        if (rel.relkind == "f") { initForeignTarget(rr, mt, k, estate, sub, eflags); }
         mts.addResultRel(rr);
         k = k + 1;
     }
@@ -3237,7 +3755,8 @@ pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): Plan
             if (ctidCol < 0) { throw notExpected("could not find junk wholerow column"); }
         } else {
             ctidCol = junkColumn(sp.targetlist, "ctid");
-            if (ctidCol < 0) { throw notExpected("could not find junk ctid column"); }
+            # (a wrapper has its own junk columns)
+            if (ctidCol < 0 and not mts.allForeign()) { throw notExpected("could not find junk ctid column"); }
         }
         if (rels.length() > 1) {
             tableoidCol = junkColumn(sp.targetlist, "tableoid");
@@ -3276,8 +3795,13 @@ pub safe func ExecInitModifyTable(node: Node, estate: EState, eflags: int): Plan
             None => {}
         }
     }
+    var routed = routedStatement(mt, estate, first.relid);
+    for (r in mts.targets()) { if (r.foreign != None and mt.operation == CMD_UPDATE) { routed.updatedRels.push(r.relid); } }
+    mts.setRouted(routed);
     if (rootRel.relkind == "p" and mt.operation == CMD_INSERT) {
-        mts.setRouter(PartitionRouter(cache, estate, rootRel, GetCurrentCommandId(true), rootCols));
+        var router = PartitionRouter(cache, estate, rootRel, GetCurrentCommandId(true), rootCols);
+        router.statement = Some(routed);
+        mts.setRouter(router);
     }
     if (mt.onConflictAction != 0) { mts.initOnConflict(mt); }
     if (listLength(mt.returningLists) > 0) {
