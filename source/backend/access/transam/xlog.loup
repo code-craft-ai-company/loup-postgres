@@ -9,14 +9,26 @@
 # Statements never interleave here, so a checkpoint sees no half-finished change: its redo point is where its own
 # record starts. Without a data directory (`-D`) nothing here is active.
 
+import system.time;
+
 from backend.access.transam.multixact import (ReadNextMultiXactId, multiXactMemberCount, multiXactXids,
     multiXactStatuses, restoreMultiXacts, resetMultiXacts);
 from backend.access.transam.transam import (transam, TransactionIdCommitTree, TransactionIdAbortTree, FIRST_SERVER_XID);
 from backend.access.transam.twophase_state import (GlobalTransaction, gxacts, addGXact);
 from backend.access.transam.xlogpages import (takePageChanges, redoPageChanges, forgetLoggedPages);
 from backend.access.transam.xlogshared import (ControlFile, XLogShared, xlogShared, setXLogShared, DB_SHUTDOWNED);
-from backend.access.transam.xlogstream import (XLogStream, XLogReader, XLogRecord, WAL_SEGMENT_BYTES, XLR_PAGES,
-    XLR_SMGR, XLR_XACT, XLR_COUNTERS, XLR_CHECKPOINT);
+from backend.access.transam.xlogstream import (XLogStream, XLogRecord, XLogFileNameOf, segmentStartOf,
+    WAL_SEGMENT_BYTES,
+    XLR_PAGES, XLR_SMGR, XLR_XACT, XLR_COUNTERS, XLR_CHECKPOINT, XLR_NOOP, XLF_RESTORE_POINT, XLF_BACKUP_END);
+from backend.access.transam.timeline import (existsTimeLineHistory, findNewestTimeLine, readTimeLineHistory,
+    tliOfPointInHistory, writeTimeLineHistory);
+from backend.access.transam.xlogarchive import (ArchiveSource, TLHistoryFileName, XLogArchiveCleanup,
+    XLogArchiveIsReady,
+    XLogArchiveIsReadyOrDone, XLogArchiveNotify);
+from backend.access.transam.xlogrecovery import (ArchiveReader, BackupLabel, RecoveredRecord, RecoveryOptions,
+    RecoveryStop,
+    checkRecoveryOptions, fatalRecovery, parseBackupLabel, recoveryAnnouncement, BACKUP_LABEL_FILE, BACKUP_LABEL_OLD,
+    RECOVERY_SIGNAL_FILE, STANDBY_SIGNAL_FILE, RECOVERY_TARGET_UNSET);
 from backend.catalog.catcodec import (WordReader, putString, putCatTuple, encodeCatalogVersion, decodeCatalogVersion);
 from backend.catalog.catstore import (CatalogOverlay);
 from backend.catalog.catxact import (catalogStore, catalogStoreOids, hasCatalogStore, installCatalogStore,
@@ -29,7 +41,8 @@ from backend.storage.lmgr.lock_table import (LockBackend, addPreparedLockBackend
 from backend.storage.smgr.md import (MdSMgr);
 from backend.storage.smgr.smgr import (RelFileLocator, setStorageManager, INVALID_PROC_NUMBER);
 from backend.utils.error.elog import (ErrorData, PgError);
-from backend.utils.errcodes import (ERRCODE_IO_ERROR, ERRCODE_DATA_CORRUPTED);
+from backend.utils.errcodes import (ERRCODE_CONFIG_FILE_ERROR, ERRCODE_IO_ERROR, ERRCODE_DATA_CORRUPTED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
 from backend.utils.time.snapmgr import (PGPROC, ProcArrayAdd);
 from port.crc32c_words import (crc32cWords);
 from port.filestore import (FileStore, errnoText);
@@ -42,8 +55,10 @@ const CONTROL_MAGIC: int = 5642536813841731;
 const STATE_MAGIC: int = 5642536813841731;
 
 # DBState
+pub const DB_SHUTDOWNED_IN_RECOVERY: int = 2;
 pub const DB_SHUTDOWNING: int = 3;
 pub const DB_IN_CRASH_RECOVERY: int = 4;
+pub const DB_IN_ARCHIVE_RECOVERY: int = 5;
 pub const DB_IN_PRODUCTION: int = 6;
 
 # the kinds of an XACT record
@@ -60,6 +75,32 @@ const SK_DROP_DB: int = 1;
 # CreateCheckPoint's flags
 pub const CHECKPOINT_IS_SHUTDOWN: int = 1;
 pub const CHECKPOINT_END_OF_RECOVERY: int = 2;
+pub const CHECKPOINT_FAST: int = 4;
+pub const CHECKPOINT_FORCE: int = 8;
+pub const CHECKPOINT_FLUSH_UNLOGGED: int = 16;
+pub const CHECKPOINT_WAIT: int = 32;
+pub const CHECKPOINT_CAUSE_XLOG: int = 128;
+pub const CHECKPOINT_CAUSE_TIME: int = 256;
+
+## CheckpointStats: what the last checkpoint did, for the server log. Times in microseconds.
+pub class CheckpointStats {
+    pub var written: int = 0;
+    pub var syncedFiles: int = 0;
+    pub var segsRemoved: int = 0;
+    pub var writeTime: int = 0;
+    pub var syncTime: int = 0;
+    pub var totalTime: int = 0;
+    ## Bytes of WAL since the checkpoint before, and the moving estimate (UpdateCheckPointDistanceEstimate).
+    pub var distance: int = 0;
+    pub var estimate: float = 0.0;
+    pub var redo: int = 0;
+
+    pub func constructor() { }
+}
+
+let theCheckpointStats: CheckpointStats = CheckpointStats();
+
+pub func checkpointStats(): CheckpointStats { return theCheckpointStats; }
 
 class XLogServer {
     pub var on: bool = false;
@@ -81,6 +122,9 @@ class XLogServer {
     ## Unix time, set by the server's clock.
     pub var now: int = 0;
     pub var checkpoints: int = 0;
+    ## Archive recovery is ending: the timeline it leaves (0: none) and where.
+    pub var oldTimeline: int = 0;
+    pub var switchLsn: int = 0;
 
     pub func constructor(s: XLogShared) {
         self.store = s.store;
@@ -125,7 +169,7 @@ pub safe func walSinceCheckpoint(): int {
 }
 
 ## LSN_FORMAT_ARGS.
-func lsnText(lsn: int): string {
+pub func lsnText(lsn: int): string {
     return hexText((lsn >> 32) & LOW32, 1) + "/" + hexText(lsn & LOW32, 8);
 }
 
@@ -274,9 +318,12 @@ safe func readOverlay(r: WordReader): CatalogOverlay {
     return ov;
 }
 
-## The body: kind, database, number of children, children, the storage that goes, the catalog changes.
+## Microseconds since 2000.
+func xactClock(): int { return system.time.realtimeNs() / 1000 - 946684800000000; }
+
+## The body: kind, time, database, number of children, children, the storage that goes, the catalog changes.
 safe func logXactEnd(kind: int, xid: int, children: list[int], pid: int, dbOid: int, isCommit: bool): void {
-    var body: list[int] = [kind, dbOid, children.length()];
+    var body: list[int] = [kind, xactClock(), dbOid, children.length()];
     for (c in children) { body.push(c); }
     let locs = smgrGetPendingDeletes(pid, isCommit);
     putLocators(edits: body, locs);
@@ -455,8 +502,9 @@ safe func writeControlFile(): void {
     var c = x.control;
     c.time = x.now;
     let w = [CONTROL_MAGIC, c.systemIdentifier, c.state, c.time, c.checkPoint, c.checkPointPrev, c.timeline,
-        c.nextFullXid, c.nextOid, c.nextMulti, c.nextMultiOffset, c.oldestActiveXid, c.checkPointTime, c.mockAuthNonce[0],
-        c.mockAuthNonce[1], c.mockAuthNonce[2], c.mockAuthNonce[3]];
+        c.nextFullXid, c.nextOid, c.nextMulti, c.nextMultiOffset, c.oldestActiveXid, c.checkPointTime,
+        c.mockAuthNonce[0],
+        c.mockAuthNonce[1], c.mockAuthNonce[2], c.mockAuthNonce[3], c.backupStartPoint];
     writeWholeFile(CONTROL_FILE, withCrc(w));
 }
 
@@ -479,6 +527,7 @@ pub safe func readControlFile(store: FileStore): ControlFile? {
     c.oldestActiveXid = w[11];
     c.checkPointTime = w[12];
     c.mockAuthNonce = [w[13], w[14], w[15], w[16]];
+    if (w.length() > 17) { c.backupStartPoint = w[17]; }
     return Some(c);
 }
 
@@ -612,6 +661,9 @@ pub safe func CreateCheckPoint(flags: int): int {
     finishWrite(true);
     let redo = s.insertLsn;
     let prev = s.prevLsn;
+    var cs = theCheckpointStats;
+    let t0 = system.time.monotonicNs();
+    cs.distance = redo - x.control.checkPoint;
     # the pages (never one the WAL does not describe yet: it is flushed)
     var pool = bufferPool();
     var md = x.md;
@@ -629,7 +681,10 @@ pub safe func CreateCheckPoint(flags: int): int {
         }
     }
     let doomed = md.doomedCount();
-    md.syncAll(x.fsyncOn);
+    let t1 = system.time.monotonicNs();
+    cs.syncedFiles = md.syncAll(x.fsyncOn);
+    cs.syncTime = (system.time.monotonicNs() - t1) / 1000;
+    cs.writeTime = (t1 - t0) / 1000;
     # the catalogs that changed, then the rest of the state
     var keep: dict[string, bool] = {};
     for (d in catalogStoreOids()) {
@@ -665,11 +720,19 @@ pub safe func CreateCheckPoint(flags: int): int {
     forgetLoggedPages();
     md.removeDoomed(doomed);
     var st = x.store;
-    for (name in st.list_("pg_catalog")) {
-        let path = "pg_catalog/" + name;
-        if (not keep.contains(path)) { st.unlink(path); }
+    if (xlogShared().runningBackups == 0) {
+        # (a backup may start its recovery at an older checkpoint)
+        for (name in st.list_("pg_catalog")) {
+            let path = "pg_catalog/" + name;
+            if (not keep.contains(path)) { st.unlink(path); }
+        }
     }
-    s.removeBefore(redo);
+    cs.segsRemoved = s.removeBefore(redo);
+    cs.written = written;
+    cs.redo = redo;
+    let d = cs.distance as float;
+    if (cs.estimate < d) { cs.estimate = d; } else { cs.estimate = 0.9 * cs.estimate + 0.1 * d; }
+    cs.totalTime = (system.time.monotonicNs() - t0) / 1000;
     return written;
 }
 
@@ -721,14 +784,89 @@ pub class StartupResult {
     pub var crashed: bool = false;
     ## The lines for the server log.
     pub var log: list[string] = [];
+    ## The recovery target is reached and recovery_target_action says not to go on.
+    pub var shutdown: bool = false;
+    ## Why the recovery ended, for the timeline history file.
+    pub var reason: string = "";
 
     pub func constructor() { }
 }
 
-## StartupXLOG: load the last checkpoint of the data directory `store` and replay what follows it. The buffer pool,
-## the transaction state and the catalogs must be a fresh server's. The caller then runs the end-of-recovery
-## checkpoint (FinishStartup).
-pub safe func StartupXLOG(store: FileStore): StartupResult {
+## StartupXLOG for a server that was not asked for more than crash recovery.
+pub safe func StartupXLOG(store: FileStore): StartupResult { return StartupRecovery(store, RecoveryOptions()); }
+
+## The state pg_control has, for the log.
+func startupStateLine(c: ControlFile, o: RecoveryOptions): string {
+    let at = o.timeText(c.time);
+    if (c.state == DB_SHUTDOWNED) { return "database system was shut down at " + at; }
+    if (c.state == DB_SHUTDOWNED_IN_RECOVERY) { return "database system was shut down in recovery at " + at; }
+    if (c.state == DB_SHUTDOWNING) { return "database system shutdown was interrupted; last known up at " + at; }
+    if (c.state == DB_IN_CRASH_RECOVERY) {
+        return "database system was interrupted while in recovery at " + at +
+            "\nHINT:  This probably means that some data is " +
+            "corrupted and you will have to use the last backup for recovery.";
+    }
+    if (c.state == DB_IN_ARCHIVE_RECOVERY) {
+        return "database system was interrupted while in recovery at log time " + o.timeText(c.checkPointTime) +
+            "\nHINT:  If this has occurred more than once some data might be corrupted and you might need to choose an " +
+            "earlier recovery target.";
+    }
+    return "database system was interrupted; last known up at " + at;
+}
+
+## The backup_label file; [] when there is none.
+safe func readBackupLabel(store: FileStore): list[BackupLabel] {
+    var st = store;
+    var out: list[BackupLabel] = [];
+    let s = st.stat(BACKUP_LABEL_FILE);
+    if (s.length() < 2) { return out; }
+    let data = st.readBytes(BACKUP_LABEL_FILE, 0, s[0]);
+    out.push(parseBackupLabel(bytesFromInts(data).toString()));
+    return out;
+}
+
+func labelHint(o: RecoveryOptions): string {
+    let d = o.dataDir;
+    return "If you are restoring from a backup, touch \"" + d + "/recovery.signal\" or \"" + d +
+        "/standby.signal\" and add required recovery options.\nIf you are not restoring from a backup, try removing the file \"" +
+        d + "/backup_label\".\nBe careful: removing \"" + d +
+        "/backup_label\" will result in a corrupt cluster if restoring from a backup.";
+}
+
+## A record as the recovery target rules see it.
+safe func recoveredRecord(r: XLogRecord): RecoveredRecord {
+    var out = RecoveredRecord(r.lsn);
+    let b = r.body;
+    if (r.rtype == XLR_XACT and r.xid != 0) {
+        if (b[0] != XK_PREPARE) {
+            out.ends = 0;
+            if (b[0] == XK_COMMIT or b[0] == XK_COMMIT_PREPARED) { out.ends = 1; }
+            out.xid = r.xid & LOW32;
+            out.time = b[1];
+        }
+    }
+    if (r.rtype == XLR_NOOP) {
+        if (r.flags == XLF_RESTORE_POINT) {
+            out.time = b[0];
+            var name: list[int] = [];
+            for (var i = 1; i < b.length(); i = i + 1) { name.push(b[i]); }
+            out.name = [bytesFromInts(name).toString()];
+        }
+    }
+    return out;
+}
+
+safe func takeArchiveLog(res: StartupResult, src: ArchiveSource): void {
+    var r = res;
+    var s = src;
+    for (l in s.log) { r.log.push(l); }
+    s.log = [];
+}
+
+## StartupXLOG: load the last checkpoint of the data directory `store`, or the one its backup_label names, and replay
+## what follows it. The buffer pool, the transaction state and the catalogs must be a fresh server's. The caller then
+## runs the end-of-recovery checkpoint (FinishStartup).
+pub safe func StartupRecovery(store: FileStore, o: RecoveryOptions): StartupResult {
     var res = StartupResult();
     let found = readControlFile(store);
     var x = beginXLog(store);
@@ -744,52 +882,119 @@ pub safe func StartupXLOG(store: FileStore): StartupResult {
         }
     }
     setStorageManager(x.md);
-    let c = x.control;
-    let state = readWholeFile(store, stateFileName(c.checkPoint));
-    if (state.length() == 0) {
-        res.failure = "could not locate a valid checkpoint record at " + lsnText(c.checkPoint);
+    var c = x.control;
+    var s = x.stream;
+    s.archiving = o.archiving;
+    res.log.push(startupStateLine(c, o));
+    checkRecoveryOptions(o);
+    var command = "";
+    if (o.requested) { command = o.restoreCommand; }
+    var src = ArchiveSource(store, command);
+    src.always = o.archiveAlways;
+    # the timeline to recover to, and its history
+    var target = c.timeline;
+    if (o.requested) {
+        if (o.timeline > 0) {
+            target = o.timeline;
+            if (target != 1) {
+                if (not existsTimeLineHistory(store, src, target)) {
+                    throw fatalRecovery(ERRCODE_INVALID_PARAMETER_VALUE,
+                        "recovery target timeline " + target.to_string() + " does not exist", "", "", 1135,
+                        "validateRecoveryParameters");
+                }
+            }
+        } else if (o.timeline == 0) {
+            target = findNewestTimeLine(store, src, target);
+        }
+    }
+    let history = readTimeLineHistory(store, src, target);
+    takeArchiveLog(res, src);
+    # where to start
+    var ckLsn = c.checkPoint;
+    var ckTimeline = c.timeline;
+    var ckPrev = c.checkPointPrev;
+    let cleanShutdown = c.state == DB_SHUTDOWNED;
+    var hint = "";
+    var inArchive = o.requested;
+    let labels = readBackupLabel(store);
+    for (b in labels) {
+        inArchive = true;
+        ckLsn = b.checkpointLsn;
+        ckTimeline = b.timeline;
+        ckPrev = -1;
+        hint = labelHint(o);
+        res.log.push("starting backup recovery with redo LSN " + lsnText(b.startLsn) + ", checkpoint LSN " +
+            lsnText(ckLsn) +
+            ", on timeline ID " + ckTimeline.to_string());
+    }
+    if (labels.length() == 0 and c.backupStartPoint != 0) {
+        inArchive = true;
+        res.log.push("restarting backup recovery with redo LSN " + lsnText(c.backupStartPoint));
+    }
+    src.restartFile = XLogFileNameOf(ckTimeline, ckLsn);
+    let state = readWholeFile(store, stateFileName(ckLsn));
+    var rd = ArchiveReader(store, src, history, ckLsn);
+    rd.prevLsn = ckPrev;
+    let ck = rd.next();
+    takeArchiveLog(res, src);
+    if (ck == None or state.length() == 0) {
+        var what = "could not locate a valid checkpoint record at ";
+        if (labels.length() > 0) { what = "could not locate required checkpoint record at "; }
+        res.failure = what + lsnText(ckLsn);
+        if (hint != "") { res.failure = res.failure + "\nHINT:  " + hint; }
         return res;
     }
     if (not loadState(state)) {
         res.failure = "database files are incompatible with server";
         return res;
     }
-    var rd = XLogReader(store, c.timeline, c.checkPoint, c.checkPointPrev);
-    let ck = rd.next();
-    if (ck == None) {
-        res.failure = "could not locate a valid checkpoint record at " + lsnText(c.checkPoint);
-        return res;
+    if (o.requested) { res.log.push(recoveryAnnouncement(o)); }
+    if (tliOfPointInHistory(ckLsn, history) != ckTimeline) {
+        var where_ = "pg_control";
+        if (labels.length() > 0) { where_ = "backup_label"; }
+        var fork = 0;
+        for (e in history) { if (e.tli == ckTimeline) { fork = e.end; } }
+        throw fatalRecovery(ERRCODE_INTERNAL_ERROR, "requested timeline " + target.to_string() +
+            " is not a child of this server's history", "Latest checkpoint in file \"" + where_ + "\" is at " +
+            lsnText(ckLsn) +
+            " on timeline " + ckTimeline.to_string() +
+            ", but in the history of the requested timeline, the server forked off from that timeline at " +
+            lsnText(fork) + ".",
+            "", 812, "InitWalRecovery");
     }
-    let redoStart = rd.at;
-    var n = 0;
-    var lastLsn = c.checkPoint;
-    if (c.state != DB_SHUTDOWNED) {
+    if (inArchive) {
+        res.crashed = true;
+    } else if (not cleanShutdown) {
         res.crashed = true;
         res.log.push("database system was not properly shut down; automatic recovery in progress");
     }
-    while (true) {
-        let rec = rd.next();
-        match (rec) {
-            None => { break; }
-            Some(r) => {
-                if (n == 0) { res.log.push("redo starts at " + lsnText(redoStart)); }
-                redoRecord(r);
-                lastLsn = r.lsn;
-            }
-        }
-        n = n + 1;
+    for (b in labels) {
+        # from now on pg_control says where to start, should this recovery be interrupted
+        c.checkPoint = ckLsn;
+        c.checkPointPrev = ckPrev;
+        c.timeline = ckTimeline;
+        if (b.streamed) { c.backupStartPoint = b.startLsn; }
+        c.state = DB_IN_ARCHIVE_RECOVERY;
+        writeControlFile();
+        var st = store;
+        st.unlink(BACKUP_LABEL_OLD);
+        st.rename(BACKUP_LABEL_FILE, BACKUP_LABEL_OLD);
+        st.fsyncDir(".");
     }
-    if (n > 0) {
-        res.crashed = true;
-        res.log.push(rd.why + " at " + lsnText(rd.at));
-        res.log.push("redo done at " + lsnText(lastLsn));
-    } else if (res.crashed) {
-        res.log.push("redo is not required");
+    replayRecords(res, rd, src, o);
+    if (res.shutdown) { return res; }
+    if (c.backupStartPoint != 0) {
+        throw PgError(ErrorData(severity = "FATAL", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "WAL ends before end of online backup",
+            hint = "All WAL generated while online backup was taken must be available at recovery.", file = "xlog.c",
+            line = 6022, routine = "StartupXLOG"));
     }
-    rd.close();
-    var s = x.stream;
-    s.timeline = c.timeline;
-    s.startAt(rd.at, rd.prevLsn);
+    s.timeline = rd.openTimeline;
+    if (o.requested) {
+        startNewTimeline(res, rd, src, target, o);
+    } else {
+        s.startAt(rd.at, rd.prevLsn);
+    }
     let t = transam();
     x.loggedXid = t.nextFullXid;
     x.loggedOid = t.nextOid;
@@ -804,6 +1009,135 @@ pub safe func StartupXLOG(store: FileStore): StartupResult {
     return res;
 }
 
+## PerformWalRecovery: replay from the record after the checkpoint to the end of the WAL or the recovery target. `rd`
+## then stands after the last record replayed.
+safe func replayRecords(res0: StartupResult, rd0: ArchiveReader, src: ArchiveSource, o: RecoveryOptions): void {
+    var res = res0;
+    var rd = rd0;
+    let x = xlog();
+    var c = x.control;
+    let inArchive = o.requested or c.backupStartPoint != 0;
+    var consistent = inArchive and c.backupStartPoint == 0;
+    let redoStart = rd.at;
+    if (consistent) { res.log.push("consistent recovery state reached at " + lsnText(redoStart)); }
+    var stop = RecoveryStop(o);
+    var n = 0;
+    var lastTime = 0;
+    var at = rd.at;
+    var prev = rd.prevLsn;
+    while (true) {
+        let rec = rd.next();
+        takeArchiveLog(res, src);
+        match (rec) {
+            None => {
+                if (n > 0) { res.log.push(rd.why + " at " + lsnText(rd.at)); }
+                break;
+            }
+            Some(r) => {
+                if (n == 0) { res.log.push("redo starts at " + lsnText(redoStart)); }
+                let seen = recoveredRecord(r);
+                if (stop.before(seen, consistent)) { break; }
+                redoRecord(r);
+                n = n + 1;
+                at = rd.at;
+                prev = rd.prevLsn;
+                if (seen.ends >= 0) { lastTime = seen.time; }
+                if (r.rtype == XLR_NOOP and c.backupStartPoint != 0) {
+                    if (r.flags == XLF_BACKUP_END and r.body[0] == c.backupStartPoint) {
+                        res.log.push("completed backup recovery with redo LSN " + lsnText(c.backupStartPoint) +
+                            " and end LSN " +
+                            lsnText(r.endLsn));
+                        res.log.push("consistent recovery state reached at " + lsnText(r.endLsn));
+                        c.backupStartPoint = 0;
+                        consistent = true;
+                    }
+                }
+                if (stop.after(seen, consistent)) { break; }
+            }
+        }
+    }
+    rd.close();
+    rd.at = at;
+    rd.prevLsn = prev;
+    if (stop.reached) {
+        res.log.push(stop.line);
+        if (not consistent) {
+            throw fatalRecovery(ERRCODE_INTERNAL_ERROR,
+                "requested recovery stop point is before consistent recovery point",
+                "", "", 1824, "PerformWalRecovery");
+        }
+        if (not o.promote) {
+            res.shutdown = true;
+            return;
+        }
+    }
+    res.reason = stop.reason;
+    if (n > 0) {
+        res.crashed = true;
+        res.log.push("redo done at " + lsnText(prev));
+        if (lastTime != 0) { res.log.push("last completed transaction was at log time " + o.timestampText(lastTime)); }
+    } else if (res.crashed) {
+        res.log.push("redo is not required");
+    }
+    if (o.requested and o.target != RECOVERY_TARGET_UNSET and not stop.reached) {
+        throw fatalRecovery(ERRCODE_CONFIG_FILE_ERROR, "recovery ended before configured recovery target was reached",
+            "", "",
+            1883, "PerformWalRecovery");
+    }
+}
+
+## The end of archive recovery: the server goes on on a timeline of its own.
+safe func startNewTimeline(res0: StartupResult, rd: ArchiveReader, src: ArchiveSource, target: int,
+    o: RecoveryOptions): void {
+    var res = res0;
+    var x = xlog();
+    let old = rd.openTimeline;
+    let tli = findNewestTimeLine(x.store, src, target) + 1;
+    res.log.push("selected new timeline ID: " + tli.to_string());
+    var s = x.stream;
+    var r = s.startTimeline(rd.at, rd.prevLsn, old, tli);
+    if (r >= 0) { r = writeTimeLineHistory(x.store, src, tli, old, lsnText(rd.at), res.reason); }
+    if (r < 0) { throw xlogPanic("could not start timeline " + tli.to_string(), r, 3500, "XLogInitNewTimeline"); }
+    if (o.archiving) { XLogArchiveNotify(x.store, TLHistoryFileName(tli)); }
+    takeArchiveLog(res, src);
+    res.log.push("archive recovery complete");
+    x.oldTimeline = old;
+    x.switchLsn = rd.at;
+}
+
+## CleanupAfterArchiveRecovery, after the checkpoint that made the recovery's result the new start.
+safe func cleanupAfterArchiveRecovery(): void {
+    var x = xlog();
+    var st = x.store;
+    let s = x.stream;
+    st.unlink(RECOVERY_SIGNAL_FILE);
+    st.unlink(STANDBY_SIGNAL_FILE);
+    st.fsyncDir(".");
+    # RemoveNonParentXlogFiles: later segments of the timeline that was left
+    let last = (x.switchLsn - 1) - (x.switchLsn - 1) % WAL_SEGMENT_BYTES;
+    let mine = XLogFileNameOf(s.timeline, last);
+    for (name in st.list_("pg_wal")) {
+        let start = segmentStartOf(name);
+        if (start <= last) { continue; }
+        if (name.substring(0, 8) >= mine.substring(0, 8)) { continue; }
+        if (XLogArchiveIsReady(x.store, name)) { continue; }
+        st.unlink("pg_wal/" + name);
+        XLogArchiveCleanup(x.store, name);
+    }
+    if (s.archiving and x.switchLsn % WAL_SEGMENT_BYTES != 0) {
+        let name = XLogFileNameOf(x.oldTimeline, last);
+        let there = st.list_("pg_wal").contains(name);
+        if (there and not XLogArchiveIsReadyOrDone(x.store, name)) {
+            let partial = name + ".partial";
+            XLogArchiveCleanup(x.store, partial);
+            st.rename("pg_wal/" + name, "pg_wal/" + partial);
+            st.fsyncDir("pg_wal");
+            XLogArchiveNotify(x.store, partial);
+        }
+    }
+    x.oldTimeline = 0;
+}
+
 ## Recovery is over: changes go to the WAL from here on, and after a crash a checkpoint makes the result the new
 ## start.
 pub safe func FinishStartup(crashed: bool): void {
@@ -813,6 +1147,7 @@ pub safe func FinishStartup(crashed: bool): void {
     x.on = true;
     if (crashed) {
         CreateCheckPoint(CHECKPOINT_END_OF_RECOVERY);
+        if (x.oldTimeline != 0) { cleanupAfterArchiveRecovery(); }
     } else {
         var c = x.control;
         c.state = DB_IN_PRODUCTION;
@@ -868,7 +1203,7 @@ safe func redoXact(xid: int, body: list[int]): void {
         x.prepared[xid] = w;
         return;
     }
-    var r = WordReader(body, 1);
+    var r = WordReader(body, 2);
     let dbOid = r.next();
     let nkids = r.next();
     let kids = r.ints(nkids);

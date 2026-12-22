@@ -16,12 +16,20 @@ from backend.utils.error.elog import (ErrorData, errorMessage, ERRCODE_FEATURE_N
     ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
 from backend.utils.misc.guc import (GucSession);
 from backend.utils.error.elog import (PgError);
+from backend.utils.error.notices import (makeWarning);
+from backend.utils.errcodes import (ERRCODE_WARNING);
 from backend.catalog.catstore import (CatalogVersion);
 from backend.utils.cache.syscache import (SysCache, sysCacheFor);
 from backend.storage.lmgr.lock_table import (lockBackend);
 from backend.storage.lmgr.notify_state import (setNotifyIdle);
 from backend.storage.lmgr.proc import (cancelBackend);
-from backend.tcop.statement_stack import (setIdleTimeout, IDLE_TIMEOUT_AUTHENTICATION, runStatementWork, WORK_SIMPLE_QUERY, WORK_EXTENDED, WORK_FUNCTION_CALL,
+from backend.access.transam.xlogbackup import (abortBackup);
+from backend.tcop.session_log import (SessionLog, logsConnection, millisText, withLogDetail);
+from backend.utils.error.log_format import (LogProc);
+from backend.utils.error.server_log import (joinedReport);
+from port.peer_sys import (claimPeer, releasePeer);
+from backend.tcop.statement_stack import (setIdleTimeout, IDLE_TIMEOUT_AUTHENTICATION, runStatementWork,
+    WORK_SIMPLE_QUERY, WORK_EXTENDED, WORK_FUNCTION_CALL,
     WORK_COPY_DONE, WORK_COPY_FAIL, WORK_LOGIN, WORK_END,
     addBackendConn, forgetBackendConn, serveIdleBackends);
 from backend.tcop.simple_query import (notificationResponse, BackendSession, takeOutput, parameterStatus,
@@ -62,12 +70,16 @@ pub class ServerContext {
         self.nextPid = [firstPid];
     }
 
-    pub func register(key: bytes): int {
+    ## The pid of a new session.
+    pub func reservePid(): int {
         let pid = self.nextPid[0];
         self.nextPid[0] = pid + 1;
+        return pid;
+    }
+
+    pub func register(pid: int, key: bytes): void {
         self.pids.push(pid);
         self.keys.push(key);
-        return pid;
     }
 
     pub func unregister(pid: int): void {
@@ -209,12 +221,41 @@ pub func installLeakProbe(): void {
 ## Run one session to its end. Never throws: a failure ends this session only (fix A4).
 pub async func backendMain(conn: PqConn, ctx: ServerContext): Task[void] {
     var pid = 0 - 1;
-    try {
-        pid = await session(conn, ctx);
-    } catch (Exception as e) {
-        printErr("LOG:  session ended by an internal error: " + e.message);
+    let started = system.time.realtimeNs() / 1000;
+    let slog = SessionLog(LogProc("client backend", ctx.reservePid(), started / 1000000), ctx.settings);
+    let peer = claimPeer();
+    if (peer.length() > 0) {
+        var p = slog.proc;
+        safe {
+            p.hasPort = true;
+            p.localHost = "127.0.0.1";
+            p.remoteHost = peer[2].to_string() + "." + peer[3].to_string() + "." + peer[4].to_string() + "." +
+                peer[5].to_string();
+            p.remotePort = peer[1].to_string();
+        }
     }
-    if (pid >= 0) { ctx.unregister(pid); }
+    try {
+        pid = await session(conn, ctx, slog);
+    } catch (Exception as e) {
+        var l = slog;
+        safe { l.line("session ended by an internal error: " + e.message); }
+    }
+    if (pid >= 0) {
+        ctx.unregister(pid);
+        if (abortBackup(pid)) {
+            var l = slog;
+            safe {
+                l.report(makeWarning(ERRCODE_WARNING,
+                    "aborting backup due to backend exiting before pg_backup_stop was called",
+                    "xlog.c", 9633, "do_pg_abort_backup"), true, "", 0);
+            }
+        }
+        if (slog.gucs.boolValue("log_disconnections")) {
+            var l = slog;
+            safe { l.disconnection(system.time.realtimeNs() / 1000 - started); }
+        }
+    }
+    if (peer.length() > 0) { releasePeer(peer[0]); }
     conn.close();
     leakProbe("session:end");
 }
@@ -223,11 +264,11 @@ pub async func backendMain(conn: PqConn, ctx: ServerContext): Task[void] {
 let authConnIds: list[int] = [0];
 
 ## ClientAuthentication: whether the client may go on. The error, if any, has been sent and logged.
-async func authenticate(conn: PqConn, a0: ClientAuth, timeout: int): Task[bool] {
+async func authenticate(conn: PqConn, a0: ClientAuth, timeout: int, slog: SessionLog): Task[bool] {
     var a = a0;
     let id = authConnIds[0] - 1;
     authConnIds[0] = id;
-    addBackendConn(id, conn);
+    addBackendConn(id, conn, slog);
     setIdleTimeout(id, [system.time.monotonicNs() + timeout * 1000000000, IDLE_TIMEOUT_AUTHENTICATION]);
     safe { a.begin(); }
     while (true) {
@@ -261,17 +302,33 @@ async func authenticate(conn: PqConn, a0: ClientAuth, timeout: int): Task[bool] 
         safe { a.receive(body); }
     }
     forgetBackendConn(id);
-    for (l in a.log.lines) { printErr("LOG:  " + l); }
+    var sl = slog;
+    for (l in a.log.lines) { safe { sl.report(joinedReport(l), true, "", 0); } }
     for (e in a.failure) {
-        printErr("FATAL:  " + e.message);
-        if (a.logDetail != "") { printErr("DETAIL:  " + a.logDetail.replace("\n", "\n\t")); }
+        let shown = withLogDetail(e, a.logDetail);
+        safe { sl.report(shown, true, "", 0); }
         await conn.send(errorMessage(e));
     }
     return a.ok;
 }
 
+## A FATAL that ends the session: to the server log and to the client.
+async func refuse(conn: PqConn, slog: SessionLog, e: ErrorData): Task[void] {
+    var l = slog;
+    safe { l.report(e, true, "", 0); }
+    await conn.send(errorMessage(e));
+}
+
 # The session; returns the pid it registered, or -1 when it ended before registering.
-async func session(conn: PqConn, ctx: ServerContext): Task[int] {
+async func session(conn: PqConn, ctx: ServerContext, slog0: SessionLog): Task[int] {
+    var slog = slog0;
+    let startedNs = system.time.monotonicNs();
+    let logConns = ctx.settings.stringValue("log_connections");
+    if (logsConnection(logConns, "receipt")) {
+        var from_ = "connection received: host=" + slog.proc.remoteHost;
+        if (slog.proc.remotePort != "") { from_ = from_ + " port=" + slog.proc.remotePort; }
+        safe { slog.line(from_); }
+    }
     # --- ProcessStartupPacket ---
     var startup = InMsg("", []);
     var gotStartup = false;
@@ -282,12 +339,12 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
         }
         let len = int32At(hdr, 0);
         if (len < 8 or len > MAX_STARTUP_PACKET_LENGTH) {
-            printErr("LOG:  invalid length of startup packet");
+            safe { slog.line("invalid length of startup packet"); }
             return 0 - 1;
         }
         let body = await conn.readExact(len - 4);
         if (body.length() < len - 4) {
-            printErr("LOG:  incomplete startup packet");
+            safe { slog.line("incomplete startup packet"); }
             return 0 - 1;
         }
         let code = int32At(body, 0);
@@ -315,9 +372,9 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     var major = version / 65536;
     let minor = version % 65536;
     if (major != 3) {
-        await conn.send(errorMessage(fatal(ERRCODE_FEATURE_NOT_SUPPORTED,
+        await refuse(conn, slog, fatal(ERRCODE_FEATURE_NOT_SUPPORTED,
             "unsupported frontend protocol " + major.to_string() + "." + minor.to_string()
-            + ": server supports 3.0 to 3.2")));
+            + ": server supports 3.0 to 3.2"));
         return 0 - 1;
     }
 
@@ -380,55 +437,75 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     }
 
     if (user == "") {
-        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+        await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
             message = "no PostgreSQL user name specified in startup packet", file = "backend_startup.c", line = 890,
-            routine = "ProcessStartupPacket")));
+            routine = "ProcessStartupPacket"));
         return 0 - 1;
     }
     if (database == "") { database = user; }
+    var lp = slog.proc;
+    safe {
+        lp.user = user;
+        lp.database = database;
+        lp.psDisplay = "authentication";
+    }
 
     # --- Authentication: by pg_hba.conf, or trust in a server without a data directory. Upstream authenticates
     # before InitPostgres checks the role and the database, so AuthenticationOk precedes those FATALs. ---
     ensureCatalogStores(ctx.catalog);
+    let authStart = system.time.monotonicNs();
     var client: list[ClientAuth] = [];
     if (hbaIsActive()) {
         # the server listens on 127.0.0.1 only
-        let a = ClientAuth(sysCacheFor(catalogStore(1).current), ctx.settings, user, database, [127, 0, 0, 1], "127.0.0.1",
+        let a = ClientAuth(sysCacheFor(catalogStore(1).current), ctx.settings, user, database, [127, 0, 0, 1],
+            "127.0.0.1",
             configClock());
         client.push(a);
-        if (not await authenticate(conn, a, ctx.settings.intValue("authentication_timeout"))) { return 0 - 1; }
+        if (not await authenticate(conn, a, ctx.settings.intValue("authentication_timeout"), slog)) { return 0 - 1; }
+        if (logsConnection(logConns, "authentication")) { safe { slog.line(a.authenticatedLine()); } }
     } else {
         let ok = OutMsg("R");
         ok.int32(0);
         await conn.send(ok.finish());
     }
 
+    let authNs = system.time.monotonicNs() - authStart;
+    if (logsConnection(logConns, "authorization")) {
+        var text = "connection authorized: user=" + user + " database=" + database;
+        for (var i = 0; i < optNames.length(); i = i + 1) {
+            if (optNames[i] == "application_name") { text = text + " application_name=" + optValues[i]; }
+        }
+        safe { slog.line(text); }
+    }
+    safe { lp.psDisplay = "startup"; }
+
     # --- InitPostgres: InitializeSessionUserId (the role from the shared catalog), then the database ---
     let roleRow = lookupRole(user);
     if (roleRow.oid == 0) {
-        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+        await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
             message = "role \"" + user + "\" does not exist", file = "miscinit.c", line = 752,
-            routine = "InitializeSessionUserId")));
+            routine = "InitializeSessionUserId"));
         return 0 - 1;
     }
     if (not roleRow.canLogin) {
-        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+        await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
             message = "role \"" + user + "\" is not permitted to log in", file = "miscinit.c", line = 806,
-            routine = "InitializeSessionUserId")));
+            routine = "InitializeSessionUserId"));
         return 0 - 1;
     }
     let dbRow = lookupDatabase(database);
     let dbOid = dbRow.oid;
     if (dbOid != 0 and not dbRow.allowConn) {
-        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            message = "database \"" + database + "\" is not currently accepting connections", file = "postinit.c", line = 377,
-            routine = "CheckMyDatabase")));
+        await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "database \"" + database + "\" is not currently accepting connections", file = "postinit.c",
+            line = 377,
+            routine = "CheckMyDatabase"));
         return 0 - 1;
     }
     if (dbOid == 0) {
-        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_UNDEFINED_DATABASE,
+        await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = ERRCODE_UNDEFINED_DATABASE,
             message = "database \"" + database + "\" does not exist", file = "postinit.c", line = 1038,
-            routine = "InitPostgres")));
+            routine = "InitPostgres"));
         return 0 - 1;
     }
 
@@ -440,8 +517,8 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
             safe { g.setStartupOption(optNames[k], optValues[k]); }
         } catch (PgError as e) {
             let d = e.edata;
-            await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = d.sqlstate, message = d.message,
-                detail = d.detail, hint = d.hint, file = d.file, line = d.line, routine = d.routine)));
+            await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = d.sqlstate, message = d.message,
+                detail = d.detail, hint = d.hint, file = d.file, line = d.line, routine = d.routine));
             return 0 - 1;
         }
         k = k + 1;
@@ -459,9 +536,9 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
         if (roleRow.isSuper) { g.setInternal("is_superuser", "on"); } else { g.setInternal("is_superuser", "off"); }
     }
     if (unsupportedEncoding != "") {
-        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+        await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
             message = "conversion between " + unsupportedEncoding + " and UTF8 is not supported", file = "mbutils.c",
-            line = 304, routine = "InitializeClientEncoding")));
+            line = 304, routine = "InitializeClientEncoding"));
         return 0 - 1;
     }
     # process_settings: the database's ALTER DATABASE ... SET values (PGC_S_DATABASE; a bad one is a WARNING)
@@ -476,7 +553,8 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
                 PGC_S_DATABASE, GUC_ACTION_SET); }
         } catch (PgError as e) {
             let d = e.edata;
-            startupWarnings.push(errorMessage(ErrorData(severity = "WARNING", sqlstate = d.sqlstate, message = d.message,
+            startupWarnings.push(errorMessage(ErrorData(severity = "WARNING", sqlstate = d.sqlstate,
+                message = d.message,
                 detail = d.detail, hint = d.hint, file = d.file, line = d.line, routine = d.routine)));
         }
     }
@@ -498,7 +576,8 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     var keyLength = 4;
     if (protocolMinor >= 2) { keyLength = 32; }
     let key = runtime.entropy().bytes(keyLength);
-    let pid = ctx.register(key);
+    let pid = slog.proc.pid;
+    ctx.register(pid, key);
     let kd = OutMsg("K");
     kd.int32(pid);
     kd.raw(key);
@@ -508,6 +587,8 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     leakProbe("conn:reports");
     var sess = BackendSession(sysCacheFor(catalogStore(dbOid).current), g, user, database);
     safe {
+        slog.useSettings(g);
+        sess.log = slog;
         sess.attach(pid, dbOid);
         lockBackend(pid).roleId = roleRow.oid;
     }
@@ -519,9 +600,16 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
         return pid;
     }
     out.push(readyForQuery("I"));
+    safe { slog.idle("I"); }
+    if (logsConnection(logConns, "setup_durations")) {
+        safe {
+            slog.line("connection ready: setup total=" + millisText((system.time.monotonicNs() - startedNs) / 1000) +
+                " ms, fork=0.000 ms, authentication=" + millisText(authNs / 1000) + " ms");
+        }
+    }
     await conn.sendAll(out);
     leakProbe("conn:session");
-    addBackendConn(pid, conn);
+    addBackendConn(pid, conn, slog);
     var failure = "";
     try {
         await messageLoop(conn, sess, pid);
@@ -540,6 +628,7 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
 ## PostgresMain's frontend message loop; returns when the client terminates or the connection breaks.
 async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[void] {
     var sess = sess0;
+    let slog = sess.log;
     # replies that wait for the Sync
     var held: list[bytes] = [];
     # --- PostgresMain: the frontend message loop ---
@@ -556,7 +645,7 @@ async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[vo
         }
         let len = int32At(lenb, 0);
         if (len < 4) {
-            await conn.send(errorMessage(fatal(ERRCODE_PROTOCOL_VIOLATION, "invalid message length")));
+            await refuse(conn, slog, fatal(ERRCODE_PROTOCOL_VIOLATION, "invalid message length"));
             return;
         }
         let body = await conn.readExact(len - 4);
@@ -618,8 +707,8 @@ async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[vo
         } else if (kind == 100 or kind == 99 or kind == 102) {
             # CopyData/CopyDone/CopyFail outside COPY: ignored, as upstream does
         } else {
-            await conn.send(errorMessage(fatal(ERRCODE_PROTOCOL_VIOLATION,
-                "invalid frontend message type " + kind.to_string())));
+            await refuse(conn, slog, fatal(ERRCODE_PROTOCOL_VIOLATION,
+                "invalid frontend message type " + kind.to_string()));
             return;
         }
         await serveIdleBackends();

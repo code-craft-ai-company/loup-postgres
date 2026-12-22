@@ -4,20 +4,29 @@
 # functions on a server that is never in recovery (there is no standby mode).
 # Upstream: src/backend/access/transam/xlogfuncs.c; the file name macros of src/include/access/xlog_internal.h.
 # The WAL's own format is this server's (specs/storage.md), but the names follow upstream's rule for the segment size
-# wal_segment_size reports, on timeline 1.
+# wal_segment_size reports.
 
+import system.time;
+
+from backend.access.transam.xlogbackup import (backupLabelText, startBackup, stopBackup, backupOf, BackupState);
+from backend.access.transam.xlogarchive import (BackupHistoryFileName, XLogArchiveIsBusy);
 from backend.access.transam.xlogshared import (xlogShared);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (waitForLatch);
+from backend.utils.error.elog import (ErrorData);
+from backend.utils.error.notices import (makeWarning);
+from backend.utils.time.snapmgr import (MyProc);
 from backend.utils.error.elog import (PgError, makeError, errorDataWithText);
 from backend.utils.errcodes import (ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
 from backend.utils.adt.numeric import (int64_to_numeric);
 from backend.utils.fmgr.datum import (Datum, datumText, compositeDatum, noRef);
-from backend.utils.fmgr.fmgrapi import (FunctionCallInfo);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, fcSession);
 
 const WAL_SEGMENT_SIZE: int = 16777216;
 ## XLogSegmentsPerXLogId.
 const SEGMENTS_PER_XLOGID: int = 256;
-const TIMELINE: int = 1;
 const XLF_RECORDOID: int = 2249;
+const XLF_PG_LSNOID: int = 3220;
 const XLF_TEXTOID: int = 25;
 const XLF_INT4OID: int = 23;
 const XLF_INT8OID: int = 20;
@@ -36,7 +45,7 @@ func hex8(v: int): string {
 ## XLogFileName for the segment that holds `lsn`.
 func walfileName(lsn: int): string {
     let segno = (lsn >> 24) & 1099511627775;
-    return hex8(TIMELINE) + hex8(segno / SEGMENTS_PER_XLOGID) + hex8(segno % SEGMENTS_PER_XLOGID);
+    return hex8(xlogShared().stream.timeline) + hex8(segno / SEGMENTS_PER_XLOGID) + hex8(segno % SEGMENTS_PER_XLOGID);
 }
 
 ## pg_walfile_name(pg_lsn).
@@ -73,7 +82,8 @@ pub func pg_split_walfile_name(edits fc: FunctionCallInfo): int {
         }
     }
     if (not ok) {
-        throw PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "invalid WAL file name \"" + fname + "\"", "xlogfuncs.c",
+        throw PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "invalid WAL file name \"" + fname + "\"",
+            "xlogfuncs.c",
             516, "pg_split_walfile_name"));
     }
     let segno = parts[1] * SEGMENTS_PER_XLOGID + parts[2];
@@ -93,13 +103,17 @@ func notInRecovery(line: int, routine: string): PgError {
 }
 
 pub func pg_is_in_recovery(): bool { return false; }
-pub func pg_is_wal_replay_paused(edits fc: FunctionCallInfo): int { throw notInRecovery(606, "pg_is_wal_replay_paused"); }
+pub func pg_is_wal_replay_paused(edits fc: FunctionCallInfo): int { throw notInRecovery(606,
+    "pg_is_wal_replay_paused"); }
 pub func pg_get_wal_replay_pause_state(edits fc: FunctionCallInfo): int {
     throw notInRecovery(629, "pg_get_wal_replay_pause_state");
 }
 pub func pg_wal_replay_pause(edits fc: FunctionCallInfo): int { throw notInRecovery(552, "pg_wal_replay_pause"); }
 pub func pg_wal_replay_resume(edits fc: FunctionCallInfo): int { throw notInRecovery(582, "pg_wal_replay_resume"); }
 pub func pg_promote(edits fc: FunctionCallInfo): int { throw notInRecovery(697, "pg_promote"); }
+
+## Microseconds since 2000.
+func walClock(): int { return system.time.realtimeNs() / 1000 - 946684800000000; }
 
 func returnNull(edits fc: FunctionCallInfo): int {
     safe { fc.setNull(); }
@@ -129,16 +143,115 @@ const MAXFNAMELEN: int = 64;
 pub func pg_create_restore_point(name: string): int {
     if (name.byteLength() >= MAXFNAMELEN) {
         throw PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE,
-            "value too long for restore point (maximum " + (MAXFNAMELEN - 1).to_string() + " characters)", "xlogfuncs.c",
+            "value too long for restore point (maximum " + (MAXFNAMELEN - 1).to_string() + " characters)",
+            "xlogfuncs.c",
             284, "pg_create_restore_point"));
     }
     var s = xlogShared().stream;
     var end = 0;
-    var words: list[int] = [];
+    var words: list[int] = [walClock()];
     for (var i = 0; i < name.byteLength(); i = i + 1) { words.push(name.byteAt(i) as int); }
     safe {
         end = s.insertRestorePoint(words);
         s.flush(end);
     }
     return end;
+}
+
+## The session's log_timezone texts need its settings.
+func logTimezoneOf(fc: FunctionCallInfo): string { return fcSession(fc).gucShow("log_timezone", true) ?? "GMT"; }
+
+func backupError(message: string, hint: string, file: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, message = message,
+        hint = hint, file = file, line = line, routine = routine));
+}
+
+func checkWalLevel(fc: FunctionCallInfo, line: int, routine: string): void {
+    let level = fcSession(fc).gucShow("wal_level", true) ?? "replica";
+    if (level == "minimal") {
+        throw backupError("WAL level not sufficient for making an online backup",
+            "\"wal_level\" must be set to \"replica\" or \"logical\" at server start.", "xlog.c", line, routine);
+    }
+}
+
+const MAXPGPATH: int = 1024;
+
+## pg_backup_start(label text, fast bool).
+pub func pg_backup_start(edits fc: FunctionCallInfo): int {
+    let label = datumText(fc.argref[0]);
+    let fast = fc.args[1] != 0;
+    let pid = MyProc().pid;
+    if (backupOf(pid).length() > 0) {
+        throw backupError("a backup is already in progress in this session", "", "xlogfuncs.c", 98,
+            "pg_backup_start");
+    }
+    checkWalLevel(fc, 9033, "do_pg_backup_start");
+    if (label.byteLength() > MAXPGPATH) {
+        throw PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, "backup label too long (max 1024 bytes)", "xlog.c",
+            9039, "do_pg_backup_start"));
+    }
+    var lsn = 0;
+    safe { lsn = startBackup(pid, label, fast, system.time.realtimeNs() / 1000000000); }
+    return lsn;
+}
+
+## pg_backup_stop(wait_for_archive bool, OUT lsn pg_lsn, OUT labelfile text, OUT spcmapfile text).
+pub func pg_backup_stop(edits fc: FunctionCallInfo): int {
+    let wait = fc.args[0] != 0;
+    let pid = MyProc().pid;
+    let running = backupOf(pid);
+    if (running.length() == 0) {
+        throw backupError("backup is not in progress", "Did you call pg_backup_start()?", "xlogfuncs.c", 169,
+            "pg_backup_stop");
+    }
+    checkWalLevel(fc, 9363, "do_pg_backup_stop");
+    let b: BackupState = running[0];
+    let tz = logTimezoneOf(fc);
+    safe { stopBackup(b, system.time.realtimeNs() / 1000000000, tz); }
+    if (wait) { waitForArchive(fc, b); }
+    let types = [XLF_PG_LSNOID, XLF_TEXTOID, XLF_TEXTOID];
+    let words = [b.stopLsn, 0, 0];
+    let refs = [noRef(), Datum.Text(backupLabelText(b, false, tz)), Datum.Text("")];
+    let nulls = [false, false, false];
+    safe { fc.setResult(compositeDatum(XLF_RECORDOID, -1, types, words, refs, nulls)); }
+    return 0;
+}
+
+func backupNotice(message: string, line: int): ErrorData {
+    return ErrorData(severity = "NOTICE", sqlstate = "00000", message = message, file = "xlog.c", line = line,
+        routine = "do_pg_backup_stop");
+}
+
+## do_pg_backup_stop's wait for the archiver.
+func waitForArchive(fc: FunctionCallInfo, b: BackupState): void {
+    let sess = fcSession(fc);
+    let sh = xlogShared();
+    if (not sh.stream.archiving) {
+        sess.emitNotice(backupNotice("WAL archiving is not enabled; you must ensure that all required WAL segments are " +
+            "copied through other means to complete the backup", 9594));
+        return;
+    }
+    let last = walfileName(b.stopLsn - 1);
+    let history = BackupHistoryFileName(walfileName(b.startLsn), b.startLsn % WAL_SEGMENT_SIZE);
+    var waits = 0;
+    var warnAt = 60;
+    var told = false;
+    while (XLogArchiveIsBusy(sh.store, last) or XLogArchiveIsBusy(sh.store, history)) {
+        if (not told and waits > 5) {
+            sess.emitNotice(backupNotice("base backup done, waiting for required WAL segments to be archived", 9567));
+            told = true;
+        }
+        safe { waitForLatch(lockBackend(MyProc().pid), 1000, "IPC", "BackupWaitWalArchive"); }
+        waits = waits + 1;
+        if (waits >= warnAt) {
+            warnAt = warnAt * 2;
+            let w = makeWarning("01000", "still waiting for all required WAL segments to be archived (" +
+                waits.to_string() +
+                " seconds elapsed)", "xlog.c", 9581, "do_pg_backup_stop");
+            sess.emitNotice(errorDataWithText(w, w.message, "",
+                "Check that your \"archive_command\" is executing properly.  " +
+                "You can safely cancel this backup, but the database backup will not be usable without all the WAL segments."));
+        }
+    }
+    sess.emitNotice(backupNotice("all required WAL segments have been archived", 9590));
 }

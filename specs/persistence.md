@@ -95,12 +95,42 @@ files' settings before its next command.
 | `access/transam/xlogpages.loup` | the unlogged list, page copies, differences, replay |
 | `storage/smgr/md.loup` | relation files; pages are read when first needed and written only by checkpoints |
 | `access/transam/xlog.loup` | commit records, checkpoints, `pg_control`, recovery |
+| `access/transam/xlogarchive.loup`, `timeline.loup`, `postmaster/pgarch.loup` | status files, restoring, timeline histories; the archiver |
+| `access/transam/xlogrecovery.loup`, `postmaster/startup.loup` | recovery targets, `backup_label`; the settings that ask for them |
+| `access/transam/xlogbackup.loup` | what a running backup covers, its label and history file |
 | `utils/init/datadir.loup`, `postmaster/postmaster.loup` | the directory, `postmaster.pid`, signals, shutdown |
 
 Tests: `tests/unit/wal/` (crashes at every fsync on the in-memory store), `tests/unit/utils/guc_reload_test.lpscr`.
 
+## Archiving
+
+`archive_mode` on: a finished segment gets `pg_wal/archive_status/<name>.ready`; checkpoints keep it until it is
+`.done`. The archiver (`postmaster/pgarch.loup`) has no process of its own: the postmaster's loop calls `tick()`, which
+starts `archive_command` in a child process (`port/shell_sys.loup`) and looks at it again in the next round. Three
+tries a second apart, then a minute's pause, as upstream. A shutdown switches to a new segment first and waits for the
+archiver. `archive_timeout` switches segments when something was written since the last switch.
+
+## Online backups
+
+`pg_backup_start` switches the segment, runs a checkpoint and remembers its LSN for the session; `pg_backup_stop`
+writes a BACKUP_END record, switches the segment, writes the history file and returns the `backup_label` text. While a
+backup runs, checkpoints keep all `pg_catalog` files, because the copy may contain any of them and its recovery starts
+at the label's checkpoint, not at the one in the copied `pg_control`.
+
+## Archive recovery
+
+`recovery.signal` asks for it. `StartupRecovery` takes the starting checkpoint from `backup_label` if there is one, reads
+each segment from the newest timeline of the target's history that has it (the archive first, then `pg_wal`), and
+stops at the `recovery_target_*`. It then starts a new timeline in a new segment, writes its history file, runs the
+end-of-recovery checkpoint and only then removes the signal files. An interrupted recovery starts again from
+`pg_control`, which has the backup's start LSN until its BACKUP_END record was replayed.
+
+There is no hot standby, so `recovery_target_action = pause` shuts the server down at the target, as upstream does
+with `hot_standby = off`.
+
 ## Not done
 
-Archiving and recovery targets (E06.5), WAL summaries (E06.6), a walwriter, `wal_compression`, `pg_backup_start`; the
+Standby mode (`standby.signal` is refused; E13.1), `archive_library`, `archive_cleanup_command`, tablespace maps in
+backups, the `recovery_target_*` functions of hot standby, WAL summaries (E06.6), a walwriter, `wal_compression`; the
 sizes `pg_relation_size` gives for system catalogs restart from initdb's; temporary relations of sessions cut off by a
 shutdown keep their catalog rows.

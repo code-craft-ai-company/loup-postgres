@@ -1,0 +1,171 @@
+@mode(host.dual)
+
+# The archiver: runs archive_command for every finished WAL segment, history file and backup file.
+# Upstream: src/backend/postmaster/pgarch.c, src/backend/archive/shell_archive.c. No process of its own: the
+# postmaster's loop calls tick(), and the command runs in a child process meanwhile.
+
+from backend.access.transam.xlogarchive import (XLogArchiveCleanup, XLogArchiveDone, pgarch_readyXlog,
+    takeArchiveWakeup);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.server_log import (logReport);
+from backend.utils.misc.guc import (GucSession);
+from common.percentrepl import (replace_percent_placeholders);
+from common.wait_error import (WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, pg_strsignal, wait_result_is_any_signal);
+from port.filestore import (errnoText);
+from port.shell import (shellRunner);
+
+const PGARCH_AUTOWAKE_INTERVAL: int = 60;
+const PGARCH_RESTART_INTERVAL: int = 10;
+const NUM_ARCHIVE_RETRIES: int = 3;
+
+func archiverLog(severity: string, message: string, detail: string): void {
+    logReport("archiver", ErrorData(severity = severity, sqlstate = "00000", message = message, detail = detail));
+}
+
+pub class Archiver {
+    let gucs: GucSession;
+    ## The file being archived, its command, and the command's process (-1: it does not run).
+    var file: string = "";
+    var command: string = "";
+    var handle: int = -1;
+    var failures: int = 0;
+    ## Unix time of the next look for something to do.
+    var nextTry: int = 0;
+    ## The last look found nothing, or the archiver gave up for now.
+    var stopped: bool = false;
+
+    pub func constructor(gucs: GucSession) { self.gucs = gucs; }
+
+    ## Nothing to do later than `now`: used by the shutdown, which waits for the last cycle.
+    pub func idle(): bool {
+        if (self.handle >= 0 or self.file != "") { return false; }
+        return self.nextTry > 0 and self.stopped;
+    }
+
+    ## Look for files at once.
+    pub modifier func wakeUp(): void {
+        self.nextTry = 0;
+        self.stopped = false;
+    }
+
+    ## One step at Unix time `now`.
+    pub safe modifier func tick(now: int): void {
+        if (self.handle >= 0) {
+            var r = shellRunner();
+            let st = r.poll(self.handle, false);
+            if (st < 0) { return; }
+            self.handle = -1;
+            self.finished(st, now);
+        }
+        if (takeArchiveWakeup() and self.file == "" and self.nextTry > now) { self.nextTry = now; }
+        if (now < self.nextTry) { return; }
+        if (self.file == "") {
+            self.file = pgarch_readyXlog(xlogShared().store);
+            self.failures = 0;
+            if (self.file == "") {
+                self.stopped = true;
+                self.nextTry = now + PGARCH_AUTOWAKE_INTERVAL;
+                return;
+            }
+        }
+        self.begin(now);
+    }
+
+    modifier func giveUp(until: int, now: int): void {
+        self.stopped = until > now;
+        self.file = "";
+        self.nextTry = until;
+    }
+
+    safe modifier func begin(now: int): void {
+        let g = self.gucs;
+        let command = g.stringValue("archive_command");
+        if (g.stringValue("archive_library") != "") {
+            if (command != "") {
+                archiverLog("ERROR", "both \"archive_command\" and \"archive_library\" set",
+                    "Only one of \"archive_command\", \"archive_library\" may be set.");
+            } else {
+                archiverLog("ERROR", "could not access file \"" + g.stringValue("archive_library") +
+                    "\": No such file or directory", "");
+            }
+            self.giveUp(now + PGARCH_RESTART_INTERVAL, now);
+            return;
+        }
+        if (command == "") {
+            archiverLog("WARNING", "\"archive_mode\" enabled, yet archiving is not configured",
+                "\"archive_command\" is not set.");
+            self.giveUp(now + PGARCH_AUTOWAKE_INTERVAL, now);
+            return;
+        }
+        let store = xlogShared().store;
+        var st = store;
+        let path = "pg_wal/" + self.file;
+        let found = st.stat(path);
+        if (found.length() < 2) {
+            XLogArchiveCleanup(store, self.file);
+            archiverLog("WARNING", "removed orphan archive status file \"pg_wal/archive_status/" + self.file +
+                ".ready\"", "");
+            self.giveUp(now, now);
+            return;
+        }
+        let letters = ["f", "p"];
+        let values = [self.file, path];
+        try {
+            self.command = replace_percent_placeholders(command, "archive_command", letters, values);
+        } catch (PgError as e) {
+            logReport("archiver", e.edata);
+            self.failed(now);
+            return;
+        }
+        var r = shellRunner();
+        self.handle = r.start(self.command);
+        if (self.handle < 0) {
+            let why = errnoText(self.handle);
+            self.handle = -1;
+            archiverLog("LOG", "could not start archive command: " + why, "");
+            self.failed(now);
+        }
+    }
+
+    modifier func failed(now: int): void {
+        self.failures = self.failures + 1;
+        self.nextTry = now + 1;
+        if (self.failures < NUM_ARCHIVE_RETRIES) { return; }
+        archiverLog("WARNING", "archiving write-ahead log file \"" + self.file +
+            "\" failed too many times, will try again later", "");
+        self.giveUp(now + PGARCH_AUTOWAKE_INTERVAL, now);
+    }
+
+    ## The command ended with the wait status `st` (shell_archive_file's reports, pgarch_archiveDone).
+    modifier func finished(st: int, now: int): void {
+        if (st == 0) {
+            let r = XLogArchiveDone(xlogShared().store, self.file);
+            if (r < 0) {
+                let p = "pg_wal/archive_status/" + self.file;
+                archiverLog("WARNING", "could not rename file \"" + p + ".ready\" to \"" + p + ".done\": " +
+                    errnoText(r), "");
+            }
+            self.giveUp(now, now);
+            return;
+        }
+        let detail = "The failed archive command was: " + self.command;
+        let fatal = wait_result_is_any_signal(st, true);
+        var sev = "LOG";
+        if (fatal) { sev = "FATAL"; }
+        if (WIFEXITED(st)) {
+            archiverLog(sev, "archive command failed with exit code " + WEXITSTATUS(st).to_string(), detail);
+        } else if (WIFSIGNALED(st)) {
+            archiverLog(sev, "archive command was terminated by signal " + WTERMSIG(st).to_string() + ": " +
+                pg_strsignal(WTERMSIG(st)), detail);
+        } else {
+            archiverLog(sev, "archive command exited with unrecognized status " + st.to_string(), detail);
+        }
+        if (fatal) {
+            # upstream's archiver process exits, and the postmaster starts another
+            self.giveUp(now + PGARCH_RESTART_INTERVAL, now);
+            return;
+        }
+        self.failed(now);
+    }
+}
