@@ -1,0 +1,709 @@
+@mode(host.dual)
+
+# The WAL sender: the commands of a replication connection, and the stream of WAL to a standby or to pg_receivewal.
+# Upstream: src/backend/replication/walsender.c. The WAL it sends has this server's own format (specs/storage.md).
+#
+# A session runs the commands (tcop/simple_query.loup). Between START_REPLICATION and its end tcop/walsender_loop.loup
+# moves messages between the client and a WalSender, which decides what to send.
+
+from backend.access.transam.timeline import (readTimeLineHistory, tliOfPointInHistory, tliSwitchPoint);
+from backend.access.transam.transam import (ReadNextFullTransactionId);
+from backend.access.transam.xlogarchive import (ArchiveSource, TLHistoryFileName);
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.access.transam.xlogstream import (XLogFileNameOf, walSegmentBytes);
+from backend.commands.define import (defGetBoolean, defGetString);
+from backend.libpq.pqformat import (OutMsg);
+
+from backend.replication.repl_gram import (ReplicationCommand);
+from backend.replication.slot import (CheckSlotRequirements, ReplicationSlot, ReplicationSlotAcquire,
+    ReplicationSlotAlter, ReplicationSlotCreate, ReplicationSlotDrop, ReplicationSlotRelease, ReplicationSlotReserveWal,
+    ReplicationSlotSave, ReplicationSlotsComputeRequiredLSN, ReplicationSlotsComputeRequiredXmin, RS_PERSISTENT,
+    RS_TEMPORARY, findReplicationSlot, myReplicationSlot);
+from backend.replication.walsender_state import (LagTracker, WalSnd, walSndControl, SYNC_REP_WAIT_APPLY,
+    SYNC_REP_WAIT_FLUSH, SYNC_REP_WAIT_WRITE, WALSNDSTATE_CATCHUP, WALSNDSTATE_STOPPING, WALSNDSTATE_STREAMING);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_PROTOCOL_VIOLATION,
+    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_FILE);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.time.snapmgr import (setProcXmin);
+from port.filestore import (errnoText);
+
+const INT8TYPE: int = 20;
+const TEXTTYPE: int = 25;
+## MAX_SEND_SIZE: XLOG_BLCKSZ * 16.
+const MAX_SEND_SIZE: int = 131072;
+const XLOG_BLOCK: int = 8192;
+const FIRST_NORMAL_XID: int = 3;
+
+func walSndError(sqlstate: string, message: string, line: int, routine: string, detail: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail,
+        file = "walsender.c", line = line, routine = routine));
+}
+
+## A result of one row (DestRemoteSimple): `types` are int8 or text; a value is [] for null, else its text.
+func oneRow(names: list[string], types: list[int], values: list[list[string]]): list[bytes] {
+    let t = OutMsg("T");
+    t.int16(names.length());
+    for ((i, name) in names.enumerate()) {
+        t.cstring(name);
+        t.int32(0);
+        t.int16(0);
+        t.int32(types[i]);
+        if (types[i] == INT8TYPE) { t.int16(8); } else { t.int16(-1); }
+        t.int32(-1);
+        t.int16(0);
+    }
+    let d = OutMsg("D");
+    d.int16(values.length());
+    for (v in values) {
+        if (v.length() == 0) {
+            d.int32(-1);
+        } else {
+            let s = v[0];
+            d.int32(s.byteLength());
+            for (var i = 0; i < s.byteLength(); i = i + 1) { d.byte1(s.byteAt(i)); }
+        }
+    }
+    return [t.finish(), d.finish()];
+}
+
+## EndReplicationCommand.
+pub func endReplicationCommand(tag: string): bytes {
+    let m = OutMsg("C");
+    m.cstring(tag);
+    return m.finish();
+}
+
+## GetFlushRecPtr.
+func flushPosition(): int { return xlogShared().stream.flushedLsn; }
+
+## IDENTIFY_SYSTEM; `dbname` is "" without a database.
+pub func IdentifySystem(dbname: string): list[bytes] {
+    let sh = xlogShared();
+    var db: list[string] = [];
+    if (dbname != "") { db.push(dbname); }
+    let names = ["systemid", "timeline", "xlogpos", "dbname"];
+    let types = [TEXTTYPE, INT8TYPE, TEXTTYPE, TEXTTYPE];
+    let values = [[sh.control.systemIdentifier.to_string()], [sh.stream.timeline.to_string()],
+        [pg_lsn_out(flushPosition())], db];
+    return oneRow(names, types, values);
+}
+
+func walHistory(): ArchiveSource { return ArchiveSource(xlogShared().store, ""); }
+
+## READ_REPLICATION_SLOT.
+pub func ReadReplicationSlot(cmd: ReplicationCommand): list[bytes] {
+    var kind: list[string] = [];
+    var start: list[string] = [];
+    var tli: list[string] = [];
+    match (findReplicationSlot(cmd.slotname)) {
+        Some(s) => {
+            if (s.isLogical()) {
+                throw walSndError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "cannot use READ_REPLICATION_SLOT with a logical replication slot", 554, "ReadReplicationSlot");
+            }
+            kind.push("physical");
+            if (s.restart_lsn != 0) {
+                start.push(pg_lsn_out(s.restart_lsn));
+                let sh = xlogShared();
+                let now = sh.stream.timeline;
+                let history = readTimeLineHistory(sh.store, walHistory(), now);
+                tli.push(tliOfPointInHistory(s.restart_lsn, history).to_string());
+            }
+        }
+        None => {}
+    }
+    let names = ["slot_type", "restart_lsn", "restart_tli"];
+    let types = [TEXTTYPE, TEXTTYPE, INT8TYPE];
+    let values = [kind, start, tli];
+    return oneRow(names, types, values);
+}
+
+## TIMELINE_HISTORY.
+pub safe func SendTimeLineHistory(cmd: ReplicationCommand): list[bytes] {
+    let name = TLHistoryFileName(cmd.timeline);
+    let path = "pg_wal/" + name;
+    var st = xlogShared().store;
+    let s = st.stat(path);
+    if (s.length() < 2) {
+        throw walSndError(ERRCODE_UNDEFINED_FILE, "could not open file \"" + path + "\": " + errnoText(s[0]), 652,
+            "SendTimeLineHistory");
+    }
+    var data: list[int] = [];
+    if (s[0] > 0) { data = st.readBytes(path, 0, s[0]); }
+    let names = ["filename", "content"];
+    let types = [TEXTTYPE, TEXTTYPE];
+    let values = [[name], [bytesFromInts(data).toString()]];
+    return oneRow(names, types, values);
+}
+
+func redundantOption(line: int, routine: string): PgError {
+    return walSndError(ERRCODE_SYNTAX_ERROR, "conflicting or redundant options", line, routine);
+}
+
+## CREATE_REPLICATION_SLOT; `database` is the session's, 0: none.
+pub safe func CreateReplicationSlot(pid: int, database: int, cmd: ReplicationCommand): list[bytes] {
+    var reserve_wal = false;
+    var given: list[string] = [];
+    for (o in cmd.options) {
+        let name = o.defname ?? "";
+        let again = given.contains(name);
+        given.push(name);
+        if (name == "snapshot") {
+            if (again or not cmd.logical) { throw redundantOption(1199, "parseCreateReplSlotOptions"); }
+            let action = defGetString(o);
+            if (action != "export" and action != "nothing" and action != "use") {
+                throw walSndError(ERRCODE_INVALID_PARAMETER_VALUE, "unrecognized value for CREATE_REPLICATION_SLOT " +
+                    "option \"snapshot\": \"" + action + "\"", 1213, "parseCreateReplSlotOptions");
+            }
+        } else if (name == "reserve_wal") {
+            if (again or cmd.logical) { throw redundantOption(1221, "parseCreateReplSlotOptions"); }
+            reserve_wal = defGetBoolean(o);
+        } else if (name == "two_phase") {
+            if (again or not cmd.logical) { throw redundantOption(1231, "parseCreateReplSlotOptions"); }
+            defGetBoolean(o);
+        } else if (name == "failover") {
+            if (again or not cmd.logical) { throw redundantOption(1240, "parseCreateReplSlotOptions"); }
+            defGetBoolean(o);
+        } else {
+            throw walSndError(ERRCODE_INTERNAL_ERROR, "unrecognized option: " + name, 1247,
+                "parseCreateReplSlotOptions");
+        }
+    }
+    if (cmd.logical) {
+        CheckSlotRequirements(false);
+        if (database == 0) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                message = "logical decoding requires a database connection", file = "logical.c", line = 161,
+                routine = "CheckLogicalDecodingRequirements"));
+        }
+        throw walSndError(ERRCODE_FEATURE_NOT_SUPPORTED, "logical decoding is not supported yet", 0,
+            "CreateReplicationSlot");
+    }
+    var persistency = RS_PERSISTENT;
+    if (cmd.temporary) { persistency = RS_TEMPORARY; }
+    let slot = ReplicationSlotCreate(pid, cmd.slotname, 0, persistency, false, false, false, false);
+    if (reserve_wal) {
+        ReplicationSlotReserveWal(slot);
+        var s = slot;
+        s.markDirty();
+        if (not cmd.temporary) { ReplicationSlotSave(slot); }
+    }
+    let none: list[string] = [];
+    let names = ["slot_name", "consistent_point", "snapshot_name", "output_plugin"];
+    let types = [TEXTTYPE, TEXTTYPE, TEXTTYPE, TEXTTYPE];
+    let values = [[slot.name], [pg_lsn_out(slot.confirmed_flush)], none, none];
+    let out = oneRow(names, types, values);
+    ReplicationSlotRelease(pid);
+    return out;
+}
+
+## DROP_REPLICATION_SLOT.
+pub safe func DropReplicationSlot(pid: int, cmd: ReplicationCommand): void {
+    ReplicationSlotDrop(pid, cmd.slotname, not cmd.waits);
+}
+
+## ALTER_REPLICATION_SLOT.
+pub safe func AlterReplicationSlot(pid: int, cmd: ReplicationCommand): void {
+    var failover: bool? = None;
+    var two_phase: bool? = None;
+    for (o in cmd.options) {
+        let name = o.defname ?? "";
+        if (name == "failover") {
+            if (failover != None) { throw redundantOption(1493, "AlterReplicationSlot"); }
+            failover = Some(defGetBoolean(o));
+        } else if (name == "two_phase") {
+            if (two_phase != None) { throw redundantOption(1502, "AlterReplicationSlot"); }
+            two_phase = Some(defGetBoolean(o));
+        } else {
+            throw walSndError(ERRCODE_INTERNAL_ERROR, "unrecognized option: " + name, 1509, "AlterReplicationSlot");
+        }
+    }
+    ReplicationSlotAlter(pid, cmd.slotname, failover, two_phase);
+}
+
+# ---------------------------------------------------------------- streaming
+
+## What START_REPLICATION asks for (sendTimeLine and its companions).
+pub class StreamRequest {
+    pub let slotname: string;
+    pub let startpoint: int;
+    pub var timeline: int = 0;
+    ## The timeline is an old one: it ends at validUpto, where the server went on to nextTimeline.
+    pub var historic: bool = false;
+    pub var validUpto: int = 0;
+    pub var nextTimeline: int = 0;
+
+    pub func constructor(slotname: string, startpoint: int) {
+        self.slotname = slotname;
+        self.startpoint = startpoint;
+    }
+
+    ## Whether there is anything to stream.
+    pub func hasWork(): bool { return not self.historic or self.startpoint < self.validUpto; }
+}
+
+## StartReplication up to the stream.
+pub safe func StartReplication(pid: int, cmd: ReplicationCommand): StreamRequest {
+    if (cmd.slotname != "") {
+        let s = ReplicationSlotAcquire(pid, cmd.slotname, true, true);
+        if (s.isLogical()) {
+            throw walSndError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot use a logical replication slot for physical replication", 879, "StartReplication");
+        }
+    }
+    var r = StreamRequest(cmd.slotname, cmd.startpoint);
+    let sh = xlogShared();
+    let now = sh.stream.timeline;
+    r.timeline = now;
+    if (cmd.timeline != 0 and cmd.timeline != now) {
+        r.timeline = cmd.timeline;
+        r.historic = true;
+        let history = readTimeLineHistory(sh.store, walHistory(), now);
+        let point = tliSwitchPoint(cmd.timeline, history);
+        r.validUpto = point[0];
+        r.nextTimeline = point[1];
+        if (r.validUpto != 0 and r.validUpto < cmd.startpoint) {
+            throw walSndError(ERRCODE_INTERNAL_ERROR, "requested starting point " + pg_lsn_out(cmd.startpoint) +
+                " on timeline " + cmd.timeline.to_string() + " is not in this server's history", 946,
+                "StartReplication", "This server's history forked from timeline " + cmd.timeline.to_string() + " at " +
+                pg_lsn_out(r.validUpto) + ".");
+        }
+    }
+    return r;
+}
+
+## CopyBothResponse.
+pub func copyBothResponse(): bytes {
+    let m = OutMsg("W");
+    m.byte1(0);
+    m.int16(0);
+    return m.finish();
+}
+
+## The check that follows it.
+pub func checkStartpoint(r: StreamRequest): void {
+    let flushed = flushPosition();
+    if (flushed >= r.startpoint) { return; }
+    throw walSndError(ERRCODE_INTERNAL_ERROR, "requested starting point " + pg_lsn_out(r.startpoint) +
+        " is ahead of the WAL flush position of this server " + pg_lsn_out(flushed), 993, "StartReplication");
+}
+
+## StartReplication after the stream: the next timeline, and both command tags.
+pub safe func endStreaming(pid: int, r: StreamRequest): list[bytes] {
+    if (r.slotname != "") { ReplicationSlotRelease(pid); }
+    var out: list[bytes] = [];
+    if (r.historic) {
+        let names = ["next_tli", "next_tli_startpos"];
+        let types = [INT8TYPE, TEXTTYPE];
+        let values = [[r.nextTimeline.to_string()], [pg_lsn_out(r.validUpto)]];
+        out = oneRow(names, types, values);
+    }
+    out.push(endReplicationCommand("START_STREAMING"));
+    out.push(endReplicationCommand("START_REPLICATION"));
+    return out;
+}
+
+func putBig(edits out: list[int], v: int, bytes_: int): void {
+    for (var i = bytes_ - 1; i >= 0; i = i - 1) { out.push((v >> (8 * i)) & 255); }
+}
+
+func bigAt(b: list[int], at: int, n: int): int {
+    var v = 0;
+    for (var i = 0; i < n; i = i + 1) { v = (v << 8) | b[at + i]; }
+    return v;
+}
+
+## A CopyData message with `body`.
+func copyDataOf(body: list[int]): bytes {
+    var out: list[int] = [100];
+    putBig(edits: out, body.length() + 4, 4);
+    for (b in body) { out.push(b); }
+    return bytesFromInts(out);
+}
+
+## TransactionIdInRecentPast.
+func xidInRecentPast(xid: int, epoch: int): bool {
+    let next = ReadNextFullTransactionId();
+    let nextXid = next & 4294967295;
+    var e = epoch;
+    if (xid > nextXid) { e = epoch + 1; }
+    return e == next >> 32 and ((nextXid - xid) & 4294967295) < 2147483648;
+}
+
+## One running stream.
+pub class WalSender {
+    let pid: int;
+    let req: StreamRequest;
+    let me: WalSnd;
+    let lag: LagTracker;
+    ## wal_sender_timeout and wal_sender_shutdown_timeout in microseconds; the latter negative: none.
+    let timeout: int;
+    let shutdownTimeout: int;
+
+    var sentPtr: int;
+    var doneSending: bool = false;
+    var doneReceiving: bool = false;
+    var caughtUp: bool = false;
+    var waitingForPing: bool = false;
+    var lastReply: int = 0;
+    var lastProcessing: int = 0;
+    var shutdownRequested: int = 0;
+    var prevWrite: int = 0;
+    var prevFlush: int = 0;
+    var prevApply: int = 0;
+    var output: list[bytes] = [];
+    ## The session is over: once the output is sent (proc_exit).
+    pub var ends: bool = false;
+    ## For the server log only (COMMERROR and the like).
+    pub var log: list[ErrorData] = [];
+
+    pub func constructor(pid: int, req: StreamRequest, me: WalSnd, timeoutMs: int, shutdownTimeoutMs: int, now: int) {
+        self.pid = pid;
+        self.req = req;
+        self.me = me;
+        self.lag = LagTracker();
+        self.timeout = timeoutMs * 1000;
+        self.shutdownTimeout = shutdownTimeoutMs * 1000;
+        self.sentPtr = req.startpoint;
+        self.lastReply = now;
+        self.lastProcessing = now;
+        safe {
+            var w = me;
+            w.state = WALSNDSTATE_CATCHUP;
+            w.sentPtr = req.startpoint;
+            w.active = true;
+        }
+    }
+
+    ## Both sides have said CopyDone.
+    pub func finished(): bool { return self.doneSending and self.doneReceiving; }
+
+    ## No more messages of the client belong to the stream.
+    pub func receivedAll(): bool { return self.doneReceiving; }
+
+    ## Nothing to do until there is more WAL, or a message.
+    pub func idle(): bool { return self.caughtUp; }
+
+    pub modifier func takeOutput(): list[bytes] {
+        let out = self.output;
+        self.output = [];
+        return out;
+    }
+
+    modifier func logOnly(severity: string, sqlstate: string, message: string, line: int, routine: string,
+            detail: string): void {
+        self.log.push(ErrorData(severity = severity, sqlstate = sqlstate, message = message, detail = detail,
+            file = "walsender.c", line = line, routine = routine));
+    }
+
+    ## The connection broke.
+    pub modifier func connectionLost(): void {
+        self.logOnly("LOG", ERRCODE_PROTOCOL_VIOLATION, "unexpected EOF on standby connection", 2376,
+            "ProcessRepliesIfAny", "");
+        self.ends = true;
+    }
+
+    ## ProcessRepliesIfAny for one message.
+    pub safe modifier func receive(kind: int, body: list[int], now: int): void {
+        self.lastProcessing = now;
+        if (kind == 88) {
+            self.ends = true;
+            return;
+        }
+        if (kind != 100 and kind != 99) {
+            let one = [kind];
+            throw PgError(ErrorData(severity = "FATAL", sqlstate = ERRCODE_PROTOCOL_VIOLATION,
+                message = "invalid standby message type \"" + bytesFromInts(one).toString() + "\"",
+                file = "walsender.c", line = 2399, routine = "ProcessRepliesIfAny"));
+        }
+        if (kind == 99) {
+            if (not self.doneSending) {
+                self.output.push(copyDone());
+                self.doneSending = true;
+            }
+            self.doneReceiving = true;
+        } else {
+            self.standbyMessage(body, now);
+        }
+        self.lastReply = now;
+        self.waitingForPing = false;
+    }
+
+    ## ProcessStandbyMessage.
+    safe modifier func standbyMessage(body: list[int], now: int): void {
+        var kind = 0;
+        if (body.length() > 0) { kind = body[0]; }
+        var needs = 9;
+        if (kind == 114) { needs = 34; }
+        if (kind == 104) { needs = 25; }
+        if (kind == 114 or kind == 104 or kind == 112) {
+            if (body.length() < needs) {
+                throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_PROTOCOL_VIOLATION,
+                    message = "insufficient data left in message", file = "pqformat.c", line = 530,
+                    routine = "pq_copymsgbytes"));
+            }
+        }
+        if (kind == 114) {
+            self.standbyReply(body, now);
+        } else if (kind == 104) {
+            self.hotStandbyFeedback(body);
+        } else if (kind == 112) {
+            self.primaryStatus(body, now);
+        } else {
+            let one = [kind];
+            self.logOnly("LOG", ERRCODE_PROTOCOL_VIOLATION, "unexpected message type \"" +
+                bytesFromInts(one).toString() + "\"", 2495, "ProcessStandbyMessage", "");
+            self.ends = true;
+        }
+    }
+
+    ## ProcessStandbyReplyMessage.
+    safe modifier func standbyReply(body: list[int], now: int): void {
+        let write = bigAt(body, 1, 8);
+        let flush = bigAt(body, 9, 8);
+        let apply = bigAt(body, 17, 8);
+        var lag = self.lag;
+        let writeLag = lag.reported(SYNC_REP_WAIT_WRITE, write, now);
+        let flushLag = lag.reported(SYNC_REP_WAIT_FLUSH, flush, now);
+        let applyLag = lag.reported(SYNC_REP_WAIT_APPLY, apply, now);
+        # The standby has everything, and nothing changed since its last message: forget the lags
+        let settled = apply == self.sentPtr and flush == self.sentPtr and write == self.prevWrite and
+            flush == self.prevFlush and apply == self.prevApply;
+        self.prevWrite = write;
+        self.prevFlush = flush;
+        self.prevApply = apply;
+        if (body[33] != 0) { self.keepalive(false, now); }
+        var w = self.me;
+        w.write = write;
+        w.flush = flush;
+        w.apply = apply;
+        if (writeLag != -1 or settled) { w.writeLag = writeLag; }
+        if (flushLag != -1 or settled) { w.flushLag = flushLag; }
+        if (applyLag != -1 or settled) { w.applyLag = applyLag; }
+        w.replyTime = bigAt(body, 25, 8);
+        if (flush == 0) { return; }
+        match (myReplicationSlot(self.pid)) {
+            Some(slot) => {
+                # PhysicalConfirmReceivedLocation
+                var s = slot;
+                if (s.restart_lsn != flush) {
+                    s.restart_lsn = flush;
+                    s.markDirty();
+                    ReplicationSlotsComputeRequiredLSN();
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## ProcessStandbyHSFeedbackMessage.
+    safe modifier func hotStandbyFeedback(body: list[int]): void {
+        var w = self.me;
+        w.replyTime = bigAt(body, 1, 8);
+        let xmin = bigAt(body, 9, 4);
+        let catalogXmin = bigAt(body, 17, 4);
+        let normal = xmin >= FIRST_NORMAL_XID;
+        let catalogNormal = catalogXmin >= FIRST_NORMAL_XID;
+        if (normal) { if (not xidInRecentPast(xmin, bigAt(body, 13, 4))) { return; } }
+        if (catalogNormal) { if (not xidInRecentPast(catalogXmin, bigAt(body, 21, 4))) { return; } }
+        match (myReplicationSlot(self.pid)) {
+            Some(slot) => {
+                setProcXmin(self.pid, 0);
+                newSlotXmins(slot, xmin, catalogXmin);
+            }
+            None => {
+                var x = xmin;
+                let older = ((xmin - catalogXmin) & 4294967295) < 2147483648;
+                if (catalogNormal and (not normal or older)) { x = catalogXmin; }
+                if (not normal and not catalogNormal) { x = 0; }
+                setProcXmin(self.pid, x);
+            }
+        }
+    }
+
+    ## ProcessStandbyPSRequestMessage. No transaction is ever seen half way through its commit here.
+    safe modifier func primaryStatus(body: list[int], now: int): void {
+        var w = self.me;
+        w.replyTime = bigAt(body, 1, 8);
+        let next = ReadNextFullTransactionId();
+        var out: list[int] = [115];
+        putBig(edits: out, xlogShared().stream.insertLsn, 8);
+        putBig(edits: out, next, 8);
+        putBig(edits: out, next, 8);
+        putBig(edits: out, now, 8);
+        self.output.push(copyDataOf(out));
+    }
+
+    ## WalSndKeepalive.
+    modifier func keepalive(requestReply: bool, now: int): void {
+        var out: list[int] = [107];
+        putBig(edits: out, self.sentPtr, 8);
+        putBig(edits: out, now, 8);
+        if (requestReply) { out.push(1); } else { out.push(0); }
+        self.output.push(copyDataOf(out));
+        if (requestReply) { self.waitingForPing = true; }
+    }
+
+    ## One turn of WalSndLoop after the client's messages: the output has what is to be sent then.
+    pub safe modifier func step(now: int): void {
+        let ctl = walSndControl();
+        var w = self.me;
+        if (ctl.stopping) { w.state = WALSNDSTATE_STOPPING; }
+        self.sendPhysical(now);
+        if (self.caughtUp) {
+            if (w.state == WALSNDSTATE_CATCHUP) { w.state = WALSNDSTATE_STREAMING; }
+            if (ctl.lastCycle) {
+                self.lastTurn(now);
+                if (self.ends) { return; }
+            }
+        }
+        if (self.timeout > 0 and self.lastProcessing >= self.lastReply + self.timeout) {
+            self.logOnly("LOG", ERRCODE_INTERNAL_ERROR, "terminating walsender process due to replication timeout",
+                3017, "WalSndCheckTimeOut", "");
+            self.ends = true;
+            return;
+        }
+        if (ctl.stopping or ctl.lastCycle) {
+            if (self.shutdownRequested == 0) { self.shutdownRequested = now; }
+            if (self.shutdownTimeout >= 0 and now - self.shutdownRequested >= self.shutdownTimeout) {
+                self.output.push(endReplicationCommand("COPY 0"));
+                self.logOnly("WARNING", "01000",
+                    "terminating walsender process due to replication shutdown timeout", 3810, "WalSndDoneImmediate",
+                    "Walsender process might have been terminated before all WAL data was replicated to the receiver.");
+                self.ends = true;
+                return;
+            }
+        }
+        # WalSndKeepaliveIfNecessary
+        if (self.timeout > 0 and not self.waitingForPing and
+                self.lastProcessing >= self.lastReply + self.timeout / 2) {
+            self.keepalive(true, now);
+        }
+    }
+
+    ## The client was looked for messages at `now`, and there were none.
+    pub modifier func lookedForReplies(now: int): void { self.lastProcessing = now; }
+
+    ## WalSndDone.
+    modifier func lastTurn(now: int): void {
+        var replicated = self.me.flush;
+        if (replicated == 0) { replicated = self.me.write; }
+        if (self.sentPtr == replicated) {
+            self.output.push(endReplicationCommand("COPY 0"));
+            self.ends = true;
+            return;
+        }
+        if (not self.waitingForPing) { self.keepalive(true, now); }
+    }
+
+    ## XLogSendPhysical.
+    safe modifier func sendPhysical(now: int): void {
+        if (self.doneSending) {
+            self.caughtUp = true;
+            return;
+        }
+        let stream = xlogShared().stream;
+        if (not self.req.historic and stream.timeline != self.req.timeline) {
+            # the timeline we were sending has become an old one
+            let history = readTimeLineHistory(xlogShared().store, walHistory(), stream.timeline);
+            let point = tliSwitchPoint(self.req.timeline, history);
+            var r = self.req;
+            r.historic = true;
+            r.validUpto = point[0];
+            r.nextTimeline = point[1];
+        }
+        var upto = stream.flushedLsn;
+        if (self.req.historic) { upto = self.req.validUpto; }
+        var lag = self.lag;
+        lag.sent(upto, now);
+        if (self.req.historic and upto <= self.sentPtr) {
+            self.output.push(copyDone());
+            self.doneSending = true;
+            self.caughtUp = true;
+            return;
+        }
+        if (upto <= self.sentPtr) {
+            self.caughtUp = true;
+            return;
+        }
+        let start = self.sentPtr;
+        var end = start + MAX_SEND_SIZE;
+        if (upto <= end) {
+            end = upto;
+            self.caughtUp = not self.req.historic;
+        } else {
+            end = end - end % XLOG_BLOCK;
+            self.caughtUp = false;
+        }
+        # one file at a time
+        let boundary = start - start % walSegmentBytes() + walSegmentBytes();
+        if (end > boundary) {
+            end = boundary;
+            self.caughtUp = false;
+        }
+        let data = self.readWal(start, end - start);
+        var out: list[int] = [119];
+        putBig(edits: out, start, 8);
+        putBig(edits: out, upto, 8);
+        putBig(edits: out, now, 8);
+        for (b in data) { out.push(b); }
+        self.output.push(copyDataOf(out));
+        self.sentPtr = end;
+        var w = self.me;
+        w.sentPtr = end;
+    }
+
+    ## WalSndSegmentOpen and WALRead.
+    safe func readWal(at: int, n: int): list[int] {
+        let size = walSegmentBytes();
+        var tli = self.req.timeline;
+        # The switch copied the old timeline's part of the segment to the new one's file; the old file may be gone
+        if (self.req.historic and at / size == self.req.validUpto / size) { tli = self.req.nextTimeline; }
+        let name = XLogFileNameOf(tli, at - at % size);
+        var st = xlogShared().store;
+        let data = st.readBytes("pg_wal/" + name, at % size, n);
+        if (data.length() == n) { return data; }
+        let s = st.stat("pg_wal/" + name);
+        if (s.length() < 2) {
+            throw walSndError(ERRCODE_UNDEFINED_FILE, "requested WAL segment " + name + " has already been removed",
+                3356, "WalSndSegmentOpen");
+        }
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = "XX001", message = "could not read from WAL segment " +
+            name + ", offset " + (at % size).to_string() + ": read " + data.length().to_string() + " of " +
+            n.to_string(), file = "xlogutils.c", line = 1064, routine = "WALReadRaiseError"));
+    }
+}
+
+func copyDone(): bytes {
+    let m = OutMsg("c");
+    return m.finish();
+}
+
+## Whether xid `a` precedes `b`, or one of them is none.
+func xminMoves(a: int, b: int): bool {
+    if (a < FIRST_NORMAL_XID or b < FIRST_NORMAL_XID) { return true; }
+    let d = (b - a) & 4294967295;
+    return d != 0 and d < 2147483648;
+}
+
+## PhysicalReplicationSlotNewXmin.
+safe func newSlotXmins(slot: ReplicationSlot, xmin: int, catalogXmin: int): void {
+    var s = slot;
+    var changed = false;
+    if (xminMoves(s.xmin, xmin)) {
+        changed = true;
+        s.xmin = xmin;
+        s.effective_xmin = xmin;
+    }
+    if (xminMoves(s.catalog_xmin, catalogXmin)) {
+        changed = true;
+        s.catalog_xmin = catalogXmin;
+        s.effective_catalog_xmin = catalogXmin;
+    }
+    if (changed) {
+        s.markDirty();
+        ReplicationSlotsComputeRequiredXmin();
+    }
+}

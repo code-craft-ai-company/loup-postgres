@@ -41,7 +41,7 @@ from backend.nodes.generated.nodetags import (T_TransactionStmt, T_SelectStmt, T
 from backend.utils.time.snapmgr import (MyProc);
 from backend.storage.lmgr.notify_state import (Notification, takeNotifications, setNotifyIdle, forgetAsyncBackend);
 from backend.libpq.be_fe_helpers import (forgetClient);
-from backend.storage.ipc.proc_exit import (runProcExits);
+from backend.storage.ipc.proc_exit import (runErrorCleanups, runProcExits);
 from backend.storage.lmgr.lock import (LockReleaseSession);
 from port.session_env import (forgetSessionEnv);
 from backend.storage.lmgr.proc import (waitClock);
@@ -151,6 +151,14 @@ from backend.utils.time.snapmgr import (GetActiveSnapshot);
 from backend.utils.misc.leakprobe import (leakProbe, leakRepeat, leakRepeatOn);
 from backend.tcop.leakrepeat import (leakRepeatParserPhases, leakRepeatAnalyzePhases, leakRepeatPlannerPhases,
     leakRepeatExecutorPhases);
+
+from backend.replication.repl_gram import (ReplicationCommand, parseReplicationCommand, REPL_ALTER_SLOT, REPL_BASE_BACKUP,
+    REPL_CREATE_SLOT, REPL_DROP_SLOT, REPL_IDENTIFY_SYSTEM, REPL_READ_SLOT, REPL_SHOW, REPL_START_REPLICATION,
+    REPL_TIMELINE_HISTORY);
+from backend.replication.walsender import (AlterReplicationSlot, CreateReplicationSlot, DropReplicationSlot,
+    IdentifySystem, ReadReplicationSlot, SendTimeLineHistory, StartReplication, StreamRequest, checkStartpoint,
+    copyBothResponse, endReplicationCommand, endStreaming);
+from backend.replication.walsender_state import (walSndControl);
 
 const CURSOR_OPT_PARALLEL_OK: int = 2048;
 # Which timeout ends a session that waits for its client.
@@ -673,6 +681,22 @@ class SuspendedQuery {
 }
 
 ## One client session's state.
+func walSenderError(sqlstate: string, message: string, line: int): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, file = "walsender.c",
+        line = line, routine = "exec_replication_command"));
+}
+
+## forbidden_in_wal_sender.
+func notInWalSender(what: string, line: int): ErrorData {
+    return ErrorData(severity = "ERROR", sqlstate = ERRCODE_PROTOCOL_VIOLATION,
+        message = what + " not supported in a replication connection", file = "postgres.c", line = line,
+        routine = "forbidden_in_wal_sender");
+}
+
+## `replication` in the startup packet: true, or a database's name.
+pub const WALSENDER_PHYSICAL: int = 1;
+pub const WALSENDER_DATABASE: int = 2;
+
 pub class BackendSession {
     pub let catalog: SysCache;
     pub var gucs: GucSession;
@@ -712,6 +736,12 @@ pub class BackendSession {
     pub var ignoreTillSync: bool = false;
     ## A FATAL error was reported: the session ends.
     pub var terminated: bool = false;
+    ## A replication connection (WALSENDER_*), 0: none; the stream that its last command started, and the error that
+    ## ended it.
+    pub var walsender: int = 0;
+    var streams: list[StreamRequest] = [];
+    var streaming: list[StreamRequest] = [];
+    pub var streamFailure: list[ErrorData] = [];
     ## When the running command began (monotonic ns, 0: none runs).
     var commandStart: int = 0;
     ## The server log's view of the session.
@@ -1097,6 +1127,7 @@ pub class BackendSession {
         self.xact.setStatementStartTimestamp(GetCurrentTimestamp());
         pgstat_report_query_id(0, true);
         setDebugQueryString(sql);
+        if (self.walsender != 0) { if (self.execReplicationCommand(sql)) { return; } }
         var l = self.log;
         l.command(sql, "");
         var failed = false;
@@ -1144,6 +1175,112 @@ pub class BackendSession {
         if (not failed) { self.logDuration("statement", sql, stmts, None); }
         self.sendReadyForQuery();
         leakProbe("Q:ready");
+    }
+
+    ## exec_replication_command: false when `sql` is SQL (or SHOW, which the SQL parser knows as well).
+    safe modifier func execReplicationCommand(sql: string): bool {
+        let pid = MyProc().pid;
+        try {
+            if (walSndControl().stopping) {
+                throw walSenderError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "cannot execute new commands while WAL sender is in stopping mode", 2121);
+            }
+            let cmds = parseReplicationCommand(sql);
+            if (cmds.length() == 0) {
+                if (self.walsender == WALSENDER_PHYSICAL) {
+                    throw walSenderError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                        "cannot execute SQL commands in WAL sender for physical replication", 2178);
+                }
+                return false;
+            }
+            let cmd = cmds[0];
+            var l = self.log;
+            l.command(sql, "");
+            for (n in cmd.notices) { self.notices.emit(n); }
+            self.flushNotices();
+            if (self.gucs.boolValue("log_replication_commands")) {
+                self.logReport(ErrorData(severity = "LOG", sqlstate = "", message = "received replication command: " +
+                    sql, file = "walsender.c", line = 2210, routine = "exec_replication_command"), false);
+            }
+            if (self.xact.TransactionBlockStatusCode() == "E") {
+                throw walSenderError(ERRCODE_IN_FAILED_SQL_TRANSACTION,
+                    "current transaction is aborted, commands ignored until end of transaction block", 2217);
+            }
+            if (cmd.kind == REPL_SHOW) { return false; }
+            for (m in self.runReplicationCommand(cmd, pid)) { emitMessage(m); }
+        } catch (PgError as e) {
+            self.recoverFromError(e.edata);
+        } catch (Exception as x) {
+            self.recoverFromError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR,
+                message = "internal error: " + x.message));
+        }
+        # (a stream answers when it is over)
+        if (self.streams.length() == 0) { self.sendReadyForQuery(); }
+        return true;
+    }
+
+    safe modifier func runReplicationCommand(cmd: ReplicationCommand, pid: int): list[bytes] {
+        let k = cmd.kind;
+        var out: list[bytes] = [];
+        if (k == REPL_IDENTIFY_SYSTEM) {
+            out = IdentifySystem(self.dbname);
+            out.push(endReplicationCommand("IDENTIFY_SYSTEM"));
+        } else if (k == REPL_READ_SLOT) {
+            out = ReadReplicationSlot(cmd);
+            out.push(endReplicationCommand("READ_REPLICATION_SLOT"));
+        } else if (k == REPL_CREATE_SLOT) {
+            out = CreateReplicationSlot(pid, MyProc().databaseId, cmd);
+            out.push(endReplicationCommand("CREATE_REPLICATION_SLOT"));
+        } else if (k == REPL_DROP_SLOT) {
+            DropReplicationSlot(pid, cmd);
+            out.push(endReplicationCommand("DROP_REPLICATION_SLOT"));
+        } else if (k == REPL_ALTER_SLOT) {
+            AlterReplicationSlot(pid, cmd);
+            out.push(endReplicationCommand("ALTER_REPLICATION_SLOT"));
+        } else if (k == REPL_TIMELINE_HISTORY) {
+            self.xact.PreventInTransactionBlock(true, "TIMELINE_HISTORY");
+            out = SendTimeLineHistory(cmd);
+            out.push(endReplicationCommand("TIMELINE_HISTORY"));
+        } else if (k == REPL_START_REPLICATION) {
+            self.xact.PreventInTransactionBlock(true, "START_REPLICATION");
+            if (cmd.logical) {
+                throw walSenderError(ERRCODE_FEATURE_NOT_SUPPORTED, "logical decoding is not supported yet", 0);
+            }
+            let r = StartReplication(pid, cmd);
+            if (not r.hasWork()) { return endStreaming(pid, r); }
+            emitMessage(copyBothResponse());
+            checkStartpoint(r);
+            self.streams = [r];
+            self.streaming = [r];
+        } else if (k == REPL_BASE_BACKUP) {
+            throw walSenderError(ERRCODE_FEATURE_NOT_SUPPORTED, "BASE_BACKUP is not supported yet", 0);
+        } else {
+            throw walSenderError(ERRCODE_FEATURE_NOT_SUPPORTED, "UPLOAD_MANIFEST is not supported yet", 0);
+        }
+        return out;
+    }
+
+    ## The stream that the last command started ([]: none).
+    pub safe modifier func takeStream(): list[StreamRequest] {
+        let r = self.streams;
+        self.streams = [];
+        return r;
+    }
+
+    ## The stream is over, with an error or without.
+    pub safe modifier func endReplicationStream(): void {
+        if (self.xact.attached) { self.xact.activate(); }
+        let ended = self.streaming;
+        let failures = self.streamFailure;
+        self.streaming = [];
+        self.streamFailure = [];
+        try {
+            for (e in failures) { throw PgError(e); }
+            for (r in ended) { for (m in endStreaming(MyProc().pid, r)) { emitMessage(m); } }
+        } catch (PgError as e) {
+            self.recoverFromError(e.edata);
+        }
+        self.sendReadyForQuery();
     }
 
     ## Run statements `from` on of a Query message; true when a COPY FROM STDIN suspended it (the client sends
@@ -1237,6 +1374,12 @@ pub class BackendSession {
     ## privilege checks and argument / result formats are the extended protocol's; the row comes back as a
     ## FunctionCallResponse.
     pub safe modifier func execFunctionCall(body: bytes): void {
+        if (self.walsender != 0) {
+            if (self.xact.attached) { self.xact.activate(); }
+            self.recoverFromError(notInWalSender("fastpath function calls", 5131));
+            self.sendReadyForQuery();
+            return;
+        }
         let n = body.length();
         if (n < 4) { return; }
         let fnoid = ((body[0]) << 24) | ((body[1]) << 16) | ((body[2]) << 8) | (body[3]);
@@ -1329,6 +1472,7 @@ pub class BackendSession {
         try {
             self.xact.popStatementSnapshots();
             self.xact.AbortCurrentTransaction();
+            runErrorCleanups(MyProc().pid);
         } catch (Exception as x) {
             self.logReport(ErrorData(severity = "WARNING", sqlstate = ERRCODE_INTERNAL_ERROR,
                 message = "AbortCurrentTransaction failed: " + x.message), true);
@@ -2024,6 +2168,9 @@ pub class BackendSession {
         if (self.xact.attached) { self.xact.activate(); }
         var isSync = kind == 83;
         try {
+            if (self.walsender != 0 and kind != 72 and not isSync) {
+                throw PgError(notInWalSender("extended query protocol", 5135));
+            }
             var m = MsgBuf(body);
             if (kind == 80) {
                 self.execParse(edits: m);

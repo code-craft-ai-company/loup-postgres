@@ -1,0 +1,791 @@
+@mode(host.dual)
+
+# Replication slots: how far a standby or a logical consumer has got, and so which WAL and which dead rows have to
+# stay for it. Each is a directory pg_replslot/NAME with a file "state", laid out as upstream's.
+# Upstream: src/backend/replication/slot.c.
+#
+# Differences: a checkpoint cannot wait here for the session that uses a slot it has to invalidate. It ends that
+# session, keeps the WAL, and the next checkpoint invalidates the slot.
+
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.access.transam.xlogstream import (walSegmentBytes);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (terminateBackend, timestampNow, waitForLatch);
+from backend.utils.adt.pg_lsn import (pg_lsn_out);
+from backend.utils.errcodes import (ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, ERRCODE_DATA_CORRUPTED,
+    ERRCODE_DUPLICATE_OBJECT, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_NAME,
+    ERRCODE_IO_ERROR, ERRCODE_NAME_TOO_LONG, ERRCODE_OBJECT_IN_USE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_OBJECT);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.server_log import (logReport);
+from backend.utils.time.snapmgr import (ProcArraySetReplicationSlotXmin);
+from port.crc32c_words import (crc32cBytes);
+from port.filestore import (FileStore, errnoText);
+
+## ReplicationSlotPersistency.
+pub const RS_PERSISTENT: int = 0;
+pub const RS_EPHEMERAL: int = 1;
+pub const RS_TEMPORARY: int = 2;
+
+## ReplicationSlotInvalidationCause.
+pub const RS_INVAL_NONE: int = 0;
+pub const RS_INVAL_WAL_REMOVED: int = 1;
+pub const RS_INVAL_HORIZON: int = 2;
+pub const RS_INVAL_WAL_LEVEL: int = 4;
+pub const RS_INVAL_IDLE_TIMEOUT: int = 8;
+
+const PG_REPLSLOT_DIR: string = "pg_replslot";
+const CONFLICT_DETECTION_SLOT: string = "pg_conflict_detection";
+const SLOT_MAGIC: int = 17112225;
+const SLOT_VERSION: int = 5;
+const NAME_BYTES: int = 64;
+## sizeof(ReplicationSlotPersistentData), and where it starts in the file.
+const SLOT_DATA_BYTES: int = 184;
+const SLOT_HEADER_BYTES: int = 16;
+const ERR_NOENT: int = -2;
+
+## ReplicationSlot with its ReplicationSlotPersistentData.
+pub class ReplicationSlot {
+    pub let name: string;
+    ## 0 for a physical slot.
+    pub var database: int = 0;
+    pub var persistency: int = 0;
+    pub var xmin: int = 0;
+    pub var catalog_xmin: int = 0;
+    ## The WAL from here on is kept; 0: none is reserved.
+    pub var restart_lsn: int = 0;
+    pub var invalidated: int = 0;
+    pub var confirmed_flush: int = 0;
+    pub var two_phase_at: int = 0;
+    pub var two_phase: bool = false;
+    pub var plugin: string = "";
+    pub var synced: bool = false;
+    pub var failover: bool = false;
+
+    # not saved
+    pub var repack: bool = false;
+    ## The backend that uses it, 0: none.
+    pub var active_pid: int = 0;
+    pub var dirty: bool = false;
+    pub var effective_xmin: int = 0;
+    pub var effective_catalog_xmin: int = 0;
+    pub var last_saved_confirmed_flush: int = 0;
+    pub var last_saved_restart_lsn: int = 0;
+    ## A timestamp, 0 while it is in use.
+    pub var inactive_since: int = 0;
+
+    pub func constructor(name: string) { self.name = name; }
+
+    pub func isLogical(): bool { return self.database != 0; }
+
+    ## ReplicationSlotSetInactiveSince.
+    pub modifier func setInactiveSince(ts: int): void {
+        if (self.invalidated == RS_INVAL_NONE) { self.inactive_since = ts; }
+    }
+
+    pub modifier func markDirty(): void { self.dirty = true; }
+}
+
+## ReplicationSlotCtl, the settings that matter here, and each session's MyReplicationSlot.
+pub class SlotControl {
+    pub var slots: list[ReplicationSlot] = [];
+    pub var mine: dict[int, ReplicationSlot] = {};
+    ## The data directory, or [] when the server has none: slots then live as long as the server.
+    pub var stores: list[FileStore] = [];
+    pub var max_replication_slots: int = 10;
+    pub var max_repack_replication_slots: int = 5;
+    pub var idle_timeout_secs: int = 0;
+    pub var wal_level: string = "replica";
+
+    pub func constructor() {}
+}
+
+let SLOT_CONTROL: SlotControl = SlotControl();
+
+pub func slotControl(): SlotControl { return SLOT_CONTROL; }
+
+func slotError(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "slot.c", line = line, routine = routine));
+}
+
+## %X/%08X.
+func lsnOut(lsn: int): string { return pg_lsn_out(lsn); }
+
+pub func invalidationCauseName(cause: int): string {
+    if (cause == RS_INVAL_WAL_REMOVED) { return "wal_removed"; }
+    if (cause == RS_INVAL_HORIZON) { return "rows_removed"; }
+    if (cause == RS_INVAL_WAL_LEVEL) { return "wal_level_insufficient"; }
+    if (cause == RS_INVAL_IDLE_TIMEOUT) { return "idle_timeout"; }
+    return "none";
+}
+
+## ReplicationSlotValidateName.
+pub func ReplicationSlotValidateName(name: string, allow_reserved_name: bool): void {
+    let quoted = "replication slot name \"" + name + "\"";
+    if (name.byteLength() == 0) {
+        throw slotError(ERRCODE_INVALID_NAME, quoted + " is too short", 281, "ReplicationSlotValidateName");
+    }
+    if (name.byteLength() >= NAME_BYTES) {
+        throw slotError(ERRCODE_NAME_TOO_LONG, quoted + " is too long", 281, "ReplicationSlotValidateName");
+    }
+    for (var i = 0; i < name.byteLength(); i = i + 1) {
+        let c = name.byteAt(i);
+        if ((c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95) { continue; }
+        throw slotError(ERRCODE_INVALID_NAME, quoted + " contains invalid character", 281,
+            "ReplicationSlotValidateName", "",
+            "Replication slot names may only contain lower case letters, numbers, and the underscore character.");
+    }
+    if (not allow_reserved_name and name == CONFLICT_DETECTION_SLOT) {
+        throw slotError(ERRCODE_RESERVED_NAME, quoted + " is reserved", 281, "ReplicationSlotValidateName", "",
+            "The name \"" + CONFLICT_DETECTION_SLOT + "\" is reserved for the conflict detection slot.");
+    }
+}
+
+## SearchNamedReplicationSlot.
+pub func findReplicationSlot(name: string): ReplicationSlot? {
+    let c = SLOT_CONTROL;
+    for (s in c.slots) { if (s.name == name) { return Some(s); } }
+    return None;
+}
+
+## MyReplicationSlot of the session `pid`.
+pub func myReplicationSlot(pid: int): ReplicationSlot? {
+    let c = SLOT_CONTROL;
+    if (not c.mine.contains(pid)) { return None; }
+    let s: ReplicationSlot = c.mine[pid];
+    return Some(s);
+}
+
+safe func setMine(pid: int, s: ReplicationSlot): void {
+    var c = SLOT_CONTROL;
+    c.mine[pid] = s;
+}
+
+safe func clearMine(pid: int): void {
+    var c = SLOT_CONTROL;
+    if (c.mine.contains(pid)) { c.mine.remove(pid); }
+}
+
+# ---------------------------------------------------------------- creating, using, dropping
+
+## ReplicationSlotCreate: the new slot is in use by session `pid`. `database` is 0 for a physical slot.
+pub safe func ReplicationSlotCreate(pid: int, name: string, database: int, persistency: int, two_phase: bool,
+        repack: bool, failover: bool, synced: bool): ReplicationSlot {
+    var c = SLOT_CONTROL;
+    ReplicationSlotValidateName(name, false);
+    if (failover and persistency == RS_TEMPORARY) {
+        throw slotError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot enable failover for a temporary replication slot", 418,
+            "ReplicationSlotCreate");
+    }
+    var used = 0;
+    for (s in c.slots) {
+        if (s.name == name) {
+            throw slotError(ERRCODE_DUPLICATE_OBJECT, "replication slot \"" + name + "\" already exists", 449,
+                "ReplicationSlotCreate");
+        }
+        if (s.repack == repack) { used = used + 1; }
+    }
+    var limit = c.max_replication_slots;
+    var setting = "max_replication_slots";
+    if (repack) {
+        limit = c.max_repack_replication_slots;
+        setting = "max_repack_replication_slots";
+    }
+    if (used >= limit) {
+        throw slotError(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, "all replication slots are in use", 461,
+            "ReplicationSlotCreate", "", "Free one or increase \"" + setting + "\".");
+    }
+    let slot = ReplicationSlot(name);
+    var s = slot;
+    s.database = database;
+    s.persistency = persistency;
+    s.two_phase = two_phase;
+    s.failover = failover;
+    s.synced = synced;
+    s.repack = repack;
+    CreateSlotOnDisk(slot);
+    s.active_pid = pid;
+    c.slots.push(slot);
+    setMine(pid, slot);
+    return slot;
+}
+
+## ReplicationSlotAcquire: session `pid` uses the slot from now on. In use by another, that is an error with `nowait`,
+## else we wait for it.
+pub safe func ReplicationSlotAcquire(pid: int, name: string, nowait: bool, error_if_invalid: bool): ReplicationSlot {
+    while (true) {
+        let found = findReplicationSlot(name);
+        if (found == None) {
+            throw slotError(ERRCODE_UNDEFINED_OBJECT, "replication slot \"" + name + "\" does not exist", 650,
+                "ReplicationSlotAcquire");
+        }
+        if (name == CONFLICT_DETECTION_SLOT) {
+            throw slotError(ERRCODE_UNDEFINED_OBJECT, "cannot acquire replication slot \"" + name + "\"", 662,
+                "ReplicationSlotAcquire",
+                "The slot is reserved for conflict detection and can only be acquired by logical replication " +
+                "launcher.");
+        }
+        let slot: ReplicationSlot = found!;
+        var s = slot;
+        if (s.active_pid != 0 and s.active_pid != pid) {
+            if (nowait) {
+                throw slotError(ERRCODE_OBJECT_IN_USE, "replication slot \"" + name + "\" is active for PID " +
+                    s.active_pid.to_string(), 717, "ReplicationSlotAcquire");
+            }
+            waitForLatch(lockBackend(pid), 20, "IPC", "ReplicationSlotDrop");
+            continue;
+        }
+        s.active_pid = pid;
+        s.setInactiveSince(0);
+        setMine(pid, slot);
+        if (error_if_invalid and s.invalidated != RS_INVAL_NONE) {
+            throw slotError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "can no longer access replication slot \"" +
+                name + "\"", 734, "ReplicationSlotAcquire", "This replication slot has been invalidated due to \"" +
+                invalidationCauseName(s.invalidated) + "\".");
+        }
+        return slot;
+    }
+    return ReplicationSlot(name);
+}
+
+## ReplicationSlotRelease.
+pub safe func ReplicationSlotRelease(pid: int): void {
+    match (myReplicationSlot(pid)) {
+        Some(slot) => {
+            var s = slot;
+            clearMine(pid);
+            if (s.persistency == RS_EPHEMERAL) {
+                dropSlot(slot);
+                return;
+            }
+            # (only an initial snapshot needs it, while the slot is in use)
+            if (s.xmin == 0) { s.effective_xmin = 0; }
+            if (s.persistency == RS_PERSISTENT) { s.active_pid = 0; }
+            s.setInactiveSince(timestampNow());
+        }
+        None => {}
+    }
+}
+
+## What PostgresMain does after an error, and a session at its end: the slot in use is released, and temporary slots go
+## (ReplicationSlotCleanup).
+pub safe func ReplicationSlotSessionCleanup(pid: int): void {
+    ReplicationSlotRelease(pid);
+    let c = SLOT_CONTROL;
+    var gone: list[ReplicationSlot] = [];
+    for (s in c.slots) { if (s.active_pid == pid) { gone.push(s); } }
+    for (s in gone) { dropSlot(s); }
+}
+
+## ReplicationSlotDrop.
+pub safe func ReplicationSlotDrop(pid: int, name: string, nowait: bool): void {
+    let s = ReplicationSlotAcquire(pid, name, nowait, false);
+    clearMine(pid);
+    dropSlot(s);
+}
+
+## ReplicationSlotAlter: `failover` and `two_phase` are None when they are not to change.
+pub safe func ReplicationSlotAlter(pid: int, name: string, failover: bool?, two_phase: bool?): void {
+    let slot = ReplicationSlotAcquire(pid, name, false, true);
+    var s = slot;
+    if (not s.isLogical()) {
+        throw slotError(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "cannot use ALTER_REPLICATION_SLOT with a physical replication slot", 967, "ReplicationSlotAlter");
+    }
+    var changed = false;
+    match (failover) {
+        Some(on) => {
+            if (on and s.persistency == RS_TEMPORARY) {
+                throw slotError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "cannot enable failover for a temporary replication slot", 1002, "ReplicationSlotAlter");
+            }
+            if (s.failover != on) {
+                s.failover = on;
+                changed = true;
+            }
+        }
+        None => {}
+    }
+    match (two_phase) {
+        Some(on) => {
+            if (s.two_phase != on) {
+                s.two_phase = on;
+                changed = true;
+            }
+        }
+        None => {}
+    }
+    if (changed) {
+        s.markDirty();
+        ReplicationSlotSave(slot);
+    }
+    ReplicationSlotRelease(pid);
+}
+
+## ReplicationSlotPersist: an ephemeral slot stays from now on.
+pub safe func ReplicationSlotPersist(slot: ReplicationSlot): void {
+    var s = slot;
+    s.persistency = RS_PERSISTENT;
+    s.markDirty();
+    ReplicationSlotSave(slot);
+}
+
+## ReplicationSlotDropPtr.
+safe func dropSlot(slot: ReplicationSlot): void {
+    var c = SLOT_CONTROL;
+    var s = slot;
+    let path = PG_REPLSLOT_DIR + "/" + s.name;
+    let tmppath = path + ".tmp";
+    if (c.stores.length() > 0) {
+        var st = c.stores[0];
+        let r = st.rename(path, tmppath);
+        if (r < 0) {
+            s.active_pid = 0;
+            let message = "could not rename file \"" + path + "\" to \"" + tmppath + "\": " + errnoText(r);
+            if (s.persistency == RS_PERSISTENT) {
+                throw slotError(ERRCODE_IO_ERROR, message, 1114, "ReplicationSlotDropPtr");
+            }
+            logSlot("WARNING", message, "", "");
+        } else {
+            st.fsyncDir(PG_REPLSLOT_DIR);
+        }
+    }
+    s.active_pid = 0;
+    var kept: list[ReplicationSlot] = [];
+    for (x in c.slots) { if (x != slot) { kept.push(x); } }
+    c.slots = kept;
+    ReplicationSlotsComputeRequiredXmin();
+    ReplicationSlotsComputeRequiredLSN();
+    if (c.stores.length() > 0) { removeSlotDirectory(c.stores[0], tmppath); }
+}
+
+safe func removeSlotDirectory(store: FileStore, path: string): void {
+    var st = store;
+    for (name in st.list_(path)) { st.unlink(path + "/" + name); }
+    if (st.rmdir(path) < 0) { logSlot("WARNING", "could not remove directory \"" + path + "\"", "", ""); }
+}
+
+func logSlot(severity: string, message: string, detail: string, hint: string): void {
+    logReport("client backend", ErrorData(severity = severity, sqlstate = "", message = message, detail = detail,
+        hint = hint));
+}
+
+## ReplicationSlotsCountDBSlots: the logical slots of a database, and how many of them are in use.
+pub func ReplicationSlotsCountDBSlots(database: int): list[int] {
+    let c = SLOT_CONTROL;
+    var n = 0;
+    var active = 0;
+    for (s in c.slots) {
+        if (not s.isLogical() or s.database != database) { continue; }
+        n = n + 1;
+        if (s.active_pid != 0) { active = active + 1; }
+    }
+    return [n, active];
+}
+
+## ReplicationSlotsDropDBSlots.
+pub safe func ReplicationSlotsDropDBSlots(database: int): void {
+    let c = SLOT_CONTROL;
+    var gone: list[ReplicationSlot] = [];
+    for (s in c.slots) {
+        if (not s.isLogical() or s.database != database) { continue; }
+        if (s.active_pid != 0) {
+            throw slotError(ERRCODE_OBJECT_IN_USE, "replication slot \"" + s.name + "\" is active for PID " +
+                s.active_pid.to_string(), 1600, "ReplicationSlotsDropDBSlots");
+        }
+        gone.push(s);
+    }
+    for (s in gone) { dropSlot(s); }
+}
+
+# ---------------------------------------------------------------- what has to stay
+
+## CheckSlotRequirements.
+pub func CheckSlotRequirements(repack: bool): void {
+    let c = SLOT_CONTROL;
+    if (not repack and c.max_replication_slots == 0) {
+        throw slotError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "replication slots can only be used if \"max_replication_slots\" > 0", 1679, "CheckSlotRequirements");
+    }
+    if (repack and c.max_repack_replication_slots == 0) {
+        throw slotError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "REPACK can only be used if \"max_repack_replication_slots\" > 0", 1685, "CheckSlotRequirements");
+    }
+    if (c.wal_level == "minimal") {
+        throw slotError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "replication slots can only be used if \"wal_level\" >= \"replica\"", 1691, "CheckSlotRequirements");
+    }
+}
+
+## ReplicationSlotsComputeRequiredLSN: tells the WAL what it has to keep.
+pub safe func ReplicationSlotsComputeRequiredLSN(): void {
+    let c = SLOT_CONTROL;
+    var least = 0;
+    for (s in c.slots) {
+        if (s.invalidated != RS_INVAL_NONE) { continue; }
+        # After a crash a persistent slot continues where it was saved last
+        var lsn = s.restart_lsn;
+        if (s.persistency == RS_PERSISTENT and s.last_saved_restart_lsn != 0 and lsn > s.last_saved_restart_lsn) {
+            lsn = s.last_saved_restart_lsn;
+        }
+        if (lsn != 0 and (least == 0 or lsn < least)) { least = lsn; }
+    }
+    var stream = xlogShared().stream;
+    stream.slotMinimumLsn = least;
+}
+
+## ReplicationSlotsComputeRequiredXmin: tells the process array the oldest xmin of all slots, and the oldest
+## one for catalogs.
+pub func ReplicationSlotsComputeRequiredXmin(): void {
+    let c = SLOT_CONTROL;
+    var data = 0;
+    var catalog = 0;
+    for (s in c.slots) {
+        if (s.invalidated != RS_INVAL_NONE) { continue; }
+        let x = s.effective_xmin;
+        if (x != 0 and (data == 0 or x < data)) { data = x; }
+        let y = s.effective_catalog_xmin;
+        if (y != 0 and (catalog == 0 or y < catalog)) { catalog = y; }
+    }
+    ProcArraySetReplicationSlotXmin(data, catalog);
+}
+
+## ReplicationSlotReserveWal.
+pub safe func ReplicationSlotReserveWal(slot: ReplicationSlot): void {
+    var s = slot;
+    let sh = xlogShared();
+    var lsn = sh.stream.insertLsn;
+    # a physical slot starts where a base backup has to
+    if (not s.isLogical()) { lsn = sh.control.checkPoint; }
+    s.restart_lsn = lsn;
+    ReplicationSlotsComputeRequiredLSN();
+    if (sh.stream.lastRemovedSegment >= lsn / walSegmentBytes()) {
+        throw slotError(ERRCODE_INTERNAL_ERROR, "WAL required by replication slot " + s.name +
+            " has been removed concurrently", 1775, "ReplicationSlotReserveWal");
+    }
+}
+
+func invalidationCause(causes: int, s: ReplicationSlot, oldestLsn: int, now: int): int {
+    if ((causes & RS_INVAL_WAL_REMOVED) != 0) {
+        if (s.restart_lsn != 0 and s.restart_lsn < oldestLsn) { return RS_INVAL_WAL_REMOVED; }
+    }
+    if ((causes & RS_INVAL_WAL_LEVEL) != 0 and s.isLogical()) { return RS_INVAL_WAL_LEVEL; }
+    if ((causes & RS_INVAL_IDLE_TIMEOUT) != 0) {
+        let limit = SLOT_CONTROL.idle_timeout_secs;
+        if (limit != 0 and s.restart_lsn != 0 and s.inactive_since > 0) {
+            if (now - s.inactive_since >= limit * 1000000) { return RS_INVAL_IDLE_TIMEOUT; }
+        }
+    }
+    return RS_INVAL_NONE;
+}
+
+## ReportSlotInvalidation.
+func reportInvalidation(cause: int, terminating: int, s: ReplicationSlot, oldestLsn: int, now: int): void {
+    var detail = "";
+    var hint = "";
+    if (cause == RS_INVAL_WAL_REMOVED) {
+        let ex = oldestLsn - s.restart_lsn;
+        var unit = " bytes.";
+        if (ex == 1) { unit = " byte."; }
+        detail = "The slot's restart_lsn " + lsnOut(s.restart_lsn) + " exceeds the limit by " + ex.to_string() + unit;
+        hint = "You might need to increase \"max_slot_wal_keep_size\".";
+    } else if (cause == RS_INVAL_WAL_LEVEL) {
+        detail = "Logical decoding on standby requires the primary server to either set \"wal_level\" >= \"logical\" " +
+            "or have at least one logical slot when \"wal_level\" = \"replica\".";
+    } else if (cause == RS_INVAL_IDLE_TIMEOUT) {
+        detail = "The slot's idle time of " + ((now - s.inactive_since) / 1000000).to_string() +
+            "s exceeds the configured \"idle_replication_slot_timeout\" duration of " +
+            SLOT_CONTROL.idle_timeout_secs.to_string() + "s.";
+        hint = "You might need to increase \"idle_replication_slot_timeout\".";
+    }
+    var message = "invalidating obsolete replication slot \"" + s.name + "\"";
+    if (terminating != 0) {
+        message = "terminating process " + terminating.to_string() + " to release replication slot \"" + s.name + "\"";
+    }
+    logReport("checkpointer", ErrorData(severity = "LOG", sqlstate = "", message = message, detail = detail,
+        hint = hint));
+}
+
+## InvalidateObsoleteReplicationSlots: whether a slot became invalid. The WAL before `oldestSegment` is to go.
+pub safe func InvalidateObsoleteReplicationSlots(causes: int, oldestSegment: int): bool {
+    let c = SLOT_CONTROL;
+    let oldestLsn = oldestSegment * walSegmentBytes();
+    let now = timestampNow();
+    var any = false;
+    for (slot in c.slots) {
+        var s = slot;
+        if (s.invalidated != RS_INVAL_NONE) { continue; }
+        let cause = invalidationCause(causes, slot, oldestLsn, now);
+        if (cause == RS_INVAL_NONE) { continue; }
+        if (s.active_pid != 0) {
+            reportInvalidation(cause, s.active_pid, slot, oldestLsn, now);
+            terminateBackend(s.active_pid);
+            continue;
+        }
+        reportInvalidation(cause, 0, slot, oldestLsn, now);
+        s.invalidated = cause;
+        if (cause == RS_INVAL_WAL_REMOVED) {
+            s.restart_lsn = 0;
+            s.last_saved_restart_lsn = 0;
+        }
+        s.markDirty();
+        ReplicationSlotSave(slot);
+        any = true;
+    }
+    if (any) {
+        ReplicationSlotsComputeRequiredXmin();
+        ReplicationSlotsComputeRequiredLSN();
+    }
+    return any;
+}
+
+## Whether a session uses a slot that needs WAL before `oldestSegment`: that WAL cannot go yet.
+pub func slotInUseNeeds(oldestSegment: int): bool {
+    let c = SLOT_CONTROL;
+    let oldestLsn = oldestSegment * walSegmentBytes();
+    for (s in c.slots) {
+        if (s.active_pid == 0 or s.invalidated != RS_INVAL_NONE) { continue; }
+        if (s.restart_lsn != 0 and s.restart_lsn < oldestLsn) { return true; }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- on disk
+
+func put32(edits out: list[int], v: int): void {
+    for (var i = 0; i < 4; i = i + 1) { out.push((v >> (8 * i)) & 255); }
+}
+
+func put64(edits out: list[int], v: int): void {
+    for (var i = 0; i < 8; i = i + 1) { out.push((v >> (8 * i)) & 255); }
+}
+
+func putName(edits out: list[int], s: string): void {
+    for (var i = 0; i < NAME_BYTES; i = i + 1) {
+        var b = 0;
+        if (i < s.byteLength()) { b = s.byteAt(i); }
+        out.push(b);
+    }
+}
+
+func flagByte(b: bool): int {
+    if (b) { return 1; }
+    return 0;
+}
+
+## The file's bytes: ReplicationSlotOnDisk.
+pub func encodeSlot(s: ReplicationSlot): list[int] {
+    var data: list[int] = [];
+    put32(edits: data, SLOT_VERSION);
+    put32(edits: data, SLOT_DATA_BYTES);
+    putName(edits: data, s.name);
+    put32(edits: data, s.database);
+    put32(edits: data, s.persistency);
+    put32(edits: data, s.xmin);
+    put32(edits: data, s.catalog_xmin);
+    put64(edits: data, s.restart_lsn);
+    put32(edits: data, s.invalidated);
+    put32(edits: data, 0);
+    put64(edits: data, s.confirmed_flush);
+    put64(edits: data, s.two_phase_at);
+    data.push(flagByte(s.two_phase));
+    putName(edits: data, s.plugin);
+    data.push(flagByte(s.synced));
+    data.push(flagByte(s.failover));
+    while (data.length() < SLOT_DATA_BYTES + 8) { data.push(0); }
+    var out: list[int] = [];
+    put32(edits: out, SLOT_MAGIC);
+    put32(edits: out, crc32cBytes(0, data, 0, data.length()));
+    for (b in data) { out.push(b); }
+    return out;
+}
+
+func get32(b: list[int], at: int): int {
+    return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24);
+}
+
+func get64(b: list[int], at: int): int { return get32(b, at) | (get32(b, at + 4) << 32); }
+
+func getName(b: list[int], at: int): string {
+    var bytes: list[int] = [];
+    for (var i = 0; i < NAME_BYTES; i = i + 1) {
+        if (b[at + i] == 0) { break; }
+        bytes.push(b[at + i]);
+    }
+    return bytesFromInts(bytes).toString();
+}
+
+## The slot in the bytes of a file that decodeProblem has checked.
+pub safe func decodeSlot(b: list[int]): ReplicationSlot {
+    let at = SLOT_HEADER_BYTES;
+    var s = ReplicationSlot(getName(b, at));
+    s.database = get32(b, at + 64);
+    s.persistency = get32(b, at + 68);
+    s.xmin = get32(b, at + 72);
+    s.catalog_xmin = get32(b, at + 76);
+    s.restart_lsn = get64(b, at + 80);
+    s.invalidated = get32(b, at + 88);
+    s.confirmed_flush = get64(b, at + 96);
+    s.two_phase_at = get64(b, at + 104);
+    s.two_phase = b[at + 112] != 0;
+    s.plugin = getName(b, at + 113);
+    s.synced = b[at + 177] != 0;
+    s.failover = b[at + 178] != 0;
+    s.effective_xmin = s.xmin;
+    s.effective_catalog_xmin = s.catalog_xmin;
+    s.last_saved_confirmed_flush = s.confirmed_flush;
+    s.last_saved_restart_lsn = s.restart_lsn;
+    return s;
+}
+
+## What is wrong with a state file, "" when nothing is.
+pub func decodeProblem(b: list[int], path: string): string {
+    let file = "replication slot file \"" + path + "\"";
+    if (b.length() < SLOT_HEADER_BYTES) {
+        return "could not read file \"" + path + "\": read " + b.length().to_string() + " of " +
+            SLOT_HEADER_BYTES.to_string();
+    }
+    if (get32(b, 0) != SLOT_MAGIC) {
+        return file + " has wrong magic number: " + get32(b, 0).to_string() + " instead of " + SLOT_MAGIC.to_string();
+    }
+    if (get32(b, 8) != SLOT_VERSION) { return file + " has unsupported version " + get32(b, 8).to_string(); }
+    if (get32(b, 12) != SLOT_DATA_BYTES) { return file + " has corrupted length " + get32(b, 12).to_string(); }
+    if (b.length() < SLOT_HEADER_BYTES + SLOT_DATA_BYTES) {
+        return "could not read file \"" + path + "\": read " + (b.length() - SLOT_HEADER_BYTES).to_string() + " of " +
+            SLOT_DATA_BYTES.to_string();
+    }
+    let crc = crc32cBytes(0, b, 8, SLOT_DATA_BYTES + 8);
+    if (crc != get32(b, 4)) {
+        return "checksum mismatch for " + file + ": is " + crc.to_string() + ", should be " + get32(b, 4).to_string();
+    }
+    return "";
+}
+
+## CreateSlotOnDisk.
+safe func CreateSlotOnDisk(slot: ReplicationSlot): void {
+    let c = SLOT_CONTROL;
+    var s = slot;
+    s.dirty = true;
+    if (c.stores.length() == 0) { return; }
+    var st = c.stores[0];
+    let path = PG_REPLSLOT_DIR + "/" + s.name;
+    let tmppath = path + ".tmp";
+    if (st.stat(tmppath)[0] >= 0) { removeSlotDirectory(c.stores[0], tmppath); }
+    let r = st.mkdir(tmppath);
+    if (r < 0) {
+        throw slotError(ERRCODE_IO_ERROR, "could not create directory \"" + tmppath + "\": " + errnoText(r), 2496,
+            "CreateSlotOnDisk");
+    }
+    saveSlotTo(slot, tmppath);
+    let r2 = st.rename(tmppath, path);
+    if (r2 < 0) {
+        throw slotError(ERRCODE_IO_ERROR, "could not rename file \"" + tmppath + "\" to \"" + path + "\": " +
+            errnoText(r2), 2508, "CreateSlotOnDisk");
+    }
+    st.fsyncDir(PG_REPLSLOT_DIR);
+}
+
+pub safe func ReplicationSlotSave(slot: ReplicationSlot): void { saveSlotTo(slot, PG_REPLSLOT_DIR + "/" + slot.name); }
+
+## SaveSlotToPath: writes the slot when it has changed.
+safe func saveSlotTo(slot: ReplicationSlot, dir: string): void {
+    let c = SLOT_CONTROL;
+    var s = slot;
+    if (not s.dirty) { return; }
+    if (c.stores.length() > 0) {
+        var st = c.stores[0];
+        let tmppath = dir + "/state.tmp";
+        let r = st.writeBytes(tmppath, encodeSlot(slot));
+        if (r < 0) {
+            throw slotError(ERRCODE_IO_ERROR, "could not write to file \"" + tmppath + "\": " + errnoText(r), 2605,
+                "SaveSlotToPath");
+        }
+        let r2 = st.rename(tmppath, dir + "/state");
+        if (r2 < 0) {
+            throw slotError(ERRCODE_IO_ERROR, "could not rename file \"" + tmppath + "\" to \"" + dir + "/state\": " +
+                errnoText(r2), 2657, "SaveSlotToPath");
+        }
+        st.fsyncDir(dir);
+    }
+    s.dirty = false;
+    s.last_saved_confirmed_flush = s.confirmed_flush;
+    s.last_saved_restart_lsn = s.restart_lsn;
+}
+
+## CheckPointReplicationSlots.
+pub safe func CheckPointReplicationSlots(is_shutdown: bool): void {
+    let c = SLOT_CONTROL;
+    for (slot in c.slots) {
+        var s = slot;
+        if (is_shutdown and s.isLogical() and s.invalidated == RS_INVAL_NONE and
+                s.confirmed_flush > s.last_saved_confirmed_flush) {
+            s.dirty = true;
+        }
+        try {
+            ReplicationSlotSave(slot);
+        } catch (PgError as e) {
+            let d = e.edata;
+            logReport("checkpointer", ErrorData(severity = "LOG", sqlstate = d.sqlstate, message = d.message));
+        }
+    }
+    ReplicationSlotsComputeRequiredLSN();
+}
+
+func startupFailure(severity: string, sqlstate: string, message: string, hint: string, line: int): PgError {
+    return PgError(ErrorData(severity = severity, sqlstate = sqlstate, message = message, hint = hint,
+        file = "slot.c", line = line, routine = "RestoreSlotFromDisk"));
+}
+
+## StartupReplicationSlots: the slots in the data directory `store`; an error stops the server. The
+## settings are in slotControl() already.
+pub safe func StartupReplicationSlots(store: FileStore): void {
+    var c = SLOT_CONTROL;
+    var st = store;
+    c.stores = [store];
+    c.slots = [];
+    let now = timestampNow();
+    for (name in st.list_(PG_REPLSLOT_DIR)) {
+        let dir = PG_REPLSLOT_DIR + "/" + name;
+        if (name.endsWith(".tmp")) {
+            # we crashed while it was being made or dropped
+            removeSlotDirectory(store, dir);
+            continue;
+        }
+        st.unlink(dir + "/state.tmp");
+        let path = dir + "/state";
+        let bytes = st.readBytes(path, 0, SLOT_HEADER_BYTES + SLOT_DATA_BYTES);
+        if (bytes.length() == 0 and st.stat(path)[0] < 0) {
+            throw startupFailure("PANIC", ERRCODE_IO_ERROR, "could not open file \"" + path + "\": " +
+                errnoText(ERR_NOENT), "", 2727);
+        }
+        let problem = decodeProblem(bytes, path);
+        if (problem != "") { throw startupFailure("PANIC", ERRCODE_DATA_CORRUPTED, problem, "", 2768); }
+        let slot = decodeSlot(bytes);
+        var s = slot;
+        if (s.persistency != RS_PERSISTENT) {
+            removeSlotDirectory(store, dir);
+            continue;
+        }
+        if (c.wal_level == "minimal") {
+            var kind = "physical";
+            var line = 2876;
+            if (s.isLogical()) {
+                kind = "logical";
+                line = 2854;
+            }
+            throw startupFailure("FATAL", ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, kind + " replication slot \"" +
+                s.name + "\" exists, but \"wal_level\" < \"replica\"",
+                "Change \"wal_level\" to be \"replica\" or higher.", line);
+        }
+        if (c.slots.length() >= c.max_replication_slots) {
+            throw startupFailure("FATAL", ERRCODE_INTERNAL_ERROR, "too many replication slots active before shutdown",
+                "Increase \"max_replication_slots\" and try again.", 2932);
+        }
+        s.setInactiveSince(now);
+        c.slots.push(slot);
+    }
+    ReplicationSlotsComputeRequiredXmin();
+    ReplicationSlotsComputeRequiredLSN();
+}
