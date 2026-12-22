@@ -14,4 +14,9 @@ status=${PIPESTATUS[0]}
 set -o pipefail
 # the server's cache of initdb's catalog (source/bin/initdb/initdb_cache.loup) belongs to the previous binary
 [ "$status" = 0 ] && rm -f build/postgres.initdb-cache
+# initdb is part of the server binary; pg_ctl and scripts expect a program of that name beside it
+if [ "$status" = 0 ]; then
+    printf '%s\n' '#!/bin/sh' 'exec "$(dirname "$(readlink -f "$0")")/postgres" --initdb "$@"' > build/initdb
+    chmod +x build/initdb
+fi
 exit "$status"

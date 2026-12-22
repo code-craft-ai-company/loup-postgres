@@ -1,0 +1,220 @@
+@mode(host.dual)
+
+# What the WAL says about relation pages (specs/persistence.md): one record describes every page, length and
+# visibility map change since the last one, for all access methods alike. The first time after a checkpoint a page is
+# written whole; afterwards only the words that differ from what the WAL already says.
+# Upstream: src/backend/access/transam/xloginsert.c (XLogRegisterBuffer, full-page images), generic_xlog.c (deltas),
+# xlogutils.c (XLogReadBufferForRedo).
+#
+# The body of a PAGES record, in words:
+#   number of relation forks, then per fork:
+#     spcOid | dbOid << 32,  relNumber | fork << 32
+#     shortest length since the last record | length << 32
+#     number of visibility map changes, then (heap block | bits << 32) each
+#   number of pages, then per page:
+#     fork's index above | block << 32
+#     number of ranges (-1: the whole page, PAGE_WORDS words follow), then per range:
+#       first word | words << 32, the words
+
+from backend.storage.buffer.bufmgr import (BufRel, BufferPool, bufferPool, bufRelFor, ReadBuffer, ReleaseBuffer,
+    BufferGetPage, ExtendBufferedRelBy, DropRelationBuffers);
+from backend.storage.page.bufpage import (PageData, PAGE_WORDS, pageCopy);
+from backend.storage.smgr.smgr import (RelFileLocator, smgr, INVALID_PROC_NUMBER);
+from backend.access.heap.visibilitymap import (visibilitymap_truncate);
+
+const LOW32: int = 4294967295;
+## Two changed ranges closer than this are one: a range costs a word.
+const RANGE_GAP: int = 2;
+
+## The ranges of words where `now` differs from `old`: first, count, first, count, ...
+func changedRanges(old: PageData, now: PageData): list[int] {
+    var out: list[int] = [];
+    var start = -1;
+    var last = -1;
+    for (var i = 0; i < PAGE_WORDS; i = i + 1) {
+        if (old.w[i] == now.w[i]) { continue; }
+        if (start < 0) {
+            start = i;
+        } else if (i - last > RANGE_GAP) {
+            out.push(start);
+            out.push(last - start + 1);
+            start = i;
+        }
+        last = i;
+    }
+    if (start >= 0) {
+        out.push(start);
+        out.push(last - start + 1);
+    }
+    return out;
+}
+
+## Collects the forks a record mentions.
+class ForkTable {
+    pub var rels: list[BufRel] = [];
+    pub var index: dict[string, int] = {};
+
+    pub func constructor() { }
+
+    pub modifier func indexOf(br: BufRel): int {
+        let k = br.key + "#" + br.fork.to_string();
+        match (self.index.get(k)) {
+            Some(i) => { return i; }
+            None => {}
+        }
+        let i = self.rels.length();
+        self.index[k] = i;
+        self.rels.push(br);
+        return i;
+    }
+}
+
+safe func appendPage(edits out: list[int], pool: BufferPool, buf: int): bool {
+    var p = pool;
+    var now = p.pages[buf];
+    match (p.logged.get(buf)) {
+        None => {
+            out.push(-1);
+            for (var i = 0; i < PAGE_WORDS; i = i + 1) { out.push(now.w[i]); }
+            p.logged[buf] = pageCopy(now);
+            return true;
+        }
+        Some(old) => {
+            let ranges = changedRanges(old, now);
+            if (ranges.length() == 0) { return false; }
+            out.push(ranges.length() / 2);
+            var o = old;
+            for (var r = 0; r < ranges.length(); r = r + 2) {
+                let first = ranges[r];
+                let n = ranges[r + 1];
+                out.push(first | (n << 32));
+                for (var i = first; i < first + n; i = i + 1) {
+                    out.push(now.w[i]);
+                    o.w[i] = now.w[i];
+                }
+            }
+            return true;
+        }
+    }
+}
+
+## Everything that changed since the last call as the body of a PAGES record; empty when nothing did.
+pub safe func takePageChanges(): list[int] {
+    var pool = bufferPool();
+    var forks = ForkTable();
+    for (br in pool.changedRels) { forks.indexOf(br); }
+    var pages: list[int] = [];
+    var npages = 0;
+    for (buf in pool.unlogged) {
+        pool.toLog[buf] = false;
+        # the buffer may have been dropped since
+        let blk = pool.blockOf[buf];
+        if (blk < 0) { continue; }
+        let br = pool.owner[buf];
+        if (br.noWal) { continue; }
+        let at = pages.length();
+        pages.push(0);
+        if (appendPage(edits: pages, pool, buf)) {
+            pages[at] = forks.indexOf(br) | (blk << 32);
+            npages = npages + 1;
+        } else {
+            pages.pop();
+        }
+    }
+    pool.unlogged = [];
+    pool.changedRels = [];
+    let rels = forks.rels;
+    var out: list[int] = [];
+    if (rels.length() == 0) { return out; }
+    out.push(rels.length());
+    for (br in rels) {
+        var r = br;
+        let loc = br.loc;
+        out.push(loc.spcOid | (loc.dbOid << 32));
+        out.push(loc.relNumber | (br.fork << 32));
+        out.push(br.minBlocks | (br.nblocks << 32));
+        out.push(br.vmChanged.length());
+        for (blk in br.vmChanged) {
+            var bits = 0;
+            if (blk < br.vmBits.length()) { bits = br.vmBits[blk]; }
+            out.push(blk | (bits << 32));
+        }
+        r.vmChanged = [];
+        r.minBlocks = br.nblocks;
+        r.changed = false;
+    }
+    out.push(npages);
+    for (w in pages) { out.push(w); }
+    return out;
+}
+
+## The next record of every page is a full image again: a checkpoint begins.
+pub safe func forgetLoggedPages(): void {
+    var pool = bufferPool();
+    pool.logged = {};
+}
+
+## A relation fork during recovery. Its file may be gone already, because the relation is dropped further on.
+pub safe func forkForRedo(spcOid: int, dbOid: int, relNumber: int, fork: int): BufRel {
+    let loc = RelFileLocator(spcOid, dbOid, relNumber, INVALID_PROC_NUMBER);
+    var s = smgr();
+    if (not s.exists(loc.key(), fork)) { s.create(loc.key(), fork); }
+    return bufRelFor(loc, fork);
+}
+
+safe func setLengthForRedo(br: BufRel, shortest: int, length: int): void {
+    var s = smgr();
+    if (br.nblocks > shortest) {
+        DropRelationBuffers(br, shortest);
+        visibilitymap_truncate(br, shortest);
+        s.truncate(br.key, br.fork, shortest);
+    }
+    if (br.nblocks < length) {
+        for (buf in ExtendBufferedRelBy(br, length - br.nblocks)) { ReleaseBuffer(buf); }
+    }
+}
+
+## Replay a PAGES record.
+pub safe func redoPageChanges(body: list[int]): void {
+    var pool = bufferPool();
+    var at = 1;
+    var rels: list[BufRel] = [];
+    for (var k = 0; k < body[0]; k = k + 1) {
+        let br = forkForRedo(body[at] & LOW32, (body[at] >> 32) & LOW32, body[at + 1] & LOW32,
+            (body[at + 1] >> 32) & LOW32);
+        rels.push(br);
+        setLengthForRedo(br, body[at + 2] & LOW32, (body[at + 2] >> 32) & LOW32);
+        let nvm = body[at + 3];
+        at = at + 4;
+        var r = br;
+        for (var i = 0; i < nvm; i = i + 1) {
+            let blk = body[at] & LOW32;
+            while (r.vmBits.length() <= blk) { r.vmBits.push(0); }
+            r.vmBits[blk] = (body[at] >> 32) & 3;
+            at = at + 1;
+        }
+    }
+    let npages = body[at];
+    at = at + 1;
+    for (var k = 0; k < npages; k = k + 1) {
+        let br = rels[body[at] & LOW32];
+        let blk = (body[at] >> 32) & LOW32;
+        let nranges = body[at + 1];
+        at = at + 2;
+        let buf = ReadBuffer(br, blk);
+        var page = BufferGetPage(buf);
+        if (nranges < 0) {
+            for (var i = 0; i < PAGE_WORDS; i = i + 1) { page.w[i] = body[at + i]; }
+            at = at + PAGE_WORDS;
+        }
+        for (var r = 0; r < nranges; r = r + 1) {
+            let first = body[at] & LOW32;
+            let n = (body[at] >> 32) & LOW32;
+            at = at + 1;
+            for (var i = 0; i < n; i = i + 1) { page.w[first + i] = body[at + i]; }
+            at = at + n;
+        }
+        pool.dirty[buf] = true;
+        ReleaseBuffer(buf);
+    }
+}

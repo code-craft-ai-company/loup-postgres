@@ -1,0 +1,382 @@
+@mode(host.dual)
+
+# Client authentication: the record of pg_hba.conf that applies, the challenge its method asks for and the answer.
+# Upstream: src/backend/libpq/auth.c, src/backend/libpq/auth-sasl.c.
+#
+# Upstream reads from the client where it needs an answer. Here the exchange is an object that says what to send and
+# whether it waits for a message, so that the session's task does the reading (backend/tcop/postgres.loup).
+# The "ident" method always fails: the server opens no connection to an Ident server.
+
+from backend.libpq.auth_scram import (ScramServer, SASL_CONTINUE, SASL_SUCCESS);
+from backend.libpq.crypt import (RolePassword, get_role_password, md5_crypt_verify, plain_crypt_verify);
+from backend.libpq.hba import (HbaLine, AuthLog, hba_getauthmethod, hba_authname, check_usermap, uaReject, uaImplicitReject,
+    uaTrust, uaIdent, uaPassword, uaMD5, uaSCRAM, uaPeer);
+from backend.libpq.pqformat import (OutMsg);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.error.elog import (PgError, ErrorData, errorDataCopy, ERRCODE_PROTOCOL_VIOLATION,
+    ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION);
+from backend.utils.errcodes import (ERRCODE_INVALID_PASSWORD);
+from backend.utils.misc.guc import (GucSession);
+from common.scram_common import (get_password_type, PASSWORD_TYPE_MD5);
+
+const AUTH_REQ_OK: int = 0;
+const AUTH_REQ_PASSWORD: int = 3;
+const AUTH_REQ_MD5: int = 5;
+const AUTH_REQ_SASL: int = 10;
+const AUTH_REQ_SASL_CONT: int = 11;
+const AUTH_REQ_SASL_FIN: int = 12;
+
+const WAIT_NOTHING: int = 0;
+const WAIT_PASSWORD: int = 1;
+const WAIT_SASL_INITIAL: int = 2;
+const WAIT_SASL_RESPONSE: int = 3;
+
+const PG_MAX_AUTH_TOKEN_LENGTH: int = 65535;
+const PG_MAX_SASL_MESSAGE_LENGTH: int = 1024;
+
+const MD5_DETAIL: string = "MD5 password support is deprecated and will be removed in a future release of PostgreSQL.";
+
+func protocolViolation(message: string, line: int, routine: string, sourceFile: string): PgError {
+    return PgError(ErrorData(severity = "FATAL", sqlstate = ERRCODE_PROTOCOL_VIOLATION, message = message, file = sourceFile,
+        line = line, routine = routine));
+}
+
+## sendAuthRequest.
+func authRequest(code: int, extra: list[int]): bytes {
+    let m = OutMsg("R");
+    m.int32(code);
+    for (b in extra) { m.byte1(b); }
+    return m.finish();
+}
+
+func textBytesOf(s: string): list[int] {
+    var out: list[int] = [];
+    for (var i = 0; i < s.byteLength(); i = i + 1) { out.push(s.byteAt(i) as int); }
+    return out;
+}
+
+## get_password_type of a password that may be missing ("").
+func isMd5Secret(secret: string): bool { return get_password_type(secret) == PASSWORD_TYPE_MD5; }
+
+## A client that wants to connect.
+pub class ClientAuth {
+    let cache: SysCache;
+    let settings: GucSession;
+    let user: string;
+    let database: string;
+    ## The client's address: its bytes (none for a Unix-domain socket) and as text.
+    let address: list[int];
+    let host: string;
+    let now: int;
+
+    var line: HbaLine = HbaLine();
+    var stored: RolePassword = RolePassword();
+    var md5Salt: list[int] = [];
+    var scram: list[ScramServer] = [];
+    var waits: int = 0;
+    ## Finished, and whether the client is who it says.
+    pub var done: bool = false;
+    pub var ok: bool = false;
+    ## The client went away: nothing is to be said.
+    pub var quiet: bool = false;
+    ## Messages to send, and the error that ends the session (one element), after them.
+    pub var output: list[bytes] = [];
+    pub var failure: list[ErrorData] = [];
+    ## The detail of a failure that only the server log gets.
+    pub var logDetail: string = "";
+    pub var log: AuthLog = AuthLog();
+    ## SYSTEM_USER: "" when nobody was authenticated (trust).
+    pub var systemUser: string = "";
+    ## EmitConnectionWarnings: the password's expiry, "" for none, and an MD5 password.
+    pub var expiryWarning: string = "";
+    pub var usedMd5: bool = false;
+
+    pub func constructor(cache: SysCache, settings: GucSession, user: string, database: string, address: list[int],
+            host: string, now: int) {
+        self.cache = cache;
+        self.settings = settings;
+        self.user = user;
+        self.database = database;
+        self.address = address;
+        self.host = host;
+        self.now = now;
+    }
+
+    ## The longest message the client may send now.
+    pub func maxMessage(): int {
+        if (self.waits == WAIT_PASSWORD) { return PG_MAX_AUTH_TOKEN_LENGTH; }
+        return PG_MAX_SASL_MESSAGE_LENGTH;
+    }
+
+    ## Messages to send since the last call.
+    pub modifier func takeOutput(): list[bytes] {
+        let out = self.output;
+        self.output = [];
+        return out;
+    }
+
+    ## ClientAuthentication, up to the first message it waits for.
+    pub modifier func begin(): void {
+        let l = hba_getauthmethod(self.cache, self.address, self.database, self.user);
+        self.line = l;
+        let method = l.authMethod;
+        if (method == uaReject) {
+            self.refuse("pg_hba.conf rejects connection for host", 468);
+        } else if (method == uaImplicitReject) {
+            self.refuse("no pg_hba.conf entry for host", 536);
+        } else if (method == uaTrust) {
+            self.succeed("");
+        } else if (method == uaPassword) {
+            self.request(AUTH_REQ_PASSWORD, []);
+            self.waits = WAIT_PASSWORD;
+        } else if (method == uaMD5 or method == uaSCRAM) {
+            self.beginChallenge();
+        } else {
+            var lg = self.log;
+            safe {
+                if (method == uaIdent) {
+                    lg.add("could not connect to Ident server at address \"" + self.host + "\", port 113: Connection refused");
+                }
+            }
+            self.authFailed("");
+        }
+    }
+
+    modifier func request(code: int, extra: list[int]): void { self.output.push(authRequest(code, extra)); }
+
+    modifier func refuse(start: string, line: int): void {
+        self.fail(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
+            message = start + " \"" + self.host + "\", user \"" + self.user + "\", database \"" + self.database +
+            "\", no encryption", file = "auth.c", line = line, routine = "ClientAuthentication"));
+    }
+
+    modifier func fail(e: ErrorData): void {
+        self.done = true;
+        self.ok = false;
+        self.waits = WAIT_NOTHING;
+        self.failure = [e];
+    }
+
+    ## The client is `identity` ("" when no method asked).
+    modifier func succeed(identity: string): void {
+        self.done = true;
+        self.ok = true;
+        self.waits = WAIT_NOTHING;
+        if (identity != "") { self.systemUser = hba_authname(self.line.authMethod) + ":" + identity; }
+        self.expiryWarning = self.stored.expiryWarning;
+        self.request(AUTH_REQ_OK, []);
+    }
+
+    ## auth_failed.
+    modifier func authFailed(detail: string): void {
+        let method = self.line.authMethod;
+        var message = "password authentication failed for user \"" + self.user + "\"";
+        var code = ERRCODE_INVALID_PASSWORD;
+        if (method == uaIdent) {
+            message = "Ident authentication failed for user \"" + self.user + "\"";
+            code = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION;
+        }
+        if (method == uaPeer) {
+            message = "Peer authentication failed for user \"" + self.user + "\"";
+            code = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION;
+        }
+        var d = "Connection matched file \"" + self.line.sourceFile + "\" line " + self.line.lineNumber.to_string() + ": \"" +
+            self.line.rawLine + "\"";
+        if (detail != "") { d = detail + "\n" + d; }
+        self.logDetail = d;
+        self.fail(ErrorData(severity = "FATAL", sqlstate = code, message = message, file = "auth.c", line = 313,
+            routine = "auth_failed"));
+    }
+
+    ## CheckPWChallengeAuth: MD5 or SCRAM.
+    modifier func beginChallenge(): void {
+        self.lookUpPassword();
+        var useMd5 = false;
+        if (self.line.authMethod == uaMD5) {
+            if (self.stored.secret != "") {
+                useMd5 = isMd5Secret(self.stored.secret);
+            } else {
+                # a role without a password gets the challenge that most others get
+                useMd5 = self.settings.stringValue("password_encryption") == "md5";
+            }
+        }
+        if (useMd5) {
+            let r = runtime.entropy().bytes(4);
+            var salt: list[int] = [];
+            for (var i = 0; i < 4; i = i + 1) { salt.push(r[i] as int); }
+            self.md5Salt = salt;
+            self.request(AUTH_REQ_MD5, salt);
+            self.waits = WAIT_PASSWORD;
+            return;
+        }
+        var mechanisms = textBytesOf("SCRAM-SHA-256");
+        mechanisms.push(0);
+        mechanisms.push(0);
+        self.request(AUTH_REQ_SASL, mechanisms);
+        self.waits = WAIT_SASL_INITIAL;
+    }
+
+    modifier func lookUpPassword(): void {
+        self.stored = get_role_password(self.cache, self.user, self.now,
+            self.settings.intValue("password_expiration_warning_threshold"));
+    }
+
+    ## The client closed the connection instead of answering.
+    pub modifier func disconnected(): void {
+        self.done = true;
+        self.quiet = true;
+    }
+
+    ## A message whose length is no good or that ended early.
+    pub modifier func badMessage(why: string): void {
+        var lg = self.log;
+        safe { lg.add(why); }
+        if (self.waits == WAIT_PASSWORD) {
+            self.disconnected();
+        } else {
+            self.authFailed("");
+        }
+    }
+
+    ## A message of the type the exchange does not wait for.
+    pub modifier func checkType(kind: int): bool {
+        if (kind == 112) { return true; }
+        var message = "expected SASL response, got message type ";
+        var line = 93;
+        var routine = "CheckSASLAuth";
+        var sourceFile = "auth-sasl.c";
+        if (self.waits == WAIT_PASSWORD) {
+            message = "expected password response, got message type ";
+            line = 731;
+            routine = "recv_password_packet";
+            sourceFile = "auth.c";
+        }
+        self.fail(protocolViolation(message + kind.to_string(), line, routine, sourceFile).edata);
+        return false;
+    }
+
+    ## The client's answer.
+    pub modifier func receive(body: list[int]): void {
+        try {
+            if (self.waits == WAIT_PASSWORD) { self.receivePassword(body); } else { self.receiveSasl(body); }
+        } catch (PgError as e) {
+            self.fail(errorDataCopy(e.edata, "FATAL", 0, ""));
+        }
+    }
+
+    ## recv_password_packet, then CheckPasswordAuth or CheckMD5Auth.
+    modifier func receivePassword(body: list[int]): void {
+        var nul = 0;
+        while (nul < body.length()) {
+            if (body[nul] == 0) { break; }
+            nul = nul + 1;
+        }
+        if (nul + 1 != body.length()) {
+            throw protocolViolation("invalid password packet size", 752, "recv_password_packet", "auth.c");
+        }
+        if (nul == 0) {
+            throw PgError(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_PASSWORD,
+                message = "empty password returned by client", file = "auth.c", line = 770,
+                routine = "recv_password_packet"));
+        }
+        var chars: list[int] = [];
+        for (var i = 0; i < nul; i = i + 1) { chars.push(body[i]); }
+        let password = bytesFromInts(chars).toString();
+        if (self.line.authMethod == uaPassword) { self.lookUpPassword(); }
+        let secret = self.stored.secret;
+        if (secret == "") {
+            self.authFailed(self.stored.logDetail);
+            return;
+        }
+        var why = "";
+        if (self.line.authMethod == uaPassword) {
+            why = plain_crypt_verify(self.user, secret, password);
+        } else {
+            why = md5_crypt_verify(self.user, secret, password, self.md5Salt);
+        }
+        if (why != "") {
+            self.authFailed(why);
+            return;
+        }
+        self.usedMd5 = isMd5Secret(secret);
+        self.succeed(self.user);
+    }
+
+    ## One round of CheckSASLAuth.
+    modifier func receiveSasl(body: list[int]): void {
+        var input = body;
+        if (self.waits == WAIT_SASL_INITIAL) {
+            var at = 0;
+            while (at < body.length()) {
+                if (body[at] == 0) { break; }
+                at = at + 1;
+            }
+            if (at >= body.length()) {
+                throw protocolViolation("invalid string in message", 621, "pq_getmsgrawstring", "pqformat.c");
+            }
+            var name: list[int] = [];
+            for (var i = 0; i < at; i = i + 1) { name.push(body[i]); }
+            var iterations = self.settings.intValue("scram_iterations");
+            let s = ScramServer(self.user, bytesFromInts(name).toString(), self.stored.secret, iterations);
+            self.scram = [s];
+            at = at + 1;
+            if (at + 4 > body.length()) {
+                throw protocolViolation("insufficient data left in message", 531, "pq_copymsgbytes", "pqformat.c");
+            }
+            let len = ((body[at] * 256 + body[at + 1]) * 256 + body[at + 2]) * 256 + body[at + 3];
+            at = at + 4;
+            input = [];
+            if (len != 4294967295) {
+                if (at + len > body.length()) {
+                    throw protocolViolation("insufficient data left in message", 511, "pq_getmsgbytes", "pqformat.c");
+                }
+                for (var i = 0; i < len; i = i + 1) { input.push(body[at + i]); }
+                at = at + len;
+            }
+            if (at != body.length()) {
+                throw protocolViolation("invalid message format", 636, "pq_getmsgend", "pqformat.c");
+            }
+            self.waits = WAIT_SASL_RESPONSE;
+            if (len == 4294967295) {
+                # no initial response: an empty challenge asks for it
+                self.request(AUTH_REQ_SASL_CONT, []);
+                return;
+            }
+        }
+        var server: ScramServer = self.scram[0];
+        var result = SASL_CONTINUE;
+        safe { result = server.exchange(input); }
+        if (result == SASL_CONTINUE) {
+            self.request(AUTH_REQ_SASL_CONT, textBytesOf(server.output));
+        } else if (result == SASL_SUCCESS) {
+            self.request(AUTH_REQ_SASL_FIN, textBytesOf(server.output));
+            self.succeed(self.user);
+        } else {
+            var detail = server.logDetail;
+            if (detail == "") { detail = self.stored.logDetail; }
+            self.authFailed(detail);
+        }
+    }
+
+    ## The WARNINGs that InitPostgres ends with.
+    pub func connectionWarnings(md5Warnings: bool): list[ErrorData] {
+        var out: list[ErrorData] = [];
+        if (self.expiryWarning != "") {
+            out.push(connectionWarning("role password will expire soon", self.expiryWarning));
+        }
+        if (self.usedMd5 and md5Warnings) {
+            out.push(connectionWarning("authenticated with an MD5-encrypted password", MD5_DETAIL));
+        }
+        return out;
+    }
+}
+
+func connectionWarning(message: string, detail: string): ErrorData {
+    return ErrorData(severity = "WARNING", sqlstate = "01000", message = message, detail = detail, file = "postinit.c",
+        line = 1529, routine = "EmitConnectionWarnings");
+}
+
+## The method matched a user map: whether `systemUser` may be `user` (peer and ident).
+pub func usermapAllows(cache: SysCache, line: HbaLine, user: string, systemUser: string, log: AuthLog): bool {
+    return check_usermap(cache, line.usermap, user, systemUser, false, log);
+}

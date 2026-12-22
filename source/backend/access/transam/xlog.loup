@@ -1,0 +1,885 @@
+@mode(host.dual)
+
+# The server's side of the write-ahead log (specs/persistence.md): what a commit writes, checkpoints with the control
+# file and the state files, and recovery. The records themselves are in xlogstream.loup, page changes in
+# xlogpages.loup.
+# Upstream: src/backend/access/transam/xlog.c (CreateCheckPoint, StartupXLOG, UpdateControlFile), xlogrecovery.c,
+# xact.c (RecordTransactionCommit, RecordTransactionAbort, xact_redo), varsup.c, dbcommands.c (dbase_redo).
+#
+# Statements never interleave here, so a checkpoint sees no half-finished change: its redo point is where its own
+# record starts. Without a data directory (`-D`) nothing here is active.
+
+from backend.access.transam.multixact import (ReadNextMultiXactId, multiXactMemberCount, multiXactXids,
+    multiXactStatuses, restoreMultiXacts, resetMultiXacts);
+from backend.access.transam.transam import (transam, TransactionIdCommitTree, TransactionIdAbortTree, FIRST_SERVER_XID);
+from backend.access.transam.twophase_state import (GlobalTransaction, gxacts, addGXact);
+from backend.access.transam.xlogpages import (takePageChanges, redoPageChanges, forgetLoggedPages);
+from backend.access.transam.xlogshared import (ControlFile, XLogShared, xlogShared, setXLogShared, DB_SHUTDOWNED);
+from backend.access.transam.xlogstream import (XLogStream, XLogReader, XLogRecord, WAL_SEGMENT_BYTES, XLR_PAGES,
+    XLR_SMGR, XLR_XACT, XLR_COUNTERS, XLR_CHECKPOINT);
+from backend.catalog.catcodec import (WordReader, putString, putCatTuple, encodeCatalogVersion, decodeCatalogVersion);
+from backend.catalog.catstore import (CatalogOverlay);
+from backend.catalog.catxact import (catalogStore, catalogStoreOids, hasCatalogStore, installCatalogStore,
+    copyCatalogStore, dropCatalogStore, publishOverlay, catalogOverlayOf, restoreCatalogXact, catalogNextTid,
+    setCatalogNextTid);
+from backend.catalog.storage import (smgrGetPendingDeletes, restorePendingDelete, unlinkRelationStorage);
+from backend.storage.buffer.bufmgr import (BufRel, bufferPool, bufRelFor, ReadBuffer, ReleaseBuffer);
+from backend.storage.lmgr.lock import (GetLockStatusData, LockAcquire);
+from backend.storage.lmgr.lock_table import (LockBackend, addPreparedLockBackend, lockTag);
+from backend.storage.smgr.md import (MdSMgr);
+from backend.storage.smgr.smgr import (RelFileLocator, setStorageManager, INVALID_PROC_NUMBER);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.errcodes import (ERRCODE_IO_ERROR, ERRCODE_DATA_CORRUPTED);
+from backend.utils.time.snapmgr import (PGPROC, ProcArrayAdd);
+from port.crc32c_words import (crc32cWords);
+from port.filestore import (FileStore, errnoText);
+
+const LOW32: int = 4294967295;
+## The checkpoint's own record: header, redo LSN and time.
+const CHECKPOINT_RECORD_BYTES: int = 40;
+const CONTROL_FILE: string = "global/pg_control";
+const CONTROL_MAGIC: int = 5642536813841731;
+const STATE_MAGIC: int = 5642536813841731;
+
+# DBState
+pub const DB_SHUTDOWNING: int = 3;
+pub const DB_IN_CRASH_RECOVERY: int = 4;
+pub const DB_IN_PRODUCTION: int = 6;
+
+# the kinds of an XACT record
+const XK_COMMIT: int = 0;
+const XK_ABORT: int = 1;
+const XK_PREPARE: int = 2;
+const XK_COMMIT_PREPARED: int = 3;
+const XK_ABORT_PREPARED: int = 4;
+
+# the kinds of an SMGR record
+const SK_CREATE_DB: int = 0;
+const SK_DROP_DB: int = 1;
+
+# CreateCheckPoint's flags
+pub const CHECKPOINT_IS_SHUTDOWN: int = 1;
+pub const CHECKPOINT_END_OF_RECOVERY: int = 2;
+
+class XLogServer {
+    pub var on: bool = false;
+    pub var store: FileStore;
+    pub var stream: XLogStream;
+    pub var md: MdSMgr;
+    pub var control: ControlFile;
+    ## The counters as the last COUNTERS record or checkpoint has them.
+    pub var loggedXid: int = 0;
+    pub var loggedOid: int = 0;
+    pub var loggedTid: int = 0;
+    pub var loggedMulti: int = 1;
+    ## The catalog version of each database that its catalog file holds.
+    pub var savedVersions: dict[int, int] = {};
+    ## fsync = on.
+    pub var fsyncOn: bool = true;
+    ## Recovery: the bodies of PREPARE records whose transactions are not finished, by XID.
+    pub var prepared: dict[int, list[int]] = {};
+    ## Unix time, set by the server's clock.
+    pub var now: int = 0;
+    pub var checkpoints: int = 0;
+
+    pub func constructor(s: XLogShared) {
+        self.store = s.store;
+        self.stream = s.stream;
+        self.md = MdSMgr(s.store);
+        self.control = s.control;
+    }
+}
+
+var XLOG: list[XLogServer] = [];
+
+safe func xlog(): XLogServer {
+    if (XLOG.length() == 0) { XLOG.push(XLogServer(xlogShared())); }
+    return XLOG[0];
+}
+
+## Tests: a server without a data directory.
+pub safe func resetXLog(): void {
+    XLOG = [];
+    setXLogShared(XLogShared(FileStore()));
+}
+
+## Whether there is a WAL.
+pub safe func XLogIsOn(): bool { return xlog().on; }
+
+pub safe func setXLogFsync(on: bool): void {
+    var x = xlog();
+    x.fsyncOn = on;
+}
+
+## The clock of checkpoints (Unix time).
+pub safe func setXLogClock(now: int): void {
+    var x = xlog();
+    x.now = now;
+}
+
+## Bytes of WAL since the last checkpoint's record.
+pub safe func walSinceCheckpoint(): int {
+    let x = xlog();
+    if (not x.on) { return 0; }
+    return x.stream.insertLsn - x.control.checkPoint - CHECKPOINT_RECORD_BYTES;
+}
+
+## LSN_FORMAT_ARGS.
+func lsnText(lsn: int): string {
+    return hexText((lsn >> 32) & LOW32, 1) + "/" + hexText(lsn & LOW32, 8);
+}
+
+func hexText(v: int, width: int): string {
+    let digits = "0123456789ABCDEF";
+    var out = "";
+    var x = v;
+    while (x > 0 or out.byteLength() < width) {
+        let d = x & 15;
+        out = digits.substring(d, d + 1) + out;
+        x = x >> 4;
+    }
+    return out;
+}
+
+safe func xlogPanic(what: string, err: int, line: int, routine: string): PgError {
+    # nothing may go on: what is on disk is unknown (upstream PANICs)
+    var x = xlog();
+    x.on = false;
+    var sourceFile = "xlog.c";
+    if (routine == "update_controlfile") { sourceFile = "controldata_utils.c"; }
+    return PgError(ErrorData(severity = "PANIC", sqlstate = ERRCODE_IO_ERROR,
+        message = what + ": " + errnoText(err), file = sourceFile, line = line, routine = routine));
+}
+
+# ---------------------------------------------------------------- what goes into the WAL
+
+## New XIDs, OIDs, catalog tuple ids and MultiXacts since the last such record.
+safe func logCounters(): void {
+    var x = xlog();
+    let t = transam();
+    let tid = catalogNextTid();
+    let multi = ReadNextMultiXactId();
+    if (t.nextFullXid == x.loggedXid and t.nextOid == x.loggedOid and tid == x.loggedTid and multi == x.loggedMulti) {
+        return;
+    }
+    let body = countersBody(x.loggedMulti);
+    var s = x.stream;
+    s.insert(XLR_COUNTERS, 0, 0, body);
+    x.loggedXid = t.nextFullXid;
+    x.loggedOid = t.nextOid;
+    x.loggedTid = tid;
+    x.loggedMulti = multi;
+}
+
+## The counters and the MultiXacts from `first` on: next XID, next OID, next tuple id, first, their number, their
+## lengths, their members.
+safe func countersBody(first: int): list[int] {
+    let t = transam();
+    let multi = ReadNextMultiXactId();
+    var out: list[int] = [t.nextFullXid, t.nextOid, catalogNextTid(), first, multi - first];
+    var members: list[int] = [];
+    for (var m = first; m < multi; m = m + 1) {
+        let xids = multiXactXids(m);
+        let sts = multiXactStatuses(m);
+        out.push(xids.length());
+        for (var i = 0; i < xids.length(); i = i + 1) { members.push(xids[i] | (sts[i] << 32)); }
+    }
+    for (w in members) { out.push(w); }
+    return out;
+}
+
+safe func redoCounters(r: WordReader): void {
+    var rd = r;
+    var t = transam();
+    t.nextFullXid = rd.next();
+    t.nextOid = rd.next();
+    t.latestCompletedFullXid = t.nextFullXid - 1;
+    setCatalogNextTid(rd.next());
+    let first = rd.next();
+    let n = rd.next();
+    let lengths = rd.ints(n);
+    var total = 0;
+    for (k in lengths) { total = total + k; }
+    let members = rd.ints(total);
+    restoreMultiXacts(first, lengths, members);
+}
+
+## XLogDirtyPages: records for everything that changed since the last call.
+safe func logChanges(): void {
+    logCounters();
+    let body = takePageChanges();
+    if (body.length() == 0) { return; }
+    var s = xlog().stream;
+    s.insert(XLR_PAGES, 0, 0, body);
+}
+
+## Everything logged so far is written, and durable when `sync`.
+safe func finishWrite(sync: bool): void {
+    let x = xlog();
+    var s = x.stream;
+    var r = s.writePending();
+    if (r >= 0 and sync and x.fsyncOn) { r = s.flush(s.insertLsn); }
+    if (r < 0) { throw xlogPanic("could not write to log file", r, 2475, "XLogWrite"); }
+}
+
+func putLocators(edits out: list[int], locs: list[RelFileLocator]): void {
+    out.push(locs.length());
+    for (l in locs) {
+        out.push(l.spcOid | (l.dbOid << 32));
+        out.push(l.relNumber);
+    }
+}
+
+safe func readLocators(r: WordReader): list[RelFileLocator] {
+    var rd = r;
+    var out: list[RelFileLocator] = [];
+    let n = rd.next();
+    for (var i = 0; i < n; i = i + 1) {
+        let w = rd.ints(2);
+        out.push(RelFileLocator(w[0] & LOW32, (w[0] >> 32) & LOW32, w[1], INVALID_PROC_NUMBER));
+    }
+    return out;
+}
+
+func putOverlay(edits out: list[int], found: CatalogOverlay?): void {
+    match (found) {
+        None => {
+            out.push(0);
+            out.push(0);
+        }
+        Some(ov) => {
+            let gone = ov.deletedKeys();
+            out.push(ov.inserted.length());
+            out.push(gone.length());
+            for (t in ov.inserted) { putCatTuple(edits: out, t); }
+            for (k in gone) {
+                let slash = k.indexOf("/");
+                out.push(k.substring(0, slash).toInt());
+                out.push(k.substring(slash + 1, k.byteLength()).toInt());
+            }
+        }
+    }
+}
+
+safe func readOverlay(r: WordReader): CatalogOverlay {
+    var rd = r;
+    let ov = CatalogOverlay();
+    let nins = rd.next();
+    let ndel = rd.next();
+    for (var i = 0; i < nins; i = i + 1) { ov.insert(rd.catTuple()); }
+    for (var i = 0; i < ndel; i = i + 1) {
+        let relid = rd.next();
+        ov.delete(relid, rd.next());
+    }
+    return ov;
+}
+
+## The body: kind, database, number of children, children, the storage that goes, the catalog changes.
+safe func logXactEnd(kind: int, xid: int, children: list[int], pid: int, dbOid: int, isCommit: bool): void {
+    var body: list[int] = [kind, dbOid, children.length()];
+    for (c in children) { body.push(c); }
+    let locs = smgrGetPendingDeletes(pid, isCommit);
+    putLocators(edits: body, locs);
+    if (isCommit) { putOverlay(edits: body, catalogOverlayOf(pid)); }
+    var s = xlog().stream;
+    s.insert(XLR_XACT, 0, xid, body);
+}
+
+## RecordTransactionCommit: call it before the commit shows anywhere. `sync`: synchronous_commit.
+pub safe func RecordTransactionCommit(xid: int, children: list[int], pid: int, dbOid: int, sync: bool): void {
+    if (not XLogIsOn()) { return; }
+    if (xid == 0) {
+        # it may still have changed a catalog in place; hint bits wait for the next record
+        let ov = catalogOverlayOf(pid);
+        if (ov == None) { return; }
+    }
+    logChanges();
+    logXactEnd(XK_COMMIT, xid, children, pid, dbOid, true);
+    finishWrite(sync);
+}
+
+## RecordTransactionAbort: only the removal of new storage has to be known; an abort without a record is one too.
+pub safe func RecordTransactionAbort(xid: int, children: list[int], pid: int, dbOid: int): void {
+    if (not XLogIsOn()) { return; }
+    let locs = smgrGetPendingDeletes(pid, false);
+    if (locs.length() == 0) { return; }
+    logChanges();
+    logXactEnd(XK_ABORT, xid, children, pid, dbOid, false);
+    finishWrite(false);
+}
+
+## EndPrepare: the transaction `g` is prepared (and with twophase.loup's process already).
+pub safe func RecordTransactionPrepare(g: GlobalTransaction): void {
+    if (not XLogIsOn()) { return; }
+    logChanges();
+    var body: list[int] = [XK_PREPARE];
+    for (w in encodeGXact(g)) { body.push(w); }
+    var s = xlog().stream;
+    s.insert(XLR_XACT, 0, g.xid, body);
+    finishWrite(true);
+}
+
+## RecordTransactionCommitPrepared and RecordTransactionAbortPrepared.
+pub safe func RecordPreparedEnd(g: GlobalTransaction, isCommit: bool): void {
+    if (not XLogIsOn()) { return; }
+    logChanges();
+    var kind = XK_ABORT_PREPARED;
+    if (isCommit) { kind = XK_COMMIT_PREPARED; }
+    let kids = g.children;
+    logXactEnd(kind, g.xid, kids, g.proc.pid, g.proc.databaseId, isCommit);
+    finishWrite(true);
+}
+
+## CREATE DATABASE copied the catalogs of `source` for `dbOid`.
+pub safe func XLogCreateDatabase(source: int, dbOid: int): void {
+    if (not XLogIsOn()) { return; }
+    let body = [SK_CREATE_DB, source, dbOid];
+    var s = xlog().stream;
+    s.insert(XLR_SMGR, 0, 0, body);
+}
+
+## The database `dbOid` and the storage `locs` of its relations go.
+pub safe func XLogDropDatabase(dbOid: int, locs: list[RelFileLocator]): void {
+    if (not XLogIsOn()) { return; }
+    var body: list[int] = [SK_DROP_DB, dbOid];
+    putLocators(edits: body, locs);
+    var s = xlog().stream;
+    s.insert(XLR_SMGR, 0, 0, body);
+}
+
+# ---------------------------------------------------------------- prepared transactions
+
+## What restores `g`: XID, database, owner, time, children, gid, the storage that goes at commit and at abort, its
+## locks (type, four fields, mode), its catalog changes.
+safe func encodeGXact(g: GlobalTransaction): list[int] {
+    let pid = g.proc.pid;
+    var out: list[int] = [g.xid, g.proc.databaseId, g.owner, g.preparedAt, g.children.length()];
+    for (c in g.children) { out.push(c); }
+    putString(edits: out, g.gid);
+    let atCommit = smgrGetPendingDeletes(pid, true);
+    putLocators(edits: out, atCommit);
+    let atAbort = smgrGetPendingDeletes(pid, false);
+    putLocators(edits: out, atAbort);
+    let at = out.length();
+    out.push(0);
+    let locks = GetLockStatusData();
+    var n = 0;
+    for (l in locks) {
+        if (l.be.pid != pid or not l.granted) { continue; }
+        out.push(l.tag.type_);
+        out.push(l.tag.f1);
+        out.push(l.tag.f2);
+        out.push(l.tag.f3);
+        out.push(l.tag.f4);
+        out.push(l.mode);
+        n = n + 1;
+    }
+    out[at] = n;
+    putOverlay(edits: out, catalogOverlayOf(pid));
+    return out;
+}
+
+## RecoverPreparedTransactions, for one of them.
+safe func restoreGXact(words: list[int]): void {
+    var r = WordReader(words, 0);
+    let xid = r.next();
+    let dbOid = r.next();
+    let owner = r.next();
+    let preparedAt = r.next();
+    let nkids = r.next();
+    let kids = r.ints(nkids);
+    let gid = r.text();
+    let pid = 0 - xid;
+    let dummy = PGPROC(pid, dbOid);
+    dummy.xid = xid;
+    dummy.subxids = r.ints(0);
+    for (c in kids) { dummy.subxids.push(c); }
+    addGXact(GlobalTransaction(gid, xid, kids, owner, preparedAt, dummy));
+    ProcArrayAdd(dummy);
+    for (l in readLocators(r)) { restorePendingDelete(pid, l, true); }
+    for (l in readLocators(r)) { restorePendingDelete(pid, l, false); }
+    let from_ = LockBackend(pid, -1);
+    from_.dbOid = dbOid;
+    addPreparedLockBackend(pid, from_);
+    let nlocks = r.next();
+    for (var i = 0; i < nlocks; i = i + 1) {
+        let w = r.ints(6);
+        LockAcquire(pid, lockTag(w[0], w[1], w[2], w[3], w[4]), w[5], false, true);
+    }
+    let ov = readOverlay(r);
+    if (not ov.isEmpty()) { restoreCatalogXact(pid, dbOid, ov); }
+}
+
+# ---------------------------------------------------------------- the control file and the state files
+
+safe func writeWholeFile(path: string, words: list[int]): void {
+    let x = xlog();
+    var st = x.store;
+    let tmp = path + ".tmp";
+    st.unlink(tmp);
+    let h = st.open(tmp, true);
+    if (h < 0) { throw xlogPanic("could not create file \"" + tmp + "\"", h, 224, "update_controlfile"); }
+    var r = st.write(h, 0, words, 0, words.length());
+    if (r >= 0 and x.fsyncOn) { r = st.fsync(h); }
+    st.close(h);
+    if (r < 0) { throw xlogPanic("could not write file \"" + tmp + "\"", r, 245, "update_controlfile"); }
+    r = st.rename(tmp, path);
+    if (r < 0) { throw xlogPanic("could not rename file \"" + tmp + "\"", r, 245, "update_controlfile"); }
+    if (x.fsyncOn) { st.fsyncDir(path.substring(0, path.indexOf("/"))); }
+}
+
+## The file's words without the CRC at their end; none when it does not exist or the CRC is wrong.
+safe func readWholeFile(store: FileStore, path: string): list[int] {
+    var st = store;
+    let none: list[int] = [];
+    let h = st.open(path, false);
+    if (h < 0) { return none; }
+    var w = st.read(h, 0, st.length(h));
+    st.close(h);
+    let n = w.length() - 1;
+    if (n < 1) { return none; }
+    if (crc32cWords(0, w, 0, n) != w[n]) { return none; }
+    w.pop();
+    return w;
+}
+
+safe func withCrc(words: list[int]): list[int] {
+    var out = words;
+    out.push(crc32cWords(0, words, 0, words.length()));
+    return out;
+}
+
+## UpdateControlFile.
+safe func writeControlFile(): void {
+    let x = xlog();
+    var c = x.control;
+    c.time = x.now;
+    let w = [CONTROL_MAGIC, c.systemIdentifier, c.state, c.time, c.checkPoint, c.checkPointPrev, c.timeline,
+        c.nextFullXid, c.nextOid, c.nextMulti, c.nextMultiOffset, c.oldestActiveXid, c.checkPointTime, c.mockAuthNonce[0],
+        c.mockAuthNonce[1], c.mockAuthNonce[2], c.mockAuthNonce[3]];
+    writeWholeFile(CONTROL_FILE, withCrc(w));
+}
+
+## ReadControlFile; None when it is missing or damaged.
+pub safe func readControlFile(store: FileStore): ControlFile? {
+    let w = readWholeFile(store, CONTROL_FILE);
+    if (w.length() < 17) { return None; }
+    if (w[0] != CONTROL_MAGIC) { return None; }
+    var c = ControlFile();
+    c.systemIdentifier = w[1];
+    c.state = w[2];
+    c.time = w[3];
+    c.checkPoint = w[4];
+    c.checkPointPrev = w[5];
+    c.timeline = w[6];
+    c.nextFullXid = w[7];
+    c.nextOid = w[8];
+    c.nextMulti = w[9];
+    c.nextMultiOffset = w[10];
+    c.oldestActiveXid = w[11];
+    c.checkPointTime = w[12];
+    c.mockAuthNonce = [w[13], w[14], w[15], w[16]];
+    return Some(c);
+}
+
+func stateFileName(lsn: int): string { return "pg_catalog/state-" + hexText(lsn, 16); }
+
+func catalogFileName(dbOid: int, versionId: int): string {
+    return "pg_catalog/" + dbOid.to_string() + "-" + versionId.to_string();
+}
+
+## Everything a checkpoint keeps besides the relations' pages and the catalogs: counters, MultiXacts, commit status,
+## which catalog file each database has, the visibility and free space maps, prepared transactions.
+safe func encodeState(): list[int] {
+    var out: list[int] = [STATE_MAGIC];
+    for (w in countersBody(1)) { out.push(w); }
+    let t = transam();
+    out.push(t.clog.length());
+    for (w in t.clog) { out.push(w); }
+    let dbs = catalogStoreOids();
+    out.push(dbs.length());
+    for (d in dbs) {
+        out.push(d);
+        out.push(catalogStore(d).current.versionId);
+    }
+    let pool = bufferPool();
+    let at = out.length();
+    out.push(0);
+    var n = 0;
+    for (k in pool.rels.keys()) {
+        let br = pool.rels[k];
+        if (br.loc.backend != INVALID_PROC_NUMBER) { continue; }
+        if (br.vmBits.length() == 0 and not br.fsmExists) { continue; }
+        n = n + 1;
+        out.push(br.loc.spcOid | (br.loc.dbOid << 32));
+        out.push(br.loc.relNumber | (br.fork << 32));
+        out.push(br.vmBits.length());
+        for (w in br.vmBits) { out.push(w); }
+        if (br.fsmExists) {
+            out.push(br.fsmNodes.length());
+            out.push(br.fsmNextSlot);
+            out.push(br.fsmUpper);
+            out.push(br.fsmNblocks);
+            putFsmNodes(edits: out, br);
+        } else {
+            out.push(-1);
+        }
+    }
+    out[at] = n;
+    let all = gxacts();
+    out.push(all.length());
+    for (g in all) {
+        let w = encodeGXact(g);
+        out.push(w.length());
+        for (v in w) { out.push(v); }
+    }
+    return out;
+}
+
+## The free space map's nodes, a byte each.
+func putFsmNodes(edits out: list[int], br: BufRel): void {
+    var w = 0;
+    let n = br.fsmNodes.length();
+    for (var i = 0; i < n; i = i + 1) {
+        w = w | (br.fsmNodes[i] << ((i & 7) * 8));
+        if ((i & 7) == 7) {
+            out.push(w);
+            w = 0;
+        }
+    }
+    if ((n & 7) != 0) { out.push(w); }
+}
+
+safe func loadState(words: list[int]): bool {
+    var x = xlog();
+    var r = WordReader(words, 0);
+    if (r.next() != STATE_MAGIC) { return false; }
+    resetMultiXacts();
+    redoCounters(r);
+    var t = transam();
+    let nclog = r.next();
+    t.clog = r.ints(nclog);
+    let ndbs = r.next();
+    for (var i = 0; i < ndbs; i = i + 1) {
+        let d = r.next();
+        let v = r.next();
+        let file = readWholeFile(x.store, catalogFileName(d, v));
+        if (file.length() == 0) { return false; }
+        let found = decodeCatalogVersion(file);
+        match (found) {
+            None => { return false; }
+            Some(cv) => { installCatalogStore(d, cv); }
+        }
+        x.savedVersions[d] = v;
+    }
+    let nrels = r.next();
+    for (var i = 0; i < nrels; i = i + 1) {
+        let a = r.next();
+        let b = r.next();
+        var br = bufRelFor(RelFileLocator(a & LOW32, (a >> 32) & LOW32, b & LOW32, INVALID_PROC_NUMBER),
+            (b >> 32) & LOW32);
+        let nvm = r.next();
+        br.vmBits = r.ints(nvm);
+        let nodes = r.next();
+        if (nodes >= 0) {
+            br.fsmExists = true;
+            br.fsmNextSlot = r.next();
+            br.fsmUpper = r.next();
+            br.fsmNblocks = r.next();
+            let packed = r.ints((nodes + 7) >> 3);
+            var ns: list[int] = [];
+            for (var k = 0; k < nodes; k = k + 1) { ns.push((packed[k >> 3] >> ((k & 7) * 8)) & 255); }
+            br.fsmNodes = ns;
+        }
+    }
+    let ng = r.next();
+    for (var i = 0; i < ng; i = i + 1) {
+        let n = r.next();
+        let g = r.ints(n);
+        x.prepared[g[0]] = g;
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- checkpoints
+
+## CreateCheckPoint; how many pages were written.
+pub safe func CreateCheckPoint(flags: int): int {
+    var x = xlog();
+    if (not x.on) { return 0; }
+    var s = x.stream;
+    logChanges();
+    finishWrite(true);
+    let redo = s.insertLsn;
+    let prev = s.prevLsn;
+    # the pages (never one the WAL does not describe yet: it is flushed)
+    var pool = bufferPool();
+    var md = x.md;
+    var written = 0;
+    for (k in pool.rels.keys()) {
+        let br = pool.rels[k];
+        if (br.loc.backend != INVALID_PROC_NUMBER) { continue; }
+        for (var i = 0; i < br.blocks.length(); i = i + 1) {
+            let b = br.blocks[i];
+            if (b < 0) { continue; }
+            if (not pool.dirty[b]) { continue; }
+            md.write(br.key, br.fork, i, pool.pages[b]);
+            pool.dirty[b] = false;
+            written = written + 1;
+        }
+    }
+    let doomed = md.doomedCount();
+    md.syncAll(x.fsyncOn);
+    # the catalogs that changed, then the rest of the state
+    var keep: dict[string, bool] = {};
+    for (d in catalogStoreOids()) {
+        let v = catalogStore(d).current;
+        let path = catalogFileName(d, v.versionId);
+        keep[path] = true;
+        var known = -1;
+        if (x.savedVersions.contains(d)) { known = x.savedVersions[d]; }
+        if (known != v.versionId) {
+            writeWholeFile(path, withCrc(encodeCatalogVersion(v)));
+            x.savedVersions[d] = v.versionId;
+        }
+    }
+    let statePath = stateFileName(redo);
+    keep[statePath] = true;
+    writeWholeFile(statePath, withCrc(encodeState()));
+    s.insert(XLR_CHECKPOINT, flags, 0, [redo, x.now]);
+    finishWrite(true);
+    var c = x.control;
+    let t = transam();
+    c.checkPoint = redo;
+    c.checkPointPrev = prev;
+    c.timeline = s.timeline;
+    c.checkPointTime = x.now;
+    c.nextFullXid = t.nextFullXid;
+    c.nextOid = t.nextOid;
+    c.nextMulti = ReadNextMultiXactId();
+    c.nextMultiOffset = multiXactMemberCount();
+    if ((flags & CHECKPOINT_IS_SHUTDOWN) != 0) { c.state = DB_SHUTDOWNED; } else { c.state = DB_IN_PRODUCTION; }
+    writeControlFile();
+    # from here on this checkpoint counts: the older state and what was removed before it go
+    x.checkpoints = x.checkpoints + 1;
+    forgetLoggedPages();
+    md.removeDoomed(doomed);
+    var st = x.store;
+    for (name in st.list_("pg_catalog")) {
+        let path = "pg_catalog/" + name;
+        if (not keep.contains(path)) { st.unlink(path); }
+    }
+    s.removeBefore(redo);
+    return written;
+}
+
+# ---------------------------------------------------------------- startup
+
+## BootStrapXLOG: the data directory `store` (its directories exist) gets the state this server has now.
+pub safe func BootStrapXLOG(store: FileStore, systemIdentifier: int): void {
+    var x = beginXLog(store);
+    var s = x.stream;
+    s.startAt(WAL_SEGMENT_BYTES, 0);
+    var c = x.control;
+    c.systemIdentifier = systemIdentifier;
+    # the relations made so far are in the old storage manager's memory
+    var pool = bufferPool();
+    var md = x.md;
+    for (k in pool.rels.keys()) {
+        let br = pool.rels[k];
+        md.create(br.key, br.fork);
+        if (br.nblocks > 0) { md.zeroextend(br.key, br.fork, 0, br.nblocks); }
+        for (var i = 0; i < br.nblocks; i = i + 1) {
+            let b = ReadBuffer(br, i);
+            pool.dirty[b] = true;
+            ReleaseBuffer(b);
+        }
+    }
+    setStorageManager(md);
+    x.on = true;
+    CreateCheckPoint(CHECKPOINT_IS_SHUTDOWN);
+    x.on = false;
+}
+
+safe func beginXLog(store: FileStore): XLogServer {
+    let fsyncOn = xlog().fsyncOn;
+    let now = xlog().now;
+    let shared_ = XLogShared(store);
+    setXLogShared(shared_);
+    var x = XLogServer(shared_);
+    x.fsyncOn = fsyncOn;
+    x.now = now;
+    XLOG = [x];
+    return x;
+}
+
+## What StartupXLOG found.
+pub class StartupResult {
+    ## Why the server cannot start ("": it can).
+    pub var failure: string = "";
+    ## The server was not shut down properly: the caller resets the unlogged relations.
+    pub var crashed: bool = false;
+    ## The lines for the server log.
+    pub var log: list[string] = [];
+
+    pub func constructor() { }
+}
+
+## StartupXLOG: load the last checkpoint of the data directory `store` and replay what follows it. The buffer pool,
+## the transaction state and the catalogs must be a fresh server's. The caller then runs the end-of-recovery
+## checkpoint (FinishStartup).
+pub safe func StartupXLOG(store: FileStore): StartupResult {
+    var res = StartupResult();
+    let found = readControlFile(store);
+    var x = beginXLog(store);
+    match (found) {
+        None => {
+            res.failure = "could not open file \"" + CONTROL_FILE + "\": No such file or directory";
+            return res;
+        }
+        Some(c) => {
+            x.control = c;
+            var sh = xlogShared();
+            sh.control = c;
+        }
+    }
+    setStorageManager(x.md);
+    let c = x.control;
+    let state = readWholeFile(store, stateFileName(c.checkPoint));
+    if (state.length() == 0) {
+        res.failure = "could not locate a valid checkpoint record at " + lsnText(c.checkPoint);
+        return res;
+    }
+    if (not loadState(state)) {
+        res.failure = "database files are incompatible with server";
+        return res;
+    }
+    var rd = XLogReader(store, c.timeline, c.checkPoint, c.checkPointPrev);
+    let ck = rd.next();
+    if (ck == None) {
+        res.failure = "could not locate a valid checkpoint record at " + lsnText(c.checkPoint);
+        return res;
+    }
+    let redoStart = rd.at;
+    var n = 0;
+    var lastLsn = c.checkPoint;
+    if (c.state != DB_SHUTDOWNED) {
+        res.crashed = true;
+        res.log.push("database system was not properly shut down; automatic recovery in progress");
+    }
+    while (true) {
+        let rec = rd.next();
+        match (rec) {
+            None => { break; }
+            Some(r) => {
+                if (n == 0) { res.log.push("redo starts at " + lsnText(redoStart)); }
+                redoRecord(r);
+                lastLsn = r.lsn;
+            }
+        }
+        n = n + 1;
+    }
+    if (n > 0) {
+        res.crashed = true;
+        res.log.push(rd.why + " at " + lsnText(rd.at));
+        res.log.push("redo done at " + lsnText(lastLsn));
+    } else if (res.crashed) {
+        res.log.push("redo is not required");
+    }
+    rd.close();
+    var s = x.stream;
+    s.timeline = c.timeline;
+    s.startAt(rd.at, rd.prevLsn);
+    let t = transam();
+    x.loggedXid = t.nextFullXid;
+    x.loggedOid = t.nextOid;
+    x.loggedTid = catalogNextTid();
+    x.loggedMulti = ReadNextMultiXactId();
+    dropUnfinishedDatabases();
+    for (xid in x.prepared.keys()) {
+        let w = x.prepared[xid];
+        restoreGXact(w);
+    }
+    x.prepared = {};
+    return res;
+}
+
+## Recovery is over: changes go to the WAL from here on, and after a crash a checkpoint makes the result the new
+## start.
+pub safe func FinishStartup(crashed: bool): void {
+    var x = xlog();
+    var pool = bufferPool();
+    pool.walOn = true;
+    x.on = true;
+    if (crashed) {
+        CreateCheckPoint(CHECKPOINT_END_OF_RECOVERY);
+    } else {
+        var c = x.control;
+        c.state = DB_IN_PRODUCTION;
+        writeControlFile();
+    }
+}
+
+## A database whose creation did not commit has catalogs and storage, but no pg_database row.
+safe func dropUnfinishedDatabases(): void {
+    if (not hasCatalogStore(1)) { return; }
+    var alive: dict[int, bool] = {};
+    for (t in catalogStore(1).current.relation(1262).tuples) { alive[t.getOid(1)] = true; }
+    for (d in catalogStoreOids()) {
+        if (alive.contains(d)) { continue; }
+        var locs: list[RelFileLocator] = [];
+        let pool = bufferPool();
+        for (k in pool.rels.keys()) {
+            let br = pool.rels[k];
+            if (br.loc.dbOid == d) { locs.push(br.loc); }
+        }
+        for (l in locs) { unlinkRelationStorage(l); }
+        dropCatalogStore(d);
+    }
+}
+
+safe func redoRecord(r: XLogRecord): void {
+    let body = r.body;
+    if (r.rtype == XLR_PAGES) { redoPageChanges(body); }
+    if (r.rtype == XLR_COUNTERS) { redoCounters(WordReader(body, 0)); }
+    if (r.rtype == XLR_SMGR) { redoDatabase(WordReader(body, 0)); }
+    if (r.rtype == XLR_XACT) { redoXact(r.xid, body); }
+}
+
+safe func redoDatabase(r: WordReader): void {
+    var rd = r;
+    if (rd.next() == SK_CREATE_DB) {
+        let source = rd.next();
+        copyCatalogStore(source, rd.next());
+        return;
+    }
+    let dbOid = rd.next();
+    for (l in readLocators(r)) { unlinkRelationStorage(l); }
+    dropCatalogStore(dbOid);
+}
+
+## xact_redo.
+safe func redoXact(xid: int, body: list[int]): void {
+    var x = xlog();
+    let kind = body[0];
+    if (kind == XK_PREPARE) {
+        var w: list[int] = [];
+        for (var i = 1; i < body.length(); i = i + 1) { w.push(body[i]); }
+        x.prepared[xid] = w;
+        return;
+    }
+    var r = WordReader(body, 1);
+    let dbOid = r.next();
+    let nkids = r.next();
+    let kids = r.ints(nkids);
+    let locs = readLocators(r);
+    if (kind == XK_COMMIT or kind == XK_COMMIT_PREPARED) {
+        if (xid != 0) { TransactionIdCommitTree(xid, kids); }
+        let ov = readOverlay(r);
+        if (not ov.isEmpty()) { publishOverlay(dbOid, ov); }
+    } else if (xid != 0) {
+        TransactionIdAbortTree(xid, kids);
+    }
+    if (x.prepared.contains(xid)) { x.prepared.remove(xid); }
+    for (l in locs) { unlinkRelationStorage(l); }
+}

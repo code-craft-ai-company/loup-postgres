@@ -5,6 +5,10 @@
 # (InitPostgres checks), src/backend/tcop/postgres.c (PostgresMain; exec_simple_query is in simple_query.loup).
 # Messages must match tests/compat/wire/reference-startup.txt.
 
+import system.time;
+from backend.libpq.auth import (ClientAuth);
+from backend.libpq.hba import (hbaIsActive);
+from backend.utils.misc.guc_reload import (configClock);
 from backend.libpq.pqcomm import (PqConn, int32At);
 from backend.libpq.pqformat import (OutMsg, InMsg);
 from backend.utils.error.elog import (ErrorData, errorMessage, ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -17,7 +21,7 @@ from backend.utils.cache.syscache import (SysCache, sysCacheFor);
 from backend.storage.lmgr.lock_table import (lockBackend);
 from backend.storage.lmgr.notify_state import (setNotifyIdle);
 from backend.storage.lmgr.proc import (cancelBackend);
-from backend.tcop.statement_stack import (setIdleTimeout, runStatementWork, WORK_SIMPLE_QUERY, WORK_EXTENDED, WORK_FUNCTION_CALL,
+from backend.tcop.statement_stack import (setIdleTimeout, IDLE_TIMEOUT_AUTHENTICATION, runStatementWork, WORK_SIMPLE_QUERY, WORK_EXTENDED, WORK_FUNCTION_CALL,
     WORK_COPY_DONE, WORK_COPY_FAIL, WORK_LOGIN, WORK_END,
     addBackendConn, forgetBackendConn, serveIdleBackends);
 from backend.tcop.simple_query import (notificationResponse, BackendSession, takeOutput, parameterStatus,
@@ -215,6 +219,57 @@ pub async func backendMain(conn: PqConn, ctx: ServerContext): Task[void] {
     leakProbe("session:end");
 }
 
+## Connections being authenticated, which have no pid yet, count down from -1.
+let authConnIds: list[int] = [0];
+
+## ClientAuthentication: whether the client may go on. The error, if any, has been sent and logged.
+async func authenticate(conn: PqConn, a0: ClientAuth, timeout: int): Task[bool] {
+    var a = a0;
+    let id = authConnIds[0] - 1;
+    authConnIds[0] = id;
+    addBackendConn(id, conn);
+    setIdleTimeout(id, [system.time.monotonicNs() + timeout * 1000000000, IDLE_TIMEOUT_AUTHENTICATION]);
+    safe { a.begin(); }
+    while (true) {
+        var out: list[bytes] = [];
+        safe { out = a.takeOutput(); }
+        await conn.sendAll(out);
+        if (a.done) { break; }
+        let kind = await conn.readExact(1);
+        if (kind.length() < 1) {
+            safe { a.disconnected(); }
+            continue;
+        }
+        var good = false;
+        safe { good = a.checkType(kind[0]); }
+        if (not good) { continue; }
+        let lenb = await conn.readExact(4);
+        if (lenb.length() < 4) {
+            safe { a.badMessage("unexpected EOF within message length word"); }
+            continue;
+        }
+        let len = int32At(lenb, 0);
+        if (len < 4 or len - 4 > a.maxMessage()) {
+            safe { a.badMessage("invalid message length"); }
+            continue;
+        }
+        let body = await conn.readExact(len - 4);
+        if (body.length() < len - 4) {
+            safe { a.badMessage("incomplete message from client"); }
+            continue;
+        }
+        safe { a.receive(body); }
+    }
+    forgetBackendConn(id);
+    for (l in a.log.lines) { printErr("LOG:  " + l); }
+    for (e in a.failure) {
+        printErr("FATAL:  " + e.message);
+        if (a.logDetail != "") { printErr("DETAIL:  " + a.logDetail.replace("\n", "\n\t")); }
+        await conn.send(errorMessage(e));
+    }
+    return a.ok;
+}
+
 # The session; returns the pid it registered, or -1 when it ended before registering.
 async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     # --- ProcessStartupPacket ---
@@ -332,14 +387,23 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
     }
     if (database == "") { database = user; }
 
-    # --- Authentication (trust; pg_hba and the other methods are E01.10, E01.11). Upstream authenticates
+    # --- Authentication: by pg_hba.conf, or trust in a server without a data directory. Upstream authenticates
     # before InitPostgres checks the role and the database, so AuthenticationOk precedes those FATALs. ---
-    let ok = OutMsg("R");
-    ok.int32(0);
-    await conn.send(ok.finish());
+    ensureCatalogStores(ctx.catalog);
+    var client: list[ClientAuth] = [];
+    if (hbaIsActive()) {
+        # the server listens on 127.0.0.1 only
+        let a = ClientAuth(sysCacheFor(catalogStore(1).current), ctx.settings, user, database, [127, 0, 0, 1], "127.0.0.1",
+            configClock());
+        client.push(a);
+        if (not await authenticate(conn, a, ctx.settings.intValue("authentication_timeout"))) { return 0 - 1; }
+    } else {
+        let ok = OutMsg("R");
+        ok.int32(0);
+        await conn.send(ok.finish());
+    }
 
     # --- InitPostgres: InitializeSessionUserId (the role from the shared catalog), then the database ---
-    ensureCatalogStores(ctx.catalog);
     let roleRow = lookupRole(user);
     if (roleRow.oid == 0) {
         await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION,
@@ -382,14 +446,23 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
         }
         k = k + 1;
     }
+    var unsupportedEncoding = "";
     safe {
         # SetAuthenticatedUserId, then SetConfigOption("session_authorization") sets the session user and
         # is_superuser through the GUC assign hooks
         var ident = g.identity;
         ident.initialize(roleRow.oid, roleRow.isSuper);
+        for (a in client) { ident.systemUser = a.systemUser; }
         g.catalog = Some(sysCacheFor(catalogStore(dbOid).current));
+        unsupportedEncoding = g.initializeClientEncoding();
         g.setInternal("session_authorization", user);
         if (roleRow.isSuper) { g.setInternal("is_superuser", "on"); } else { g.setInternal("is_superuser", "off"); }
+    }
+    if (unsupportedEncoding != "") {
+        await conn.send(errorMessage(ErrorData(severity = "FATAL", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+            message = "conversion between " + unsupportedEncoding + " and UTF8 is not supported", file = "mbutils.c",
+            line = 304, routine = "InitializeClientEncoding")));
+        return 0 - 1;
     }
     # process_settings: the database's ALTER DATABASE ... SET values (PGC_S_DATABASE; a bad one is a WARNING)
     var settings: list[string] = [];
@@ -408,6 +481,9 @@ async func session(conn: PqConn, ctx: ServerContext): Task[int] {
         }
     }
 
+    for (a in client) {
+        for (w in a.connectionWarnings(g.boolValue("md5_password_warnings"))) { startupWarnings.push(errorMessage(w)); }
+    }
     leakProbe("conn:settings");
     var out: list[bytes] = [];
     for (w in startupWarnings) { out.push(w); }
@@ -504,9 +580,7 @@ async func messageLoop(conn: PqConn, sess0: BackendSession, myPid: int): Task[vo
         }
         if (kind == 81) {
             # 'Q' simple query
-            let q = InMsg("Q", body);
-            let sql = q.cstring();
-            await runStatementWork(conn, sess, WORK_SIMPLE_QUERY, 0, sql, bytesFromInts([]));
+            await runStatementWork(conn, sess, WORK_SIMPLE_QUERY, 0, "", bytesFromInts(body));
             leakProbe("Q:done");
             await conn.sendAll(takeOutput());
             leakProbe("Q:sent");

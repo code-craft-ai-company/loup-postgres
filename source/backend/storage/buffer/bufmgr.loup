@@ -19,7 +19,8 @@
 
 from backend.storage.page.bufpage import (PageData, newPageData, PageInit, PageIsNew, PAGE_WORDS, pageCopyInto,
     SizeOfPageHeaderData);
-from backend.storage.smgr.smgr import (SMgrImpl, smgr, RelFileLocator, MAIN_FORKNUM, FSM_FORKNUM);
+from backend.storage.smgr.smgr import (SMgrImpl, smgr, RelFileLocator, MAIN_FORKNUM, FSM_FORKNUM,
+    INVALID_PROC_NUMBER);
 from backend.utils.error.elog import (PgError, makeError);
 from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
 
@@ -43,8 +44,18 @@ pub class BufRel {
     ## The visibility map of the relation (main fork only): per heap block its VISIBILITYMAP_* bits
     ## (access/heap/visibilitymap.loup); blocks past the end of the list have none set.
     pub var vmBits: list[int] = [];
+    ## The locator (set by bufRelFor), for the WAL.
+    pub var loc: RelFileLocator;
+    ## Not written to the WAL: a temporary relation, or an unlogged one.
+    pub var noWal: bool = false;
+    ## On the pool's changedRels: the length or the visibility map changed since the last WAL record.
+    pub var changed: bool = false;
+    ## The shortest length since the last WAL record, and the heap blocks whose visibility map bits changed.
+    pub var minBlocks: int = 0;
+    pub var vmChanged: list[int] = [];
 
     pub func constructor(key: string, fork: int) {
+        self.loc = RelFileLocator(0, 0, 0, INVALID_PROC_NUMBER);
         self.key = key;
         self.fork = fork;
     }
@@ -65,12 +76,21 @@ pub class BufferPool {
     pub var hits: int = 0;
     pub var nreads: int = 0;
     pub var dirtied: int = 0;
+    ## There is a WAL (specs/persistence.md): note what changes.
+    pub var walOn: bool = false;
+    ## The buffers changed since the last WAL record (toLog flags them), and the relations.
+    pub var unlogged: list[int] = [];
+    pub var toLog: list[bool] = [];
+    pub var changedRels: list[BufRel] = [];
+    ## The pages as the WAL describes them, of buffers logged since the last checkpoint.
+    pub var logged: dict[int, PageData] = {};
 
     pub func constructor() {
         let dummy = BufRel("", -1);
         self.pages.push(PageData(0));
         self.refcount.push(0);
         self.dirty.push(false);
+        self.toLog.push(false);
         self.owner.push(dummy);
         self.blockOf.push(-1);
     }
@@ -104,8 +124,11 @@ pub safe func bufRelFor(loc: RelFileLocator, fork: int): BufRel {
     let k = loc.key() + "#" + fork.to_string();
     if (pool.rels.contains(k)) { return pool.rels[k]; }
     var br = BufRel(loc.key(), fork);
+    br.loc = loc;
+    br.noWal = loc.backend != INVALID_PROC_NUMBER;
     let s = smgr();
     br.nblocks = s.nblocks(loc.key(), fork);
+    br.minBlocks = br.nblocks;
     for (var i = 0; i < br.nblocks; i = i + 1) { br.blocks.push(InvalidBuffer); }
     pool.rels[k] = br;
     return br;
@@ -128,6 +151,7 @@ safe func newBuffer(br: BufRel, blk: int): int {
         pool.pages.push(newPageData());
         pool.refcount.push(0);
         pool.dirty.push(false);
+        pool.toLog.push(false);
         pool.owner.push(br);
         pool.blockOf.push(blk);
     }
@@ -180,6 +204,7 @@ pub safe func ExtendBufferedRelBy(br: BufRel, n: int): list[int] {
     }
     s.zeroextend(br.key, br.fork, first, n);
     r.nblocks = first + n;
+    noteRelChanged(br);
     return out;
 }
 
@@ -216,12 +241,36 @@ pub safe func BufferGetPage(buf: int): PageData { return bufferPool().pages[buf]
 ## BufferGetBlockNumber.
 pub safe func BufferGetBlockNumber(buf: int): int { return bufferPool().blockOf[buf]; }
 
+## The relation's length or visibility map changed: the next WAL record says so.
+pub safe func noteRelChanged(br: BufRel): void {
+    var pool = bufferPool();
+    if (not pool.walOn) { return; }
+    if (br.noWal or br.changed) { return; }
+    var r = br;
+    r.changed = true;
+    pool.changedRels.push(br);
+}
+
+## The visibility map bits of heap block `blk` changed.
+pub safe func noteVmChanged(br: BufRel, blk: int): void {
+    if (not bufferPool().walOn or br.noWal) { return; }
+    var r = br;
+    r.vmChanged.push(blk);
+    noteRelChanged(br);
+}
+
 ## MarkBufferDirty (and MarkBufferDirtyHint).
 pub safe func MarkBufferDirty(buf: int): void {
     var pool = bufferPool();
     if (not pool.dirty[buf]) {
         pool.dirty[buf] = true;
         pool.dirtied = pool.dirtied + 1;
+    }
+    if (pool.walOn) {
+        if (not pool.toLog[buf]) {
+            pool.toLog[buf] = true;
+            pool.unlogged.push(buf);
+        }
     }
 }
 
@@ -247,6 +296,8 @@ pub safe func DropRelationBuffers(br: BufRel, fromBlock: int): void {
             if (b != InvalidBuffer) {
                 pool.refcount[b] = 0;
                 pool.blockOf[b] = -1;
+                pool.dirty[b] = false;
+                if (pool.logged.contains(b)) { pool.logged.remove(b); }
                 pool.freeList.push(b);
             }
         } else {
@@ -254,7 +305,11 @@ pub safe func DropRelationBuffers(br: BufRel, fromBlock: int): void {
         }
     }
     r.blocks = keep;
-    if (r.nblocks > fromBlock) { r.nblocks = fromBlock; }
+    if (r.nblocks > fromBlock) {
+        r.nblocks = fromBlock;
+        if (r.minBlocks > fromBlock) { r.minBlocks = fromBlock; }
+        noteRelChanged(br);
+    }
 }
 
 ## Forget a relation storage entirely (after its storage was unlinked).
@@ -275,6 +330,7 @@ pub safe func CopyRelationBlocks(src: BufRel, dst: BufRel): void {
         let sb = ReadBuffer(src, i);
         var dp = BufferGetPage(bufs[i]);
         pageCopyInto(edits: dp, BufferGetPage(sb));
+        MarkBufferDirty(bufs[i]);
         ReleaseBuffer(sb);
         ReleaseBuffer(bufs[i]);
     }

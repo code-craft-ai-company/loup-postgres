@@ -58,13 +58,14 @@ FAMILIES = [
     ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
               "backend.utils.mb.mbutils_sql", "pseudotypes"]),
     ("numeric", ["numeric", "cash", "formatting_num"]),
-    ("datetime", ["date", "timestamp", "formatting"]),
+    ("datetime", ["date", "timestamp", "formatting", "datetime_zones"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "arrayfuncs_binary", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
-             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "backend.libpq.be_fsstubs",
-             "dbsize", "xid8funcs", "tablespace_funcs", "tid_fmgr"]),
+             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "backend.libpq.be_fsstubs",
+             "dbsize", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
+             "backend.utils.misc.pg_controldata"]),
     ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
@@ -103,6 +104,7 @@ BIND_BYTES_FAMILIES = {"json", "jsonpath"}
 # family -> extra fmgrapi helpers its adapters call (parameter conventions below)
 FAMILY_FMGRAPI_EXTRA = {
     "datetime": ["fcDateTimeSettings"],
+    "text": ["fcSession"],
     "reg": ["fcSession"],
     "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
     "json": ["fcMaxStackDepth", "fmgrInternalError"],
