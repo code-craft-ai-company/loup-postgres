@@ -298,3 +298,9 @@ python3 -I tools/leakcheck/session.py --port 55100 --probe --warmup 50 --rounds 
 Numbers and findings so far: status/wave12a-notes.md. On Loup 1.36.1 every mode that plans a statement still
 grows (38 KB per `SELECT 1`, about 0.5 MB per hash join with an aggregate); `empty`, `sync`, `syntax-error` and
 `ext-error` grow by 0.
+
+## psql
+
+`tests/native/psql_suite.sh REFERENCE_BIN_DIR REFERENCE_BUILD_DIR WORK_DIR [PORT]` runs upstream's regression suite and
+psql's TAP tests with our psql (`tools/build_tools.sh psql`) against the reference server: every expected file of the
+suite is psql's output, so a difference is psql's. The TAP tests need perl's IPC::Run and IO::Pty.
