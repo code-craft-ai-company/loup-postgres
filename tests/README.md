@@ -304,3 +304,11 @@ grows (38 KB per `SELECT 1`, about 0.5 MB per hash join with an aggregate); `emp
 `tests/native/psql_suite.sh REFERENCE_BIN_DIR REFERENCE_BUILD_DIR WORK_DIR [PORT]` runs upstream's regression suite and
 psql's TAP tests with our psql (`tools/build_tools.sh psql`) against the reference server: every expected file of the
 suite is psql's output, so a difference is psql's. The TAP tests need perl's IPC::Run and IO::Pty.
+
+## pg_dump, pg_dumpall and pg_restore
+
+`tests/native/pg_dump.sh REFERENCE_BIN_DIR [OUR_BIN_DIR] [PART...]` runs upstream's programs and ours with the same
+options against one upstream server (`PGHOST`, `PGPORT`, `PGUSER`) that holds the `regression` database, and compares
+output, messages, exit status, archives (read back by upstream's `pg_restore`) and databases restored from them. It
+takes about five minutes; the parts are `dump`, `formats`, `restore`, `restoredb` and `dumpall`. Upstream's own
+`src/bin/pg_dump/t/*.pl` run against our programs when these come first on the `PATH` of `prove`.

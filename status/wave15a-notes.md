@@ -26,3 +26,13 @@
 
 ## Left of E14.4
 - The TAP suites of the tools need a Perl test harness run against our binaries.
+
+## E14.6: pg_dump, pg_dumpall, pg_restore
+
+Done against an upstream server: `tests/native/pg_dump.sh` 134 cases identical, all of `src/bin/pg_dump/t` passes
+(13,467 checks). Not tried yet against our own server. Differences left:
+- `-j` runs one job after the other in one process (`pg_backup_parallel.loup`): right results, no speed-up.
+- lz4 and zstd compression are refused, as in an upstream built without them.
+- An interrupted dump leaves its partial output (upstream's on_exit_close_archive is not done).
+Command-line arguments, paths and messages of the client programs now keep bytes that are not UTF-8
+(`port/process_sys.loup` `commandArguments`, `common/escaped_text.loup`).
