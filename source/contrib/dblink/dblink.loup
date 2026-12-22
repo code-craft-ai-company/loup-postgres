@@ -1,0 +1,664 @@
+@mode(host.dual)
+
+# dblink: queries in other databases, over libpq connections that the server opens. Upstream: contrib/dblink/dblink.c.
+
+from backend.libpq.be_fe_helpers import (libpqsrvInterrupts, libpqsrv_cancel, libpqsrv_disconnect, libpqsrv_exec,
+    libpqsrv_get_result, pchomp);
+from backend.utils.adt.misc import (current_query);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_DATATYPE_MISMATCH,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_CURSOR_NAME,
+    ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.fmgr.datum import (Datum, datumText, noRef, textArrayDatum);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, InitMaterializedSRF, PGFunction, ReturnSetInfo,
+    SFRM_Materialize, SrfResultStore, fcSession, get_fn_expr_argtype);
+from backend.utils.fmgr.fmgrsession import (FmgrSession);
+from backend.utils.fmgr.funcapi import (AttInMetadata, BuildTupleFromCStrings, TYPEFUNC_COMPOSITE, TYPEFUNC_RECORD,
+    get_call_result_type, tupleDescTypes, tupleDescTypmods);
+from contrib.dblink.dblink_conn import (DBLINK_FILE, RemoteConn, checkConnNotInUse, connNotAvailable,
+    connectPersistent, connectionNames, dblinkError, dblink_fdw_validator, disconnectPersistent, getConnectionByName,
+    getNamedConn, transientConn, unnamedConn);
+from contrib.dblink.dblink_sql import (dblink_build_sql_delete, dblink_build_sql_insert, dblink_build_sql_update,
+    dblink_get_pkey);
+from interfaces.libpq.fe_connect import (PQerrorMessage, PQparameterStatus, PQtransactionStatus);
+from interfaces.libpq.fe_exec import (PQconsumeInput, PQisBusy, PQnotifies, PQsendQuery, PQsetSingleRowMode);
+from interfaces.libpq.fe_result import (PG_DIAG_CONTEXT, PG_DIAG_MESSAGE_DETAIL, PG_DIAG_MESSAGE_HINT,
+    PG_DIAG_MESSAGE_PRIMARY, PG_DIAG_SQLSTATE, PQcmdStatus, PQgetisnull, PQgetvalue, PQnfields, PQntuples,
+    PQresultErrorField, PQresultStatus);
+from interfaces.libpq.libpq_int import (PGRES_COMMAND_OK, PGRES_SINGLE_TUPLE, PGRES_TUPLES_OK, PGconn, PGresult,
+    PQTRANS_IDLE);
+
+const DBLINK_BOOLOID: int = 16;
+const DBLINK_INT4OID: int = 23;
+const DBLINK_TEXTOID: int = 25;
+const DBLINK_RECORDOID: int = 2249;
+
+const GET_RESULT: string = "DblinkGetResult";
+
+func dblinkInternal(message: string, line: int, routine: string): PgError {
+    return dblinkError(ERRCODE_INTERNAL_ERROR, message, line, routine);
+}
+
+func dblinkText(fc: FunctionCallInfo, i: int): string { return datumText(fc.argref[i]); }
+
+func dblinkReturn(edits fc: FunctionCallInfo, text: string): int {
+    safe { fc.setResult(Datum.Text(text)); }
+    return 0;
+}
+
+# ---------------------------------------------------------------- the connection a call is for
+
+## Which connection a call names, and what else its arguments say.
+class DblinkCall {
+    ## The connection; None when there is none of that name.
+    pub var rconn: Option[RemoteConn] = None;
+    ## Its name, None for the unnamed one and for a connection of the call's own.
+    pub var conname: Option[string] = None;
+    ## A connection of the call's own, to be closed after it (one element).
+    pub var own: list[PGconn] = [];
+    pub var cursor: string = "";
+    pub var sql: string = "";
+    pub var howmany: int = 0;
+    ## Whether an error of the other server is an error here, else a NOTICE.
+    pub var fail: bool = true;
+
+    pub func constructor() {}
+
+    pub safe modifier func useUnnamed(): void { self.rconn = unnamedConn(); }
+
+    pub safe modifier func useNamed(name: string): void {
+        self.conname = Some(name);
+        self.rconn = getConnectionByName(name);
+    }
+
+    ## dblink_get_conn: the session's connection of that name, else a new one with that connection string.
+    pub safe modifier func useNamedOrNew(sess: FmgrSession, name: string): void {
+        self.useNamed(name);
+        if (self.rconn == None) {
+            self.conname = None;
+            let c = transientConn(sess, name);
+            self.own = [c];
+        }
+    }
+
+    ## The connection, which must exist and not be in use.
+    pub func connection(): PGconn {
+        if (self.own.length() > 0) { return self.own[0]; }
+        let r = self.rconn;
+        match (r) {
+            Some(rc) => {
+                checkConnNotInUse(r, self.conname);
+                return rc.conn;
+            }
+            None => {}
+        }
+        throw connNotAvailable(self.conname);
+    }
+
+    ## The session's connection, which must exist and not be in use (never one of the call's own).
+    pub func remote(): RemoteConn {
+        self.connection();
+        let rc: RemoteConn = self.rconn!;
+        return rc;
+    }
+
+    pub safe func finish(): void { for (c in self.own) { libpqsrv_disconnect(c); } }
+}
+
+# ---------------------------------------------------------------- errors of the other server
+
+## dblink_res_internalerror.
+safe func resInternalError(conn: PGconn, what: string): PgError {
+    return dblinkInternal(what + ": " + pchomp(PQerrorMessage(conn)), 198, "dblink_res_internalerror");
+}
+
+func resField(res: PGresult?, code: int): string {
+    if (res == None) { return ""; }
+    let r: PGresult = res!;
+    return PQresultErrorField(r, code) ?? "";
+}
+
+## dblink_res_error: the other server's error as an ERROR, or a NOTICE when `fail` is false.
+safe func dblink_res_error(sess: FmgrSession, conn: PGconn, conname: Option[string], res: PGresult?, fail: bool,
+        what: string): void {
+    var sqlstate = resField(res, PG_DIAG_SQLSTATE);
+    if (sqlstate == "") { sqlstate = ERRCODE_CONNECTION_FAILURE; }
+    # for connection-level failures, there may be no result at all
+    var message = resField(res, PG_DIAG_MESSAGE_PRIMARY);
+    if (message == "") { message = pchomp(PQerrorMessage(conn)); }
+    if (message == "") { message = "could not obtain message string for remote error"; }
+    var context = resField(res, PG_DIAG_CONTEXT);
+    if (context != "") { context = context + "\n"; }
+    match (conname) {
+        Some(n) => { context = context + what + " on dblink connection named \"" + n + "\""; }
+        None => { context = context + what + " on unnamed dblink connection"; }
+    }
+    var severity = "NOTICE";
+    if (fail) { severity = "ERROR"; }
+    let e = ErrorData(severity = severity, sqlstate = sqlstate, message = message,
+        detail = resField(res, PG_DIAG_MESSAGE_DETAIL), hint = resField(res, PG_DIAG_MESSAGE_HINT), context = context,
+        file = DBLINK_FILE, line = 2986, routine = "dblink_res_error");
+    if (fail) { throw PgError(e); }
+    sess.emitNotice(e);
+}
+
+# ---------------------------------------------------------------- connecting
+
+func dblink_connect(edits fc: FunctionCallInfo): int {
+    let sess = fcSession(fc);
+    var name: Option[string] = None;
+    var target = dblinkText(fc, 0);
+    if (fc.nargs == 2) {
+        name = Some(target);
+        target = dblinkText(fc, 1);
+    }
+    safe { connectPersistent(sess, name, target); }
+    return dblinkReturn(edits: fc, "OK");
+}
+
+func dblink_disconnect(edits fc: FunctionCallInfo): int {
+    var name: Option[string] = None;
+    if (fc.nargs == 1) { name = Some(dblinkText(fc, 0)); }
+    safe { disconnectPersistent(name); }
+    return dblinkReturn(edits: fc, "OK");
+}
+
+# ---------------------------------------------------------------- cursors
+
+## Arguments [connection,] text... [, fail], of which `texts` are the function's own: how many come before those.
+func leadingName(fc: FunctionCallInfo, texts: int): int {
+    var n = fc.nargs;
+    if (n > texts and get_fn_expr_argtype(fc.flinfo, n - 1) == DBLINK_BOOLOID) { n = n - 1; }
+    return n - texts;
+}
+
+## The connection, by name or the unnamed one, and `fail`. `skip`: leadingName's answer.
+safe func sessionCall(fc: FunctionCallInfo, texts: int, skip: int): DblinkCall {
+    var call = DblinkCall();
+    if (skip > 0) { call.useNamed(dblinkText(fc, 0)); } else { call.useUnnamed(); }
+    if (fc.nargs > skip + texts) { call.fail = fc.args[fc.nargs - 1] != 0; }
+    return call;
+}
+
+func dblink_open(edits fc: FunctionCallInfo): int {
+    let sess = fcSession(fc);
+    var answer = "OK";
+    safe {
+        let skip = leadingName(fc, 2);
+        let call = sessionCall(fc, 2, skip);
+        let cursor = dblinkText(fc, skip);
+        let rc = call.remote();
+        if (not openCursor(sess, call, rc, cursor, dblinkText(fc, skip + 1))) { answer = "ERROR"; }
+    }
+    return dblinkReturn(edits: fc, answer);
+}
+
+safe func openCursor(sess: FmgrSession, call: DblinkCall, rc0: RemoteConn, cursor: string, sql: string): bool {
+    var rc = rc0;
+    let conn = rc.conn;
+    # If we are not in a transaction, start one
+    if (PQtransactionStatus(conn) == PQTRANS_IDLE) {
+        let res = libpqsrv_exec(conn, "BEGIN", GET_RESULT);
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) { throw resInternalError(conn, "begin error"); }
+        rc.newXactForCursor = true;
+        # a previous ABORT might have wiped out our transaction without maintaining the cursor count
+        rc.openCursorCount = 0;
+    }
+    # if we started a transaction, increment cursor count
+    if (rc.newXactForCursor) { rc.openCursorCount = rc.openCursorCount + 1; }
+    let res = libpqsrv_exec(conn, "DECLARE " + cursor + " CURSOR FOR " + sql, GET_RESULT);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        dblink_res_error(sess, conn, call.conname, res, call.fail, "while opening cursor \"" + cursor + "\"");
+        return false;
+    }
+    return true;
+}
+
+func dblink_close(edits fc: FunctionCallInfo): int {
+    let sess = fcSession(fc);
+    var answer = "OK";
+    safe {
+        let skip = leadingName(fc, 1);
+        let call = sessionCall(fc, 1, skip);
+        let rc = call.remote();
+        if (not closeCursor(sess, call, rc, dblinkText(fc, skip))) { answer = "ERROR"; }
+    }
+    return dblinkReturn(edits: fc, answer);
+}
+
+safe func closeCursor(sess: FmgrSession, call: DblinkCall, rc0: RemoteConn, cursor: string): bool {
+    var rc = rc0;
+    let conn = rc.conn;
+    let res = libpqsrv_exec(conn, "CLOSE " + cursor, GET_RESULT);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        dblink_res_error(sess, conn, call.conname, res, call.fail, "while closing cursor \"" + cursor + "\"");
+        return false;
+    }
+    # if we started a transaction, decrement cursor count, and with the last cursor commit it
+    if (rc.newXactForCursor) {
+        rc.openCursorCount = rc.openCursorCount - 1;
+        if (rc.openCursorCount == 0) {
+            rc.newXactForCursor = false;
+            let done = libpqsrv_exec(conn, "COMMIT", GET_RESULT);
+            if (PQresultStatus(done) != PGRES_COMMAND_OK) { throw resInternalError(conn, "commit error"); }
+        }
+    }
+    return true;
+}
+
+func dblink_fetch(edits fc: FunctionCallInfo): int {
+    prepTuplestoreResult(fc);
+    let sess = fcSession(fc);
+    safe {
+        let skip = leadingName(fc, 2);
+        let call = sessionCall(fc, 2, skip);
+        let cursor = dblinkText(fc, skip);
+        let rc = call.remote();
+        let conn = rc.conn;
+        let res = libpqsrv_exec(conn, "FETCH " + fc.args[skip + 1].to_string() + " FROM " + cursor, GET_RESULT);
+        let status = PQresultStatus(res);
+        if (status != PGRES_COMMAND_OK and status != PGRES_TUPLES_OK) {
+            dblink_res_error(sess, conn, call.conname, res, call.fail, "while fetching from cursor \"" + cursor +
+                "\"");
+            return 0;
+        }
+        if (status == PGRES_COMMAND_OK) {
+            # cursor does not exist - closed already or bad name
+            throw dblinkError(ERRCODE_INVALID_CURSOR_NAME, "cursor \"" + cursor + "\" does not exist", 745,
+                "dblink_fetch");
+        }
+        let got: PGresult = res!;
+        materializeResult(fc, conn, Some(rc), got);
+    }
+    return 0;
+}
+
+# ---------------------------------------------------------------- results
+
+## prepTuplestoreResult: the caller must accept a materialized result, which is empty until there is a store.
+func prepTuplestoreResult(fc: FunctionCallInfo): void {
+    match (fc.resultinfo) {
+        Some(rsinfo) => {
+            if ((rsinfo.allowedModes & SFRM_Materialize) == 0) {
+                throw dblinkError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "materialize mode required, but it is not allowed in this context", 937, "prepTuplestoreResult");
+            }
+            safe {
+                rsinfo.resetResult();
+                rsinfo.setReturnMode(SFRM_Materialize);
+            }
+        }
+        None => {
+            throw dblinkError(ERRCODE_FEATURE_NOT_SUPPORTED,
+                "set-valued function called in context that cannot accept a set", 933, "prepTuplestoreResult");
+        }
+    }
+}
+
+## Where the rows go: the call's result store, and how the columns' texts become values.
+class DblinkRows {
+    pub let store: SrfResultStore;
+    pub let meta: AttInMetadata;
+
+    pub func constructor(store: SrfResultStore, meta: AttInMetadata) {
+        self.store = store;
+        self.meta = meta;
+    }
+}
+
+func newRows(fc: FunctionCallInfo, types: list[int], typmods: list[int]): DblinkRows {
+    let store = SrfResultStore(types.length());
+    let rsinfo: ReturnSetInfo = fc.resultinfo!;
+    safe { rsinfo.materialize(store, types); }
+    return DblinkRows(store, AttInMetadata(DBLINK_RECORDOID, -1, types, typmods));
+}
+
+func putRow(rows: DblinkRows, values: list[Option[string]]): void {
+    let tuple = BuildTupleFromCStrings(rows.meta, values);
+    let store = rows.store;
+    safe { store.putComposite(tuple); }
+}
+
+## A new store for rows as the caller expects them. `lines`: where upstream reports what is wrong with that.
+safe func rowsAsExpected(fc: FunctionCallInfo, nfields: int, lines: list[int], routine: string): DblinkRows {
+    let rt = get_call_result_type(fc);
+    if (rt.cls == TYPEFUNC_RECORD) {
+        # failed to determine actual type of RECORD
+        throw dblinkError(ERRCODE_FEATURE_NOT_SUPPORTED,
+            "function returning record called in context that cannot accept type record", lines[0], routine);
+    }
+    if (rt.cls != TYPEFUNC_COMPOSITE or rt.tupdesc == None) {
+        throw dblinkInternal("return type must be a row type", lines[1], routine);
+    }
+    let desc = rt.tupdesc!;
+    let types = tupleDescTypes(desc);
+    if (nfields != types.length()) {
+        throw dblinkError(ERRCODE_DATATYPE_MISMATCH,
+            "remote query result rowtype does not match the specified FROM clause rowtype", lines[2], routine);
+    }
+    return newRows(fc, types, tupleDescTypmods(desc));
+}
+
+## The command's status as the one row of a text column.
+func statusRow(fc: FunctionCallInfo, res: PGresult): void {
+    let rows = newRows(fc, [DBLINK_TEXTOID], [-1]);
+    let status = PQcmdStatus(res);
+    putRow(rows, [Some(status)]);
+}
+
+safe func resultRow(res: PGresult, row: int): list[Option[string]] {
+    var values: list[Option[string]] = [];
+    for (var i = 0; i < PQnfields(res); i = i + 1) {
+        if (PQgetisnull(res, row, i)) { values.push(None); } else { values.push(Some(PQgetvalue(res, row, i))); }
+    }
+    return values;
+}
+
+func markInUse(rconn: Option[RemoteConn], inUse: bool): void {
+    match (rconn) {
+        Some(r) => {
+            var rc = r;
+            safe { rc.materializingResult = inUse; }
+        }
+        None => {}
+    }
+}
+
+## materializeResult: the result is the function's.
+safe func materializeResult(fc: FunctionCallInfo, conn: PGconn, rconn: Option[RemoteConn], res: PGresult): void {
+    markInUse(rconn, true);
+    try {
+        if (PQresultStatus(Some(res)) == PGRES_COMMAND_OK) {
+            statusRow(fc, res);
+        } else {
+            let rows = rowsAsExpected(fc, PQnfields(res), [1009, 1016, 1030], "materializeResult");
+            if (PQntuples(res) > 0) {
+                let sess = fcSession(fc);
+                let nestlevel = applyRemoteGucs(sess, conn);
+                for (var row = 0; row < PQntuples(res); row = row + 1) { putRow(rows, resultRow(res, row)); }
+                restoreLocalGucs(sess, nestlevel);
+            }
+        }
+    } catch (PgError as e) {
+        markInUse(rconn, false);
+        throw e;
+    }
+    markInUse(rconn, false);
+}
+
+## materializeQueryResult: runs the query and gives its last result, row by row as they come.
+safe func materializeQueryResult(fc: FunctionCallInfo, conn: PGconn, call: DblinkCall): void {
+    let rconn = call.rconn;
+    markInUse(rconn, true);
+    try {
+        let res = storeQueryResult(fc, conn, call.sql);
+        let status = PQresultStatus(res);
+        if (status != PGRES_COMMAND_OK and status != PGRES_TUPLES_OK) {
+            # if fail isn't set, we'll return an empty query result
+            dblink_res_error(fcSession(fc), conn, call.conname, res, call.fail, "while executing query");
+        } else if (status == PGRES_COMMAND_OK) {
+            let got: PGresult = res!;
+            statusRow(fc, got);
+        }
+        markInUse(rconn, false);
+    } catch (PgError as e) {
+        # Draining the pending data can be interrupted, so clear the mark first
+        markInUse(rconn, false);
+        # be sure to clear out any pending data in libpq
+        while (true) {
+            let left = libpqsrv_get_result(conn, GET_RESULT);
+            if (left == None) { break; }
+        }
+        throw e;
+    }
+}
+
+## storeQueryResult: the last result; its rows are in the function's store already.
+safe func storeQueryResult(fc: FunctionCallInfo, conn0: PGconn, sql: string): PGresult? {
+    var conn = conn0;
+    let sess = fcSession(fc);
+    if (not PQsendQuery(edits: conn, sql)) {
+        throw dblinkInternal("could not send query: " + pchomp(PQerrorMessage(conn)), 1241, "storeQueryResult");
+    }
+    if (not PQsetSingleRowMode(edits: conn)) {
+        throw dblinkInternal("failed to set single-row mode for dblink query", 1244, "storeQueryResult");
+    }
+    var nestlevel = -1;
+    var last: PGresult? = None;
+    # the rows of the current result set (one element)
+    var rows: list[DblinkRows] = [];
+    while (true) {
+        libpqsrvInterrupts();
+        let cur = libpqsrv_get_result(conn, GET_RESULT);
+        if (cur == None) { break; }
+        let res: PGresult = cur!;
+        let status = PQresultStatus(cur);
+        if (status == PGRES_SINGLE_TUPLE) {
+            # not before there is a row, so that libpq has seen any earlier ParameterStatus messages
+            if (rows.length() == 0 and nestlevel < 0) { nestlevel = applyRemoteGucs(sess, conn); }
+            if (rows.length() == 0) { rows = [storeRowDesc(fc, res)]; }
+            putRow(rows[0], resultRow(res, 0));
+        } else {
+            # if empty resultset, fill tuplestore header
+            if (rows.length() == 0 and status == PGRES_TUPLES_OK) { storeRowDesc(fc, res); }
+            last = cur;
+            rows = [];
+        }
+    }
+    restoreLocalGucs(sess, nestlevel);
+    return last;
+}
+
+safe func storeRowDesc(fc: FunctionCallInfo, res: PGresult): DblinkRows {
+    return rowsAsExpected(fc, PQnfields(res), [1332, 1339, 1348], "storeRow");
+}
+
+# ---------------------------------------------------------------- settings that the values' texts depend on
+
+## applyRemoteGucs: the other session's DateStyle and IntervalStyle, in a new level of settings; -1 when they are the
+## same as here.
+safe func applyRemoteGucs(sess: FmgrSession, conn: PGconn): int {
+    var changes: list[string] = [];
+    for (name in ["DateStyle", "IntervalStyle"]) {
+        match (PQparameterStatus(conn, name)) {
+            Some(theirs) => {
+                let mine = sess.gucShow(name, false) ?? "";
+                if (mine != theirs) { changes.push(name + "=" + theirs); }
+            }
+            None => {}
+        }
+    }
+    if (changes.length() == 0) { return -1; }
+    return sess.gucPushFunctionConfig(changes, false);
+}
+
+## restoreLocalGucs.
+safe func restoreLocalGucs(sess: FmgrSession, nestlevel: int): void {
+    if (nestlevel > 0) { sess.gucPopFunctionConfig(nestlevel); }
+}
+
+# ---------------------------------------------------------------- queries
+
+## The arguments [connection,] sql [, fail] of dblink and dblink_exec.
+safe func queryCall(fc: FunctionCallInfo): DblinkCall {
+    var call = DblinkCall();
+    let skip = leadingName(fc, 1);
+    if (fc.nargs > skip + 1) { call.fail = fc.args[fc.nargs - 1] != 0; }
+    call.sql = dblinkText(fc, skip);
+    if (skip > 0) { call.useNamedOrNew(fcSession(fc), dblinkText(fc, 0)); } else { call.useUnnamed(); }
+    return call;
+}
+
+func dblink_record(edits fc: FunctionCallInfo): int {
+    prepTuplestoreResult(fc);
+    safe {
+        let call = queryCall(fc);
+        try {
+            materializeQueryResult(fc, call.connection(), call);
+        } catch (PgError as e) {
+            call.finish();
+            throw e;
+        }
+        call.finish();
+    }
+    return 0;
+}
+
+func dblink_get_result(edits fc: FunctionCallInfo): int {
+    prepTuplestoreResult(fc);
+    safe {
+        var call = DblinkCall();
+        call.useNamed(dblinkText(fc, 0));
+        if (fc.nargs == 2) { call.fail = fc.args[1] != 0; }
+        let conn = call.connection();
+        let res = libpqsrv_get_result(conn, GET_RESULT);
+        # NULL means we're all done with the async results
+        if (res == None) { return 0; }
+        let status = PQresultStatus(res);
+        if (status != PGRES_COMMAND_OK and status != PGRES_TUPLES_OK) {
+            dblink_res_error(fcSession(fc), conn, call.conname, res, call.fail, "while executing query");
+        } else {
+            let got: PGresult = res!;
+            materializeResult(fc, conn, call.rconn, got);
+        }
+    }
+    return 0;
+}
+
+func dblink_exec(edits fc: FunctionCallInfo): int {
+    var status = "";
+    safe {
+        let call = queryCall(fc);
+        try {
+            status = execCommand(fcSession(fc), call);
+        } catch (PgError as e) {
+            call.finish();
+            throw e;
+        }
+        call.finish();
+    }
+    return dblinkReturn(edits: fc, status);
+}
+
+## The command's status, "ERROR" when it failed and that is no error.
+safe func execCommand(sess: FmgrSession, call: DblinkCall): string {
+    let conn = call.connection();
+    let res = libpqsrv_exec(conn, call.sql, GET_RESULT);
+    let status = PQresultStatus(res);
+    if (status == PGRES_COMMAND_OK) {
+        let got: PGresult = res!;
+        return PQcmdStatus(got);
+    }
+    if (status == PGRES_TUPLES_OK) {
+        throw dblinkError(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, "statement returning results not allowed",
+            1609, "dblink_exec");
+    }
+    dblink_res_error(sess, conn, call.conname, res, call.fail, "while executing command");
+    return "ERROR";
+}
+
+func dblink_send_query(edits fc: FunctionCallInfo): int {
+    var sent = false;
+    safe {
+        var conn = getNamedConn(dblinkText(fc, 0));
+        sent = PQsendQuery(edits: conn, dblinkText(fc, 1));
+        if (not sent) {
+            fcSession(fc).emitNotice(ErrorData(severity = "NOTICE", sqlstate = "00000",
+                message = "could not send query: " + pchomp(PQerrorMessage(conn)), file = DBLINK_FILE, line = 784,
+                routine = "dblink_send_query"));
+        }
+    }
+    if (sent) { return 1; }
+    return 0;
+}
+
+# ---------------------------------------------------------------- the state of a connection
+
+func dblink_get_connections(edits fc: FunctionCallInfo): int {
+    safe {
+        let names = connectionNames();
+        if (names.length() == 0) { fc.setNull(); } else { fc.setResult(textArrayDatum(names, DBLINK_TEXTOID)); }
+    }
+    return 0;
+}
+
+func dblink_is_busy(edits fc: FunctionCallInfo): int {
+    safe {
+        var conn = getNamedConn(dblinkText(fc, 0));
+        PQconsumeInput(edits: conn);
+        if (PQisBusy(edits: conn)) { return 1; }
+    }
+    return 0;
+}
+
+func dblink_cancel_query(edits fc: FunctionCallInfo): int {
+    var problem = "";
+    safe { problem = libpqsrv_cancel(getNamedConn(dblinkText(fc, 0)), 30000); }
+    if (problem == "") { problem = "OK"; }
+    return dblinkReturn(edits: fc, problem);
+}
+
+func dblink_error_message(edits fc: FunctionCallInfo): int {
+    var text = "";
+    safe { text = PQerrorMessage(getNamedConn(dblinkText(fc, 0))); }
+    if (text == "") { return dblinkReturn(edits: fc, "OK"); }
+    return dblinkReturn(edits: fc, pchomp(text));
+}
+
+func dblink_current_query(edits fc: FunctionCallInfo): int {
+    match (current_query()) {
+        Some(q) => { return dblinkReturn(edits: fc, q); }
+        None => { safe { fc.setNull(); } }
+    }
+    return 0;
+}
+
+func dblink_get_notify(edits fc: FunctionCallInfo): int {
+    safe {
+        var call = DblinkCall();
+        if (fc.nargs == 1) { call.useNamed(dblinkText(fc, 0)); } else { call.useUnnamed(); }
+        # upstream reads through the missing unnamed connection, which finds nothing
+        if (fc.nargs == 0 and call.rconn == None) {
+            InitMaterializedSRF(edits: fc, 0, [DBLINK_TEXTOID, DBLINK_INT4OID, DBLINK_TEXTOID]);
+            return 0;
+        }
+        var conn = call.connection();
+        var store = InitMaterializedSRF(edits: fc, 0, [DBLINK_TEXTOID, DBLINK_INT4OID, DBLINK_TEXTOID]);
+        PQconsumeInput(edits: conn);
+        while (true) {
+            let n = PQnotifies(edits: conn);
+            if (n == None) { break; }
+            let note = n!;
+            let words = [0, note.bePid, 0];
+            let refs = [Datum.Text(note.relname), noRef(), Datum.Text(note.extra)];
+            store.putValues(words, refs, [false, false, false]);
+            PQconsumeInput(edits: conn);
+        }
+    }
+    return 0;
+}
+
+## The module's function `symbol`.
+pub func dblinkFunction(symbol: string): Option[PGFunction] {
+    if (symbol == "dblink_connect") { return Some(dblink_connect); }
+    if (symbol == "dblink_disconnect") { return Some(dblink_disconnect); }
+    if (symbol == "dblink_open") { return Some(dblink_open); }
+    if (symbol == "dblink_close") { return Some(dblink_close); }
+    if (symbol == "dblink_fetch") { return Some(dblink_fetch); }
+    if (symbol == "dblink_record") { return Some(dblink_record); }
+    if (symbol == "dblink_send_query") { return Some(dblink_send_query); }
+    if (symbol == "dblink_get_result") { return Some(dblink_get_result); }
+    if (symbol == "dblink_get_connections") { return Some(dblink_get_connections); }
+    if (symbol == "dblink_is_busy") { return Some(dblink_is_busy); }
+    if (symbol == "dblink_cancel_query") { return Some(dblink_cancel_query); }
+    if (symbol == "dblink_error_message") { return Some(dblink_error_message); }
+    if (symbol == "dblink_exec") { return Some(dblink_exec); }
+    if (symbol == "dblink_get_pkey") { return Some(dblink_get_pkey); }
+    if (symbol == "dblink_build_sql_insert") { return Some(dblink_build_sql_insert); }
+    if (symbol == "dblink_build_sql_delete") { return Some(dblink_build_sql_delete); }
+    if (symbol == "dblink_build_sql_update") { return Some(dblink_build_sql_update); }
+    if (symbol == "dblink_current_query") { return Some(dblink_current_query); }
+    if (symbol == "dblink_get_notify") { return Some(dblink_get_notify); }
+    if (symbol == "dblink_fdw_validator") { return Some(dblink_fdw_validator); }
+    return None;
+}

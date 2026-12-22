@@ -1,0 +1,454 @@
+@mode(host.dual)
+
+# dblink's connections: the session's table of them, the checks before one is made, and foreign servers as connection
+# strings. Upstream: contrib/dblink/dblink.c.
+
+from backend.catalog.aclchk_check import (ACLCHECK_OK, aclcheck_error, object_aclcheck);
+from backend.catalog.catstore import (CatTuple, Datum as CatDatum);
+from backend.catalog.generated.pg_foreign_data_wrapper_d import (Anum_pg_foreign_data_wrapper_fdwoptions);
+from backend.catalog.generated.pg_foreign_server_d import (Anum_pg_foreign_server_oid, Anum_pg_foreign_server_srvfdw,
+    Anum_pg_foreign_server_srvname, Anum_pg_foreign_server_srvoptions);
+from backend.catalog.generated.pg_user_mapping_d import (Anum_pg_user_mapping_umoptions);
+from backend.catalog.generated.syscache_ids import (USERMAPPINGUSERSERVER);
+from backend.foreign.foreign import (ClosestMatchState, ForeignDataWrapperRelationIdF, ForeignServerRelationIdF,
+    GenericOption, GetForeignDataWrapperRow, GetForeignServerRowByName, GetUserMapping, UserMappingRelationIdF,
+    optionsOf, untransformOptions);
+from backend.libpq.be_fe_helpers import (ScramKeys, libpqsrv_check_proxy_conninfo, libpqsrv_connect,
+    libpqsrv_disconnect, myScramKeys, pchomp);
+from backend.nodes.generated.node_enums import (OBJECT_FOREIGN_SERVER);
+from backend.parser.scansup import (truncatedIdentifier, truncationNotice);
+from backend.storage.ipc.proc_exit import (on_every_proc_exit);
+from backend.utils.adt.acl_roles import (superuser);
+from backend.utils.cache.syscache import (SearchSysCache2, SysCache);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_DOES_NOT_EXIST, ERRCODE_DUPLICATE_OBJECT,
+    ERRCODE_FDW_OPTION_NAME_NOT_FOUND, ERRCODE_OBJECT_IN_USE,
+    ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
+    ERRCODE_SYNTAX_ERROR);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.fmgr.datum import (datumTextArray);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo);
+from backend.utils.fmgr.fmgrsession import (FmgrSession);
+from backend.utils.init.miscinit import (GetUserId);
+from backend.utils.time.snapmgr import (MyProc);
+from common.encnames import (encodingNumberOf);
+from common.scram_common import (pg_b64_encode);
+from interfaces.libpq.conninfo import (PQconninfoParse, conninfoDisplay, conninfoKeywords);
+from interfaces.libpq.fe_connect import (PQclientEncoding, PQconnectionUsedPassword, PQerrorMessage,
+    PQsetClientEncoding, PQstatus);
+from interfaces.libpq.libpq_int import (CONNECTION_BAD, PGconn);
+
+pub const DBLINK_FILE: string = "dblink.c";
+
+## ACL_USAGE.
+const DBLINK_USAGE: int = 256;
+
+pub func dblinkError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, DBLINK_FILE, line, routine));
+}
+
+func dblinkErrorDetail(sqlstate: string, message: string, detail: string, hint: string, line: int,
+        routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = DBLINK_FILE, line = line, routine = routine));
+}
+
+## remoteConn.
+pub class RemoteConn {
+    ## "" for the unnamed connection.
+    pub let name: string;
+    pub var conn: PGconn;
+    ## The number of open cursors, and whether dblink_open has started the transaction they are in.
+    pub var openCursorCount: int = 0;
+    pub var newXactForCursor: bool = false;
+    ## True while a dblink call is materializing a result read from this connection. Converting a row runs the column
+    ## types' input functions, and with a domain its CHECK constraints: that code must not be able to close the
+    ## connection or start another operation on it.
+    pub var materializingResult: bool = false;
+
+    pub func constructor(name: string, conn: PGconn) {
+        self.name = name;
+        self.conn = conn;
+    }
+}
+
+## One session's connections: at most one without a name.
+class DblinkSession {
+    pub var conns: list[RemoteConn] = [];
+
+    pub func constructor() {}
+}
+
+var DBLINK_SESSIONS: dict[int, DblinkSession] = {};
+var DBLINK_EXIT_SET: bool = false;
+
+## The connections end with the session.
+func dblinkSessionEnds(pid: int): void {
+    match (DBLINK_SESSIONS.get(pid)) {
+        Some(s) => {
+            DBLINK_SESSIONS.remove(pid);
+            let conns = s.conns;
+            safe { for (rc in conns) { libpqsrv_disconnect(rc.conn); } }
+        }
+        None => {}
+    }
+}
+
+safe func dblinkSession(): DblinkSession {
+    let pid = MyProc().pid;
+    match (DBLINK_SESSIONS.get(pid)) {
+        Some(s) => { return s; }
+        None => {}
+    }
+    if (not DBLINK_EXIT_SET) {
+        DBLINK_EXIT_SET = true;
+        on_every_proc_exit(dblinkSessionEnds);
+    }
+    let s = DblinkSession();
+    DBLINK_SESSIONS[pid] = s;
+    return s;
+}
+
+## The connection of that name (its truncated form), "" for the unnamed one.
+safe func findConn(name: string): Option[RemoteConn] {
+    let s = dblinkSession();
+    for (rc in s.conns) { if (rc.name == name) { return Some(rc); } }
+    return None;
+}
+
+pub safe func unnamedConn(): Option[RemoteConn] { return findConn(""); }
+
+## getConnectionByName.
+pub safe func getConnectionByName(name: string): Option[RemoteConn] {
+    # a connection can be named "", which is not the unnamed one
+    if (name == "") { return findConn("\n"); }
+    return findConn(truncatedIdentifier(name));
+}
+
+safe func addConn(name: string, conn: PGconn): void {
+    var s = dblinkSession();
+    let rc = RemoteConn(name, conn);
+    s.conns.push(rc);
+}
+
+pub safe func dropConn(gone: RemoteConn): void {
+    var s = dblinkSession();
+    var kept: list[RemoteConn] = [];
+    for (rc in s.conns) { if (rc.name != gone.name) { kept.push(rc); } }
+    s.conns = kept;
+}
+
+## The names of the open connections.
+pub safe func connectionNames(): list[string] {
+    var out: list[string] = [];
+    let s = dblinkSession();
+    for (rc in s.conns) {
+        if (rc.name == "\n") { out.push(""); } else if (rc.name != "") { out.push(rc.name); }
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------- errors about connections
+
+## dblink_conn_not_avail; `conname` None for the unnamed connection.
+pub func connNotAvailable(conname: Option[string]): PgError {
+    match (conname) {
+        Some(n) => {
+            return dblinkError(ERRCODE_CONNECTION_DOES_NOT_EXIST, "connection \"" + n + "\" not available", 205,
+                "dblink_conn_not_avail");
+        }
+        None => {}
+    }
+    return dblinkError(ERRCODE_CONNECTION_DOES_NOT_EXIST, "connection not available", 209, "dblink_conn_not_avail");
+}
+
+## dblink_check_conn_not_in_use.
+pub func checkConnNotInUse(rconn: Option[RemoteConn], conname: Option[string]): void {
+    match (rconn) {
+        Some(rc) => { if (not rc.materializingResult) { return; } }
+        None => { return; }
+    }
+    match (conname) {
+        Some(n) => {
+            throw dblinkError(ERRCODE_OBJECT_IN_USE, "connection \"" + n + "\" is already in use", 226,
+                "dblink_check_conn_not_in_use");
+        }
+        None => {}
+    }
+    throw dblinkError(ERRCODE_OBJECT_IN_USE, "connection is already in use", 230, "dblink_check_conn_not_in_use");
+}
+
+## The named connection, or an error when there is none or it is in use (dblink_get_named_conn).
+pub safe func getNamedConn(conname: string): PGconn {
+    let rconn = getConnectionByName(conname);
+    match (rconn) {
+        Some(rc) => {
+            checkConnNotInUse(rconn, Some(conname));
+            return rc.conn;
+        }
+        None => {}
+    }
+    throw connNotAvailable(Some(conname));
+}
+
+# ---------------------------------------------------------------- the options of servers and user mappings
+
+## is_valid_dblink_option.
+pub func is_valid_dblink_option(option: string, context: int): bool {
+    let names = conninfoKeywords();
+    var at = -1;
+    for (var i = 0; i < names.length(); i = i + 1) { if (names[i] == option) { at = i; } }
+    if (at < 0) { return false; }
+    let (label, dispchar, size) = conninfoDisplay(at);
+    # Disallow debug options (particularly "replication")
+    if (dispchar.indexOf("D") >= 0) { return false; }
+    # client_encoding would be overridden anyway; the builtin OAuth flow talks on stderr
+    if (option == "client_encoding" or option.startsWith("oauth_")) { return false; }
+    # "user" and what is secure belong to user mappings, the others to servers
+    if (option == "user" or dispchar.indexOf("*") >= 0) { return context == UserMappingRelationIdF; }
+    return context == ForeignServerRelationIdF;
+}
+
+## is_valid_dblink_fdw_option.
+func is_valid_dblink_fdw_option(option: string, context: int): bool {
+    if (context == ForeignServerRelationIdF or context == UserMappingRelationIdF) {
+        if (option == "use_scram_passthrough") { return true; }
+    }
+    return is_valid_dblink_option(option, context);
+}
+
+## defGetBoolean of an option.
+func optionBoolean(opt: GenericOption): bool {
+    let v = opt.value;
+    if (v == None) { return true; }
+    let text = (v ?? "").toLowerCase();
+    if (text == "true" or text == "on") { return true; }
+    if (text == "false" or text == "off") { return false; }
+    throw PgError(makeError(ERRCODE_SYNTAX_ERROR, opt.name + " requires a Boolean value", "define.c", 137,
+        "defGetBoolean"));
+}
+
+## dblink_fdw_validator(text[], oid).
+pub func dblink_fdw_validator(edits fc: FunctionCallInfo): int {
+    let given = datumTextArray(fc.argref[0]);
+    let context = fc.args[1];
+    for (def in untransformOptions(given)) {
+        if (not is_valid_dblink_fdw_option(def.name, context)) { throw dblinkBadOption(def.name, context); }
+        if (def.name == "use_scram_passthrough") { optionBoolean(def); }
+    }
+    return 0;
+}
+
+## The hint names a valid option that looks similar.
+func dblinkBadOption(name: string, context: int): PgError {
+    var state = ClosestMatchState(name, 4);
+    var hasValid = false;
+    for (n in conninfoKeywords()) {
+        if (is_valid_dblink_option(n, context)) {
+            hasValid = true;
+            safe { state.update(n); }
+        }
+    }
+    var hint = "There are no valid options in this context.";
+    if (hasValid) {
+        hint = "";
+        match (state.match_) {
+            Some(m) => { hint = "Perhaps you meant the option \"" + m + "\"."; }
+            None => {}
+        }
+    }
+    return dblinkErrorDetail(ERRCODE_FDW_OPTION_NAME_NOT_FOUND, "invalid option \"" + name + "\"", "", hint, 2131,
+        "dblink_fdw_validator");
+}
+
+# ---------------------------------------------------------------- a foreign server's connection string
+
+## escape_param_str.
+func escapeParam(text: string): string { return text.replace("\\", "\\\\").replace("'", "\\'"); }
+
+func optionsAsConninfo(items: list[string], context: int): string {
+    var out = "";
+    for (def in untransformOptions(items)) {
+        if (is_valid_dblink_option(def.name, context)) {
+            out = out + def.name + "='" + escapeParam(def.value ?? "") + "' ";
+        }
+    }
+    return out;
+}
+
+## The user mapping's options (GetUserMapping: the user's own mapping, else PUBLIC's).
+func userMappingOptions(cache: SysCache, userid: int, serverid: int): list[string] {
+    GetUserMapping(cache, userid, serverid);
+    for (who in [userid, 0]) {
+        match (SearchSysCache2(cache, USERMAPPINGUSERSERVER, CatDatum.Int(who), CatDatum.Int(serverid))) {
+            Some(t) => { return optionsOf(t, Anum_pg_user_mapping_umoptions); }
+            None => {}
+        }
+    }
+    return [];
+}
+
+## UseScramPassthrough: the user mapping's setting goes before the server's.
+func useScramPassthrough(serverOptions: list[string], mappingOptions: list[string]): bool {
+    for (def in untransformOptions(mappingOptions)) {
+        if (def.name == "use_scram_passthrough") { return optionBoolean(def); }
+    }
+    for (def in untransformOptions(serverOptions)) {
+        if (def.name == "use_scram_passthrough") { return optionBoolean(def); }
+    }
+    return false;
+}
+
+## appendSCRAMKeysInfo.
+func scramKeysInfo(keys: ScramKeys): string {
+    return "scram_client_key='" + pg_b64_encode(keys.clientKey) + "' scram_server_key='" +
+        pg_b64_encode(keys.serverKey) + "' require_auth='scram-sha-256' ";
+}
+
+## get_connect_string: foreign server `servername` as a connection string; None when there is none of that name.
+safe func get_connect_string(cache: SysCache, servername: string): Option[string] {
+    match (GetForeignServerRowByName(cache, truncatedIdentifier(servername), true)) {
+        Some(server) => { return Some(serverConninfo(cache, server)); }
+        None => { return None; }
+    }
+}
+
+safe func serverConninfo(cache: SysCache, server: CatTuple): string {
+    let serverid = server.getOid(Anum_pg_foreign_server_oid);
+    let userid = GetUserId();
+    let mapping = userMappingOptions(cache, userid, serverid);
+    let fdw = GetForeignDataWrapperRow(cache, server.getOid(Anum_pg_foreign_server_srvfdw));
+    # Check permissions, user must have usage on the server
+    let r = object_aclcheck(cache, ForeignServerRelationIdF, serverid, userid, DBLINK_USAGE);
+    if (r != ACLCHECK_OK) {
+        aclcheck_error(r, OBJECT_FOREIGN_SERVER, server.getText(Anum_pg_foreign_server_srvname));
+    }
+    let options = optionsOf(server, Anum_pg_foreign_server_srvoptions);
+    var out = "";
+    # The options that SCRAM pass-through needs come first: when the user overwrites them, the checks notice
+    match (myScramKeys()) {
+        Some(keys) => { if (useScramPassthrough(options, mapping)) { out = scramKeysInfo(keys); } }
+        None => {}
+    }
+    return out + optionsAsConninfo(optionsOf(fdw, Anum_pg_foreign_data_wrapper_fdwoptions),
+        ForeignDataWrapperRelationIdF) + optionsAsConninfo(options, ForeignServerRelationIdF) +
+        optionsAsConninfo(mapping, UserMappingRelationIdF);
+}
+
+# ---------------------------------------------------------------- security checks
+
+## The value that `connstr` gives option `name`; "" for none, or when the string is not valid.
+safe func givenValue(connstr: string, name: string): string {
+    let opts = PQconninfoParse(connstr);
+    if (opts.failed()) { return ""; }
+    return opts.value(name);
+}
+
+## dblink_connstr_has_pw.
+safe func dblink_connstr_has_pw(connstr: string): bool { return givenValue(connstr, "password") != ""; }
+
+## MyProcPort->has_scram_keys and dblink_connstr_has_required_scram_options.
+safe func passesScramThrough(connstr: string): bool {
+    if (myScramKeys() == None) { return false; }
+    return givenValue(connstr, "scram_client_key") != "" and givenValue(connstr, "scram_server_key") != "" and
+        givenValue(connstr, "require_auth") == "scram-sha-256";
+}
+
+const CREDENTIALS_NEEDED: string = "password or GSSAPI delegated credentials required";
+
+## dblink_connstr_check: a user who is no superuser must give a password, so that none is taken from the server's own
+## files or environment.
+safe func dblink_connstr_check(cache: SysCache, connstr: string): void {
+    if (superuser(cache) or dblink_connstr_has_pw(connstr) or passesScramThrough(connstr)) { return; }
+    throw dblinkErrorDetail(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, CREDENTIALS_NEEDED,
+        "Non-superusers must provide a password in the connection string or send delegated GSSAPI credentials.", "",
+        2922, "dblink_connstr_check");
+}
+
+## dblink_security_check: the credentials that were used came from the user. Closes the connection when not.
+safe func dblink_security_check(cache: SysCache, conn: PGconn, connstr: string): void {
+    if (superuser(cache)) { return; }
+    if (PQconnectionUsedPassword(conn) and dblink_connstr_has_pw(connstr)) { return; }
+    if (passesScramThrough(connstr)) { return; }
+    libpqsrv_disconnect(conn);
+    throw dblinkErrorDetail(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED, CREDENTIALS_NEEDED,
+        "Non-superusers may only connect using credentials they provide, eg: password in connection string or " +
+        "delegated GSSAPI credentials.",
+        "Ensure provided credentials match target server's authentication method.", 2855, "dblink_security_check");
+}
+
+# ---------------------------------------------------------------- connecting
+
+## The connection string that `text` means: a foreign server's, or itself. Checked for who gives it.
+safe func checkedConnstr(sess: FmgrSession, text: string): string {
+    let connstr = get_connect_string(sess.cache, text) ?? text;
+    dblink_connstr_check(sess.cache, connstr);
+    return connstr;
+}
+
+## The connection, checked and with this database's encoding. `line` and `routine`: where a failure is reported.
+safe func openConn(sess: FmgrSession, connstr: string, event: string, line: int, routine: string): PGconn {
+    libpqsrv_check_proxy_conninfo(connstr);
+    var conn = libpqsrv_connect(connstr, sess, "received message via remote connection", event);
+    if (PQstatus(conn) == CONNECTION_BAD) {
+        let msg = pchomp(PQerrorMessage(conn));
+        libpqsrv_disconnect(conn);
+        throw dblinkErrorDetail(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION, "could not establish connection",
+            msg, "", line, routine);
+    }
+    dblink_security_check(sess.cache, conn, connstr);
+    let encoding = sess.gucShow("server_encoding", true) ?? "UTF8";
+    if (PQclientEncoding(conn) != encodingNumberOf(encoding)) { PQsetClientEncoding(edits: conn, encoding); }
+    return conn;
+}
+
+## dblink_get_conn, for a text that names no connection: connects for one call.
+pub safe func transientConn(sess: FmgrSession, text: string): PGconn {
+    let connstr = checkedConnstr(sess, text);
+    return openConn(sess, connstr, "DblinkGetConnect", 282, "dblink_get_conn");
+}
+
+## dblink_connect.
+pub safe func connectPersistent(sess: FmgrSession, connname: Option[string], text: string): void {
+    let connstr = checkedConnstr(sess, text);
+    var name = "";
+    match (connname) {
+        Some(given) => {
+            # createNewConnection
+            name = truncatedIdentifier(given);
+            if (name != given) { sess.emitNotice(truncationNotice(given, name)); }
+            if (getConnectionByName(given) != None) {
+                throw dblinkError(ERRCODE_DUPLICATE_OBJECT, "duplicate connection name", 2721, "createNewConnection");
+            }
+            if (name == "") { name = "\n"; }
+        }
+        None => { checkConnNotInUse(unnamedConn(), None); }
+    }
+    let conn = openConn(sess, connstr, "DblinkConnect", 410, "dblink_connect");
+    if (name == "") {
+        match (unnamedConn()) {
+            Some(old) => {
+                libpqsrv_disconnect(old.conn);
+                dropConn(old);
+            }
+            None => {}
+        }
+    }
+    addConn(name, conn);
+}
+
+## dblink_disconnect.
+pub safe func disconnectPersistent(conname: Option[string]): void {
+    var rconn = unnamedConn();
+    match (conname) {
+        Some(n) => { rconn = getConnectionByName(n); }
+        None => {}
+    }
+    match (rconn) {
+        Some(rc) => {
+            checkConnNotInUse(rconn, conname);
+            libpqsrv_disconnect(rc.conn);
+            dropConn(rc);
+        }
+        None => { throw connNotAvailable(conname); }
+    }
+}
