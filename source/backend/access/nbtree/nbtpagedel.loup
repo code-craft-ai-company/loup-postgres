@@ -1,0 +1,289 @@
+@mode(host.dual)
+
+# Deleting btree pages that VACUUM emptied: the subtree to remove is found and its downlink taken out of the
+# parent (the leaf becomes half-dead), then every page of it is unlinked from its siblings and marked deleted. A
+# deleted page stays as a tombstone until no scan can still follow a link to it, and is then reused.
+# Upstream: src/backend/access/nbtree/nbtpage.c (_bt_pagedel, _bt_mark_page_halfdead,
+# _bt_unlink_halfdead_page, _bt_lock_subtree_parent, _bt_leftsib_splitflag, _bt_pendingfsm_finalize,
+# _bt_vacuum_needs_cleanup, _bt_set_cleanup_info).
+#
+# Nothing else runs while a page is deleted, so no page is left half-dead between the two stages.
+
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, PageIndexTupleDelete,
+    PageIndexTupleOverwrite, ItemIdGetOffset);
+from backend.storage.buffer.bufmgr import (BufferGetPage, BufferGetBlockNumber, MarkBufferDirty,
+    RecordPageWithFreeSpace, FreeSpaceMapVacuum, InvalidBuffer);
+from backend.access.nbtree.nbtpage import (BTRel, BTREE_METAPAGE, P_NONE, P_HIKEY, P_ISLEAF, P_ISROOT, P_RIGHTMOST,
+    P_FIRSTDATAKEY, P_INCOMPLETE_SPLIT, P_ISDELETED, P_ISHALFDEAD, BTP_HALF_DEAD, btPrev, btNext, btLevel, btFlags,
+    btSetPrev, btSetNext, btSetFlags, btSetCycleId, BTPageSetDeleted, BTreeTupleGetDownLink, BTreeTupleSetDownLink,
+    BTreeTupleSetNAtts, CopyIndexTuple, newIndexTuple, itBlock, itSetBlock, SizeOfIndexTupleData, metaFastLevel,
+    metaSetFastRoot, metaDelPages, metaSetDelPages, metaSetCleanupTuples, btError);
+from backend.access.nbtree.nbtsearch import (BTStack, _bt_search);
+from backend.access.nbtree.nbtinsert import (getStackBuf);
+from backend.access.index.predlock import (ssiCombinePage);
+from backend.access.transam.transam import (ReadNextFullTransactionId);
+from backend.utils.time.snapmgr import (GlobalVisIsRemovableXid);
+
+const NO_BLOCK: int = 4294967295;
+
+## BTVacState: what one VACUUM pass over an index counted, and the pages it deleted.
+pub class BTVacState {
+    ## The page the scan of the index is at.
+    pub var scanblkno: int = 0;
+    pub var pagesNewlyDeleted: int = 0;
+    pub var pagesDeleted: int = 0;
+    pub var pagesFree: int = 0;
+    pub var pendingBlks: list[int] = [];
+    pub var pendingXids: list[int] = [];
+
+    pub func constructor() { }
+}
+
+## Where the subtree to delete hangs: the parent page that stays (pinned), the offset of the downlink to the
+## subtree's top page, that page and its right sibling.
+class SubtreeParent {
+    pub var buf: int = 0;
+    pub var offset: int = 0;
+    pub var topparent: int = 0;
+    pub var topright: int = 0;
+
+    pub func constructor(leaf: int, right: int) {
+        self.topparent = leaf;
+        self.topright = right;
+    }
+}
+
+safe func leftsibSplitFlag(bt: BTRel, leftsib: int, target: int): bool {
+    if (leftsib == P_NONE) { return false; }
+    let buf = bt.getbuf(leftsib);
+    let p = BufferGetPage(buf);
+    var r = false;
+    if (btNext(p) == target) { r = P_INCOMPLETE_SPLIT(p); }
+    bt.relbuf(buf);
+    return r;
+}
+
+## _bt_lock_subtree_parent: false when no page can be deleted.
+safe func lockSubtreeParent(edits bt: BTRel, edits stack: BTStack, sp: SubtreeParent): bool {
+    var st = sp;
+    var child = sp.topparent;
+    var level = stack.depth() - 1;
+    while (level >= 0) {
+        let pbuf = getStackBuf(edits: bt, edits: stack, level, child);
+        if (pbuf == InvalidBuffer) { return false; }
+        let parent = BufferGetBlockNumber(pbuf);
+        let off = stack.offs[level];
+        let page = BufferGetPage(pbuf);
+        let maxoff = PageGetMaxOffsetNumber(page);
+        if (off < maxoff) {
+            st.buf = pbuf;
+            st.offset = off;
+            return true;
+        }
+        # the child is the parent's rightmost: only when it is the only child, and the parent is not the rightmost
+        # page of its level, can the parent go with it
+        if (off != P_FIRSTDATAKEY(page) or P_RIGHTMOST(page)) {
+            bt.relbuf(pbuf);
+            return false;
+        }
+        let left = btPrev(page);
+        st.topparent = parent;
+        st.topright = btNext(page);
+        bt.relbuf(pbuf);
+        if (leftsibSplitFlag(bt, left, parent)) { return false; }
+        child = parent;
+        level = level - 1;
+    }
+    return false;
+}
+
+## BTreeTupleSetTopParent.
+func setTopParent(edits p: PageData, o: int, blkno: int): void {
+    itSetBlock(edits: p, o, blkno);
+    BTreeTupleSetNAtts(edits: p, o, 0, false);
+}
+
+## _bt_mark_page_halfdead: the downlink of the subtree that ends in the empty leaf page `leafbuf` goes.
+safe func markPageHalfDead(edits bt: BTRel, leafbuf: int, edits stack: BTStack): bool {
+    var leaf = BufferGetPage(leafbuf);
+    let leafblkno = BufferGetBlockNumber(leafbuf);
+    let leafright = btNext(leaf);
+    let sp = SubtreeParent(leafblkno, leafright);
+    if (not lockSubtreeParent(edits: bt, edits: stack, sp)) { return false; }
+    var page = BufferGetPage(sp.buf);
+    let nextoff = sp.offset + 1;
+    if (BTreeTupleGetDownLink(page, ItemIdGetOffset(page, nextoff)) != sp.topright) {
+        # (index corruption: upstream logs it)
+        bt.relbuf(sp.buf);
+        return false;
+    }
+    # whoever locked the leaf page now watches the page that takes over its key space
+    ssiCombinePage(bt.index, leafblkno, leafright);
+    # the right sibling's downlink replaces the one to the subtree; its own pivot tuple goes
+    BTreeTupleSetDownLink(edits: page, ItemIdGetOffset(page, sp.offset), sp.topright);
+    PageIndexTupleDelete(edits: page, nextoff);
+    btSetFlags(edits: leaf, btFlags(leaf) | BTP_HALF_DEAD);
+    var trunc = newIndexTuple(SizeOfIndexTupleData);
+    var top = NO_BLOCK;
+    if (sp.topparent != leafblkno) { top = sp.topparent; }
+    setTopParent(edits: trunc, 0, top);
+    if (not PageIndexTupleOverwrite(edits: leaf, P_HIKEY, trunc, 0, SizeOfIndexTupleData)) {
+        throw btError("could not overwrite high key in half-dead page", "_bt_mark_page_halfdead");
+    }
+    MarkBufferDirty(sp.buf);
+    MarkBufferDirty(leafbuf);
+    bt.relbuf(sp.buf);
+    return true;
+}
+
+## _bt_unlink_halfdead_page: unlink the top page left of the subtree above the half-dead `leafbuf` (the leaf itself
+## at last). Returns whether the right sibling is empty too.
+safe func unlinkHalfDeadPage(edits bt: BTRel, leafbuf: int, edits vs: BTVacState): bool {
+    let leafblkno = BufferGetBlockNumber(leafbuf);
+    var leaf = BufferGetPage(leafbuf);
+    let hikey = ItemIdGetOffset(leaf, P_HIKEY);
+    var target = itBlock(leaf, hikey);
+    if (target == NO_BLOCK) { target = leafblkno; }
+    # (a second pin when the target is the leaf)
+    let buf = bt.getbuf(target);
+    var page = BufferGetPage(buf);
+    let targetlevel = btLevel(page);
+    let leftsib = btPrev(page);
+    let rightsib = btNext(page);
+    if (P_RIGHTMOST(page) or P_ISROOT(page) or P_ISDELETED(page)) {
+        throw btError("target page changed status unexpectedly in block " + target.to_string() + " of index \"" +
+            bt.index.relname + "\"", "_bt_unlink_halfdead_page");
+    }
+    var leaftop = NO_BLOCK;
+    if (target != leafblkno) {
+        if (P_FIRSTDATAKEY(page) != PageGetMaxOffsetNumber(page) or P_ISLEAF(page)) {
+            throw btError("target internal page on level " + targetlevel.to_string() +
+                " changed status unexpectedly in block " + target.to_string() + " of index \"" + bt.index.relname +
+                "\"", "_bt_unlink_halfdead_page");
+        }
+        let child = BTreeTupleGetDownLink(page, ItemIdGetOffset(page, P_FIRSTDATAKEY(page)));
+        if (child != leafblkno) { leaftop = child; }
+    }
+    let rbuf = bt.getbuf(rightsib);
+    var rpage = BufferGetPage(rbuf);
+    let rightRightmost = P_RIGHTMOST(rpage);
+    let rightEmpty = P_FIRSTDATAKEY(rpage) > PageGetMaxOffsetNumber(rpage);
+    if (leftsib != P_NONE) {
+        let lbuf = bt.getbuf(leftsib);
+        var lpage = BufferGetPage(lbuf);
+        btSetNext(edits: lpage, rightsib);
+        MarkBufferDirty(lbuf);
+        bt.relbuf(lbuf);
+    } else if (rightRightmost) {
+        # the right sibling is alone on its level now: it can be the fast root
+        let mbuf = bt.getbuf(BTREE_METAPAGE);
+        var mp = BufferGetPage(mbuf);
+        if (metaFastLevel(mp) <= targetlevel + 1) {
+            metaSetFastRoot(edits: mp, rightsib, targetlevel);
+            MarkBufferDirty(mbuf);
+        }
+        bt.relbuf(mbuf);
+    }
+    btSetPrev(edits: rpage, leftsib);
+    MarkBufferDirty(rbuf);
+    bt.relbuf(rbuf);
+    if (target != leafblkno) {
+        setTopParent(edits: leaf, hikey, leaftop);
+        MarkBufferDirty(leafbuf);
+    }
+    let safexid = ReadNextFullTransactionId();
+    BTPageSetDeleted(edits: page, safexid);
+    btSetCycleId(edits: page, 0);
+    MarkBufferDirty(buf);
+    bt.relbuf(buf);
+    vs.pagesNewlyDeleted = vs.pagesNewlyDeleted + 1;
+    # a page the scan has not reached yet is counted when it gets there
+    if (target <= vs.scanblkno) { vs.pagesDeleted = vs.pagesDeleted + 1; }
+    vs.pendingBlks.push(target);
+    vs.pendingXids.push(safexid);
+    return rightEmpty;
+}
+
+## _bt_pagedel: delete the empty leaf page `blkno` (and the internal pages that then have no child), and the pages
+## to its right as long as they are empty too.
+pub safe func _bt_pagedel(edits bt: BTRel, blkno: int, edits vs: BTVacState): void {
+    var stack = BTStack();
+    var haveStack = false;
+    var cur = blkno;
+    while (true) {
+        let leafbuf = bt.getbuf(cur);
+        let page = BufferGetPage(leafbuf);
+        if (not P_ISLEAF(page) or P_ISDELETED(page)) {
+            bt.relbuf(leafbuf);
+            return;
+        }
+        if (P_RIGHTMOST(page) or P_ISROOT(page) or P_FIRSTDATAKEY(page) <= PageGetMaxOffsetNumber(page)
+                or P_INCOMPLETE_SPLIT(page)) {
+            bt.relbuf(leafbuf);
+            return;
+        }
+        if (not P_ISHALFDEAD(page)) {
+            if (not haveStack) {
+                let targetkey = CopyIndexTuple(page, ItemIdGetOffset(page, P_HIKEY));
+                if (leftsibSplitFlag(bt, btPrev(page), cur)) {
+                    bt.relbuf(leafbuf);
+                    return;
+                }
+                var key = bt.mkscankeyPivot(targetkey);
+                key.nextkey = false;
+                key.backward = true;
+                let sbuf = _bt_search(edits: bt, key, false, edits: stack);
+                if (sbuf != InvalidBuffer) { bt.relbuf(sbuf); }
+                haveStack = true;
+            }
+            if (not markPageHalfDead(edits: bt, leafbuf, edits: stack)) {
+                bt.relbuf(leafbuf);
+                return;
+            }
+        }
+        var rightEmpty = false;
+        while (not P_ISDELETED(BufferGetPage(leafbuf))) {
+            rightEmpty = unlinkHalfDeadPage(edits: bt, leafbuf, edits: vs);
+        }
+        let rightsib = btNext(BufferGetPage(leafbuf));
+        bt.relbuf(leafbuf);
+        if (not rightEmpty) { return; }
+        cur = rightsib;
+    }
+}
+
+## _bt_pendingfsm_finalize: the pages just deleted that nobody can be on their way to are free at once.
+pub safe func _bt_pendingfsm_finalize(bt: BTRel, edits vs: BTVacState): void {
+    for (var i = 0; i < vs.pendingBlks.length(); i = i + 1) {
+        if (not GlobalVisIsRemovableXid(bt.heap.dbOid, bt.heap.isTemp(), vs.pendingXids[i] & 4294967295)) { break; }
+        btRecordFreePage(bt, vs.pendingBlks[i]);
+        vs.pagesFree = vs.pagesFree + 1;
+    }
+    if (vs.pagesFree > 0) { FreeSpaceMapVacuum(bt.index.br); }
+}
+
+## RecordFreeIndexPage.
+pub safe func btRecordFreePage(bt: BTRel, blkno: int): void {
+    RecordPageWithFreeSpace(bt.index.br, blkno, 8191);
+}
+
+## _bt_vacuum_needs_cleanup: enough deleted pages were left behind that a scan to free them pays.
+pub safe func _bt_vacuum_needs_cleanup(bt: BTRel): bool {
+    let mbuf = bt.getbuf(BTREE_METAPAGE);
+    let n = metaDelPages(BufferGetPage(mbuf));
+    bt.relbuf(mbuf);
+    return n > 0 and n > bt.index.br.nblocks / 20;
+}
+
+## _bt_set_cleanup_info.
+pub safe func _bt_set_cleanup_info(bt: BTRel, numDelpages: int): void {
+    let mbuf = bt.getbuf(BTREE_METAPAGE);
+    var mp = BufferGetPage(mbuf);
+    if (metaDelPages(mp) != numDelpages) {
+        metaSetDelPages(edits: mp, numDelpages);
+        # -1.0
+        metaSetCleanupTuples(edits: mp, 0 - 4616189618054758400);
+        MarkBufferDirty(mbuf);
+    }
+    bt.relbuf(mbuf);
+}

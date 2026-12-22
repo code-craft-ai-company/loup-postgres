@@ -84,7 +84,7 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
   - READ COMMITTED takes a new snapshot for each statement.
   - REPEATABLE READ and SERIALIZABLE take one for the transaction (the first statement's) and copy it with
     the current command ID.
-  - SERIALIZABLE behaves as REPEATABLE READ: there are no predicate locks (E05 SSI is not in this slice).
+  - SERIALIZABLE adds predicate locks and conflict checks (`storage/lmgr/predicate.loup`).
 - **Visibility.** HeapTupleSatisfiesMVCC, Update, Self, Dirty, Any and Vacuum are ports of upstream's
   routines. They set the same hint bits (HEAP_XMIN_COMMITTED / INVALID, HEAP_XMAX_COMMITTED / INVALID) under
   the same conditions, so page images match pageinspect's.
@@ -93,12 +93,9 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
   - `Xact.activate()` makes a session current: MyProc, the pin owner, CURRENT_XACT.
   - The active snapshot stack is popped at the end of every statement.
   - A COPY FROM STDIN pops its snapshot while it waits for data, and takes it again when CopyDone arrives.
-- **Tuple locks.** Out of scope for this slice: no heavyweight or row locks, and no waiting (E04.10, E05.11).
-  - UPDATE and DELETE of a row changed by another session's open transaction (TM_BeingModified) raise "not
-    supported".
-  - A row changed by a committed concurrent transaction is skipped (READ COMMITTED's EvalPlanQual is not
-    done).
-  - Because statements do not interleave, single-session behaviour is exact.
+- **Locks.** Heavyweight locks, row locks and waiting follow upstream (`storage/lmgr/`, `heapam.loup`): a statement
+  that must wait gives control to the other sessions until the lock is free, a timeout strikes or a deadlock is
+  found. A row changed by a concurrent committed transaction is checked again (EvalPlanQual) under READ COMMITTED.
 
 ## Heap
 
@@ -117,8 +114,7 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
   is older than the removable horizon and the page is short of free space. It prunes HOT chains and
   defragments the page (PageRepairFragmentation), and it records the page's free space in the FSM as upstream
   does.
-  - There is no freezing.
-  - There is no visibility map: PD_ALL_VISIBLE is never set, and relallvisible stays 0.
+  - VACUUM freezes, sets the visibility map (PD_ALL_VISIBLE, relallvisible, relallfrozen) and truncates.
 - **FSM.** One leaf page per relation, ported from fsmpage.c (the binary tree of category bytes, with
   `fp_next_slot`). Upper levels are only refreshed by FreeSpaceMapVacuum, as in upstream, so searches see the
   same stale values.
@@ -144,7 +140,8 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
 - **Maintenance**: `ExecInsertIndexTuples` on INSERT/COPY and on a non-HOT UPDATE; DELETE leaves the entries
   for VACUUM. UNIQUE indexes check with `_bt_check_unique` at insert time and while building.
 - **VACUUM** removes the entries of dead line pointers (`btbulkdelete`, posting lists lose the dead TIDs) and
-  updates the index's pg_class row; it does not delete pages that become empty.
+  updates the index's pg_class row. Pages that become empty are deleted (`nbtpagedel.loup`) and, once no scan can
+  still reach them, given to the FSM and reused by later splits.
 - **Scans**: IndexScan, IndexOnlyScan (visibility map first, heap tuple only when the page is not
   all-visible), and bitmap scans whose bitmaps are exact TID lists (no lossy pages, so no recheck).
 - **The catalog indexes** (the `DECLARE_*_INDEX` ones) are catcache keys, not stored pages: their pg_class
@@ -192,16 +189,6 @@ The tests compare these rows with the reference (`tests/unit/tcop/tables_test.lp
 
 ## Not yet
 
-- Index access methods other than btree (E11.2 hash, E11.3-E11.6), index expressions, partial indexes,
-  CREATE INDEX CONCURRENTLY and REINDEX (E10.4); the btree slice above is E11.1 with E07.4's scan nodes.
-- TRUNCATE.
-- ALTER TABLE.
-- VACUUM / ANALYZE, which would update relpages, reltuples and relallvisible.
-- Inheritance and partitioning.
-- CHECK, UNIQUE, PRIMARY KEY and FOREIGN KEY constraints.
-- Sequences, identity and generated columns.
-- ON COMMIT actions.
-- COPY in CSV or binary, COPY (query) TO, and COPY TO a file.
-- Tuple and table locks.
-- SERIALIZABLE (SSI).
-- Unlogged-table semantics: they behave as permanent tables.
+- VACUUM: eager scanning, MultiXact freeze cutoffs, the failsafe, cost delays, truncation of CLOG and pg_multixact,
+  GiST page deletion, the VERBOSE report for system catalogs. Autovacuum.
+- Everything persistence needs (above).
