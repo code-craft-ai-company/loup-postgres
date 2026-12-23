@@ -1,7 +1,9 @@
-# The runtime needs a conforming XML parser (and has no HTML parser)
+# The runtime needs a conforming XML parser and an HTML parser
 
-Found on Loup 1.36.1 (`loup run`). Status: loup-postgresql has its own XML and XPath library in Loup,
-`source/port/xml`, offered here for the runtime. No C is involved: libxml2 is only the reference in tests.
+Found on Loup 1.36.1 (`loup run`). Status (2026-12-23): written and pushed to the Loup repository as the packages
+`loup.xml` (the library of `source/port/xml`, with XPath and XSLT) and `loup.html` (new: the HTML standard's parser), on
+its branch `claude/upbeat-fermat-kkbd4s`; not on its `main` and in no release yet. Until a toolchain ships them, this
+repository keeps its copy. No C is involved: libxml2 is only the reference in tests.
 
 `data.xml` is the runtime's only XML module. PostgreSQL's `xml` type cannot be built on it:
 
@@ -30,10 +32,8 @@ test stylesheets and 31,000 generated ones agree.
 - It is a port of libxml2, so its MIT notice (`source/port/xml/LICENSE.md`) has to go with it.
 - Known limits: notations are written in the order they are declared; UTF-16 documents are written as UTF-8.
 
-## Ask
+## What is left
 
-1. Take this library into the runtime, for example as `data.xml` with a simple `parse(text): Element` on top, so that
-   every Loup program has it. loup-postgresql then imports it from there and drops its copy.
-2. Until then, fix `data.xml` where it loses data without an error (the CDATA, character reference and second root rows).
-3. HTML: the runtime has no HTML parser at all. PostgreSQL does not need one, so none exists here. The writer
-   for HTML does (`html_save.loup`).
+1. Landing the branch on Loup's `main`, and a release with it. `loup.xml` then replaces `source/port/xml` here: the module
+   names lose their `xml_` prefix (`port.xml.xml_tree` is `loup.xml.tree`), and `loup.xml.num` stands for `port.libm`.
+2. `data.xml` still loses data without an error (the CDATA, character reference and second root rows).
