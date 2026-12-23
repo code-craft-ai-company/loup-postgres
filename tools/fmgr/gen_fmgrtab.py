@@ -71,7 +71,7 @@ FAMILIES = [
              "backend.commands.extension_fmgr", "backend.replication.slotfuncs",
              "backend.replication.logical.logicalfuncs", "backend.replication.logical.origin",
              "backend.access.transam.snapshot_funcs"]),
-    ("bytea", ["typmodin", "bytea", "encode", "varbit", "uuid", "tid"]),
+    ("bytea", ["typmodin", "bytea", "brin_summary", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
     # aggregate support functions (transition, final, inverse, combine)
@@ -173,7 +173,9 @@ BYTES_TYPES = {"bytea", "bit", "varbit", "uuid", "jsonb", "tid", "jsonpath",
                "point", "lseg", "path", "box", "polygon", "line", "circle", "inet", "cidr", "macaddr", "macaddr8",
                "tsvector", "tsquery", "gtsvector",
                # upstream's pg_snapshot struct without the varlena header (source/backend/utils/adt/xid8funcs.loup)
-               "pg_snapshot", "txid_snapshot"}
+               "pg_snapshot", "txid_snapshot",
+               # BRIN's stored summaries without the varlena header (source/backend/utils/adt/brin_summary.loup)
+               "pg_brin_bloom_summary", "pg_brin_minmax_multi_summary"}
 INTARRAY_TYPES = {"int2vector", "oidvector", "_int2", "_int4", "_int8", "_oid"}
 TEXTARRAY_TYPES = {"_cstring", "_text", "_name"}
 PSEUDO_ANY = {"any", "anyelement", "internal"}
