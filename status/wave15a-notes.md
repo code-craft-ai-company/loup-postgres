@@ -87,8 +87,12 @@ Differences left:
   `tests/native/pg_upgrade.sh REFERENCE_BINDIR LOUP_BINDIR` compares messages, logs, lists and the resulting files with
   those of the C program, and makes clusters that look like 11, 13, 14 and 17 to reach the checks for old versions and
   the conversion of version 18's multixacts. What only 9.x clusters need (hash indexes, `pg_clog`) is written but never ran.
-- This server cannot be the new cluster: it has its own file format (user decision 2026-12-06), no Unix-domain sockets
-  (E01.2), and neither `--binary-upgrade` nor the `binary_upgrade_*` functions.
+- The server has binary-upgrade mode (`postgres -b`, the `binary_upgrade_*` functions,
+  `source/backend/utils/init/binary_upgrade.loup`), for an upgrade from one cluster of this server to another; a cluster
+  of upstream's has another file format (user decision 2026-12-06). It is compile-checked only. Expected to be missing:
+  large objects, whose rows are catalog rows here and not in a file that pg_upgrade could copy.
+- CREATE DATABASE checks and stores all its options. The only encoding is UTF8, the only locales are C, POSIX, C.UTF-8
+  and the built-in provider's; any other encoding is refused (0A000) instead of silently ignored.
 
 ## pg_regress, pg_isolation_regress and isolationtester (E14.9)
 - `source/test/{regress,isolation}`, built by `tools/build_tools.sh pg_regress pg_isolation_regress isolationtester`.
@@ -121,4 +125,5 @@ Differences left:
 - oid2name and vacuumlo are programs (`tools/build_tools.sh oid2name vacuumlo`).
   `tests/native/contrib_tools.sh PSQL UPSTREAM_DIR LOUP_DIR PORT` compares them with upstream's: 49 calls, one differs,
   where upstream's oid2name crashes (`-t`, `-o` and `-f` together).
-- Not done: xml2 (needs E09.17), file_fdw (needs wave 14p's COPY), sepgsql (needs SELinux).
+- xml2 with XSLT is written (`specs/xml.md`), not yet run in a server.
+- Not done: file_fdw (needs wave 14p's COPY), sepgsql (needs SELinux).

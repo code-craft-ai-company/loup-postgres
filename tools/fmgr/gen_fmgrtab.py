@@ -63,7 +63,7 @@ FAMILIES = [
     ("array", ["arrayfuncs", "arrayfuncs_binary", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
-             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "mcxtfuncs", "backend.libpq.be_fsstubs",
+             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "mcxtfuncs", "pg_upgrade_support", "backend.libpq.be_fsstubs",
              "dbsize", "dbsize_database", "collation_version", "backend.catalog.catalog_funcs", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
              "backend.utils.misc.pg_controldata", "backend.utils.misc.pg_config",
              "backend.utils.activity.wait_event_funcs", "backend.libpq.port_info",
