@@ -6,6 +6,7 @@
 from contrib.storage_modules import (installStorageModules);
 from contrib.module_init import (modulesStart);
 from backend.access.transam.commit_ts_state import (CompleteCommitTsInitialization);
+from backend.access.transam.varsup import (StartTransactionIdLimits);
 from backend.replication.slot import (StartupReplicationSlots);
 from backend.replication.slot_settings import (installReplicationSlots);
 from backend.utils.fmgr.dfmgr import (process_shared_preload_libraries);
@@ -25,6 +26,7 @@ from backend.access.transam.xlogstream import (setWalSegmentBytes);
 from backend.access.transam.xlog import (BootStrapXLOG, readControlFile, StartupRecovery, FinishStartup, RecoveryRun, setXLogClock,
     setXLogFsync);
 from backend.storage.buffer.bufmgr import (resetBufferPool);
+from backend.storage.file.fd import (RemovePgTempFiles);
 from backend.storage.file.reinit import (ResetUnloggedRelations);
 from backend.storage.smgr.smgr import (resetStorage);
 from backend.utils.init.datadir import (createDataDirectory, writeDataDirFiles, checkDataDirectory,
@@ -40,9 +42,14 @@ from port.signals_sys import (getpid);
 from common.pg_version import (PG_BACKEND_VERSIONSTR, PACKAGE_BUGREPORT, PACKAGE_NAME, PACKAGE_URL);
 import system.time;
 from backend.utils.misc.guc import (GucSession, initdbConfSettings, serverDynamicDefaults);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED);
 from backend.utils.error.elog import (ErrorData, PgError);
+from port.filestore import (errnoText);
 from backend.utils.misc.help_config import (describeConfig);
-from backend.postmaster.pm_options import (PmOptions, parsePostmasterOptions);
+from backend.postmaster.pm_options import (PmOptions, parsePostgresSwitches, parsePostmasterOptions);
+from backend.tcop.single_user import (singleUserMain);
+from backend.utils.init.standalone import (isStandaloneBackend, setStandaloneBackend);
+from port.process_sys import (dupFd, openToWrite);
 from backend.catalog.catboot import (bootstrapCatalog, defaultBootstrapParams);
 from bin.initdb.initdb import (makeTemplate0AndPostgres, splitInitdbCommands, runInitdbCommands,
     initdbPrivilegeCommands, setupPrivileges, setupDescription);
@@ -155,17 +162,24 @@ func absolutePath(path: string): string {
 ## is none.
 func selectConfigFiles(prog: string, dirArg: string, settings: GucSession): string {
     var g = settings;
+    var failed = 2;
+    if (isStandaloneBackend()) { failed = 1; }
     let configdir = absolutePath(dirArg);
     if (configdir != "" and not runtime.fs().exists(configdir)) {
         printErr(prog + ": could not access directory \"" + configdir + "\": No such file or directory");
         printErr("Run initdb or pg_basebackup to initialize a PostgreSQL data directory.");
-        exit(2);
+        exit(failed);
     }
     var file = absolutePath(settings.stringValue("config_file"));
+    if (file == "" and configdir == "") {
+        printErr(prog + " does not know where to find the server configuration file.\n" +
+            "You must specify the --config-file or -D invocation option or set the PGDATA environment variable.");
+        exit(failed);
+    }
     if (file == "") { file = configdir + "/postgresql.conf"; }
     if (not runtime.fs().exists(file)) {
         printErr(prog + ": could not access the server configuration file \"" + file + "\": No such file or directory");
-        exit(2);
+        exit(failed);
     }
     safe { g.setInternalDefault("config_file", file); }
     setMainConfigFile(file);
@@ -177,7 +191,7 @@ func selectConfigFiles(prog: string, dirArg: string, settings: GucSession): stri
         printErr(prog + " does not know where to find the database system data.\n" +
             "This can be specified as \"data_directory\" in \"" + file +
             "\", or by the -D invocation option, or by the PGDATA environment variable.");
-        exit(2);
+        exit(failed);
     }
     return absolutePath(dir);
 }
@@ -313,6 +327,11 @@ async func serveDataDirectory(prog: string, opts: PmOptions, settings: GucSessio
         dropDataDirLockFile();
         printParameter(settings, opts.outputVar);
     }
+    safe { for (e in RemovePgTempFiles(xlogShared().store)) { logReport("postmaster", e); } }
+    if (isStandaloneBackend()) {
+        await runStandalone(settings, dir, argv, opts);
+        return;
+    }
     if (not startLogCollector()) { exitPostmaster(1); }
     serverLog("starting " + PG_VERSION_STR);
     # this server has no segment of shared memory
@@ -386,8 +405,64 @@ async func serveDataDirectory(prog: string, opts: PmOptions, settings: GucSessio
     await postmasterMain(listeners, ctx, dir, []);
 }
 
+## The state of the database system, for a stand-alone backend: it is replayed as far as the WAL goes.
+async func runStandalone(settings: GucSession, dir: string, argv: list[string], opts: PmOptions): Task[void] {
+    var superuser = "postgres";
+    var catalog = emptyCatalogVersion();
+    let me = "standalone backend";
+    try {
+        safe {
+            setXLogClock(system.time.realtimeNs() / 1000000000);
+            setXLogFsync(settings.boolValue("fsync"));
+            let store = SysFileStore(dir);
+            setShellRunner(SysShellRunner(dir));
+            installCheckpointOps();
+            installReplicationSlots(settings);
+            StartupReplicationSlots(store);
+            let ropts = recoveryOptions(store, settings, dir);
+            installXactLockLog();
+            setRecoveryConflicts(StandbyConflicts(settings));
+            if (ropts.standby) {
+                throw PgError(ErrorData(severity = "FATAL", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED,
+                    message = "standby mode is not supported by single-user servers", file = "xlogrecovery.c",
+                    line = 1071, routine = "validateRecoveryParameters"));
+            }
+            let res = StartupRecovery(store, ropts);
+            for (m in res.log) {
+                # (a NOTICE, which log_min_messages holds back)
+                if (not m.startsWith("database system was shut down")) { logReport(me, joinedReport(m)); }
+            }
+            if (res.failure != "") {
+                let f = joinedReport(res.failure);
+                throw PgError(ErrorData(severity = "FATAL", sqlstate = f.sqlstate, message = f.message, hint = f.hint));
+            }
+            enableCatalogSizes();
+            catalog = catalogStore(1).current;
+            for (t in catalog.relation(1260).tuples) { if (t.getOid(1) == 10) { superuser = t.getText(2); } }
+            xlogShared().control.settings = controlSettings(settings);
+            FinishStartup(res.crashed);
+            modulesStart(store, settings, getpid());
+            if (res.crashed) { ResetUnloggedRelations(superuser); }
+        }
+    } catch (PgError as e) {
+        logReport(me, e.edata);
+        exitPostmaster(1);
+    }
+    prepareSessions(settings, dir, argv);
+    var osUser = "postgres";
+    match env("USER") {
+        Some(u) => { if (u != "") { osUser = u; } }
+        None => {}
+    }
+    await singleUserMain(settings, catalog, superuser, osUser, opts);
+}
+
 ## The authentication files, and what the sessions' modules need from this program.
 func prepareSessions(settings: GucSession, dir: string, argv: list[string]): void {
+    if (isStandaloneBackend()) {
+        installSessionModules(settings);
+        return;
+    }
     safe { setHbaInterfaces(interfaceAddresses()); }
     for (n in ["hba_file", "ident_file"]) {
         let path = settings.stringValue(n);
@@ -396,6 +471,11 @@ func prepareSessions(settings: GucSession, dir: string, argv: list[string]): voi
             exitPostmaster(1);
         }
     }
+    installSessionModules(settings);
+    createOptsFile(dir, executablePath(), argv);
+}
+
+func installSessionModules(settings: GucSession): void {
     installLeakProbe();
     installStackProbe();
     installRowVersions();
@@ -405,7 +485,6 @@ func prepareSessions(settings: GucSession, dir: string, argv: list[string]): voi
     registerFdwModules();
     registerOutputPlugins();
     safe { installLogicalDecoding(settings.intValue("max_active_replication_origins")); }
-    createOptsFile(dir, executablePath(), argv);
 }
 
 ## The server while it recovers from an archive or follows a primary.
@@ -510,9 +589,10 @@ func setSuperuserPassword(catalog: CatalogVersion, o: InitdbOptions, settings: G
     }
 }
 
-## PostmasterMain's option loop, ending the program on a mistake.
+## PostmasterMain's option loop, or that of a stand-alone backend, ending the program on a mistake.
 func commandLine(prog: string, argv: list[string], settings: GucSession): PmOptions {
     try {
+        if (isStandaloneBackend()) { return parsePostgresSwitches(prog, argv, settings); }
         let o = parsePostmasterOptions(prog, argv, settings);
         if (o.complaint != "") {
             printErr(o.complaint);
@@ -526,6 +606,25 @@ func commandLine(prog: string, argv: list[string], settings: GucSession): PmOpti
         exit(1);
     }
     return PmOptions();
+}
+
+## PostgresSingleUserMain. `argv` without --single.
+async func singleUser(prog: string, argv: list[string]): Task[void] {
+    let settings = GucSession();
+    let opts = commandLine(prog, argv, settings);
+    if (opts.outputFile != "") {
+        let fd = openToWrite(opts.outputFile, true);
+        if (fd < 0) {
+            logAs("standalone backend", "FATAL", "could not open file \"" + opts.outputFile + "\": " + errnoText(fd));
+            exit(1);
+        }
+        dupFd(fd, 1);
+        dupFd(fd, 2);
+    }
+    var g = settings;
+    let dyn = serverDynamicDefaults();
+    for (var k = 0; k + 1 < dyn.length(); k = k + 2) { safe { g.setInternalDefault(dyn[k], dyn[k + 1]); } }
+    await serveDataDirectory(prog, opts, settings, argv);
 }
 
 async func main(): Task[void] {
@@ -550,7 +649,12 @@ async func main(): Task[void] {
             for (l in describeConfig()) { println(l); }
             exit(0);
         }
-        if (a == "--single" or a == "--boot" or a == "--check") {
+        if (a == "--single") {
+            setStandaloneBackend(true);
+            await singleUser(prog, argv.slice(1, argv.length()));
+            return;
+        }
+        if (a == "--boot" or a == "--check") {
             printErr(prog + ": " + a + " is not supported");
             exit(1);
         }
@@ -853,6 +957,8 @@ async func main(): Task[void] {
     safe {
         installLogicalDecoding(settings.intValue("max_active_replication_origins"));
         CompleteCommitTsInitialization(settings.boolValue("track_commit_timestamp"));
+        let limits = StartTransactionIdLimits(settings.intValue("autovacuum_freeze_max_age"));
+        for (e in limits) { logReport("startup", e); }
     }
     serverLog("starting " + PG_VERSION_STR);
     let listeners = openServerSockets(settings);
