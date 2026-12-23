@@ -21,7 +21,7 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   `loup-bootstrap init <name>` shows the `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
   (skips the large reference-derived files, ~30 s).
 - Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.x route that lowers both net.tcp and
-  runtime.entropy()). Run it: `build/postgres -p 54333`; it listens on 127.0.0.1 only (no Unix sockets in Loup yet). Modules import by path under `source/` (`from common.pg_version import (...)`);
+  runtime.entropy()). Run it: `build/postgres -p 54333`; it listens where `listen_addresses` and `unix_socket_directories` say (raw system calls, `source/port/listen_sys.loup`; Loup's std has neither Unix sockets nor IPv6). Modules import by path under `source/` (`from common.pg_version import (...)`);
   `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.x facts learned the hard way (found on 1.36.0; recheck when an ask is answered): `for (x in xs)` needs parentheses; lists use
   `.length()`; `s.substring(start, end)`; native `args()` EXCLUDES the program name and `executablePath()` is symlink-resolved
   (upstream's argv[0] progname is not available). `func`, `borrow` and `from` are keywords (not usable as names). On the libOS lane `bytesFromInts(self.field)`

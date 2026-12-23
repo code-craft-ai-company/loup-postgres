@@ -318,6 +318,6 @@ takes about five minutes; the parts are `dump`, `formats`, `restore`, `restoredb
 These scripts run upstream's program and ours with the same arguments against upstream's server and compare messages,
 exit codes and files; run them as a user who is not root. `REFERENCE_BINDIR` holds upstream's programs, `LOUP_BINDIR`
 ours (`tools/build_tools.sh`): `tests/native/scripts.sh` (createdb, vacuumdb, ...), `pg_ctl.sh`, `standby_tools.sh`
-(pg_receivewal, pg_combinebackup, pg_rewind, ...), `pg_upgrade.sh` and `pg_regress.sh` (pg_regress,
+(pg_receivewal, pg_combinebackup, pg_rewind, ...), `server_sockets.sh` (listening, lock files, peer authentication, connection limits), `pg_upgrade.sh` and `pg_regress.sh` (pg_regress,
 pg_isolation_regress, isolationtester). `tests/harness/tap_tests.sh` runs upstream's TAP suites with programs that come
 first on its bin directory; `LOUP_PG_TAP_TCP=` in its environment makes the framework use Unix-domain sockets.

@@ -98,3 +98,12 @@ Differences left:
 - A process that `pg_regress` starts removes the directory of a temporary instance's socket when `pg_regress` ends, also
   by a signal (C uses signal handlers).
 - Not done: the harness scripts under `tests/harness` still call the C programs.
+
+## Sockets of the server (E01.2)
+- `listen_addresses` with several addresses, names, `*` and IPv6; `unix_socket_directories` (also abstract sockets), group
+  and permissions; `postmaster.pid` and the socket lock files as in miscinit.c. `source/backend/libpq/listen_sockets.loup`,
+  `source/backend/utils/init/lock_files.loup`, `source/port/listen_sys.loup`.
+- `peer` authentication; `samehost` and `samenet` with the addresses of the interfaces; the limits of connections
+  (max_connections, both kinds of reserved slots, CONNECTION LIMIT of roles and databases).
+- `tests/native/server_sockets.sh REFERENCE_BINDIR LOUP_DIR` compares all of it with upstream's server.
+- Not done: `ident` authentication, host names in pg_hba.conf, `bonjour`, TCP keepalive settings.

@@ -10,7 +10,7 @@ Upstream: `utils/error/elog.c`, `csvlog.c`, `jsonlog.c`, `postmaster/syslogger.c
 | log files: names, `current_logfiles`, rotation by age, size and request | `backend/postmaster/syslogger.loup` |
 | a session's entries: `log_statement`, `log_duration`, `log_min_duration_*`, sampling, connection lines | `backend/tcop/session_log.loup` |
 | `strftime` patterns of `log_filename` and `%t`/`%m` | `timezone/strftime.loup` |
-| the client's address (`getpeername`) | `port/peer_sys.loup` |
+| the client's address (`getpeername`) | `port/listen_sys.loup` |
 
 - An error or notice reaches the log where the session sends it to the client (`recoverFromError`, `flushNotices`), so an
   error that PL/pgSQL or a savepoint handles is not logged, as upstream.

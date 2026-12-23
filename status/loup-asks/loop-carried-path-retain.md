@@ -61,3 +61,17 @@ type inferred) later reassigned from `let s = create_sort_path(...)` (a SortPath
 type). Writing the types (`var subpath: Path = sp;`, `let s: Path = create_sort_path(...)`) did not help: the
 build stopped with the same four errors. Workaround applied: the sorted path comes from a helper that returns it
 (`setop_child_sorted_path`), bound to a typed `let`, so no path variable is reassigned in the loop.
+
+## More shapes that stop the server build (Loup 1.36.1, 2026-12-22)
+
+One build of the whole server reported fourteen of these errors in six functions, each of which had passed `loup check`:
+
+| function | shape | workaround |
+|---|---|---|
+| `create_ordered_paths` | `var p: Path = x;` in a loop, reassigned from calls | a helper returns the path |
+| `generate_union_paths` | `var path: Path = apath; if (..) { let s = f(..); path = s; }` | the same |
+| `copyJoinPath` | `var out: JoinPath? = None; if (..) { out = Some(sub); }` | a helper that returns `Some(up)`, `let up: JoinPath = sub;` |
+| `get_useful_pathkeys_for_relation` | `let l = o.f ?? [];` in a loop (`f: list[int]?`) | a helper with `match` |
+| `initForeignTarget`, `routedStatement` | `let l = g(..) as NodeList?; o.f = l;` | a helper with `match` that casts `x as NodeList` |
+
+The compiler finds them only after 100 minutes, when it lowers the whole program: please report them from `loup check`.
