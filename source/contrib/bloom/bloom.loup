@@ -1,0 +1,508 @@
+@mode(host.dual)
+
+# bloom: an index access method that keeps a signature for each row, a few bits set for each column's value, and finds
+# rows by comparing all signatures with the one of the values looked for.
+# Upstream: contrib/bloom/blutils.c, blinsert.c, blscan.c, blvacuum.c, bloom.h.
+#
+# Page 0 is the metapage: a magic number, the options and a list of pages that have room. The others hold tuples of a
+# fixed size, a heap TID and the signature.
+
+from backend.access.common.scankey import (SK_ISNULL);
+from backend.access.heap.heapam import (HeapSlotDeformer);
+from backend.access.heap.heapam_handler import (heapam_index_build_range_scan);
+from backend.access.index.genam import (IndexScanDesc, TIDBitmap);
+from backend.access.index.predlock import (ssiWritePage);
+from backend.access.nbtree.nbtree import (IndexBulkDeleteResult);
+from backend.access.nbtree.nbtsort import (IndexBuildResult);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_reloptions);
+from backend.catalog.generated.syscache_ids import (RELOID);
+from backend.executor.execCompare import (get_opfamily_proc);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
+from backend.storage.buffer.bufmgr import (BufferGetBlockNumber, BufferGetPage, ExtendBufferedRelBy,
+    FreeSpaceMapVacuum, GetPageWithFreeSpace, InvalidBuffer, MarkBufferDirty, ReadBuffer, RecordPageWithFreeSpace,
+    ReleaseBuffer);
+from backend.storage.page.bufpage import (BLCKSZ, PageData, PageInit, PageIsNew, PageSetLower, getU16, getU32,
+    moveBytes, setU16, setU32);
+from backend.utils.cache.lsyscache import (get_typbyval);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo);
+from backend.utils.cache.syscache import (SearchSysCache1, SysCache);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.fmgr.fmgr import (fmgr_info);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
+from common.leading_int import (leadingInt);
+
+const INDEX_MAX_KEYS: int = 32;
+const SIGNWORDBITS: int = 16;
+const DEFAULT_BLOOM_LENGTH: int = 80;
+const DEFAULT_BLOOM_BITS: int = 2;
+const BLOOM_PAGE_ID: int = 65411;
+const BLOOM_META: int = 1;
+const BLOOM_DELETED: int = 2;
+const BLOOM_MAGICK_NUMBER: int = 3685486061;
+const BLOOM_METAPAGE_BLKNO: int = 0;
+const BLOOM_HEAD_BLKNO: int = 1;
+const BLOOMTUPLEHDRSZ: int = 6;
+# where the page's contents and its special space (BloomPageOpaqueData) begin
+const CONTENTS: int = 24;
+const OPAQUE: int = 8184;
+# the metapage: the magic number, nStart, nEnd, the options (a length word, the signature's words, the columns' bits)
+# and notFullPage
+const META_START: int = 28;
+const META_END: int = 30;
+const META_OPTIONS: int = 32;
+const META_PAGES: int = 168;
+const BloomMetaBlockN: int = 2004;
+
+func bloomError(message: string, file: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, file, line, routine));
+}
+
+# ---- the pages
+
+func maxOffset(p: PageData): int { return getU16(p, OPAQUE); }
+
+func setMaxOffset(edits p: PageData, n: int): void { setU16(edits: p, OPAQUE, n); }
+
+func isUnused(p: PageData): bool { return PageIsNew(p) or (getU16(p, OPAQUE + 2) & BLOOM_DELETED) != 0; }
+
+func BloomInitPage(edits p: PageData, flags: int): void {
+    PageInit(edits: p, 8);
+    setU16(edits: p, OPAQUE + 2, flags);
+    setU16(edits: p, OPAQUE + 6, BLOOM_PAGE_ID);
+}
+
+## BloomNewBuffer: a page that vacuum has found empty, or a new one; pinned.
+safe func BloomNewBuffer(index: Relation): int {
+    var blk = GetPageWithFreeSpace(index.br, BLCKSZ / 2);
+    while (blk >= 0 and blk < index.br.nblocks) {
+        # RecordUsedIndexPage
+        RecordPageWithFreeSpace(index.br, blk, 0);
+        let buf = ReadBuffer(index.br, blk);
+        if (isUnused(BufferGetPage(buf))) { return buf; }
+        ReleaseBuffer(buf);
+        blk = GetPageWithFreeSpace(index.br, BLCKSZ / 2);
+    }
+    let added = ExtendBufferedRelBy(index.br, 1);
+    return added[0];
+}
+
+# ---- the options
+
+## The value of option `name` in reloptions, or `dflt`.
+func optionOf(options: list[string], name: string, dflt: int): int {
+    for (o in options) {
+        if (o.startsWith(name + "=")) { return leadingInt(o.substring(name.length() + 1, o.length())); }
+    }
+    return dflt;
+}
+
+safe func reloptionsOf(cache: SysCache, indexoid: int): list[string] {
+    match SearchSysCache1(cache, RELOID, CatDatum.Int(indexoid)) {
+        Some(t) => {
+            match t.get(Anum_pg_class_reloptions) {
+                CatDatum.TextArray(options) => { return options; }
+                _ => { }
+            }
+        }
+        None => { }
+    }
+    return [];
+}
+
+## BloomFillMetapage.
+safe func fillMetapage(edits p: PageData, options: list[string]): void {
+    BloomInitPage(edits: p, BLOOM_META);
+    setU32(edits: p, CONTENTS, BLOOM_MAGICK_NUMBER);
+    # SET_VARSIZE(opts, sizeof(BloomOptions))
+    setU32(edits: p, META_OPTIONS, 136 << 2);
+    let bits = optionOf(options, "length", DEFAULT_BLOOM_LENGTH);
+    setU32(edits: p, META_OPTIONS + 4, (bits + SIGNWORDBITS - 1) / SIGNWORDBITS);
+    for (var i = 0; i < INDEX_MAX_KEYS; i = i + 1) {
+        setU32(edits: p, META_OPTIONS + 8 + 4 * i,
+            optionOf(options, "col" + (i + 1).to_string(), DEFAULT_BLOOM_BITS));
+    }
+    PageSetLower(edits: p, META_PAGES + 4 * BloomMetaBlockN);
+}
+
+# ---- signatures
+
+## C's remainder.
+func remainderOf(a: int, b: int): int {
+    if (a < 0) { return -((-a) % b); }
+    return a % b;
+}
+
+func quotientOf(a: int, b: int): int {
+    if (a < 0) { return -((-a) / b); }
+    return a / b;
+}
+
+## The generator of the signatures' bits (Park and Miller's), whose state is a C int32.
+class SignatureRandom {
+    var next: int = 0;
+
+    pub func constructor() { }
+
+    ## mySrand.
+    pub modifier func seed(value: int): void {
+        var v = value & 4294967295;
+        if (v > 2147483647) { v = v - 4294967296; }
+        self.next = remainderOf(v, 2147483646) + 1;
+    }
+
+    ## myRand.
+    pub modifier func draw(): int {
+        let hi = quotientOf(self.next, 127773);
+        let lo = remainderOf(self.next, 127773);
+        var x = 16807 * lo - 2836 * hi;
+        if (x < 0) { x = x + 2147483647; }
+        self.next = x;
+        return x - 1;
+    }
+}
+
+## BloomState.
+pub class BloomState {
+    pub let index: Relation;
+    ## The signature's length in words, and the size of a tuple.
+    pub let words: int;
+    pub let tupleSize: int;
+    var bits: list[int] = [];
+    var hashes: list[FunctionCallInfo] = [];
+    var byval: list[bool] = [];
+
+    ## initBloomState.
+    pub safe func constructor(cache: SysCache, info: IndexRelInfo, index: Relation) {
+        self.index = index;
+        let buf = ReadBuffer(index.br, BLOOM_METAPAGE_BLKNO);
+        let p = BufferGetPage(buf);
+        if ((getU16(p, OPAQUE + 2) & BLOOM_META) == 0) {
+            throw bloomError("Relation is not a bloom index", "blutils.c", 198, "initBloomState");
+        }
+        if (getU32(p, CONTENTS) != BLOOM_MAGICK_NUMBER) {
+            throw bloomError("Relation is not a bloom index", "blutils.c", 202, "initBloomState");
+        }
+        self.words = getU32(p, META_OPTIONS + 4);
+        self.tupleSize = BLOOMTUPLEHDRSZ + 2 * self.words;
+        let natts = info.nkeyatts;
+        let families = info.opfamily;
+        let types = info.opcintype;
+        let collations = info.collation;
+        var bits: list[int] = [];
+        var hashes: list[FunctionCallInfo] = [];
+        var byval: list[bool] = [];
+        for (var i = 0; i < natts; i = i + 1) {
+            bits.push(getU32(p, META_OPTIONS + 8 + 4 * i));
+            let proc = get_opfamily_proc(cache, families[i], types[i], types[i], 1);
+            if (proc == 0) {
+                throw bloomError("missing support function 1 for attribute " + (i + 1).to_string() + " of index \"" +
+                    index.relname + "\"", "indexam.c", 924, "index_getprocinfo");
+            }
+            hashes.push(FunctionCallInfo(fmgr_info(proc), 1, collations[i], None, None));
+            byval.push(get_typbyval(cache, types[i]));
+        }
+        ReleaseBuffer(buf);
+        self.bits = bits;
+        self.hashes = hashes;
+        self.byval = byval;
+    }
+
+    pub func columns(): int { return self.bits.length(); }
+
+    pub func emptySignature(): list[int] {
+        var out: list[int] = [];
+        for (var i = 0; i < self.words; i = i + 1) { out.push(0); }
+        return out;
+    }
+
+    ## signValue: the bits of a value of column `attno` (from 0).
+    pub safe func signValue(edits sign: list[int], word: int, ref: Datum, attno: int): void {
+        var random = SignatureRandom();
+        random.seed(attno);
+        var fc = self.hashes[attno];
+        if (self.byval[attno]) { setArg(edits: fc, 0, word); } else { setArgRef(edits: fc, 0, ref); }
+        let hash = FunctionCallInvoke(edits: fc) & 4294967295;
+        random.seed(hash ^ random.draw());
+        for (var j = 0; j < self.bits[attno]; j = j + 1) {
+            let bit = remainderOf(random.draw(), self.words * SIGNWORDBITS);
+            # (a generator that has got stuck at 0 gives -1, which sets no bit)
+            if (bit >= 0) { sign[bit / SIGNWORDBITS] = sign[bit / SIGNWORDBITS] | (1 << (bit % SIGNWORDBITS)); }
+        }
+    }
+
+    ## BloomFormTuple: the row's signature.
+    pub safe func signatureOf(vals: list[int], refs: list[Datum], nulls: list[bool]): list[int] {
+        var sign = self.emptySignature();
+        for (var i = 0; i < self.columns(); i = i + 1) {
+            if (not nulls[i]) { self.signValue(edits: sign, vals[i], refs[i], i); }
+        }
+        return sign;
+    }
+
+    ## BloomPageGetFreeSpace.
+    pub func hasRoom(p: PageData): bool {
+        return BLCKSZ - CONTENTS - maxOffset(p) * self.tupleSize - 8 >= self.tupleSize;
+    }
+
+    ## BloomPageAddItem.
+    pub func addItem(edits p: PageData, tid: int, sign: list[int]): bool {
+        if (not self.hasRoom(p)) { return false; }
+        let n = maxOffset(p);
+        let at = CONTENTS + n * self.tupleSize;
+        let blk = tid / 65536;
+        setU16(edits: p, at, blk >> 16);
+        setU16(edits: p, at + 2, blk & 65535);
+        setU16(edits: p, at + 4, tid % 65536);
+        for (var i = 0; i < self.words; i = i + 1) { setU16(edits: p, at + BLOOMTUPLEHDRSZ + 2 * i, sign[i]); }
+        setMaxOffset(edits: p, n + 1);
+        PageSetLower(edits: p, at + self.tupleSize);
+        return true;
+    }
+}
+
+func tidAt(p: PageData, at: int): int {
+    return ((getU16(p, at) << 16) | getU16(p, at + 2)) * 65536 + getU16(p, at + 4);
+}
+
+# ---- building and inserting
+
+## blbuild.
+pub safe func blbuild(cache: SysCache, info: IndexRelInfo, heap: Relation, index: Relation): IndexBuildResult {
+    if (index.br.nblocks != 0) {
+        throw bloomError("index \"" + index.relname + "\" already contains data", "blinsert.c", 129, "blbuild");
+    }
+    # BloomInitMetapage
+    let added = ExtendBufferedRelBy(index.br, 1);
+    var meta = BufferGetPage(added[0]);
+    fillMetapage(edits: meta, reloptionsOf(cache, info.indexoid));
+    MarkBufferDirty(added[0]);
+    ReleaseBuffer(added[0]);
+    let state = BloomState(cache, info, index);
+    let scan = heapam_index_build_range_scan(cache, heap, info);
+    let entries = scan.entries;
+    var tuples = 0.0;
+    var buf = InvalidBuffer;
+    for (e in entries) {
+        let v = e.values;
+        let sign = state.signatureOf(v.vals, v.refs, v.nulls);
+        if (buf != InvalidBuffer) {
+            if (not state.hasRoom(BufferGetPage(buf))) {
+                MarkBufferDirty(buf);
+                ReleaseBuffer(buf);
+                buf = InvalidBuffer;
+            }
+        }
+        if (buf == InvalidBuffer) {
+            buf = BloomNewBuffer(index);
+            var fresh = BufferGetPage(buf);
+            BloomInitPage(edits: fresh, 0);
+        }
+        var p = BufferGetPage(buf);
+        if (not state.addItem(edits: p, e.tid, sign)) {
+            throw bloomError("could not add new bloom tuple to empty page", "blinsert.c", 104, "bloomBuildCallback");
+        }
+        tuples = tuples + 1.0;
+    }
+    if (buf != InvalidBuffer) {
+        MarkBufferDirty(buf);
+        ReleaseBuffer(buf);
+    }
+    var res = IndexBuildResult();
+    res.heapTuples = scan.reltuples;
+    res.indexTuples = tuples;
+    return res;
+}
+
+## Whether the tuple went into page `blk`, one that was not full.
+safe func bloomInsertInto(state: BloomState, blk: int, tid: int, sign: list[int]): bool {
+    let buf = ReadBuffer(state.index.br, blk);
+    var p = BufferGetPage(buf);
+    var done = false;
+    if (isUnused(p) or state.hasRoom(p)) {
+        if (isUnused(p)) { BloomInitPage(edits: p, 0); }
+        done = state.addItem(edits: p, tid, sign);
+        MarkBufferDirty(buf);
+    }
+    ReleaseBuffer(buf);
+    return done;
+}
+
+## blinsert.
+pub safe func blinsert(cache: SysCache, info: IndexRelInfo, index: Relation, vals: list[int], refs: list[Datum],
+        nulls: list[bool], tid: int): void {
+    ssiWritePage(index, -1);
+    let state = BloomState(cache, info, index);
+    let sign = state.signatureOf(vals, refs, nulls);
+    let metaBuf = ReadBuffer(index.br, BLOOM_METAPAGE_BLKNO);
+    var meta = BufferGetPage(metaBuf);
+    let first = getU16(meta, META_START);
+    let end = getU16(meta, META_END);
+    for (var n = first; n < end; n = n + 1) {
+        if (bloomInsertInto(state, getU32(meta, META_PAGES + 4 * n), tid, sign)) {
+            if (n != first) {
+                setU16(edits: meta, META_START, n);
+                MarkBufferDirty(metaBuf);
+            }
+            ReleaseBuffer(metaBuf);
+            return;
+        }
+    }
+    let buf = BloomNewBuffer(index);
+    var p = BufferGetPage(buf);
+    BloomInitPage(edits: p, 0);
+    if (not state.addItem(edits: p, tid, sign)) {
+        throw bloomError("could not add new bloom tuple to empty page", "blinsert.c", 324, "blinsert");
+    }
+    MarkBufferDirty(buf);
+    setU16(edits: meta, META_START, 0);
+    setU16(edits: meta, META_END, 1);
+    setU32(edits: meta, META_PAGES, BufferGetBlockNumber(buf));
+    MarkBufferDirty(metaBuf);
+    ReleaseBuffer(buf);
+    ReleaseBuffer(metaBuf);
+}
+
+# ---- scans
+
+pub class BloomScanDesc : IndexScanDesc {
+    let state: BloomState;
+
+    pub func constructor(info: IndexRelInfo, itupDesc: TupleDesc, state: BloomState) {
+        super(info, itupDesc);
+        self.state = state;
+    }
+
+    ## blgetbitmap: a match of signatures is no more than a sign that the row may match.
+    override pub safe modifier func getBitmap(edits tbm: TIDBitmap): bool {
+        let state = self.state;
+        var sign = state.emptySignature();
+        let keys = self.keys;
+        for (k in keys) {
+            if ((k.flags & SK_ISNULL) != 0) { return true; }
+            state.signValue(edits: sign, k.argWord, k.argRef, k.attno - 1);
+        }
+        # the words of the signature that are not 0
+        var at: list[int] = [];
+        var want: list[int] = [];
+        for (var i = 0; i < sign.length(); i = i + 1) {
+            if (sign[i] != 0) {
+                at.push(BLOOMTUPLEHDRSZ + 2 * i);
+                want.push(sign[i]);
+            }
+        }
+        let index = state.index;
+        let npages = index.br.nblocks;
+        for (var blk = BLOOM_HEAD_BLKNO; blk < npages; blk = blk + 1) {
+            let buf = ReadBuffer(index.br, blk);
+            let p = BufferGetPage(buf);
+            if (not isUnused(p)) {
+                let n = maxOffset(p);
+                for (var i = 0; i < n; i = i + 1) {
+                    let tuple = CONTENTS + i * state.tupleSize;
+                    var matches = true;
+                    for (var j = 0; j < at.length(); j = j + 1) {
+                        if ((getU16(p, tuple + at[j]) & want[j]) != want[j]) {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    if (matches) { tbm.add(tidAt(p, tuple)); }
+                }
+            }
+            ReleaseBuffer(buf);
+        }
+        return true;
+    }
+}
+
+## blbeginscan.
+pub safe func blbeginscan(cache: SysCache, info: IndexRelInfo, itupDesc: TupleDesc, heap: Relation, index: Relation,
+        edits slot: TupleTableSlot): IndexScanDesc {
+    let d = HeapSlotDeformer(heap.desc, heap.relid);
+    slot.setDeformer(d);
+    return BloomScanDesc(info, itupDesc, BloomState(cache, info, index));
+}
+
+# ---- vacuum
+
+## Whether `tid` is in the sorted list `dead`.
+func isAmongDead(dead: list[int], tid: int): bool {
+    var lo = 0;
+    var hi = dead.length();
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (dead[mid] < tid) { lo = mid + 1; } else { hi = mid; }
+    }
+    if (lo >= dead.length()) { return false; }
+    return dead[lo] == tid;
+}
+
+## blbulkdelete.
+pub safe func blbulkdelete(cache: SysCache, info: IndexRelInfo, index: Relation, dead: list[int]): float {
+    let state = BloomState(cache, info, index);
+    let size = state.tupleSize;
+    var removed = 0.0;
+    var notFull: list[int] = [];
+    let npages = index.br.nblocks;
+    for (var blk = BLOOM_HEAD_BLKNO; blk < npages; blk = blk + 1) {
+        let buf = ReadBuffer(index.br, blk);
+        var p = BufferGetPage(buf);
+        if (isUnused(p)) {
+            ReleaseBuffer(buf);
+            continue;
+        }
+        let n = maxOffset(p);
+        var kept = 0;
+        for (var i = 0; i < n; i = i + 1) {
+            let from_ = CONTENTS + i * size;
+            if (isAmongDead(dead, tidAt(p, from_))) {
+                removed = removed + 1.0;
+                continue;
+            }
+            if (kept != i) { moveBytes(edits: p, CONTENTS + kept * size, from_, size); }
+            kept = kept + 1;
+        }
+        setMaxOffset(edits: p, kept);
+        if (kept != 0 and state.hasRoom(p) and notFull.length() < BloomMetaBlockN) { notFull.push(blk); }
+        if (kept != n) {
+            if (kept == 0) { setU16(edits: p, OPAQUE + 2, getU16(p, OPAQUE + 2) | BLOOM_DELETED); }
+            PageSetLower(edits: p, CONTENTS + kept * size);
+            MarkBufferDirty(buf);
+        }
+        ReleaseBuffer(buf);
+    }
+    let metaBuf = ReadBuffer(index.br, BLOOM_METAPAGE_BLKNO);
+    var meta = BufferGetPage(metaBuf);
+    for (var i = 0; i < notFull.length(); i = i + 1) { setU32(edits: meta, META_PAGES + 4 * i, notFull[i]); }
+    setU16(edits: meta, META_START, 0);
+    setU16(edits: meta, META_END, notFull.length());
+    MarkBufferDirty(metaBuf);
+    ReleaseBuffer(metaBuf);
+    return removed;
+}
+
+## blvacuumcleanup: the unused pages go into the free space map, the tuples are counted.
+pub safe func blvacuumcleanup(index: Relation, removed: float): IndexBulkDeleteResult {
+    var stats = IndexBulkDeleteResult();
+    let npages = index.br.nblocks;
+    stats.numPages = npages;
+    stats.tuplesRemoved = removed;
+    for (var blk = BLOOM_HEAD_BLKNO; blk < npages; blk = blk + 1) {
+        let buf = ReadBuffer(index.br, blk);
+        let p = BufferGetPage(buf);
+        if (isUnused(p)) {
+            # RecordFreeIndexPage
+            RecordPageWithFreeSpace(index.br, blk, BLCKSZ - 1);
+            stats.pagesFree = stats.pagesFree + 1;
+        } else {
+            stats.numIndexTuples = stats.numIndexTuples + (maxOffset(p) as float);
+        }
+        ReleaseBuffer(buf);
+    }
+    FreeSpaceMapVacuum(index.br);
+    return stats;
+}

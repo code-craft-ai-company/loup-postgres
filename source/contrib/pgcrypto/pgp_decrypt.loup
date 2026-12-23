@@ -1,0 +1,615 @@
+@mode(host.dual)
+
+# Decryption. Upstream: contrib/pgcrypto/pgp-decrypt.c, pgp-pubdec.c and the reading half of pgp-compress.c.
+
+from common.deflate import (DEFLATE_RAW, DEFLATE_ZLIB, Inflater);
+from contrib.pgcrypto.pgp_context import (PgpContext);
+from contrib.pgcrypto.pgp_filter import (DecryptFilter, ListSource, PGP_COMPR_BZIP2, PGP_COMPR_NONE, PGP_COMPR_ZIP,
+    PGP_COMPR_ZLIB, PGP_MAX_KEY, PGP_PKT_COMPRESSED_DATA, PGP_PKT_LITERAL_DATA, PGP_PKT_MARKER, PGP_PKT_MDC,
+    PGP_PKT_PUBENCRYPTED_SESSKEY, PGP_PKT_SYMENCRYPTED_DATA, PGP_PKT_SYMENCRYPTED_DATA_MDC,
+    PGP_PKT_SYMENCRYPTED_SESSKEY, PKT_CONTEXT, PacketHead, PacketReader, PgpCfb, PullFilter, pgpSha1,
+    pgp_expect_packet_end, pgp_get_cipher_block_size, pgp_get_cipher_key_size, pgp_skip_packet, pullByte, pullFixed,
+    pullMax, s2kDecodeCount);
+from contrib.pgcrypto.pgp_mpi import (PgpMpi, pgp_elgamal_decrypt, pgp_mpi_read, pgp_rsa_decrypt);
+from contrib.pgcrypto.pgp_pubkey import (PGP_PUB_ELG_ENCRYPT, PGP_PUB_RSA_ENCRYPT, PGP_PUB_RSA_ENCRYPT_SIGN,
+    PgpPubKey);
+from contrib.pgcrypto.px import (PXE_BUG, PXE_PGP_CORRUPT_DATA, PXE_PGP_KEY_TOO_BIG, PXE_PGP_NOT_TEXT,
+    PXE_PGP_UNKNOWN_PUBALGO, PXE_PGP_UNSUPPORTED_COMPR, PXE_PGP_WRONG_KEY);
+from contrib.pgcrypto.px_digest import (PxMd);
+
+# ---------------------------------------------------------------- filters
+
+## prefix_init: reads the random bytes and the two that repeat the last of them. A mistake there is told at the end only
+## (Mister and Zuccherato's attack).
+safe func readPrefix(edits ctx: PgpContext, edits src: PullFilter): int {
+    let len = pgp_get_cipher_block_size(ctx.cipherAlgo);
+    var buf: list[int] = [];
+    let res = pullMax(edits: src, len + 2, edits: buf);
+    if (res < 0) { return res; }
+    if (res != len + 2) {
+        src.note("prefix_init: short read");
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    if (buf[len - 2] != buf[len] or buf[len - 1] != buf[len + 1]) {
+        src.note("prefix_init: corrupt prefix");
+        ctx.corruptPrefix = true;
+    }
+    return 0;
+}
+
+## mdc_filter: digests what goes through, up to the packet with the digest.
+class MdcFilter : PullFilter {
+    var src: PullFilter;
+    var ctx: PgpContext;
+
+    pub func constructor(src: PullFilter, ctx: PgpContext) {
+        super(src.dbg);
+        self.src = src;
+        self.ctx = ctx;
+    }
+
+    override pub safe modifier func pull(len: int, edits out: list[int]): int {
+        let before = out.length();
+        let res = self.src.pull(len, edits: out);
+        if (self.ctx.useMdcBuf or self.ctx.inMdcPacket or res < 0) { return res; }
+        if (res == 0) {
+            self.dbg.add("mdc_read: unexpected eof");
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        let md: PxMd = self.ctx.mdcMd!;
+        md.updateRange(out, before, before + res);
+        return res;
+    }
+}
+
+## mdc_finish
+safe func mdcFinish(edits ctx: PgpContext, edits src: PullFilter, len: int): int {
+    if (ctx.useMdcBuf) { return PXE_BUG; }
+    if (len != 20) { return PXE_PGP_CORRUPT_DATA; }
+    ctx.inMdcPacket = true;
+    var data: list[int] = [];
+    let res = pullMax(edits: src, len, edits: data);
+    if (res < 0) { return res; }
+    if (res == 0) {
+        src.note("no mdc");
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    if (res != 20) {
+        src.note("mdc_finish: read failed, res=" + res.to_string());
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    let md: PxMd = ctx.mdcMd!;
+    let hash = md.finish();
+    if (not sameBytes(hash, 0, data, 0, 20)) {
+        src.note("mdc_finish: mdc failed");
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    return 0;
+}
+
+func sameBytes(a: list[int], at: int, b: list[int], bt: int, n: int): bool {
+    if (a.length() < at + n or b.length() < bt + n) { return false; }
+    for (var i = 0; i < n; i = i + 1) {
+        if (a[at + i] != b[bt + i]) { return false; }
+    }
+    return true;
+}
+
+## mdcbuf_filter: for a packet without a length, whose last 22 bytes are the packet with the digest.
+class MdcBufFilter : PullFilter {
+    var src: PullFilter;
+    var ctx: PgpContext;
+    var eof: bool = false;
+    var ready: list[int] = [];
+    var at: int = 0;
+    var tail: list[int] = [];
+
+    pub func constructor(src: PullFilter, ctx: PgpContext) {
+        super(src.dbg);
+        self.src = src;
+        self.ctx = ctx;
+    }
+
+    ## mdcbuf_finish
+    safe modifier func finish(): int {
+        self.eof = true;
+        if (self.tail.length() < 2 or self.tail[0] != 211 or self.tail[1] != 20) {
+            self.dbg.add("mdcbuf_finish: bad MDC pkt hdr");
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        let md: PxMd = self.ctx.mdcMd!;
+        md.updateRange(self.tail, 0, 2);
+        let hash = md.finish();
+        if (not sameBytes(hash, 0, self.tail, 2, 20)) {
+            self.dbg.add("mdcbuf_finish: MDC does not match");
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        return 0;
+    }
+
+    ## mdcbuf_refill
+    safe modifier func refill(): int {
+        let avail = self.ready.length() - self.at;
+        self.ready = self.ready.slice(self.at, self.ready.length());
+        self.at = 0;
+        var all: list[int] = [];
+        for (var i = 0; i < self.tail.length(); i = i + 1) { all.push(self.tail[i]); }
+        let res = self.src.pull(8192 + 22 - avail - all.length(), edits: all);
+        if (res < 0) { return res; }
+        if (res == 0) { return self.finish(); }
+        var keep = all.length();
+        if (keep > 22) { keep = 22; }
+        let first = all.length() - keep;
+        for (var i = 0; i < first; i = i + 1) { self.ready.push(all[i]); }
+        let md: PxMd = self.ctx.mdcMd!;
+        md.updateRange(all, 0, first);
+        self.tail = all.slice(first, all.length());
+        return 0;
+    }
+
+    override pub safe modifier func pull(len: int, edits out: list[int]): int {
+        if (not self.eof and len > self.ready.length() - self.at) {
+            let res = self.refill();
+            if (res < 0) { return res; }
+        }
+        var n = self.ready.length() - self.at;
+        if (len < n) { n = len; }
+        for (var i = 0; i < n; i = i + 1) { out.push(self.ready[self.at + i]); }
+        self.at = self.at + n;
+        return n;
+    }
+}
+
+## decompress_filter
+class DecompressFilter : PullFilter {
+    var src: PullFilter;
+    var inflater: Inflater;
+    var ready: list[int] = [];
+    var at: int = 0;
+    var checked: bool = false;
+
+    pub func constructor(src: PullFilter, algo: int) {
+        super(src.dbg);
+        self.src = src;
+        self.inflater = inflaterFor(algo);
+    }
+
+    override pub safe modifier func pull(len: int, edits out: list[int]): int {
+        while (true) {
+            if (self.inflater.done() and not self.checked and self.ready.length() - self.at <= 8192) {
+                # The stream has ended: read once more, so that the digest behind it is looked at.
+                self.checked = true;
+                var more: list[int] = [];
+                let res = self.src.pull(1, edits: more);
+                if (res < 0) { return res; }
+                if (res > 0) {
+                    self.dbg.add("decompress_read: extra bytes after end of stream");
+                    return PXE_PGP_CORRUPT_DATA;
+                }
+            }
+            var n = self.ready.length() - self.at;
+            if (n > 0) {
+                if (n > 8192) { n = 8192; }
+                if (len < n) { n = len; }
+                for (var i = 0; i < n; i = i + 1) { out.push(self.ready[self.at + i]); }
+                self.at = self.at + n;
+                return n;
+            }
+            if (self.inflater.done()) { return 0; }
+            var packed: list[int] = [];
+            let res = self.src.pull(8192, edits: packed);
+            if (res < 0) { return res; }
+            let good = self.inflater.write(packed);
+            self.ready = self.inflater.take();
+            self.at = 0;
+            if (not good) {
+                self.dbg.add("decompress_read: inflate error: -3");
+                return PXE_PGP_CORRUPT_DATA;
+            }
+            if (res == 0 and not self.inflater.done()) {
+                self.dbg.add("decompress_read: inflate error: -5");
+                return PXE_PGP_CORRUPT_DATA;
+            }
+        }
+        return 0;
+    }
+}
+
+func inflaterFor(algo: int): Inflater {
+    if (algo == PGP_COMPR_ZIP) { return Inflater(DEFLATE_RAW); }
+    return Inflater(DEFLATE_ZLIB);
+}
+
+# ---------------------------------------------------------------- the session key
+
+## decrypt_key
+safe func decryptKey(edits ctx: PgpContext, data: list[int]): int {
+    let key = ctx.s2k.key;
+    let cfb = PgpCfb(ctx.s2kCipherAlgo, key, false, []);
+    if (cfb.err < 0) { return cfb.err; }
+    var plain: list[int] = [];
+    cfb.process(data, 0, false, edits: plain);
+    let algo = plain[0];
+    let len = plain.length() - 1;
+    ctx.sessKey = plain.slice(1, plain.length());
+    ctx.cipherAlgo = algo;
+    let want = pgp_get_cipher_key_size(algo);
+    if (want != len) {
+        ctx.dbg.add("sesskey bad len: algo=" + algo.to_string() + ", expected=" + want.to_string() + ", got="
+            + len.to_string());
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    return 0;
+}
+
+## parse_symenc_sesskey
+safe func parseSymencSesskey(edits ctx: PgpContext, edits src: PullFilter): int {
+    let ver = pullByte(edits: src);
+    if (ver < 0) { return ver; }
+    let algo = pullByte(edits: src);
+    if (algo < 0) { return algo; }
+    ctx.s2kCipherAlgo = algo;
+    if (ver != 4) {
+        src.note("bad key pkt ver");
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    let s2k = ctx.s2k;
+    var res = s2k.read(edits: src);
+    if (res < 0) { return res; }
+    ctx.s2kMode = s2k.mode;
+    ctx.s2kCount = s2kDecodeCount(s2k.iter);
+    ctx.s2kDigestAlgo = s2k.digestAlgo;
+    let password = ctx.symKey;
+    res = s2k.process(algo, password);
+    if (res < 0) { return res; }
+    var data: list[int] = [];
+    res = pullMax(edits: src, PGP_MAX_KEY + 2, edits: data);
+    if (res < 0) { return res; }
+    if (res == 0) {
+        # No key of its own: the password's key is the session key.
+        let key = s2k.key;
+        ctx.sessKey = key;
+        ctx.cipherAlgo = algo;
+        ctx.useSessKey = false;
+        return 0;
+    }
+    if (res < 17 or res > PGP_MAX_KEY + 1) {
+        src.note("expect key, but bad data");
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    ctx.useSessKey = true;
+    return decryptKey(edits: ctx, data);
+}
+
+## check_eme_pkcs1_v15: where the message begins, or -1.
+func checkPkcs1(data: list[int]): int {
+    let n = data.length();
+    if (n < 10 or data[0] != 2) { return -1; }
+    var p = 1;
+    while (p < n and data[p] != 0) { p = p + 1; }
+    if (p == n or p - 1 < 8) { return -1; }
+    return p + 1;
+}
+
+## decrypt_elgamal and decrypt_rsa
+safe func decryptSecmsg(edits pk: PgpPubKey, algo: int, edits pkt: PullFilter, edits out: list[PgpMpi]): int {
+    var c: list[PgpMpi] = [];
+    let open = pk.open;
+    let secret = pk.secret;
+    if (algo == PGP_PUB_ELG_ENCRYPT) {
+        if (pk.algo != PGP_PUB_ELG_ENCRYPT) { return PXE_PGP_WRONG_KEY; }
+        var res = pgp_mpi_read(edits: pkt, edits: c);
+        if (res < 0) { return res; }
+        res = pgp_mpi_read(edits: pkt, edits: c);
+        if (res < 0) { return res; }
+        return pgp_elgamal_decrypt(edits: pkt.dbg, open, secret, c, edits: out);
+    }
+    if (algo != PGP_PUB_RSA_ENCRYPT and algo != PGP_PUB_RSA_ENCRYPT_SIGN) { return PXE_PGP_UNKNOWN_PUBALGO; }
+    if (pk.algo != PGP_PUB_RSA_ENCRYPT and pk.algo != PGP_PUB_RSA_ENCRYPT_SIGN) { return PXE_PGP_WRONG_KEY; }
+    let res = pgp_mpi_read(edits: pkt, edits: c);
+    if (res < 0) { return res; }
+    return pgp_rsa_decrypt(edits: pkt.dbg, open, secret, c[0], edits: out);
+}
+
+## pgp_parse_pubenc_sesskey
+safe func parsePubencSesskey(edits ctx: PgpContext, edits pkt: PullFilter): int {
+    if (ctx.pubKey == None) {
+        pkt.note("no pubkey?");
+        return PXE_BUG;
+    }
+    let pk: PgpPubKey = ctx.pubKey!;
+    let ver = pullByte(edits: pkt);
+    if (ver < 0) { return ver; }
+    if (ver != 3) {
+        pkt.note("unknown pubenc_sesskey pkt ver=" + ver.to_string());
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    var keyId: list[int] = [];
+    var res = pullFixed(edits: pkt, 8, edits: keyId);
+    if (res < 0) { return res; }
+    if (not sameBytes(keyId, 0, [0, 0, 0, 0, 0, 0, 0, 0], 0, 8) and not sameBytes(keyId, 0, pk.keyId, 0, 8)) {
+        pkt.note("key_id's does not match");
+        return PXE_PGP_WRONG_KEY;
+    }
+    let algo = pullByte(edits: pkt);
+    if (algo < 0) { return algo; }
+    var found: list[PgpMpi] = [];
+    res = decryptSecmsg(edits: pk, algo, edits: pkt, edits: found);
+    if (res < 0) { return res; }
+    let m = found[0].data;
+    let at = checkPkcs1(m);
+    if (at < 0) {
+        pkt.note("check_eme_pkcs1_v15 failed");
+        return PXE_PGP_WRONG_KEY;
+    }
+    # control_cksum
+    let end = m.length();
+    if (end - at < 3) { return PXE_PGP_WRONG_KEY; }
+    var sum = 0;
+    for (var i = at + 1; i < end - 2; i = i + 1) { sum = sum + m[i]; }
+    if ((sum & 65535) != m[end - 2] * 256 + m[end - 1]) {
+        pkt.note("pubenc cksum failed");
+        return PXE_PGP_WRONG_KEY;
+    }
+    let len = end - at - 3;
+    if (len > PGP_MAX_KEY) {
+        pkt.note("incorrect session key length=" + len.to_string());
+        return PXE_PGP_KEY_TOO_BIG;
+    }
+    ctx.cipherAlgo = m[at];
+    ctx.sessKey = m.slice(at + 1, end - 2);
+    return pgp_expect_packet_end(edits: pkt);
+}
+
+# ---------------------------------------------------------------- the data
+
+## copy_crlf: "\r\n" becomes "\n". Whether a "\r" at the end of `data` waits for what comes next.
+func copyCrlf(data: list[int], gotCr: bool, edits dst: list[int]): bool {
+    if (gotCr and data[0] != 10) { dst.push(13); }
+    let n = data.length();
+    var i = 0;
+    while (i < n) {
+        if (data[i] == 13) {
+            if (i + 1 == n) { return true; }
+            if (data[i + 1] == 10) { i = i + 1; }
+        }
+        dst.push(data[i]);
+        i = i + 1;
+    }
+    return false;
+}
+
+func typeText(type_: int): string {
+    let one = [type_];
+    return bytesFromInts(one).toString();
+}
+
+## parse_literal_data
+safe func parseLiteralData(edits ctx: PgpContext, edits dst: list[int], edits pkt: PullFilter): int {
+    let kind = pullByte(edits: pkt);
+    if (kind < 0) { return kind; }
+    var nameLen = pullByte(edits: pkt);
+    if (nameLen < 0) { return nameLen; }
+    while (nameLen > 0) {
+        var name: list[int] = [];
+        let res = pkt.pull(nameLen, edits: name);
+        if (res < 0) { return res; }
+        if (res == 0) { break; }
+        nameLen = nameLen - res;
+    }
+    var date: list[int] = [];
+    if (nameLen > 0 or pullMax(edits: pkt, 4, edits: date) != 4) {
+        pkt.note("parse_literal_data: unexpected eof");
+        return PXE_PGP_CORRUPT_DATA;
+    }
+    # Told at the end only: the type is not trusted before the digest is checked.
+    if (ctx.textMode and kind != 116 and kind != 117) {
+        pkt.note("parse_literal_data: data type=" + typeText(kind));
+        ctx.unexpectedBinary = true;
+    }
+    ctx.unicodeMode = kind == 117;
+    var gotCr = false;
+    while (true) {
+        if (ctx.textMode and ctx.convertCrlf) {
+            var part: list[int] = [];
+            let res = pkt.pull(32768, edits: part);
+            if (res < 0) { return res; }
+            if (res == 0) { break; }
+            gotCr = copyCrlf(part, gotCr, edits: dst);
+        } else {
+            let res = pkt.pull(32768, edits: dst);
+            if (res < 0) { return res; }
+            if (res == 0) { break; }
+        }
+    }
+    if (gotCr) { dst.push(13); }
+    return 0;
+}
+
+## parse_compressed_data
+safe func parseCompressedData(edits ctx: PgpContext, edits dst: list[int], edits pkt: PullFilter): int {
+    let kind = pullByte(edits: pkt);
+    if (kind < 0) { return kind; }
+    ctx.compressAlgo = kind;
+    if (kind == PGP_COMPR_NONE) { return processDataPackets(edits: ctx, edits: dst, edits: pkt, false, false); }
+    if (kind == PGP_COMPR_ZIP or kind == PGP_COMPR_ZLIB) {
+        let open = DecompressFilter(pkt, kind);
+        let src: PullFilter = open;
+        return processDataPackets(edits: ctx, edits: dst, edits: src, false, false);
+    }
+    if (kind == PGP_COMPR_BZIP2) {
+        pkt.note("parse_compressed_data: bzip2 unsupported");
+        # Told at the end; the packet is read, so that the digest is looked at.
+        ctx.unsupportedCompr = true;
+        return pgp_skip_packet(edits: pkt);
+    }
+    pkt.note("parse_compressed_data: unknown compr type");
+    return PXE_PGP_CORRUPT_DATA;
+}
+
+func dataPacketReader(edits ctx: PgpContext, src: PullFilter, len: int, kind: int, needMdc: bool): PullFilter {
+    if (needMdc and kind == PKT_CONTEXT) {
+        safe { ctx.useMdcBuf = true; }
+        let buffered = MdcBufFilter(src, ctx);
+        let up: PullFilter = buffered;
+        return up;
+    }
+    let plain = PacketReader(src, len, kind);
+    let up: PullFilter = plain;
+    return up;
+}
+
+## process_data_packets
+safe func processDataPackets(edits ctx: PgpContext, edits dst: list[int], edits src: PullFilter, allowCompr: bool,
+    needMdc: bool): int {
+    var gotData = false;
+    var gotMdc = false;
+    let head = PacketHead();
+    while (true) {
+        var res = head.read(edits: src, true);
+        if (res < 0) { return res; }
+        if (res == 0) { break; }
+        if (gotMdc) {
+            src.note("process_data_packets: data after mdc");
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        let pkt = dataPacketReader(edits: ctx, src, head.len, res, needMdc);
+        if (head.tag == PGP_PKT_LITERAL_DATA) {
+            gotData = true;
+            res = parseLiteralData(edits: ctx, edits: dst, edits: pkt);
+        } else if (head.tag == PGP_PKT_COMPRESSED_DATA) {
+            if (not allowCompr) {
+                src.note("process_data_packets: unexpected compression");
+                return PXE_PGP_CORRUPT_DATA;
+            }
+            if (gotData) {
+                src.note("process_data_packets: only one cmpr pkt allowed");
+                return PXE_PGP_CORRUPT_DATA;
+            }
+            gotData = true;
+            res = parseCompressedData(edits: ctx, edits: dst, edits: pkt);
+        } else if (head.tag == PGP_PKT_MDC) {
+            if (not needMdc) {
+                src.note("process_data_packets: unexpected MDC");
+                return PXE_PGP_CORRUPT_DATA;
+            }
+            res = mdcFinish(edits: ctx, edits: pkt, head.len);
+            if (res >= 0) { gotMdc = true; }
+        } else {
+            src.note("process_data_packets: unexpected pkt tag=" + head.tag.to_string());
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        if (res < 0) { return res; }
+    }
+    var res = 0;
+    if (not gotData) {
+        src.note("process_data_packets: no data");
+        res = PXE_PGP_CORRUPT_DATA;
+    }
+    if (needMdc and not gotMdc and not ctx.useMdcBuf) {
+        src.note("process_data_packets: got no mdc");
+        res = PXE_PGP_CORRUPT_DATA;
+    }
+    return res;
+}
+
+## parse_symenc_data and parse_symenc_mdc_data
+safe func parseSymencData(edits ctx: PgpContext, edits pkt: PullFilter, edits dst: list[int], mdc: bool): int {
+    if (mdc) {
+        let ver = pullByte(edits: pkt);
+        if (ver < 0) { return ver; }
+        if (ver != 1) {
+            pkt.note("parse_symenc_mdc_data: pkt ver != 1");
+            return PXE_PGP_CORRUPT_DATA;
+        }
+    }
+    let key = ctx.sessKey;
+    let cfb = PgpCfb(ctx.cipherAlgo, key, not mdc, []);
+    if (cfb.err < 0) { return cfb.err; }
+    let plain = DecryptFilter(pkt, cfb);
+    if (mdc) {
+        let md = pgpSha1();
+        ctx.mdcMd = Some(md);
+        let checked = MdcFilter(plain, ctx);
+        let src: PullFilter = checked;
+        let res = readPrefix(edits: ctx, edits: src);
+        if (res < 0) { return res; }
+        return processDataPackets(edits: ctx, edits: dst, edits: src, true, true);
+    }
+    let src: PullFilter = plain;
+    let res = readPrefix(edits: ctx, edits: src);
+    if (res < 0) { return res; }
+    return processDataPackets(edits: ctx, edits: dst, edits: src, true, false);
+}
+
+## One packet of the message; `got` tells whether there were a key and data before.
+class GotParts {
+    pub var key: bool = false;
+    pub var data: bool = false;
+
+    pub func constructor() { }
+}
+
+safe func decryptPacket(edits ctx: PgpContext, edits pkt: PullFilter, tag: int, edits got: GotParts,
+    edits dst: list[int]): int {
+    if (tag == PGP_PKT_MARKER) { return pgp_skip_packet(edits: pkt); }
+    if (tag == PGP_PKT_PUBENCRYPTED_SESSKEY) {
+        let res = parsePubencSesskey(edits: ctx, edits: pkt);
+        got.key = true;
+        return res;
+    }
+    if (tag == PGP_PKT_SYMENCRYPTED_SESSKEY) {
+        if (got.key) {
+            pkt.note("pgp_decrypt: using first of several keys");
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        got.key = true;
+        return parseSymencSesskey(edits: ctx, edits: pkt);
+    }
+    if (tag == PGP_PKT_SYMENCRYPTED_DATA or tag == PGP_PKT_SYMENCRYPTED_DATA_MDC) {
+        let mdc = tag == PGP_PKT_SYMENCRYPTED_DATA_MDC;
+        if (not got.key) {
+            pkt.note("pgp_decrypt: have data but no key");
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        if (got.data) {
+            if (mdc) {
+                pkt.note("pgp_decrypt: several data pkts not supported");
+            } else {
+                pkt.note("pgp_decrypt: got second data packet");
+            }
+            return PXE_PGP_CORRUPT_DATA;
+        }
+        got.data = true;
+        ctx.disableMdc = not mdc;
+        return parseSymencData(edits: ctx, edits: pkt, edits: dst, mdc);
+    }
+    pkt.note("pgp_decrypt: unknown tag: 0x" + hexTwo(tag));
+    return PXE_PGP_CORRUPT_DATA;
+}
+
+func hexTwo(v: int): string {
+    let digits = "0123456789abcdef";
+    return digits.substring(v / 16, v / 16 + 1) + digits.substring(v % 16, v % 16 + 1);
+}
+
+## pgp_decrypt
+pub safe func pgp_decrypt(edits ctx: PgpContext, message: list[int], edits dst: list[int]): int {
+    let whole = ListSource(ctx.dbg, message);
+    let src: PullFilter = whole;
+    let got = GotParts();
+    let head = PacketHead();
+    while (true) {
+        let kind = head.read(edits: src, false);
+        if (kind < 0) { return kind; }
+        if (kind == 0) { break; }
+        let reader = PacketReader(src, head.len, kind);
+        let pkt: PullFilter = reader;
+        let res = decryptPacket(edits: ctx, edits: pkt, head.tag, edits: got, edits: dst);
+        if (res < 0) { return res; }
+    }
+    if (not got.data or ctx.corruptPrefix) { return PXE_PGP_CORRUPT_DATA; }
+    if (ctx.unsupportedCompr) { return PXE_PGP_UNSUPPORTED_COMPR; }
+    if (ctx.unexpectedBinary) { return PXE_PGP_NOT_TEXT; }
+    return 0;
+}
