@@ -1,0 +1,544 @@
+@mode(host.dual)
+
+# The trigrams that the texts matching a regular expression have. Upstream: contrib/pg_trgm/trgm_regexp.c, whose head
+# comment describes the four stages:
+#   1. compile the expression to an NFA, whose arcs are labelled with colors (sets of interchangeable characters);
+#   2. expand it to a graph whose arcs are labelled with trigrams of colors: a state is one of the NFA with the last two
+#      colors read before it;
+#   3. choose which color trigrams to look for: those that stand for too many or too common trigrams are dropped, which
+#      merges the states that their arcs connect;
+#   4. pack the graph.
+
+from backend.regex.regcomp import (pg_regcomp);
+from backend.regex.regerror import (pg_regerror);
+from backend.regex.regexport import (RegexArcs, pg_reg_colorisbegin, pg_reg_colorisend, pg_reg_getcharacters,
+    pg_reg_getfinalstate, pg_reg_getinitialstate, pg_reg_getnumcharacters, pg_reg_getnumcolors, pg_reg_getoutarcs);
+from backend.regex.regguts import (REG_ADVANCED, REG_ICASE, REG_NOSUB, Regex, RegexError);
+from backend.utils.adt.regexp import (pg_mb2wchar);
+from backend.utils.errcodes import (ERRCODE_INVALID_REGULAR_EXPRESSION);
+from backend.utils.error.elog import (PgError, makeError);
+from common.ryu_common import (double_to_bits);
+from port.qsort import (pg_qsort_perm_by_key);
+
+const MAX_EXPANDED_STATES: int = 128;
+const MAX_EXPANDED_ARCS: int = 1024;
+const MAX_TRGM_COUNT: int = 256;
+const WISH_TRGM_PENALTY: float = 16.0;
+const COLOR_COUNT_LIMIT: int = 256;
+
+const COLOR_UNKNOWN: int = -3;
+const COLOR_BLANK: int = -4;
+
+const TSTATE_INIT: int = 1;
+const TSTATE_FIN: int = 2;
+const TSTATE_BOTH: int = 3;
+
+const CH_SPACE: int = 32;
+
+## The penalty of a trigram by where it is blank ("aaa", "aa ", "a a", "a  ", " aa", " a ", "  a", "   ").
+func blankPenalty(kind: int): float {
+    let table = [1.0, 3.5, 0.0, 0.0, 4.2, 2.1, 25.0, 0.0];
+    return float4Sum(table[kind], 0.0);
+}
+
+## float4 addition.
+func float4Sum(a: float, b: float): float {
+    let f: float32 = (a + b) as float32;
+    return f as float;
+}
+
+func float4Product(a: float, b: float): float {
+    let f: float32 = (a * b) as float32;
+    return f as float;
+}
+
+# ---------------------------------------------------------------- the packed graph
+
+## TrgmPackedGraph: state 0 is the initial one, state 1 the final one.
+pub class TrgmGraph {
+    ## The number of trigrams of each color trigram; the trigrams are in that order.
+    pub var groups: list[int] = [];
+    ## The arcs, in the order of their sources: arcFirst[s] is the first of state s.
+    pub var arcFirst: list[int] = [];
+    pub var arcTarget: list[int] = [];
+    pub var arcTrgm: list[int] = [];
+
+    pub func constructor() { }
+}
+
+## What a regular expression needs; `known` is false when no trigram is certain.
+pub class RegexTrigrams {
+    pub var known: bool = false;
+    pub var trgms: list[int] = [];
+    pub var graph: TrgmGraph;
+
+    pub func constructor() { self.graph = TrgmGraph(); }
+}
+
+func anyChecked(check: list[bool], start: int, n: int): bool {
+    for (var i = start; i < start + n; i = i + 1) { if (check[i]) { return true; } }
+    return false;
+}
+
+## trigramsMatchGraph: whether the final state can be reached with the trigrams that `check` says are there.
+pub func trigramsMatchGraph(g: TrgmGraph, check: list[bool]): bool {
+    var active: list[bool] = [];
+    var at = 0;
+    for (n in g.groups) {
+        active.push(anyChecked(check, at, n));
+        at = at + n;
+    }
+    var seen: list[bool] = [];
+    for (var s = 0; s + 1 < g.arcFirst.length(); s = s + 1) { seen.push(s == 0); }
+    var queue: list[int] = [0];
+    var next = 0;
+    while (next < queue.length()) {
+        let s = queue[next];
+        next = next + 1;
+        for (var a = g.arcFirst[s]; a < g.arcFirst[s + 1]; a = a + 1) {
+            if (not active[g.arcTrgm[a]]) { continue; }
+            let t = g.arcTarget[a];
+            if (t == 1) { return true; }
+            if (not seen[t]) {
+                seen[t] = true;
+                queue.push(t);
+            }
+        }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- keys of states
+
+# TrgmStateKey, a prefix of two colors and an NFA state, is one number: 17 bits for each color, the state above.
+
+func stateKey(c0: int, c1: int, nstate: int): int { return (nstate << 34) | ((c0 + 8) << 17) | (c1 + 8); }
+
+func keyFirst(key: int): int { return ((key >> 17) & 131071) - 8; }
+func keySecond(key: int): int { return (key & 131071) - 8; }
+func keyState(key: int): int { return key >> 34; }
+
+## Whether every exact prefix that fits key `b` fits key `a` (the same NFA state and prefixContains).
+func keyCovers(a: int, b: int): bool {
+    if (keyState(a) != keyState(b)) { return false; }
+    if (keySecond(a) == COLOR_UNKNOWN) { return true; }
+    if (keyFirst(a) == COLOR_UNKNOWN) { return keySecond(a) == keySecond(b); }
+    return a == b;
+}
+
+## validArcLabel: whether the key's prefix and then `co` make a trigram.
+func validArcLabel(key: int, co: int): bool {
+    let c0 = keyFirst(key);
+    let c1 = keySecond(key);
+    if (c0 == COLOR_UNKNOWN) { return false; }
+    if (c0 == COLOR_BLANK and c1 == COLOR_BLANK and co == COLOR_BLANK) { return false; }
+    # a word character, a blank and anything is no trigram that a text has
+    return c0 == COLOR_BLANK or c1 != COLOR_BLANK;
+}
+
+# A color trigram is one number that sorts as upstream's memcmp of its three (little-endian) colors does.
+
+func colorRank(co: int): int {
+    if (co == COLOR_BLANK) { return 64767; }
+    return ((co & 255) << 8) | (co >> 8);
+}
+
+func rankColor(r: int): int {
+    if (r == 64767) { return COLOR_BLANK; }
+    return ((r & 255) << 8) | (r >> 8);
+}
+
+func trgmKey(c0: int, c1: int, c2: int): int { return (colorRank(c0) << 32) | (colorRank(c1) << 16) | colorRank(c2); }
+
+func trgmColor(key: int, i: int): int { return rankColor((key >> (16 * (2 - i))) & 65535); }
+
+# ---------------------------------------------------------------- the analysis
+
+## TrgmNFA.
+class RegexAnalysis {
+    let re: Regex;
+    # the colors (TrgmColorInfo)
+    var expandable: list[bool] = [];
+    var hasNonWord: list[bool] = [];
+    var wordChars: list[list[int]] = [];
+    # the states (TrgmState)
+    var numbers: dict[int, int] = {};
+    var keys: list[int] = [];
+    var flags: list[int] = [];
+    var parents: list[int] = [];
+    var tentParents: list[int] = [];
+    var tentFlags: list[int] = [];
+    ## The enter keys of the state being processed, and those still to look at.
+    var enterKeys: list[int] = [];
+    var keysQueue: list[int] = [];
+    # the arcs (TrgmArc): the number of the color trigram is an index of trgmKeys after chooseTrgms
+    var arcSource: list[int] = [];
+    var arcTarget: list[int] = [];
+    var arcKey: list[int] = [];
+    # the color trigrams (ColorTrgmInfo), in the order of their colors
+    var trgmKeys: list[int] = [];
+    var trgmCounts: list[int] = [];
+    var penalties: list[float] = [];
+    var expanded: list[bool] = [];
+    var trgmArcs: list[list[int]] = [];
+
+    pub func constructor(re: Regex) { self.re = re; }
+
+    # ---- stage 1
+
+    ## getColorInfo. A character that is not in lower case is left out: the expression was compiled for any case, so
+    ## that its lower case is of the same color.
+    modifier func readColors(): void {
+        for (var co = 0; co < pg_reg_getnumcolors(self.re); co = co + 1) {
+            let n = pg_reg_getnumcharacters(self.re, co);
+            var words: list[int] = [];
+            var nonWord = false;
+            let known = n >= 0 and n <= COLOR_COUNT_LIMIT;
+            if (known and n > 0) {
+                for (c in pg_reg_getcharacters(self.re, co)) {
+                    if (c == 0 or (c >= 65 and c <= 90)) { continue; }
+                    if ((c >= 97 and c <= 122) or (c >= 48 and c <= 57)) { words.push(c); } else { nonWord = true; }
+                }
+            }
+            self.expandable.push(known);
+            self.hasNonWord.push(nonWord);
+            self.wordChars.push(words);
+        }
+    }
+
+    # ---- stage 2
+
+    ## getState: the number of the state with this key, a new one when there is none.
+    modifier func stateOf(key: int): int {
+        if (self.numbers.contains(key)) { return self.numbers[key]; }
+        let n = self.keys.length();
+        self.numbers[key] = n;
+        self.keys.push(key);
+        self.flags.push(0);
+        self.parents.push(-1);
+        self.tentParents.push(-1);
+        self.tentFlags.push(0);
+        return n;
+    }
+
+    modifier func queueKey(c0: int, c1: int, nstate: int): void { self.keysQueue.push(stateKey(c0, c1, nstate)); }
+
+    ## Whether an enter key covers `key`; removes those that it covers.
+    modifier func alreadyEntered(key: int): bool {
+        var kept: list[int] = [];
+        let old = self.enterKeys;
+        for (var i = 0; i < old.length(); i = i + 1) {
+            if (keyCovers(old[i], key)) {
+                for (var j = i; j < old.length(); j = j + 1) { kept.push(old[j]); }
+                self.enterKeys = kept;
+                return true;
+            }
+            if (not keyCovers(key, old[i])) { kept.push(old[i]); }
+        }
+        kept.push(key);
+        self.enterKeys = kept;
+        return false;
+    }
+
+    ## addKey: `key` can be reached from state `s` without a certain trigram; queue the keys that can be, too, from it.
+    modifier func addKey(s: int, key: int): void {
+        if (self.alreadyEntered(key)) { return; }
+        if (keyState(key) == pg_reg_getfinalstate(self.re)) {
+            self.flags[s] = self.flags[s] | TSTATE_FIN;
+            return;
+        }
+        let arcs: RegexArcs = pg_reg_getoutarcs(self.re, keyState(key));
+        for (var i = 0; i < arcs.co.length(); i = i + 1) {
+            let co = arcs.co[i];
+            let to = arcs.to[i];
+            if (pg_reg_colorisbegin(self.re, co)) {
+                # the start of a line is one of a word
+                self.queueKey(COLOR_BLANK, COLOR_BLANK, to);
+            } else if (co < 0 or pg_reg_colorisend(self.re, co) or not self.expandable[co]) {
+                self.queueKey(COLOR_UNKNOWN, COLOR_UNKNOWN, to);
+            } else {
+                if (self.hasNonWord[co] and not validArcLabel(key, COLOR_BLANK)) {
+                    self.queueKey(COLOR_BLANK, COLOR_BLANK, to);
+                }
+                if (self.wordChars[co].length() > 0 and not validArcLabel(key, co)) {
+                    self.queueKey(keySecond(key), co, to);
+                }
+            }
+        }
+    }
+
+    ## addArc: the arc from state `s` by the trigram of the key's prefix and `co`.
+    modifier func addArc(s: int, key: int, co: int, to: int): void {
+        if (not validArcLabel(key, co)) { return; }
+        let dest = stateKey(keySecond(key), co, to);
+        for (k in self.enterKeys) { if (keyCovers(k, dest)) { return; } }
+        let target = self.stateOf(dest);
+        self.arcSource.push(s);
+        self.arcTarget.push(target);
+        self.arcKey.push(trgmKey(keyFirst(key), keySecond(key), co));
+    }
+
+    modifier func addArcs(s: int): void {
+        let entered = self.enterKeys;
+        for (key in entered) {
+            let arcs: RegexArcs = pg_reg_getoutarcs(self.re, keyState(key));
+            for (var i = 0; i < arcs.co.length(); i = i + 1) {
+                let co = arcs.co[i];
+                if (co < 0 or not self.expandable[co]) { continue; }
+                if (self.hasNonWord[co]) { self.addArc(s, key, COLOR_BLANK, arcs.to[i]); }
+                if (self.wordChars[co].length() > 0) { self.addArc(s, key, co, arcs.to[i]); }
+            }
+        }
+    }
+
+    ## processState.
+    modifier func processState(s: int): void {
+        self.enterKeys = [];
+        self.keysQueue = [];
+        self.addKey(s, self.keys[s]);
+        for (var i = 0; i < self.keysQueue.length(); i = i + 1) {
+            if ((self.flags[s] & TSTATE_FIN) != 0) { return; }
+            let key = self.keysQueue[i];
+            self.addKey(s, key);
+        }
+        if ((self.flags[s] & TSTATE_FIN) == 0) { self.addArcs(s); }
+    }
+
+    ## transformGraph. With too many states or arcs, those not yet processed count as final.
+    modifier func buildGraph(): void {
+        self.stateOf(stateKey(COLOR_UNKNOWN, COLOR_UNKNOWN, pg_reg_getinitialstate(self.re)));
+        self.flags[0] = TSTATE_INIT;
+        var overflowed = false;
+        for (var s = 0; s < self.keys.length(); s = s + 1) {
+            if (overflowed) { self.flags[s] = self.flags[s] | TSTATE_FIN; } else { self.processState(s); }
+            if (self.arcKey.length() > MAX_EXPANDED_ARCS or self.keys.length() > MAX_EXPANDED_STATES) {
+                overflowed = true;
+            }
+        }
+    }
+
+    # ---- stage 3
+
+    func charsOf(co: int): list[int] {
+        if (co == COLOR_BLANK) { return [CH_SPACE]; }
+        return self.wordChars[co];
+    }
+
+    ## The distinct color trigrams with their arcs, number of trigrams and penalty.
+    modifier func collectTrgms(): void {
+        let arcKeys = self.arcKey;
+        var arcs: list[int] = [];
+        for (a in pg_qsort_perm_by_key(arcKeys)) {
+            let key = arcKeys[a];
+            let n = self.trgmKeys.length();
+            if (n > 0 and self.trgmKeys[n - 1] == key) {
+                arcs.push(a);
+                continue;
+            }
+            if (n > 0) { self.trgmArcs.push(arcs); }
+            arcs = [a];
+            self.trgmKeys.push(key);
+        }
+        if (self.trgmKeys.length() > 0) { self.trgmArcs.push(arcs); }
+        for (key in self.trgmKeys) {
+            var count = 1;
+            var kind = 0;
+            for (var i = 0; i < 3; i = i + 1) {
+                let co = trgmColor(key, i);
+                kind = kind * 2;
+                if (co == COLOR_BLANK) { kind = kind + 1; } else { count = count * self.wordChars[co].length(); }
+            }
+            self.trgmCounts.push(count);
+            self.penalties.push(float4Product(blankPenalty(kind), count as float));
+            self.expanded.push(true);
+        }
+    }
+
+    func root(s: int): int {
+        var r = s;
+        while (self.parents[r] >= 0) { r = self.parents[r]; }
+        return r;
+    }
+
+    ## The state that `s` is planned to be merged into.
+    func tentRoot(s: int): int {
+        var r = s;
+        while (self.tentParents[r] >= 0) { r = self.tentParents[r]; }
+        return r;
+    }
+
+    ## The flags of `s` and the states that it is planned to be merged into.
+    func tentFlagsOf(s: int): int {
+        var r = s;
+        var f = self.flags[r] | self.tentFlags[r];
+        while (self.tentParents[r] >= 0) {
+            r = self.tentParents[r];
+            f = f | self.flags[r] | self.tentFlags[r];
+        }
+        return f;
+    }
+
+    ## Whether the states that the arcs connect can be merged without merging the initial and the final state.
+    modifier func canMerge(arcs: list[int]): bool {
+        var ok = true;
+        for (a in arcs) {
+            let source = self.root(self.arcSource[a]);
+            let target = self.root(self.arcTarget[a]);
+            let targetFlags = self.tentFlagsOf(target);
+            if (((self.tentFlagsOf(source) | targetFlags) & TSTATE_BOTH) == TSTATE_BOTH) {
+                ok = false;
+                break;
+            }
+            let s = self.tentRoot(source);
+            let t = self.tentRoot(target);
+            if (s != t) {
+                self.tentParents[t] = s;
+                self.tentFlags[s] = self.tentFlags[s] | targetFlags;
+            }
+        }
+        for (var i = 0; i < self.tentParents.length(); i = i + 1) {
+            self.tentParents[i] = -1;
+            self.tentFlags[i] = 0;
+        }
+        return ok;
+    }
+
+    modifier func merge(arcs: list[int]): void {
+        for (a in arcs) {
+            let source = self.root(self.arcSource[a]);
+            let target = self.root(self.arcTarget[a]);
+            if (source != target) {
+                self.flags[source] = self.flags[source] | self.flags[target];
+                self.parents[target] = source;
+            }
+        }
+    }
+
+    ## selectColorTrigrams: false when too many trigrams are left.
+    modifier func chooseTrgms(): bool {
+        self.collectTrgms();
+        var total = 0;
+        var penalty = 0.0;
+        var order: list[int] = [];
+        for (var i = 0; i < self.trgmKeys.length(); i = i + 1) {
+            total = total + self.trgmCounts[i];
+            penalty = float4Sum(penalty, self.penalties[i]);
+            order.push(-double_to_bits(self.penalties[i]));
+        }
+        # the highest penalties first
+        for (i in pg_qsort_perm_by_key(order)) {
+            if (penalty <= WISH_TRGM_PENALTY) { break; }
+            let arcs = self.trgmArcs[i];
+            if (not self.canMerge(arcs)) { continue; }
+            self.merge(arcs);
+            self.expanded[i] = false;
+            total = total - self.trgmCounts[i];
+            penalty = float4Sum(penalty, -self.penalties[i]);
+        }
+        return total <= MAX_TRGM_COUNT;
+    }
+
+    # ---- stage 4
+
+    ## expandColorTrigrams.
+    func trigrams(): list[int] {
+        var out: list[int] = [];
+        for (var i = 0; i < self.trgmKeys.length(); i = i + 1) {
+            if (not self.expanded[i]) { continue; }
+            let key = self.trgmKeys[i];
+            let c0 = self.charsOf(trgmColor(key, 0));
+            let c1 = self.charsOf(trgmColor(key, 1));
+            let c2 = self.charsOf(trgmColor(key, 2));
+            for (a in c0) { for (b in c1) { for (c in c2) { out.push((a << 16) | (b << 8) | c); } } }
+        }
+        return out;
+    }
+
+    ## The number that each state has in the packed graph, by its root; the last element is the number of states.
+    func packedNumbers(): list[int] {
+        var out: list[int] = [];
+        var next = 2;
+        for (var s = 0; s < self.keys.length(); s = s + 1) {
+            var n = -1;
+            if (self.parents[s] < 0) {
+                if ((self.flags[s] & TSTATE_INIT) != 0) {
+                    n = 0;
+                } else if ((self.flags[s] & TSTATE_FIN) != 0) {
+                    n = 1;
+                } else {
+                    n = next;
+                    next = next + 1;
+                }
+            }
+            out.push(n);
+        }
+        out.push(next);
+        return out;
+    }
+
+    ## packGraph.
+    safe func packed(): TrgmGraph {
+        var g = TrgmGraph();
+        var groups: list[int] = [];
+        # each arc as one number: source, target, color trigram
+        var arcs: list[int] = [];
+        let numbers = self.packedNumbers();
+        for (var i = 0; i < self.trgmKeys.length(); i = i + 1) {
+            if (not self.expanded[i]) { continue; }
+            let c = groups.length();
+            groups.push(self.trgmCounts[i]);
+            for (a in self.trgmArcs[i]) {
+                let source = numbers[self.root(self.arcSource[a])];
+                let target = numbers[self.root(self.arcTarget[a])];
+                if (source != target) { arcs.push((source << 40) | (target << 20) | c); }
+            }
+        }
+        var first: list[int] = [0];
+        var targets: list[int] = [];
+        var trgms: list[int] = [];
+        var last = -1;
+        for (p in pg_qsort_perm_by_key(arcs)) {
+            let arc = arcs[p];
+            if (arc == last) { continue; }
+            last = arc;
+            while (first.length() <= (arc >> 40)) { first.push(targets.length()); }
+            targets.push((arc >> 20) & 1048575);
+            trgms.push(arc & 1048575);
+        }
+        while (first.length() <= numbers[numbers.length() - 1]) { first.push(targets.length()); }
+        g.groups = groups;
+        g.arcFirst = first;
+        g.arcTarget = targets;
+        g.arcTrgm = trgms;
+        return g;
+    }
+
+    pub modifier func run(): RegexTrigrams {
+        var out = RegexTrigrams();
+        self.readColors();
+        self.buildGraph();
+        # the final state can be reached without any certain trigram
+        if ((self.flags[0] & TSTATE_FIN) != 0) { return out; }
+        if (not self.chooseTrgms()) { return out; }
+        let trgms = self.trigrams();
+        safe {
+            out.known = true;
+            out.trgms = trgms;
+            out.graph = self.packed();
+        }
+        return out;
+    }
+}
+
+## createTrgmNFA.
+pub safe func regexTrigrams(pattern: string, collation: int): RegexTrigrams {
+    var re = Regex();
+    try {
+        re = pg_regcomp(pg_mb2wchar(pattern), REG_ADVANCED | REG_NOSUB | REG_ICASE, collation);
+    } catch (RegexError as e) {
+        throw PgError(makeError(ERRCODE_INVALID_REGULAR_EXPRESSION, "invalid regular expression: " +
+            pg_regerror(e.code), "trgm_regexp.c", 749, "RE_compile"));
+    }
+    var a = RegexAnalysis(re);
+    return a.run();
+}

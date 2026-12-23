@@ -34,6 +34,7 @@ Options: --upstream DIR (default third_party/postgresql-19.0, or the main checko
 """
 import argparse
 import collections
+import glob
 import os
 import re
 import sys
@@ -83,16 +84,22 @@ class CFile:
                 open_name = None
         # Function-like macros whose body makes a report: a use of one inside a routine reports at the line of
         # the use (__LINE__ expands there), e.g. readfuncs.c's READ_SCALAR_ARRAY(readIntCols, ...).
+        # A module of contrib/ has such macros in its headers, too (intarray's CHECKARRVALID).
         self.report_macros = set()
         object_macros = set()
+        lines = list(self.lines)
+        if "/contrib/" in self.path:
+            for h in sorted(glob.glob(os.path.join(os.path.dirname(self.path), "*.h"))):
+                with open(h, encoding="utf-8", errors="replace") as f:
+                    lines += [""] + f.read().split("\n")
         i = 0
-        while i < len(self.lines):
-            m = re.match(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\(|\s)", self.lines[i])
+        while i < len(lines):
+            m = re.match(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\(|\s)", lines[i])
             if m:
-                body = self.lines[i]
-                while body.endswith("\\") and i + 1 < len(self.lines):
+                body = lines[i]
+                while body.endswith("\\") and i + 1 < len(lines):
                     i += 1
-                    body += self.lines[i]
+                    body += lines[i]
                 if REPORT_RE.search(body):
                     if m.group(2) == "(":
                         self.report_macros.add(m.group(1))
