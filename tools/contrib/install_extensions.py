@@ -3,7 +3,7 @@
 contrib/ copies to share/extension and share/tsearch_data; the libraries themselves are part of the server, source/contrib/libraries.loup).
 
     python3 -I tools/contrib/install_extensions.py DIR             # the contrib modules into DIR
-    python3 -I tools/contrib/install_extensions.py DIR --tests     # and those of src/test/modules/test_extensions
+    python3 -I tools/contrib/install_extensions.py DIR --tests     # and those of src/test/modules
     python3 -I tools/contrib/install_extensions.py DIR --upstream PATH   # another copy of the PostgreSQL source
 
 DIR is a share directory, or (without the dictionaries' rules) any directory to be named in extension_control_path.
@@ -70,7 +70,10 @@ def main():
         if os.path.isdir(source):
             n += install(source, args.dir)
     if args.tests:
-        n += install(os.path.join(upstream, "src", "test", "modules", "test_extensions"), args.dir)
+        modules = os.path.join(upstream, "src", "test", "modules")
+        for module in implemented_modules() + ["test_extensions"]:
+            if os.path.isdir(os.path.join(modules, module)):
+                n += install(os.path.join(modules, module), args.dir)
     print("%d files in %s" % (n, args.dir))
 
 
