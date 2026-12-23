@@ -244,6 +244,7 @@ def capture(a):
     stats_sets = []
     changed = {}
     prev = read_stats(bindir, a.port, db) if a.stats else None
+    start = prev
     for t in a.tests:
         path = t if t.endswith('.sql') else os.path.join(regress, 'sql', t + '.sql')
         name = os.path.basename(path)[:-4]
@@ -252,7 +253,7 @@ def capture(a):
         run_marker(bindir, a.port, db, name)
         if a.stats:
             cur = read_stats(bindir, a.port, db)
-            changed[name] = {int(x.split('\t')[1]) for x in set(cur) ^ set(prev)}
+            changed[name] = {int(x.split('\t')[1]) for x in set(cur) ^ set(prev) if not x.startswith('end\t')}
             stats_sets.append((name, cur))
             prev = cur
     time.sleep(1.0)
@@ -339,6 +340,12 @@ def capture(a):
         # runner applies the sections in order up to the one a record names
         with open(a.stats, 'a' if a.append else 'w', encoding='utf-8') as f:
             last = {}
+            # what held before the first test: its statements were planned with these column statistics
+            f.write('set\t%s/start\n' % a.label)
+            for line in start:
+                f.write(line + '\n')
+                fs = line.split('\t')
+                last[tuple(fs[:4]) if fs[0] == 'att' else tuple(fs[:2])] = line
             for name, st in stats_sets:
                 for rlabel, lines in plan_sections.get(name, []):
                     f.write('set\t%s/%s\n' % (a.label, rlabel))
@@ -349,7 +356,7 @@ def capture(a):
                 f.write('set\t%s/%s\n' % (a.label, name))
                 for line in st:
                     fs = line.split('\t')
-                    key = tuple(fs[:2]) if fs[0] == 'rel' else tuple(fs[:4])
+                    key = tuple(fs[:4]) if fs[0] == 'att' else tuple(fs[:2])
                     if last.get(key) != line:
                         f.write(line + '\n')
                         last[key] = line
@@ -418,14 +425,31 @@ from pg_statistic s where s.starelid < 16384 order by 1, 2, 3;
 """
 
 
+# one end line per btree index get_actual_variable_range could read (no predicate, a plain first column): the
+# index, the column's type and its least and greatest values as an array's text (escaped as stavalues are; a regproc as
+# its number, for its name can be ambiguous). The first query writes the statement that gathers them.
+ENDS_SQL = r"""
+select string_agg(format('select %1$s, %2$s, replace(replace(replace((select array[(select %3$I%5$s from only %4$s
+ where %3$I is not null order by %3$I limit 1), (select %3$I%5$s from only %4$s where %3$I is not null
+ order by %3$I desc limit 1)]::text), E''\\'', E''\\\\''), E''\n'', E''\\n''), E''\t'', E''\\t'')',
+ i.indexrelid::int8, t.oid::int8, a.attname, i.indrelid::regclass, case when t.oid = 24 then '::oid' else '' end),
+ ' union all ' order by i.indexrelid)
+from pg_index i join pg_class c on c.oid = i.indexrelid join pg_attribute a on a.attrelid = i.indrelid and
+ a.attnum = i.indkey[0] join pg_type t on t.oid = a.atttypid
+where c.relam = 403 and i.indpred is null and i.indrelid < 16384 and t.typarray <> 0 and t.typcategory <> 'A';
+"""
+
+
 def read_stats(bindir, port, db):
-    """The stats-file lines (`rel\t...`, `att\t...`) of the catalogs of db."""
+    """The stats-file lines (`rel\t...`, `att\t...`, `end\t...`) of the catalogs of db."""
     def q(sql):
         r = subprocess.run([os.path.join(bindir, 'psql'), '-X', '-h', '127.0.0.1', '-p', str(port), '-d', db,
                             '-At', '-F', '\t', '-c', 'checkpoint; set extra_float_digits = 3; ' + sql],
                            capture_output=True, text=True, check=True)
         return [l for l in r.stdout.splitlines() if l and l not in ('SET', 'CHECKPOINT')]
-    return ['rel\t' + l for l in q(STATS_SQL)] + ['att\t' + l for l in q(WIDTH_SQL)]
+    ends = [l for l in q(q(ENDS_SQL.replace('\n', ' '))[0]) if '\t{' in l and 'NULL' not in l]
+    return (['rel\t' + l for l in q(STATS_SQL)] + ['att\t' + l for l in q(WIDTH_SQL)] +
+            ['end\t' + l for l in ends])
 
 
 def write_stats(bindir, port, db, path):

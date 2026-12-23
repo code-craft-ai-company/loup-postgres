@@ -11,10 +11,14 @@
 # each element in turn, as ExecIndexEvalArrayKeys / MultiExecBitmapIndexScan do.
 
 from backend.access.index.predlock import (ssiLockPage);
-from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdGetOffset, ItemIdIsDead);
-from backend.storage.buffer.bufmgr import (BufferGetBlockNumber, BufferGetPage);
-from backend.access.hash.hashutil import (HashRel, HASH_METAPAGE, LH_META_PAGE, LH_OVERFLOW_PAGE,
-    BlockNumberIsValid, hNext, tupleHashkey, tupleTid, _hash_binsearch, _hash_datum2hashkey_type);
+from backend.storage.page.bufpage import (PageData, PageGetMaxOffsetNumber, ItemIdGetOffset, ItemIdIsDead,
+    ItemIdMarkDead);
+from backend.storage.buffer.bufmgr import (BufferGetBlockNumber, BufferGetPage, MarkBufferDirty, bufferPool);
+from backend.access.transam.recovery_state import (RecoveryInProgress);
+from backend.access.hash.hashutil import (HashRel, HASH_METAPAGE, LH_META_PAGE, LH_BUCKET_PAGE, LH_OVERFLOW_PAGE,
+    LH_BUCKET_BEING_POPULATED, LH_PAGE_HAS_DEAD_TUPLES, INDEX_MOVED_BY_SPLIT_MASK, BUCKET_TO_BLKNO, BlockNumberIsValid,
+    _hash_get_oldbucket_from_newbucket, hBucket, hFlag, hNext, hSetFlag, tupleInfo, tupleHashkey, tupleTid,
+    _hash_binsearch, _hash_datum2hashkey_type);
 from backend.access.hash.hashpage import (_hash_getbucketbuf_from_hashkey);
 from backend.access.common.scankey import (ScanKey, SK_ISNULL, SK_SEARCHARRAY);
 from backend.access.index.genam import (IndexScanDesc);
@@ -36,6 +40,13 @@ pub class HashScanDesc : IndexScanDesc {
     let snapshot: Snapshot;
     let heapDeformer: HeapSlotDeformer;
     var tids: list[int] = [];
+    ## Where each was (block * 65536 + offset), those whose rows were found dead to everybody (killedItems), and
+    ## bufferPool().indexVacuums when the bucket was read.
+    var places: list[int] = [];
+    var killed: list[int] = [];
+    var vacuums: int = 0;
+    ## ignore_killed_tuples (never on a standby, whose snapshots may be older than the primary's horizon)
+    let ignoreKilled: bool;
     var pos: int = 0;
     var started: bool = false;
 
@@ -48,14 +59,17 @@ pub class HashScanDesc : IndexScanDesc {
         self.snapshot = snapshot;
         self.heapDeformer = heapDeformer;
         self.recheck = true;
+        self.ignoreKilled = not RecoveryInProgress();
     }
 
     override pub safe modifier func rescan(keys: list[ScanKey], forward: bool): void {
+        self.killItems();
         self.keys = keys;
         self.forward = forward;
         self.tid = -1;
         self.started = false;
         self.tids = [];
+        self.places = [];
         self.pos = 0;
     }
 
@@ -71,26 +85,41 @@ pub class HashScanDesc : IndexScanDesc {
         return _hash_datum2hashkey_type(self.cache, self.hr, k.subtype, k.argByval, word, ref);
     }
 
-    ## _hash_readpage over the bucket of `hashkey`: the TIDs of its entries with that hash code, in chain order.
+    ## _hash_readpage over the bucket of `hashkey`: the TIDs of its entries with that hash code, in chain order. While a
+    ## split fills the bucket, the entries moved so far are skipped and read from the bucket that is split.
     safe modifier func readBucket(hashkey: int): void {
         var hr = self.hr;
         let metabuf = hr.getbuf(HASH_METAPAGE, LH_META_PAGE);
         var buf = _hash_getbucketbuf_from_hashkey(hr, metabuf, hashkey);
+        let page0 = BufferGetPage(buf);
+        let populated = (hFlag(page0) & LH_BUCKET_BEING_POPULATED) != 0;
+        let old = BUCKET_TO_BLKNO(BufferGetPage(metabuf), _hash_get_oldbucket_from_newbucket(hBucket(page0)));
         hr.relbuf(metabuf);
+        self.readChain(buf, hashkey, populated);
+        if (populated) { self.readChain(hr.getbuf(old, LH_BUCKET_PAGE), hashkey, false); }
+    }
+
+    safe modifier func readChain(buf0: int, hashkey: int, skipMoved: bool): void {
+        var hr = self.hr;
+        var buf = buf0;
         ssiLockPage(hr.index, BufferGetBlockNumber(buf), self.snapshot);
+        self.vacuums = bufferPool().indexVacuums;
         var out = self.tids;
+        var at = self.places;
         while (true) {
             let page = BufferGetPage(buf);
             let maxoff = PageGetMaxOffsetNumber(page);
             var off = _hash_binsearch(page, hashkey);
             while (off <= maxoff) {
-                if (ItemIdIsDead(page, off)) {
+                let o = ItemIdGetOffset(page, off);
+                if ((ItemIdIsDead(page, off) and self.ignoreKilled) or
+                        (skipMoved and (tupleInfo(page, o) & INDEX_MOVED_BY_SPLIT_MASK) != 0)) {
                     off = off + 1;
                     continue;
                 }
-                let o = ItemIdGetOffset(page, off);
                 if (tupleHashkey(page, o) != hashkey) { break; }
                 out.push(tupleTid(page, o));
+                at.push(BufferGetBlockNumber(buf) * 65536 + off);
                 off = off + 1;
             }
             let next = hNext(page);
@@ -99,6 +128,7 @@ pub class HashScanDesc : IndexScanDesc {
             buf = hr.getbuf(next, LH_OVERFLOW_PAGE);
         }
         self.tids = out;
+        self.places = at;
     }
 
     ## _hash_first.
@@ -139,6 +169,7 @@ pub class HashScanDesc : IndexScanDesc {
         }
         let n = self.tids.length();
         if (self.pos >= n) {
+            self.killItems();
             self.tid = -1;
             return false;
         }
@@ -152,7 +183,44 @@ pub class HashScanDesc : IndexScanDesc {
     }
 
     override pub safe modifier func fetchHeap(edits slot: TupleTableSlot): bool {
-        return heap_hot_fetch(self.heap, self.tid / 65536, self.tid % 65536, self.snapshot, self.heapDeformer,
-            edits: slot) > 0;
+        let r = heap_hot_fetch(self.heap, self.tid / 65536, self.tid % 65536, self.snapshot, self.heapDeformer,
+            edits: slot);
+        if (r < 0 and self.ignoreKilled) {
+            var i = self.pos - 1;
+            if (not self.forward) { i = self.tids.length() - self.pos; }
+            self.killed.push(i);
+        }
+        return r > 0;
     }
+
+    ## _hash_kill_items: mark the entries dead whose rows are, for later scans to skip and an insertion to remove.
+    safe modifier func killItems(): void {
+        if (self.killed.length() == 0) { return; }
+        let dead = self.killed;
+        self.killed = [];
+        if (self.vacuums != bufferPool().indexVacuums) { return; }
+        var hr = self.hr;
+        for (i in dead) {
+            let blkno = self.places[i] / 65536;
+            if (blkno >= hr.index.br.nblocks) { continue; }
+            let buf = hr.getbuf(blkno, 0);
+            var page = BufferGetPage(buf);
+            if ((hFlag(page) & (LH_BUCKET_PAGE | LH_OVERFLOW_PAGE)) != 0) {
+                let maxoff = PageGetMaxOffsetNumber(page);
+                for (var off = self.places[i] % 65536; off <= maxoff; off = off + 1) {
+                    if (tupleTid(page, ItemIdGetOffset(page, off)) != self.tids[i]) { continue; }
+                    if (not ItemIdIsDead(page, off)) {
+                        ItemIdMarkDead(edits: page, off);
+                        hSetFlag(edits: page, hFlag(page) | LH_PAGE_HAS_DEAD_TUPLES);
+                        MarkBufferDirty(buf);
+                    }
+                    break;
+                }
+            }
+            hr.relbuf(buf);
+        }
+    }
+
+    ## hashendscan.
+    override pub safe modifier func end(): void { self.killItems(); }
 }

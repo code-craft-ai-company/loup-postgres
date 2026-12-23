@@ -1,0 +1,330 @@
+@mode(host.dual)
+
+# Simple LRU buffering for small pages of status data, kept in files of 32 pages. Upstream:
+# src/backend/access/transam/slru.c.
+#
+# The server's own status data (commit log, subtransactions, MultiXacts, commit timestamps, notifications) are in memory
+# and in the checkpoint's state file instead (transam.loup); this is for the extensions that bring an SLRU of their own.
+# Statements do not interleave while they are here, so there are no bank locks and no page is ever in the middle of I/O.
+# A page is 1024 words of 8 bytes.
+
+from backend.access.transam.xlogshared import (hasXLogStore, xlogShared);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_IO_ERROR, ERRCODE_UNDEFINED_FILE);
+from backend.utils.error.elog import (ErrorData, PgError);
+from port.filestore import (ENOENT, FileStore, MemFileStore, errnoText);
+
+pub const SLRU_PAGES_PER_SEGMENT: int = 32;
+pub const SLRU_PAGE_WORDS: int = 1024;
+const SLRU_BANK_SIZE: int = 16;
+
+# SlruPageStatus, as far as it shows
+const SLRU_PAGE_EMPTY: int = 0;
+const SLRU_PAGE_VALID: int = 2;
+
+pub type PagePrecedesFn = fn(int, int): bool;
+## errdetail_for_io_error.
+pub type IoErrorDetailFn = fn(int): string;
+
+pub class SlruCtl {
+    let dir: string;
+    let longNames: bool;
+    let precedes: PagePrecedesFn;
+    let detailOf: IoErrorDetailFn;
+    ## SlruShared: per slot its status, page number, whether it has to be written, when it was used, and the page.
+    var status: list[int] = [];
+    var pageNumber: list[int] = [];
+    var dirty: list[bool] = [];
+    var lruCount: list[int] = [];
+    var pages: list[list[int]] = [];
+    ## Per bank.
+    var curLruCount: list[int] = [];
+    var latestPage: int = 0;
+    ## Where the files are when the server has no data directory.
+    var memory: FileStore = MemFileStore();
+
+    ## SimpleLruRequest and SimpleLruInit.
+    pub func constructor(dir: string, longNames: bool, nslots: int, precedes: PagePrecedesFn,
+            detailOf: IoErrorDetailFn) {
+        self.dir = dir;
+        self.longNames = longNames;
+        self.precedes = precedes;
+        self.detailOf = detailOf;
+        for (var i = 0; i < nslots; i = i + 1) {
+            let none: list[int] = [];
+            self.status.push(SLRU_PAGE_EMPTY);
+            self.pageNumber.push(0);
+            self.dirty.push(false);
+            self.lruCount.push(0);
+            self.pages.push(none);
+        }
+        for (var i = 0; i < nslots / SLRU_BANK_SIZE; i = i + 1) { self.curLruCount.push(0); }
+    }
+
+    safe func files(): FileStore {
+        if (hasXLogStore()) { return xlogShared().store; }
+        return self.memory;
+    }
+
+    ## SlruFileName.
+    pub func fileName(segno: int): string {
+        var width = 4;
+        if (self.longNames) { width = 15; }
+        return self.dir + "/" + hexName(segno, width);
+    }
+
+    ## SlruRecentlyUsed.
+    modifier func recentlyUsed(slot: int): void {
+        let bank = slot / SLRU_BANK_SIZE;
+        let count = self.curLruCount[bank];
+        if (count == self.lruCount[slot]) { return; }
+        self.curLruCount[bank] = count + 1;
+        self.lruCount[slot] = count + 1;
+    }
+
+    ## SlruSelectLRUPage: the slot that has page `pageno`, or one that may take it.
+    safe modifier func selectPage(pageno: int): int {
+        let before = self.precedes;
+        let bank = pageno % self.curLruCount.length();
+        let first = bank * SLRU_BANK_SIZE;
+        let last = first + SLRU_BANK_SIZE;
+        while (true) {
+            for (var i = first; i < last; i = i + 1) {
+                if (self.status[i] != SLRU_PAGE_EMPTY and self.pageNumber[i] == pageno) { return i; }
+            }
+            let count = self.curLruCount[bank];
+            self.curLruCount[bank] = count + 1;
+            var best = first;
+            var bestDelta = -1;
+            var bestPage = 0;
+            for (var i = first; i < last; i = i + 1) {
+                if (self.status[i] == SLRU_PAGE_EMPTY) { return i; }
+                var delta = count - self.lruCount[i];
+                if (delta < 0) {
+                    self.lruCount[i] = count;
+                    delta = 0;
+                }
+                let page = self.pageNumber[i];
+                # (the latest page is needed all the time)
+                if (page == self.latestPage) { continue; }
+                var better = delta > bestDelta;
+                if (delta == bestDelta) { better = before(page, bestPage); }
+                if (better) {
+                    best = i;
+                    bestDelta = delta;
+                    bestPage = page;
+                }
+            }
+            if (not self.dirty[best]) { return best; }
+            self.writePage(best);
+        }
+        return first;
+    }
+
+    ## SimpleLruZeroPage: a slot with an empty page `pageno`.
+    pub safe modifier func zeroPage(pageno: int): int {
+        let slot = self.selectPage(pageno);
+        self.pageNumber[slot] = pageno;
+        self.status[slot] = SLRU_PAGE_VALID;
+        self.dirty[slot] = true;
+        self.recentlyUsed(slot);
+        var page: list[int] = [];
+        for (var i = 0; i < SLRU_PAGE_WORDS; i = i + 1) { page.push(0); }
+        self.pages[slot] = page;
+        self.latestPage = pageno;
+        return slot;
+    }
+
+    ## SimpleLruReadPage and SimpleLruReadPage_ReadOnly: the slot with page `pageno`. `entry`: which entry is looked for
+    ## (-1: not said).
+    pub safe modifier func readPage(pageno: int, entry: int): int {
+        let slot = self.selectPage(pageno);
+        if (self.status[slot] != SLRU_PAGE_EMPTY and self.pageNumber[slot] == pageno) {
+            self.recentlyUsed(slot);
+            return slot;
+        }
+        self.status[slot] = SLRU_PAGE_EMPTY;
+        self.dirty[slot] = false;
+        self.pages[slot] = self.physicalRead(pageno, entry);
+        self.pageNumber[slot] = pageno;
+        self.status[slot] = SLRU_PAGE_VALID;
+        self.recentlyUsed(slot);
+        return slot;
+    }
+
+    pub func page(slot: int): list[int] { return self.pages[slot]; }
+
+    pub modifier func setPage(slot: int, words: list[int]): void {
+        self.pages[slot] = words;
+        self.dirty[slot] = true;
+    }
+
+    ## SimpleLruWritePage.
+    pub safe modifier func writePage(slot: int): void {
+        if (self.status[slot] != SLRU_PAGE_VALID or not self.dirty[slot]) { return; }
+        self.physicalWrite(self.pageNumber[slot], self.pages[slot]);
+        self.dirty[slot] = false;
+    }
+
+    ## SimpleLruWriteAll.
+    pub safe modifier func writeAll(): void {
+        for (var i = 0; i < self.status.length(); i = i + 1) { self.writePage(i); }
+    }
+
+    ## SlruReportIOError; `err`: a negative errno, 0 for none.
+    func ioError(err: int, what: string, line: int, entry: int): PgError {
+        var detail = "";
+        if (entry >= 0) {
+            let f = self.detailOf;
+            detail = f(entry);
+        }
+        var state = ERRCODE_IO_ERROR;
+        if (err == ENOENT) { state = ERRCODE_UNDEFINED_FILE; }
+        var text = what;
+        if (err == 0) { state = ERRCODE_INTERNAL_ERROR; } else { text = what + ": " + errnoText(err); }
+        return PgError(ErrorData(severity = "ERROR", sqlstate = state, message = text, detail = detail,
+            file = "slru.c", line = line, routine = "SlruReportIOError"));
+    }
+
+    ## SimpleLruDoesPhysicalPageExist.
+    pub safe func pageExists(pageno: int): bool {
+        var st = self.files();
+        let path = self.fileName(pageno / SLRU_PAGES_PER_SEGMENT);
+        let h = st.open(path, false);
+        if (h < 0) {
+            if (h == ENOENT) { return false; }
+            throw self.ioError(h, "could not open file \"" + path + "\"", 1109, -1);
+        }
+        let n = st.length(h);
+        st.close(h);
+        return n >= (pageno % SLRU_PAGES_PER_SEGMENT + 1) * SLRU_PAGE_WORDS;
+    }
+
+    ## SlruPhysicalReadPage.
+    safe func physicalRead(pageno: int, entry: int): list[int] {
+        var st = self.files();
+        let path = self.fileName(pageno / SLRU_PAGES_PER_SEGMENT);
+        let at = (pageno % SLRU_PAGES_PER_SEGMENT) * SLRU_PAGE_WORDS;
+        let h = st.open(path, false);
+        if (h < 0) { throw self.ioError(h, "could not open file \"" + path + "\"", 1109, entry); }
+        let words = st.read(h, at, SLRU_PAGE_WORDS);
+        st.close(h);
+        if (words.length() != SLRU_PAGE_WORDS) {
+            throw self.ioError(0, "could not read from file \"" + path + "\" at offset " + (at * 8).to_string() +
+                ": read too few bytes", 1129, entry);
+        }
+        return words;
+    }
+
+    ## SlruPhysicalWritePage.
+    safe func physicalWrite(pageno: int, words: list[int]): void {
+        var st = self.files();
+        let path = self.fileName(pageno / SLRU_PAGES_PER_SEGMENT);
+        let at = (pageno % SLRU_PAGES_PER_SEGMENT) * SLRU_PAGE_WORDS;
+        let h = st.open(path, true);
+        if (h < 0) { throw self.ioError(h, "could not open file \"" + path + "\"", 1109, -1); }
+        let err = st.write(h, at, words, 0, SLRU_PAGE_WORDS);
+        st.close(h);
+        if (err < 0) {
+            throw self.ioError(err, "could not write to file \"" + path + "\" at offset " + (at * 8).to_string(), 1136,
+                -1);
+        }
+    }
+
+    ## SimpleLruTruncate: the segments that hold only pages before `cutoffPage` go. Returns what to log, "" for
+    ## nothing.
+    pub safe modifier func truncate(cutoffPage: int): string {
+        let before = self.precedes;
+        if (before(self.latestPage, cutoffPage)) {
+            return "could not truncate directory \"" + self.dir + "\": apparent wraparound";
+        }
+        for (var i = 0; i < self.status.length(); i = i + 1) {
+            if (self.status[i] == SLRU_PAGE_EMPTY) { continue; }
+            if (not before(self.pageNumber[i], cutoffPage)) { continue; }
+            self.writePage(i);
+            self.status[i] = SLRU_PAGE_EMPTY;
+        }
+        for (segno in self.segments()) {
+            # SlruMayDeleteSegment
+            let first = segno * SLRU_PAGES_PER_SEGMENT;
+            if (before(first, cutoffPage) and before(first + SLRU_PAGES_PER_SEGMENT - 1, cutoffPage)) {
+                self.unlinkSegment(segno);
+            }
+        }
+        return "";
+    }
+
+    ## SlruDeleteSegment.
+    pub safe modifier func deleteSegment(segno: int): void {
+        for (var i = 0; i < self.status.length(); i = i + 1) {
+            if (self.status[i] == SLRU_PAGE_EMPTY) { continue; }
+            if (self.pageNumber[i] / SLRU_PAGES_PER_SEGMENT != segno) { continue; }
+            self.writePage(i);
+            self.status[i] = SLRU_PAGE_EMPTY;
+        }
+        self.unlinkSegment(segno);
+    }
+
+    ## SlruInternalDeleteSegment.
+    pub safe func unlinkSegment(segno: int): void {
+        var st = self.files();
+        st.unlink(self.fileName(segno));
+    }
+
+    ## SlruSyncFileTag.
+    pub safe func syncSegment(segno: int): void {
+        var st = self.files();
+        let h = st.open(self.fileName(segno), false);
+        if (h < 0) { return; }
+        st.fsync(h);
+        st.close(h);
+    }
+
+    ## The segments that SlruScanDirectory finds.
+    pub safe func segments(): list[int] {
+        var out: list[int] = [];
+        var st = self.files();
+        for (name in st.list_(self.dir)) {
+            let n = name.byteLength();
+            var fits = n == 15;
+            if (not self.longNames) { fits = n >= 4 and n <= 6; }
+            if (not fits) { continue; }
+            let v = hexValueOf(name);
+            if (v >= 0) { out.push(v); }
+        }
+        return out;
+    }
+
+    ## MakePGDirectory for the directory of the files.
+    pub safe func makeDirectory(): void {
+        var st = self.files();
+        st.mkdir(self.dir);
+    }
+}
+
+const HEX_DIGITS: string = "0123456789ABCDEF";
+
+## `v` in hexadecimal, `width` digits or more.
+func hexName(v: int, width: int): string {
+    var out = "";
+    var x = v;
+    while (x > 0 or out.byteLength() < width) {
+        let d = x & 15;
+        out = HEX_DIGITS.substring(d, d + 1) + out;
+        x = x >> 4;
+    }
+    return out;
+}
+
+## The number that `name` is, -1 when it is not made of upper case hexadecimal digits.
+func hexValueOf(name: string): int {
+    var v = 0;
+    for (var i = 0; i < name.byteLength(); i = i + 1) {
+        let c = name.byteAt(i) as int;
+        var d = -1;
+        if (c >= 48 and c <= 57) { d = c - 48; }
+        if (c >= 65 and c <= 70) { d = c - 55; }
+        if (d < 0) { return -1; }
+        v = (v << 4) | d;
+    }
+    return v;
+}

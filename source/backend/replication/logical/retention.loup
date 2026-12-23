@@ -1,0 +1,263 @@
+@mode(host.dual)
+
+# How long an apply worker with retain_dead_tuples needs the rows that were deleted here: it works out the oldest
+# transaction whose deletions a change still to come may conflict with. Upstream: maybe_advance_nonremovable_xid and
+# what it calls in src/backend/replication/logical/worker.c.
+
+from backend.access.transam.transam import (ReadNextTransactionId, TransactionIdIsNormal, TransactionIdPrecedes);
+from backend.catalog.pg_subscription import (UpdateDeadTupleRetentionStatus);
+from backend.libpq.pqformat import (pq_sendint);
+from backend.replication.logical.launcher import (ApplyLauncherWakeup);
+from backend.replication.logical.syncutils import (AllTablesyncsReady);
+from backend.replication.logical.worker_state import (LogicalWorker, apply_worker_exit);
+from backend.storage.lmgr.proc import (timestampNow);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_SUCCESSFUL_COMPLETION);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.time.snapmgr import (MyProc, allProcs);
+
+## RetainDeadTuplesPhase.
+pub const RDT_GET_CANDIDATE_XID: int = 0;
+const RDT_REQUEST_PUBLISHER_STATUS: int = 1;
+const RDT_WAIT_FOR_PUBLISHER_STATUS: int = 2;
+const RDT_WAIT_FOR_LOCAL_FLUSH: int = 3;
+const RDT_STOP_CONFLICT_INFO_RETENTION: int = 4;
+const RDT_RESUME_CONFLICT_INFO_RETENTION: int = 5;
+
+## In milliseconds.
+const MIN_XID_ADVANCE_INTERVAL: int = 100;
+const MAX_XID_ADVANCE_INTERVAL: int = 180000;
+
+## GetOldestActiveTransactionId for the current database.
+safe func oldestActiveXidHere(): int {
+    var oldest = ReadNextTransactionId();
+    let db = MyProc().databaseId;
+    for (p in allProcs()) {
+        if (not TransactionIdIsNormal(p.xid) or p.databaseId != db) { continue; }
+        if (TransactionIdPrecedes(p.xid, oldest)) { oldest = p.xid; }
+    }
+    return oldest;
+}
+
+func smaller(a: int, b: int): int {
+    if (a < b) { return a; }
+    return b;
+}
+
+## How far the apply worker's changes are flushed here (last_flushpos), brought up to date.
+pub type FlushProbe = fn(LogicalWorker): void;
+
+## RetainDeadTuplesData.
+pub class DeadTupleRetention {
+    pub var phase: int = 0;
+    pub var remoteLsn: int = 0;
+    pub var remoteOldestXid: int = 0;
+    pub var remoteNextXid: int = 0;
+    pub var replyTime: int = 0;
+    var remoteWaitFor: int = 0;
+    var candidateXid: int = 0;
+    ## In milliseconds.
+    var tableSyncWaitTime: int = 0;
+    var flushposUpdateTime: int = 0;
+    var candidateXidTime: int = 0;
+    ## In milliseconds; 0 before the first check.
+    pub var advanceInterval: int = 0;
+    ## When the message that is being handled came; 0: outside the loop over the messages.
+    pub var lastRecvTime: int = 0;
+    let probe: FlushProbe;
+
+    pub func constructor(probe: FlushProbe) { self.probe = probe; }
+
+    func now(): int {
+        if (self.lastRecvTime != 0) { return self.lastRecvTime; }
+        return timestampNow();
+    }
+
+    ## maybe_advance_nonremovable_xid, with can_advance_nonremovable_xid.
+    pub safe modifier func advance(w: LogicalWorker, statusReceived: bool): void {
+        if (not w.isLeader() or not w.sub.retaindeadtuples) { return; }
+        var received = statusReceived;
+        # process_rdt_phase_transition, until a phase has to wait
+        while (self.step(w, received)) { received = false; }
+    }
+
+    ## One phase; whether the next one can go on at once.
+    safe modifier func step(w: LogicalWorker, statusReceived: bool): bool {
+        if (self.phase == RDT_GET_CANDIDATE_XID) { return self.getCandidateXid(w); }
+        if (self.phase == RDT_REQUEST_PUBLISHER_STATUS) {
+            self.requestPublisherStatus(w);
+            return false;
+        }
+        if (self.phase == RDT_WAIT_FOR_PUBLISHER_STATUS) { return self.waitForPublisherStatus(w, statusReceived); }
+        if (self.phase == RDT_WAIT_FOR_LOCAL_FLUSH) { return self.waitForLocalFlush(w); }
+        if (self.phase == RDT_STOP_CONFLICT_INFO_RETENTION) {
+            self.stopRetention(w);
+            return false;
+        }
+        self.resumeRetention(w);
+        return false;
+    }
+
+    ## get_candidate_xid.
+    safe modifier func getCandidateXid(w: LogicalWorker): bool {
+        let now = self.now();
+        if (now - self.candidateXidTime < self.advanceInterval * 1000) { return false; }
+        self.candidateXidTime = now;
+        let oldest = oldestActiveXidHere();
+        if (w.me.oldestNonremovableXid == oldest) {
+            self.adjustInterval(w, false);
+            return false;
+        }
+        self.adjustInterval(w, true);
+        self.candidateXid = oldest;
+        self.phase = RDT_REQUEST_PUBLISHER_STATUS;
+        return true;
+    }
+
+    ## request_publisher_status.
+    safe modifier func requestPublisherStatus(w: LogicalWorker): void {
+        var msg: list[int] = [112];
+        pq_sendint(edits: msg, timestampNow(), 8);
+        let conn = w.publisher();
+        conn.send(msg);
+        self.phase = RDT_WAIT_FOR_PUBLISHER_STATUS;
+    }
+
+    ## wait_for_publisher_status.
+    safe modifier func waitForPublisherStatus(w: LogicalWorker, statusReceived: bool): bool {
+        if (not statusReceived) { return false; }
+        if (self.shouldStop(w)) {
+            self.phase = RDT_STOP_CONFLICT_INFO_RETENTION;
+            return false;
+        }
+        if (self.remoteWaitFor == 0) { self.remoteWaitFor = self.remoteNextXid; }
+        if (self.remoteWaitFor <= self.remoteOldestXid) {
+            self.phase = RDT_WAIT_FOR_LOCAL_FLUSH;
+        } else {
+            self.phase = RDT_REQUEST_PUBLISHER_STATUS;
+        }
+        return true;
+    }
+
+    ## wait_for_local_flush.
+    safe modifier func waitForLocalFlush(w0: LogicalWorker): bool {
+        var w = w0;
+        if (self.candidateXidTime >= self.replyTime) {
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR,
+                message = "oldest_nonremovable_xid transaction ID could be advanced prematurely",
+                detail = "The clock on the publisher is behind that of the subscriber.", file = "worker.c", line = 4689,
+                routine = "wait_for_local_flush"));
+        }
+        # (AllTablesyncsReady also says no when there are no tables)
+        if (not AllTablesyncsReady(w) and w.hasSubtables) {
+            self.tableSyncWaitTime = (self.now() - self.candidateXidTime + 999) / 1000;
+            return false;
+        }
+        if (self.shouldStop(w)) {
+            self.phase = RDT_STOP_CONFLICT_INFO_RETENTION;
+            return false;
+        }
+        if (w.lastFlushpos < self.remoteLsn and self.lastRecvTime != 0) {
+            let delay = w.host.gucs.intValue("wal_writer_delay");
+            if (self.lastRecvTime - self.flushposUpdateTime >= delay * 1000) {
+                let probe = self.probe;
+                probe(w);
+                self.flushposUpdateTime = self.lastRecvTime;
+            }
+        }
+        if (w.lastFlushpos < self.remoteLsn) { return false; }
+        if (not w.sub.retentionactive) {
+            self.phase = RDT_RESUME_CONFLICT_INFO_RETENTION;
+            return false;
+        }
+        var me = w.me;
+        me.oldestNonremovableXid = self.candidateXid;
+        ApplyLauncherWakeup();
+        self.reset();
+        return true;
+    }
+
+    ## should_stop_conflict_info_retention.
+    func shouldStop(w: LogicalWorker): bool {
+        let limit = w.sub.maxretention;
+        if (limit == 0) { return false; }
+        return self.now() - self.candidateXidTime >= (limit + self.tableSyncWaitTime) * 1000;
+    }
+
+    ## stop_conflict_info_retention.
+    safe modifier func stopRetention(w0: LogicalWorker): void {
+        var w = w0;
+        if (w.sub.retentionactive) {
+            if (not updateRetentionStatus(w, false)) { return; }
+            var me = w.me;
+            me.oldestNonremovableXid = 0;
+            w.report(ErrorData(severity = "LOG", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION,
+                message = "logical replication worker for subscription \"" + w.sub.name +
+                    "\" has stopped retaining the information for detecting conflicts",
+                detail = "Retention is stopped because the apply process has not caught up with the publisher within " +
+                    "the configured max_retention_duration.", file = "worker.c", line = 4876,
+                routine = "stop_conflict_info_retention"));
+        }
+        self.reset();
+    }
+
+    ## resume_conflict_info_retention.
+    safe modifier func resumeRetention(w0: LogicalWorker): void {
+        var w = w0;
+        if (not updateRetentionStatus(w, true)) { return; }
+        var why = "Retention is re-enabled because max_retention_duration has been set to unlimited.";
+        if (w.sub.maxretention != 0) {
+            why = "Retention is re-enabled because the apply process has caught up with the publisher within the " +
+                "configured max_retention_duration.";
+        }
+        w.report(ErrorData(severity = "LOG", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION,
+            message = "logical replication worker for subscription \"" + w.sub.name +
+                "\" will resume retaining the information for detecting conflicts", detail = why, file = "worker.c",
+            line = 4903, routine = "resume_conflict_info_retention"));
+        # the launcher gives the new worker the XID to begin with
+        throw apply_worker_exit(w);
+    }
+
+    ## reset_retention_data_fields.
+    modifier func reset(): void {
+        self.phase = RDT_GET_CANDIDATE_XID;
+        self.remoteLsn = 0;
+        self.remoteOldestXid = 0;
+        self.remoteNextXid = 0;
+        self.replyTime = 0;
+        self.remoteWaitFor = 0;
+        self.candidateXid = 0;
+        self.tableSyncWaitTime = 0;
+    }
+
+    ## adjust_xid_advance_interval.
+    modifier func adjustInterval(w: LogicalWorker, newXid: bool): void {
+        let had = self.advanceInterval;
+        if (had != 0 and not newXid) {
+            var most = w.host.gucs.intValue("wal_receiver_status_interval") * 1000;
+            if (most == 0) { most = MAX_XID_ADVANCE_INTERVAL; }
+            self.advanceInterval = smaller(had * 2, most);
+        } else if (had != 0 and not w.sub.retentionactive) {
+            self.advanceInterval = smaller(had * 2, MAX_XID_ADVANCE_INTERVAL);
+        } else {
+            self.advanceInterval = MIN_XID_ADVANCE_INTERVAL;
+        }
+        if (w.sub.retentionactive and w.sub.maxretention > 0) {
+            self.advanceInterval = smaller(self.advanceInterval, w.sub.maxretention);
+        }
+    }
+}
+
+## update_retention_status: false when a transaction is running.
+safe func updateRetentionStatus(w: LogicalWorker, active: bool): bool {
+    var h = w.host;
+    if (h.inTransaction()) { return false; }
+    let cache = h.begin();
+    h.pushSnapshot();
+    UpdateDeadTupleRetentionStatus(cache, w.sub.oid, active);
+    h.popSnapshot();
+    h.commit();
+    ApplyLauncherWakeup();
+    var s = w.sub;
+    s.retentionactive = active;
+    return true;
+}

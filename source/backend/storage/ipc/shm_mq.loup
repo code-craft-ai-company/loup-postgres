@@ -1,0 +1,228 @@
+@mode(host.dual)
+
+# Message queues with one sender and one receiver. Upstream: src/backend/storage/ipc/shm_mq.c.
+# The two sessions are in one process here, so a message is handed over as it is. What the ring buffer decides stays as
+# upstream: a message takes a length word and its bytes, rounded up to 8, of the ring's space, and a sender that finds
+# the ring full waits until the receiver has read enough, also in the middle of a message larger than the ring.
+
+from backend.postmaster.bgworker import (BGWH_NOT_YET_STARTED, BGWH_STARTED, BackgroundWorkerHandle,
+    GetBackgroundWorkerPid);
+from backend.storage.lmgr.lock_table import (SetLatch, findLockBackend, lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts, waitForLatch);
+from backend.utils.time.snapmgr import (MyProc);
+
+pub const SHM_MQ_SUCCESS: int = 0;
+pub const SHM_MQ_WOULD_BLOCK: int = 1;
+pub const SHM_MQ_DETACHED: int = 2;
+
+## The queue's own data at the start of its memory: MAXALIGN(offsetof(shm_mq, mq_ring)).
+const MQ_HEADER: int = 56;
+pub const shm_mq_minimum_size: int = 64;
+const LENGTH_WORD: int = 8;
+
+func mqAlign(n: int): int { return (n + 7) & (-1 - 7); }
+
+pub class shm_mq {
+    ## The sessions' pids, 0 while not set
+    pub var receiver: int = 0;
+    pub var sender: int = 0;
+    pub var bytesRead: int = 0;
+    pub var bytesWritten: int = 0;
+    pub let ringSize: int;
+    pub var detached: bool = false;
+    ## The messages whose first byte has been sent and that are not received yet, oldest first
+    var messages: list[string] = [];
+
+    ## shm_mq_create in `size` bytes.
+    pub func constructor(size: int) { self.ringSize = (size & (-1 - 7)) - MQ_HEADER; }
+
+    pub modifier func putMessage(m: string): void { self.messages.push(m); }
+    pub func firstMessage(): string { return self.messages[0]; }
+    pub modifier func dropFirst(): void { self.messages = self.messages.slice(1, self.messages.length()); }
+}
+
+pub safe func shm_mq_set_sender(mq: shm_mq, pid: int): void {
+    var q = mq;
+    q.sender = pid;
+    wakeProc(q.receiver);
+}
+
+pub safe func shm_mq_set_receiver(mq: shm_mq, pid: int): void {
+    var q = mq;
+    q.receiver = pid;
+    wakeProc(q.sender);
+}
+
+safe func wakeProc(pid: int): void {
+    if (pid == 0) { return; }
+    match (findLockBackend(pid)) {
+        Some(b) => { SetLatch(b); }
+        None => {}
+    }
+}
+
+## One session's end of a queue (shm_mq_attach). `worker`: the other side when it is a worker that may never come.
+pub class shm_mq_handle {
+    pub let mq: shm_mq;
+    let worker: list[BackgroundWorkerHandle];
+    var counterpartAttached: bool = false;
+    ## The message in progress: whether its length word is through, and how many of its bytes (rounded up) are
+    var lengthDone: bool = false;
+    var partialBytes: int = 0;
+    ## Bytes read that the sender has not been told of
+    var consumePending: int = 0;
+
+    pub func constructor(mq: shm_mq, worker: list[BackgroundWorkerHandle]) {
+        self.mq = mq;
+        self.worker = worker;
+    }
+
+    ## shm_mq_counterpart_gone.
+    func counterpartGone(): bool {
+        if (self.mq.detached) { return true; }
+        for (h in self.worker) {
+            let status = GetBackgroundWorkerPid(h);
+            if (status != BGWH_STARTED and status != BGWH_NOT_YET_STARTED) { return true; }
+        }
+        return false;
+    }
+
+    ## shm_mq_wait_internal: until the other side has attached; false when it never will.
+    safe modifier func waitForCounterpart(sending: bool): bool {
+        let me = lockBackend(MyProc().pid);
+        while (true) {
+            var other = self.mq.sender;
+            if (sending) { other = self.mq.receiver; }
+            if (other != 0) { return true; }
+            if (self.counterpartGone()) { return false; }
+            waitForLatch(me, -1, "IPC", "MessageQueueInternal");
+            checkForInterrupts(me);
+        }
+        return false;
+    }
+
+    ## shm_mq_send_bytes: SHM_MQ_SUCCESS when all of `total` bytes, of which partialBytes are sent, are.
+    safe modifier func sendBytes(total: int, nowait: bool): int {
+        let me = lockBackend(MyProc().pid);
+        var q = self.mq;
+        while (self.partialBytes < total) {
+            if (q.detached) { return SHM_MQ_DETACHED; }
+            let free = q.ringSize - (q.bytesWritten - q.bytesRead);
+            var n = total - self.partialBytes;
+            if (free < n) { n = free; }
+            if (n == 0) {
+                if (not self.counterpartAttached) {
+                    if (nowait) {
+                        if (self.counterpartGone()) { return SHM_MQ_DETACHED; }
+                        if (q.receiver == 0) { return SHM_MQ_WOULD_BLOCK; }
+                    } else if (not self.waitForCounterpart(true)) {
+                        q.detached = true;
+                        return SHM_MQ_DETACHED;
+                    }
+                    self.counterpartAttached = true;
+                    continue;
+                }
+                wakeProc(q.receiver);
+                if (nowait) { return SHM_MQ_WOULD_BLOCK; }
+                waitForLatch(me, -1, "IPC", "MessageQueueSend");
+                checkForInterrupts(me);
+                continue;
+            }
+            q.bytesWritten = q.bytesWritten + n;
+            self.partialBytes = self.partialBytes + n;
+        }
+        return SHM_MQ_SUCCESS;
+    }
+
+    ## shm_mq_send. After SHM_MQ_WOULD_BLOCK the next call passes the same message.
+    pub safe modifier func send(message: string, nowait: bool): int {
+        var q = self.mq;
+        if (not self.lengthDone) {
+            let r = self.sendBytes(LENGTH_WORD, nowait);
+            if (r != SHM_MQ_SUCCESS) {
+                if (r == SHM_MQ_DETACHED) { self.partialBytes = 0; }
+                return r;
+            }
+            self.lengthDone = true;
+            self.partialBytes = 0;
+            q.putMessage(message);
+        }
+        let r = self.sendBytes(mqAlign(message.byteLength()), nowait);
+        if (r == SHM_MQ_WOULD_BLOCK) { return r; }
+        self.lengthDone = false;
+        self.partialBytes = 0;
+        if (r != SHM_MQ_SUCCESS or q.detached) { return SHM_MQ_DETACHED; }
+        # (a receiver that has not attached yet finds the message when it does)
+        if (q.receiver != 0) { self.counterpartAttached = true; }
+        wakeProc(q.receiver);
+        return SHM_MQ_SUCCESS;
+    }
+
+    ## Tells the sender of the bytes read since the last time (shm_mq_inc_bytes_read).
+    safe modifier func releaseRead(): void {
+        if (self.consumePending == 0) { return; }
+        self.consumePending = 0;
+        wakeProc(self.mq.sender);
+    }
+
+    ## shm_mq_receive_bytes: takes what there is of `total` bytes, until all are read.
+    safe modifier func receiveBytes(total: int, nowait: bool): int {
+        let me = lockBackend(MyProc().pid);
+        var q = self.mq;
+        while (self.partialBytes < total) {
+            var n = q.bytesWritten - q.bytesRead;
+            if (n > total - self.partialBytes) { n = total - self.partialBytes; }
+            if (n > 0) {
+                q.bytesRead = q.bytesRead + n;
+                self.partialBytes = self.partialBytes + n;
+                self.consumePending = self.consumePending + n;
+                if (self.consumePending > q.ringSize / 4) { self.releaseRead(); }
+                continue;
+            }
+            if (q.detached) { return SHM_MQ_DETACHED; }
+            self.releaseRead();
+            if (nowait) { return SHM_MQ_WOULD_BLOCK; }
+            waitForLatch(me, -1, "IPC", "MessageQueueReceive");
+            checkForInterrupts(me);
+        }
+        return SHM_MQ_SUCCESS;
+    }
+
+    ## shm_mq_receive: SHM_MQ_SUCCESS with the message in `received`.
+    pub var received: string = "";
+    pub safe modifier func receive(nowait: bool): int {
+        var q = self.mq;
+        if (not self.counterpartAttached) {
+            if (nowait) {
+                let gone = self.counterpartGone();
+                if (q.sender == 0) { if (gone) { return SHM_MQ_DETACHED; } else { return SHM_MQ_WOULD_BLOCK; } }
+            } else if (not self.waitForCounterpart(false) and q.sender == 0) {
+                q.detached = true;
+                return SHM_MQ_DETACHED;
+            }
+            self.counterpartAttached = true;
+        }
+        if (not self.lengthDone) {
+            let r = self.receiveBytes(LENGTH_WORD, nowait);
+            if (r != SHM_MQ_SUCCESS) { return r; }
+            self.lengthDone = true;
+            self.partialBytes = 0;
+        }
+        let m = q.firstMessage();
+        let r = self.receiveBytes(mqAlign(m.byteLength()), nowait);
+        if (r != SHM_MQ_SUCCESS) { return r; }
+        q.dropFirst();
+        self.lengthDone = false;
+        self.partialBytes = 0;
+        self.received = m;
+        return SHM_MQ_SUCCESS;
+    }
+
+    ## shm_mq_detach: the other side finds the queue at its end.
+    pub safe modifier func detach(): void {
+        var q = self.mq;
+        q.detached = true;
+        wakeProc(q.sender);
+        wakeProc(q.receiver);
+    }
+}

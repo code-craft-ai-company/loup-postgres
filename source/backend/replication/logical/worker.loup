@@ -6,6 +6,7 @@
 # streaming = parallel: there are no parallel apply workers.
 
 import system.time;
+from backend.utils.misc.injection_point import (redirectedRelation);
 from backend.catalog.generated.pg_subscription_d import (SubscriptionRelationId);
 from backend.catalog.pg_subscription import (DisableSubscription, GetSubscription, ReplicationOriginNameForLogicalRep,
     Subscription, UpdateTwoPhaseState);
@@ -30,6 +31,7 @@ from backend.replication.logical.proto_read import (MSG_BEGIN, MSG_BEGIN_PREPARE
     MSG_TYPE, MSG_UPDATE, RemoteXact, logicalrep_read_begin, logicalrep_read_begin_prepare, logicalrep_read_commit,
     logicalrep_read_commit_prepared, logicalrep_read_prepare, logicalrep_read_rel, logicalrep_read_rollback_prepared,
     logicalrep_read_stream_abort, logicalrep_read_stream_commit, logicalrep_read_stream_start);
+from backend.replication.logical.retention import (DeadTupleRetention, RDT_GET_CANDIDATE_XID);
 from backend.replication.logical.syncutils import (AllTablesyncsReady, ProcessSyncingRelations, logOf);
 from backend.replication.logical.worker_state import (LogicalWorker, SpooledTransaction, adoptSubscription,
     apply_worker_exit, clear_subscription_skip_lsn, lastCommitEnd, maybe_reread_subscription,
@@ -38,7 +40,7 @@ from backend.storage.lmgr.lock_table import (AccessShareLock, lockBackend);
 from backend.storage.lmgr.proc import (checkForInterrupts, napForLatch, timestampNow, waitForLatch);
 from backend.utils.adt.pg_lsn import (pg_lsn_out);
 from backend.utils.cache.lsyscache import (get_rel_name);
-from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE,
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_INTERNAL_ERROR,
     ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
 from backend.utils.error.elog import (ErrorData, PgError, makeError);
 from backend.utils.misc.guc import (PGC_SUSET, PGC_S_OVERRIDE);
@@ -322,7 +324,13 @@ safe func apply_handle_relation(w: LogicalWorker, m0: MsgBuf): void {
     if (handle_streamed_transaction(w, MSG_RELATION, m0)) { return; }
     var m = m0;
     var rm = w.relmap;
-    rm.update(logicalrep_read_rel(edits: m));
+    var rel = logicalrep_read_rel(edits: m);
+    let target = redirectedRelation("logical-replication-relation-received");
+    if (target.length() == 2) {
+        rel.nspname = target[0];
+        rel.relname = target[1];
+    }
+    rm.update(rel);
 }
 
 ## A change of rows: not while a transaction is skipped, and kept while one is streamed.
@@ -413,13 +421,9 @@ safe func UpdateWorkerStats(w: LogicalWorker, lsn: int, sendTime: int, reply: bo
     }
 }
 
-## send_feedback, with get_flush_position.
-safe func send_feedback(w0: LogicalWorker, recv: int, force: bool, requestReply: bool): void {
+## get_flush_position: the ends of the last applied and of the last flushed transaction, and how many are not flushed.
+safe func get_flush_position(w0: LogicalWorker): list[int] {
     var w = w0;
-    let interval = w.host.gucs.intValue("wal_receiver_status_interval");
-    if (not force and interval <= 0) { return; }
-    var recvpos = recv;
-    if (recvpos < w.lastRecvpos) { recvpos = w.lastRecvpos; }
     var writepos = 0;
     var flushpos = 0;
     let flushed = xlogShared().stream.flushedLsn;
@@ -431,7 +435,29 @@ safe func send_feedback(w0: LogicalWorker, recv: int, force: bool, requestReply:
     }
     if (n > 0) { writepos = w.remoteEnds[n - 1]; }
     if (i > 0) { w.forgetFlushed(i); }
-    if (i == n) {
+    return [writepos, flushpos, n - i];
+}
+
+## last_flushpos, while changes are applied one after the other.
+func probeFlushed(w0: LogicalWorker): void {
+    var w = w0;
+    safe {
+        let at = get_flush_position(w);
+        if (at[1] > w.lastFlushpos) { w.lastFlushpos = at[1]; }
+    }
+}
+
+## send_feedback.
+safe func send_feedback(w0: LogicalWorker, recv: int, force: bool, requestReply: bool): void {
+    var w = w0;
+    let interval = w.host.gucs.intValue("wal_receiver_status_interval");
+    if (not force and interval <= 0) { return; }
+    var recvpos = recv;
+    if (recvpos < w.lastRecvpos) { recvpos = w.lastRecvpos; }
+    let at = get_flush_position(w);
+    var writepos = at[0];
+    var flushpos = at[1];
+    if (at[2] == 0) {
         flushpos = recvpos;
         writepos = recvpos;
     }
@@ -470,6 +496,7 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
     var lastRecvTime = timestampNow();
     var pingSent = false;
     var got = RECEIVED_NOTHING;
+    var retention = DeadTupleRetention(probeFlushed);
     w.inLoop = true;
     while (true) {
         checkForInterrupts(be);
@@ -483,6 +510,7 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
             h.followConfig();
             lastRecvTime = timestampNow();
             pingSent = false;
+            retention.lastRecvTime = lastRecvTime;
             let message = conn.message;
             var m = MsgBuf(bytesFromInts(message));
             let c = pq_getmsgbyte(edits: m);
@@ -495,18 +523,35 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
                 UpdateWorkerStats(w, lastReceived, sent, false);
                 let kind = pq_getmsgbyte(edits: m);
                 dispatch(w, kind, m);
+                retention.advance(w, false);
             } else if (c == 107) {
                 let end = pq_getmsgint64(edits: m);
                 let sent = pq_getmsgint64(edits: m);
                 let reply = pq_getmsgbyte(edits: m) != 0;
                 if (lastReceived < end) { lastReceived = end; }
                 send_feedback(w, lastReceived, reply, false);
+                retention.advance(w, false);
                 UpdateWorkerStats(w, lastReceived, sent, true);
+            } else if (c == 115) {
+                retention.remoteLsn = pq_getmsgint64(edits: m);
+                retention.remoteOldestXid = pq_getmsgint64(edits: m);
+                retention.remoteNextXid = pq_getmsgint64(edits: m);
+                let sent = pq_getmsgint64(edits: m);
+                retention.replyTime = sent;
+                if (retention.remoteLsn == 0) {
+                    throw PgError(makeError(ERRCODE_INTERNAL_ERROR,
+                        "cannot get the latest WAL position from the publisher", "worker.c", 4185,
+                        "LogicalRepApplyLoop"));
+                }
+                retention.advance(w, true);
+                UpdateWorkerStats(w, lastReceived, sent, false);
             }
             breathe(w);
             got = conn.receive();
         }
         send_feedback(w, lastReceived, false, false);
+        retention.lastRecvTime = 0;
+        retention.advance(w, false);
         if (not w.inRemote and not w.inStreamed) {
             # outside a transaction: changes of the subscription and of its tables' states
             maybe_reread_subscription(w);
@@ -515,6 +560,16 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
         if (got == RECEIVED_END) { break; }
         var waitMs = NAPTIME_PER_CYCLE;
         if (w.localEnds.length() > 0) { waitMs = h.gucs.intValue("wal_writer_delay"); }
+        if (w.sub.retentionactive) {
+            # it may be time to look for a newer XID, or to give up on it
+            var least = 0;
+            if (retention.phase == RDT_GET_CANDIDATE_XID and retention.advanceInterval != 0) {
+                least = retention.advanceInterval;
+            } else if (w.sub.maxretention > 0) {
+                least = w.sub.maxretention;
+            }
+            if (least > 0 and least < waitMs) { waitMs = least; }
+        }
         let until = system.time.monotonicNs() + waitMs * 1000000;
         var woke = 0;
         var step = 1;
@@ -551,6 +606,7 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
             }
         }
         send_feedback(w, lastReceived, requestReply, requestReply);
+        retention.advance(w, false);
     }
     w.inLoop = false;
     conn.endStreaming();

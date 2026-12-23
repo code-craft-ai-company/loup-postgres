@@ -1,0 +1,334 @@
+@mode(host.dual)
+
+# Messages sent around a ring of queues through background workers. Upstream: src/test/modules/test_shm_mq/test.c,
+# setup.c and worker.c. The segment that the workers find by its handle is an object of this process.
+
+from backend.postmaster.bgworker import (BGWH_STOPPED, BGWORKER_SHMEM_ACCESS, BGW_NEVER_RESTART, BackgroundWorker,
+    BackgroundWorkerHandle, GetBackgroundWorkerPid, RegisterDynamicBackgroundWorker, TerminateBackgroundWorker);
+from backend.storage.ipc.shm_mq import (SHM_MQ_DETACHED, SHM_MQ_SUCCESS, shm_mq, shm_mq_handle, shm_mq_minimum_size,
+    shm_mq_set_receiver, shm_mq_set_sender);
+from backend.storage.lmgr.lock_table import (SetLatch, findLockBackend, lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts, waitForLatch);
+from backend.utils.activity.wait_event_custom import (WaitEventExtensionNew);
+from backend.utils.errcodes import (ERRCODE_INSUFFICIENT_RESOURCES, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.fmgr.datum import (datumText);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, PGFunction);
+from backend.utils.time.snapmgr import (MyProc);
+
+## The shared memory segment: test_shm_mq_header and the queues.
+class MqSegment {
+    pub let handle: int;
+    pub let workersTotal: int;
+    pub var workersAttached: int = 0;
+    pub var workersReady: int = 0;
+    pub var queues: list[shm_mq] = [];
+    ## The registering session's: the workers, its two ends
+    pub var workers: list[BackgroundWorkerHandle] = [];
+
+    pub func constructor(handle: int, workersTotal: int) {
+        self.handle = handle;
+        self.workersTotal = workersTotal;
+    }
+
+    pub modifier func addQueue(q: shm_mq): void { self.queues.push(q); }
+    pub modifier func addWorker(h: BackgroundWorkerHandle): void { self.workers.push(h); }
+}
+
+var MQ_SEGMENTS: list[MqSegment] = [];
+var NEXT_SEGMENT: int = 1;
+
+func forgetSegment(seg: MqSegment): void {
+    var kept: list[MqSegment] = [];
+    for (s in MQ_SEGMENTS) { if (s.handle != seg.handle) { kept.push(s); } }
+    MQ_SEGMENTS = kept;
+}
+
+func mqError(sqlstate: string, message: string, file: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, file, line, routine));
+}
+
+## The two ends of the calling session, and the segment.
+class MqEnds {
+    pub let seg: MqSegment;
+    pub let out: shm_mq_handle;
+    pub let inq: shm_mq_handle;
+
+    pub func constructor(seg: MqSegment, out: shm_mq_handle, inq: shm_mq_handle) {
+        self.seg = seg;
+        self.out = out;
+        self.inq = inq;
+    }
+
+    ## dsm_detach: the workers find their queues at an end and exit.
+    pub safe func detach(): void {
+        let o = self.out;
+        let i = self.inq;
+        o.detach();
+        i.detach();
+        forgetSegment(self.seg);
+    }
+}
+
+## test_shm_mq_setup.
+safe func test_shm_mq_setup(queueSize: int, nworkers: int): MqEnds {
+    let me = MyProc().pid;
+    if (queueSize < shm_mq_minimum_size) {
+        throw mqError(ERRCODE_INVALID_PARAMETER_VALUE, "queue size must be at least " +
+            shm_mq_minimum_size.to_string() + " bytes", "setup.c", 106, "setup_dynamic_shared_memory");
+    }
+    let seg = MqSegment(NEXT_SEGMENT, nworkers);
+    NEXT_SEGMENT = NEXT_SEGMENT + 1;
+    for (var i = 0; i <= nworkers; i = i + 1) {
+        let q = shm_mq(queueSize);
+        seg.addQueue(q);
+        if (i == 0) { shm_mq_set_sender(q, me); }
+        if (i == nworkers) { shm_mq_set_receiver(q, me); }
+    }
+    MQ_SEGMENTS.push(seg);
+    try {
+        for (var i = 1; i <= nworkers; i = i + 1) {
+            let w = BackgroundWorker();
+            w.bgw_flags = BGWORKER_SHMEM_ACCESS;
+            w.bgw_restart_time = BGW_NEVER_RESTART;
+            w.bgw_library_name = "test_shm_mq";
+            w.bgw_function_name = "test_shm_mq_main";
+            w.bgw_type = "test_shm_mq";
+            w.bgw_name = "test_shm_mq worker " + i.to_string();
+            w.bgw_main_arg = seg.handle;
+            w.bgw_notify_pid = me;
+            match (RegisterDynamicBackgroundWorker(w)) {
+                Some(h) => { seg.addWorker(h); }
+                None => {
+                    throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INSUFFICIENT_RESOURCES,
+                        message = "could not register background process",
+                        hint = "You may need to increase \"max_worker_processes\".", file = "setup.c", line = 235,
+                        routine = "setup_background_workers"));
+                }
+            }
+        }
+        waitForWorkers(seg);
+    } catch (PgError as e) {
+        # cleanup_background_workers
+        for (h in seg.workers) { TerminateBackgroundWorker(h); }
+        forgetSegment(seg);
+        throw e;
+    }
+    var first: list[BackgroundWorkerHandle] = [];
+    var last: list[BackgroundWorkerHandle] = [];
+    if (nworkers > 0) {
+        first.push(seg.workers[0]);
+        last.push(seg.workers[nworkers - 1]);
+    }
+    return MqEnds(seg, shm_mq_handle(seg.queues[0], first), shm_mq_handle(seg.queues[nworkers], last));
+}
+
+## wait_for_workers_to_become_ready.
+safe func waitForWorkers(seg: MqSegment): void {
+    let me = lockBackend(MyProc().pid);
+    while (seg.workersReady < seg.workers.length()) {
+        for (h in seg.workers) {
+            if (GetBackgroundWorkerPid(h) == BGWH_STOPPED) {
+                throw mqError(ERRCODE_INSUFFICIENT_RESOURCES, "one or more background workers failed to start",
+                    "setup.c", 302, "wait_for_workers_to_become_ready");
+            }
+        }
+        WaitEventExtensionNew("TestShmMqBgWorkerStartup");
+        waitForLatch(me, -1, "Extension", "TestShmMqBgWorkerStartup");
+        checkForInterrupts(me);
+    }
+}
+
+func messageCorrupted(detail: string, line: int): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR, message = "message messageCorrupted",
+        detail = detail, file = "test.c", line = line, routine = "verify_message"));
+}
+
+func verify_message(sent: string, got: string): void {
+    let n = sent.byteLength();
+    if (n != got.byteLength()) {
+        throw messageCorrupted("The original message was " + n.to_string() + " bytes but the final message is " +
+            got.byteLength().to_string() + " bytes.", 265);
+    }
+    if (sent == got) { return; }
+    for (var i = 0; i < n; i = i + 1) {
+        if (sent.byteAt(i) != got.byteAt(i)) {
+            throw messageCorrupted("The new and original messages differ at byte " + i.to_string() + " of " + n.to_string() +
+                ".", 272);
+        }
+    }
+}
+
+## test_shm_mq(queue_size, message, repeat_count, num_workers).
+func test_shm_mq(edits fc: FunctionCallInfo): int {
+    safe {
+        ringTest(fc.args[0], datumText(fc.argref[1]), fc.args[2], fc.args[3]);
+        fc.setNull();
+    }
+    return 0;
+}
+
+safe func ringTest(queueSize: int, message: string, loopCount: int, nworkers: int): void {
+    let routine = "test_shm_mq";
+    if (loopCount < 0) {
+        throw mqError(ERRCODE_INVALID_PARAMETER_VALUE,
+            "repeat count size must be an integer value greater than or equal to zero", "test.c", 62, routine);
+    }
+    if (nworkers <= 0) {
+        throw mqError(ERRCODE_INVALID_PARAMETER_VALUE, "number of workers must be an integer value greater than zero",
+            "test.c", 72, routine);
+    }
+    let ends = test_shm_mq_setup(queueSize, nworkers);
+    let outq = ends.out;
+    let inq = ends.inq;
+    try {
+        if (outq.send(message, false) != SHM_MQ_SUCCESS) { throw couldNot("send", 82, routine); }
+        var left = loopCount;
+        while (true) {
+            if (inq.receive(false) != SHM_MQ_SUCCESS) { throw couldNot("receive", 95, routine); }
+            left = left - 1;
+            if (left <= 0) { break; }
+            let m = inq.received;
+            if (outq.send(m, false) != SHM_MQ_SUCCESS) { throw couldNot("send", 106, routine); }
+        }
+        verify_message(message, inq.received);
+    } catch (PgError as e) {
+        ends.detach();
+        throw e;
+    }
+    ends.detach();
+}
+
+func couldNot(what: string, line: int, routine: string): PgError {
+    return mqError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "could not " + what + " message", "test.c", line, routine);
+}
+
+## test_shm_mq_pipelined(queue_size, message, repeat_count, num_workers, verify).
+func test_shm_mq_pipelined(edits fc: FunctionCallInfo): int {
+    safe {
+        pipelinedTest(fc.args[0], datumText(fc.argref[1]), fc.args[2], fc.args[3], fc.args[4] != 0);
+        fc.setNull();
+    }
+    return 0;
+}
+
+safe func pipelinedTest(queueSize: int, message: string, loopCount: int, nworkers: int, verify: bool): void {
+    let routine = "test_shm_mq_pipelined";
+    if (loopCount < 0) {
+        throw mqError(ERRCODE_INVALID_PARAMETER_VALUE,
+            "repeat count size must be an integer value greater than or equal to zero", "test.c", 154, routine);
+    }
+    if (nworkers < 0) {
+        throw mqError(ERRCODE_INVALID_PARAMETER_VALUE,
+            "number of workers must be an integer value greater than or equal to zero", "test.c", 163, routine);
+    }
+    let ends = test_shm_mq_setup(queueSize, nworkers);
+    try {
+        pipelinedLoop(ends, message, loopCount, verify);
+    } catch (PgError as e) {
+        ends.detach();
+        throw e;
+    }
+    ends.detach();
+}
+
+safe func pipelinedLoop(ends: MqEnds, message: string, loopCount: int, verify: bool): void {
+    let routine = "test_shm_mq_pipelined";
+    let me = lockBackend(MyProc().pid);
+    let outq = ends.out;
+    let inq = ends.inq;
+    var sent = 0;
+    var received = 0;
+    while (true) {
+        var wait = true;
+        if (sent < loopCount) {
+            let r = outq.send(message, true);
+            if (r == SHM_MQ_SUCCESS) {
+                sent = sent + 1;
+                wait = false;
+            } else if (r == SHM_MQ_DETACHED) {
+                throw couldNot("send", 192, routine);
+            }
+        }
+        if (received < loopCount) {
+            let r = inq.receive(true);
+            if (r == SHM_MQ_SUCCESS) {
+                received = received + 1;
+                if (verify) { verify_message(message, inq.received); }
+                wait = false;
+            } else if (r == SHM_MQ_DETACHED) {
+                throw couldNot("receive", 213, routine);
+            }
+        } else {
+            if (sent != received) {
+                throw mqError(ERRCODE_INTERNAL_ERROR, "message sent " + sent.to_string() + " times, but received " +
+                    received.to_string() + " times", "test.c", 224, routine);
+            }
+            return;
+        }
+        if (wait) {
+            WaitEventExtensionNew("TestShmMqMessageQueue");
+            waitForLatch(me, -1, "Extension", "TestShmMqMessageQueue");
+            checkForInterrupts(me);
+        }
+    }
+}
+
+# ---------------------------------------------------------------- the worker (worker.c)
+
+## test_shm_mq_main: passes on what it receives until a queue ends. `registrant`: bgw_notify_pid.
+pub safe func test_shm_mq_main(mainArg: int, registrant: int): void {
+    let me = MyProc().pid;
+    let routine = "test_shm_mq_main";
+    var found: list[MqSegment] = [];
+    for (s in MQ_SEGMENTS) { if (s.handle == mainArg) { found.push(s); } }
+    if (found.length() == 0) {
+        throw mqError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "unable to map dynamic shared memory segment",
+            "worker.c", 78, routine);
+    }
+    let seg = found[0];
+    seg.workersAttached = seg.workersAttached + 1;
+    let number = seg.workersAttached;
+    if (number > seg.workersTotal) {
+        throw mqError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "too many message queue testing workers already",
+            "worker.c", 100, routine);
+    }
+    let none: list[BackgroundWorkerHandle] = [];
+    let from_ = seg.queues[number - 1];
+    let to_ = seg.queues[number];
+    shm_mq_set_receiver(from_, me);
+    shm_mq_set_sender(to_, me);
+    let inq = shm_mq_handle(from_, none);
+    let outq = shm_mq_handle(to_, none);
+    seg.workersReady = seg.workersReady + 1;
+    match (findLockBackend(registrant)) {
+        Some(b) => { SetLatch(b); }
+        None => {}
+    }
+    try {
+        copy_messages(edits: inq, edits: outq);
+    } catch (PgError as e) {
+        inq.detach();
+        outq.detach();
+        throw e;
+    }
+    inq.detach();
+    outq.detach();
+}
+
+safe func copy_messages(edits inq: shm_mq_handle, edits outq: shm_mq_handle): void {
+    let me = lockBackend(MyProc().pid);
+    while (true) {
+        checkForInterrupts(me);
+        if (inq.receive(false) != SHM_MQ_SUCCESS) { return; }
+        let m = inq.received;
+        if (outq.send(m, false) != SHM_MQ_SUCCESS) { return; }
+    }
+}
+
+pub func testShmMqFunction(symbol: string): Option[PGFunction] {
+    if (symbol == "test_shm_mq") { return Some(test_shm_mq); }
+    if (symbol == "test_shm_mq_pipelined") { return Some(test_shm_mq_pipelined); }
+    return None;
+}
