@@ -1,0 +1,239 @@
+@mode(host.dual)
+
+# The participants of a parallel plan. All sessions of the server share one process, so a parallel query's
+# workers are not processes: one participant takes every block, index page, hash partition and Append member
+# that upstream's participants would share out, and the others find the shared work finished. The rows of the
+# plan are the same. The other participants run only where they can be seen, in EXPLAIN ANALYZE: each executes the
+# plan below the Gather in an EState of its own, in which a parallel-aware node has nothing left to do.
+# Upstream: src/backend/executor/execParallel.c (ExecInitParallelPlan, ExecParallelReinitialize,
+# ParallelQueryMain, ExecParallelRetrieveInstrumentation), src/backend/access/transam/parallel.c
+# (LaunchParallelWorkers, the limit of max_parallel_workers, "parallel worker" as error context).
+
+from backend.nodes.nodes import (Node);
+from backend.nodes.generated.nodetags import (T_HashJoin, T_Hash);
+from backend.nodes.generated.plannodes import (Plan);
+from backend.utils.error.elog import (PgError, errorDataCopy);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.utils.time.snapmgr import (MyProc);
+from backend.storage.ipc.proc_exit import (on_every_error, on_every_proc_exit);
+from backend.executor.execnodes import (PlanState, EState, EPQRelSubs, ExprContext, TupleTableSlot, ExecProcNode,
+    ExecReScan);
+from backend.executor.execScan import (ExecInitResultTupleSlotTL);
+from backend.executor.execChildState import (childEState, copyExecParams, initChildSubPlans);
+
+# ---------------------------------------------------------------- settings and the worker limit
+
+## The value of the parameter `name`; `dflt` where no session runs.
+safe func parallelSetting(name: string, dflt: string): string {
+    match (runningFmgrSession()) {
+        Some(sess) => { return sess.gucShow(name, true) ?? dflt; }
+        None => { return dflt; }
+    }
+}
+
+pub safe func parallel_leader_participation(): bool {
+    return parallelSetting("parallel_leader_participation", "on") == "on";
+}
+
+# The workers in use, by the pid of the leader's session.
+var WORKERS_IN_USE: dict[int, int] = {};
+var WORKER_HOOKS: bool = false;
+
+func dropWorkers(pid: int): void { WORKERS_IN_USE.remove(pid); }
+
+func workersInUse(): int {
+    var n = 0;
+    for (pid in WORKERS_IN_USE.keys()) { n = n + (WORKERS_IN_USE.get(pid) ?? 0); }
+    return n;
+}
+
+## LaunchParallelWorkers: how many of `want` workers there are (max_parallel_workers limits the server's).
+pub safe func launchWorkers(want: int): int {
+    if (not WORKER_HOOKS) {
+        WORKER_HOOKS = true;
+        on_every_error(dropWorkers);
+        on_every_proc_exit(dropWorkers);
+    }
+    var n = parallelSetting("max_parallel_workers", "8").toInt() - workersInUse();
+    if (n > want) { n = want; }
+    if (n <= 0) { return 0; }
+    let pid = MyProc().pid;
+    WORKERS_IN_USE.set(pid, (WORKERS_IN_USE.get(pid) ?? 0) + n);
+    return n;
+}
+
+## The `n` workers of a finished parallel plan.
+pub safe func releaseWorkers(n: int): void {
+    if (n <= 0) { return; }
+    let pid = MyProc().pid;
+    let left = (WORKERS_IN_USE.get(pid) ?? 0) - n;
+    if (left > 0) { WORKERS_IN_USE.set(pid, left); } else { WORKERS_IN_USE.remove(pid); }
+}
+
+## HandleParallelMessage: an error a worker raised, as the leader reports it.
+pub safe func workerError(e: PgError): PgError {
+    if (parallelSetting("debug_parallel_query", "off") == "regress") { return e; }
+    let d = e.edata;
+    var ctx = "parallel worker";
+    if (d.context != "") { ctx = d.context + "\nparallel worker"; }
+    return PgError(errorDataCopy(d, d.severity, d.position, ctx));
+}
+
+# ---------------------------------------------------------------- a node with nothing left to do
+
+## A parallel-aware node in a participant that comes when the shared work is done: no rows. The children of a
+## Parallel Hash Join and of a Parallel Hash are attached to all the same, and are as empty.
+pub class IdleState : PlanState {
+    var drained: bool = false;
+
+    pub func constructor(plan: Node?, estate: EState) { super(plan, estate); }
+
+    override pub func isIdle(): bool { return true; }
+
+    safe func drain(c: PlanState?): void {
+        match c {
+            Some(p) => {
+                while (true) {
+                    let slot = ExecProcNode(p);
+                    if (slot.empty) { break; }
+                }
+            }
+            None => {}
+        }
+    }
+
+    override pub safe modifier func exec(): TupleTableSlot {
+        if (not self.drained) {
+            self.drained = true;
+            let r = self.righttree;
+            self.drain(r);
+            let l = self.lefttree;
+            self.drain(l);
+        }
+        self.ps_ResultTupleSlot.clear();
+        return self.ps_ResultTupleSlot;
+    }
+
+    override pub safe modifier func rescan(): void {
+        self.drained = false;
+        for (c in [self.lefttree, self.righttree]) {
+            match c {
+                Some(p) => { if (p.chgParam.length() == 0) { ExecReScan(p); } }
+                None => {}
+            }
+        }
+    }
+
+    override pub safe modifier func end(): void {
+        for (c in [self.lefttree, self.righttree]) {
+            match c {
+                Some(p) => { p.end(); }
+                None => {}
+            }
+        }
+    }
+}
+
+## ExecInitNode of a parallel-aware node in an idle participant.
+pub safe func ExecInitIdle(n: Node, estate: EState, eflags: int): PlanState {
+    var st = IdleState(Some(n), estate);
+    let p: Plan = n as Plan;
+    if (n.tag == T_HashJoin or n.tag == T_Hash) {
+        let init = estate.initNode;
+        if (p.lefttree != None) { st.setLeft(init(p.lefttree, estate, 0)); }
+        if (p.righttree != None) { st.setRight(init(p.righttree, estate, 0)); }
+    }
+    ExecInitResultTupleSlotTL(edits: st);
+    return st;
+}
+
+# ---------------------------------------------------------------- the idle participants
+
+## A participant that finds the shared work done. It is among the parent execution's es_epqStates so that an error's
+## teardown reaches it.
+pub class IdleParticipant : EPQRelSubs {
+    var rcstate: EState? = None;
+    var root: PlanState? = None;
+
+    pub func constructor() { super(0); }
+
+    ## The plan states, with their instrumentation.
+    pub func nodes(): list[PlanState] {
+        match (self.rcstate) {
+            Some(rc) => { return rc.es_instrumented; }
+            None => { return []; }
+        }
+    }
+
+    ## ParallelQueryMain: runs `plan` once more. The counters go on from those of the runs before, as those of the
+    ## workers of successive scans do.
+    pub safe modifier func run(parent: EState, plan: Node?, needed: list[int], econtext: ExprContext,
+            tuples_needed: int): void {
+        let before = self.nodes();
+        for (b in before) {
+            var ps = b;
+            ps.instrEndLoop();
+        }
+        self.finish();
+        var rc = childEState(parent);
+        rc.es_idle = true;
+        rc.setInstrument(parent.es_timing);
+        rc.setMetered(parent.es_buffers, parent.es_wal);
+        copyExecParams(parent, rc, needed, econtext);
+        self.rcstate = Some(rc);
+        initChildSubPlans(rc, true);
+        let init = parent.initNode;
+        let top: PlanState = init(plan, rc, 0);
+        self.root = Some(top);
+        let now = rc.es_instrumented;
+        for (var i = 0; i < before.length() and i < now.length(); i = i + 1) {
+            var ps = now[i];
+            ps.instrCarry(before[i]);
+        }
+        if (tuples_needed >= 0) {
+            var t = top;
+            t.setTupleBound(tuples_needed);
+        }
+        try {
+            while (true) {
+                let slot = ExecProcNode(top);
+                if (slot.empty) { break; }
+            }
+        } catch (PgError as e) {
+            throw workerError(e);
+        }
+        for (n in now) {
+            var ps = n;
+            ps.instrEndLoop();
+        }
+    }
+
+    ## The end of the participant's execution.
+    pub safe modifier func finish(): void {
+        match (self.root) {
+            Some(ps) => { ps.end(); }
+            None => {}
+        }
+        match (self.rcstate) {
+            Some(rc) => {
+                let subs = rc.es_subplanstates;
+                for (s in subs) { s.end(); }
+            }
+            None => {}
+        }
+        self.release();
+    }
+
+    override pub safe modifier func release(): void {
+        self.root = None;
+        match (self.rcstate) {
+            Some(rc0) => {
+                var rc = rc0;
+                self.rcstate = None;
+                rc.releasePlanStates();
+                rc.shutdownSqlSites();
+            }
+            None => {}
+        }
+    }
+}

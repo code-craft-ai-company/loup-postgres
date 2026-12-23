@@ -30,7 +30,8 @@ from backend.nodes.generated.parsenodes import (Query, RangeTblEntry, SortGroupC
 from backend.nodes.generated.nodetags import (T_SetOperationStmt);
 from backend.nodes.generated.pathnodes import (RelOptInfo, Path, PathTarget, AggPath, GroupPath, AggInfo, UniquePath);
 from backend.nodes.generated.node_enums import (RTE_GROUP, RTE_RELATION, AGG_PLAIN, AGG_SORTED, AGG_HASHED,
-    AGGSPLIT_SIMPLE, UPPERREL_GROUP_AGG, RELOPT_OTHER_UPPER_REL, UPPERREL_DISTINCT, LIMIT_OPTION_COUNT);
+    AGGSPLIT_SIMPLE, UPPERREL_GROUP_AGG, RELOPT_OTHER_UPPER_REL, UPPERREL_DISTINCT, UPPERREL_PARTIAL_DISTINCT,
+    LIMIT_OPTION_COUNT);
 from backend.nodes.generated.nodetags import (T_Agg, T_Group, T_Unique);
 from backend.catalog.catstore import (Datum);
 from backend.catalog.generated.pg_type_d import (INT8OID);
@@ -65,6 +66,9 @@ from backend.optimizer.prep.prepagg import (get_agg_clause_costs, fetch_agg_sort
 from backend.utils.adt.selfuncs_groups import (estimate_num_groups);
 from backend.optimizer.plan.groupingsets import (GroupingSetsData, grouping_sets_number_of_groups,
     consider_groupingsets_paths);
+from backend.optimizer.util.pathnode_gather import (add_partial_path, compute_gather_rows,
+    create_gather_merge_path);
+from backend.optimizer.path.allpaths_gather import (generate_useful_gather_paths, sortedPartialPath);
 from backend.optimizer.util.pathnode_append import (create_append_path, AppendPathInput);
 from backend.optimizer.prep.reduce_oj import (remove_nulling_relids);
 from backend.nodes.bitmapset import (bms_make_singleton, bms_members, bms_membership);
@@ -737,9 +741,8 @@ safe func create_ordinary_grouping_paths(root: PRoot, input_rel: RelOptInfo, gro
             patype = PARTITIONWISE_AGGREGATE_FULL;
         }
     }
-    # create_partial_grouping_paths returns NULL without partial input paths or an eagerly grouped rel (and
-    # can_partial_agg is false with grouping sets)
-    if (input_rel.partial_pathlist != None and parse.groupingSets == None) { throw notYet("partial aggregation"); }
+    # create_partial_grouping_paths (a partial aggregate in each worker under a Gather) comes with eager aggregation;
+    # until then the rows are gathered first
     if (patype != PARTITIONWISE_AGGREGATE_NONE) {
         create_partitionwise_grouping_paths(root, input_rel, grouped_rel, gd, patype, extra);
     }
@@ -877,7 +880,42 @@ safe func add_paths_to_grouping_rel(root: PRoot, input_rel: RelOptInfo, grouped_
             add_path(grouped_rel, ap);
         }
     }
-    if (grouped_rel.partial_pathlist != None) { throw notYet("Gather paths for grouping"); }
+    # groups complete within each partition may be computed by the workers of a parallel Append
+    if (grouped_rel.partial_pathlist != None) { gather_grouping_paths(root, grouped_rel); }
+}
+
+## gather_grouping_paths(root, rel): Gather paths that also sort by the GROUP BY keys.
+safe func gather_grouping_paths(root: PRoot, rel: RelOptInfo): void {
+    let groupby_pathkeys = headKeys(root.group_pathkeys, root.num_groupby_pathkeys);
+    generate_useful_gather_paths(root, rel, true);
+    gatherSortedPaths(root, rel, rel, groupby_pathkeys, -1.0);
+}
+
+## A Gather Merge into `rel` over the partial paths of `input_rel` that are not sorted by `pathkeys` yet: over the
+## cheapest one, and over any that an Incremental Sort can finish.
+safe func gatherSortedPaths(root: PRoot, input_rel: RelOptInfo, rel: RelOptInfo, pathkeys: NodeList?,
+        limit_tuples: float): void {
+    for (gm in sortedGatherPaths(root, input_rel, rel, pathkeys, limit_tuples)) { add_path(rel, gm); }
+}
+
+pub safe func sortedGatherPaths(root: PRoot, input_rel: RelOptInfo, rel: RelOptInfo, pathkeys: NodeList?,
+        limit_tuples: float): list[Path] {
+    var out: list[Path] = [];
+    let partials = pathCells(input_rel.partial_pathlist);
+    let inc = root.env.settings.enable_incremental_sort;
+    for (i in 0..partials.length()) {
+        let path = partials[i];
+        let cc = pathkeys_count_contained_in(pathkeys, path.pathkeys);
+        if (cc[0] == 1) { continue; }
+        let presorted_keys = cc[1];
+        if (i != 0 and (presorted_keys == 0 or not inc)) { continue; }
+        let sorted = sortedPartialPath(root, rel, path, pathkeys, presorted_keys, limit_tuples);
+        let total_groups = compute_gather_rows(root, sorted);
+        let gm = create_gather_merge_path(root, rel, sorted, asTarget(sorted.pathtarget), pathkeys, None,
+            total_groups);
+        out.push(gm);
+    }
+    return out;
 }
 
 # ---------------------------------------------------------------- DISTINCT
@@ -926,7 +964,63 @@ func get_useful_pathkeys_for_distinct(root: PRoot, needed: NodeList?, path_pathk
     return out;
 }
 
-## create_distinct_paths(root, input_rel, target) with create_final_distinct_paths.
+## The LIMIT 1 or the Unique that removes duplicates from a sorted path.
+safe func distinctOverSorted(root: PRoot, rel: RelOptInfo, sorted_path: Path, numDistinctRows: float): Path {
+    if (root.distinct_pathkeys == None) {
+        let one = makeConst(INT8OID, -1, 0, 8, [1, 0, 0, 0, 0, 0, 0, 0], false, true);
+        let lp = create_limit_path(root, rel, sorted_path, None, Some(one), LIMIT_OPTION_COUNT, 0, 1);
+        return lp;
+    }
+    let up = create_unique_path(root, rel, sorted_path, list_length(root.distinct_pathkeys), numDistinctRows);
+    return up;
+}
+
+## create_partial_distinct_paths(root, input_rel, final_distinct_rel, target): each worker removes the duplicates it
+## sees, the leader those that remain.
+safe func create_partial_distinct_paths(root: PRoot, input_rel: RelOptInfo, final_distinct_rel: RelOptInfo,
+        target: PathTarget): void {
+    let parse = root.q;
+    if (not input_rel.consider_parallel or input_rel.partial_pathlist == None or parse.hasDistinctOn) { return; }
+    var partial_distinct_rel = fetch_upper_rel(root, UPPERREL_PARTIAL_DISTINCT, None);
+    partial_distinct_rel.reltarget = Some(target);
+    partial_distinct_rel.consider_parallel = input_rel.consider_parallel;
+    partial_distinct_rel.serverid = input_rel.serverid;
+    partial_distinct_rel.userid = input_rel.userid;
+    partial_distinct_rel.useridiscurrent = input_rel.useridiscurrent;
+    partial_distinct_rel.fdwroutine = input_rel.fdwroutine;
+    let partials = pathCells(input_rel.partial_pathlist);
+    let cheapest_partial_path = partials[0];
+    let distinctExprs = get_sortgrouplist_exprs(root.processed_distinctClause, parse.targetList);
+    let numDistinctRows = estimate_num_groups(root, nodeList(distinctExprs), cheapest_partial_path.rows, None);
+    if (grouping_is_sortable(root.processed_distinctClause)) {
+        for (input_path in partials) {
+            for (useful in get_useful_pathkeys_for_distinct(root, root.distinct_pathkeys, input_path.pathkeys)) {
+                match (make_ordered_path(root, partial_distinct_rel, input_path, cheapest_partial_path, useful, -1.0)) {
+                    Some(sorted_path) => {
+                        let dp = distinctOverSorted(root, partial_distinct_rel, sorted_path, numDistinctRows);
+                        add_partial_path(partial_distinct_rel, dp);
+                    }
+                    None => { }
+                }
+            }
+        }
+    }
+    if (root.env.settings.enable_hashagg and grouping_is_hashable(root.processed_distinctClause)) {
+        let ap = create_agg_path(root, partial_distinct_rel, cheapest_partial_path,
+            asTarget(cheapest_partial_path.pathtarget), AGG_HASHED, AGGSPLIT_SIMPLE, root.processed_distinctClause,
+            None, None, numDistinctRows);
+        add_partial_path(partial_distinct_rel, ap);
+    }
+    consider_foreign_upper_paths(root, UPPERREL_PARTIAL_DISTINCT, input_rel, partial_distinct_rel,
+        ForeignUpperExtra());
+    if (partial_distinct_rel.partial_pathlist != None) {
+        generate_useful_gather_paths(root, partial_distinct_rel, true);
+        set_cheapest(partial_distinct_rel);
+        create_final_distinct_paths(root, partial_distinct_rel, final_distinct_rel);
+    }
+}
+
+## create_distinct_paths(root, input_rel, target).
 pub safe func create_distinct_paths(root: PRoot, input_rel: RelOptInfo, target: PathTarget): RelOptInfo {
     let parse = root.q;
     var distinct_rel = fetch_upper_rel(root, UPPERREL_DISTINCT, None);
@@ -935,6 +1029,21 @@ pub safe func create_distinct_paths(root: PRoot, input_rel: RelOptInfo, target: 
     distinct_rel.userid = input_rel.userid;
     distinct_rel.useridiscurrent = input_rel.useridiscurrent;
     distinct_rel.fdwroutine = input_rel.fdwroutine;
+    create_final_distinct_paths(root, input_rel, distinct_rel);
+    create_partial_distinct_paths(root, input_rel, distinct_rel, target);
+    if (distinct_rel.pathlist == None) {
+        throw planReport("0A000", "could not implement DISTINCT",
+            "Some of the datatypes only support hashing, while others only support sorting.", "planner.c", 5124,
+            "create_distinct_paths");
+    }
+    consider_foreign_upper_paths(root, UPPERREL_DISTINCT, input_rel, distinct_rel, ForeignUpperExtra());
+    set_cheapest(distinct_rel);
+    return distinct_rel;
+}
+
+## create_final_distinct_paths(root, input_rel, distinct_rel).
+safe func create_final_distinct_paths(root: PRoot, input_rel: RelOptInfo, distinct_rel: RelOptInfo): void {
+    let parse = root.q;
     let cheapest_input_path = asPath(input_rel.cheapest_total_path);
     var numDistinctRows = cheapest_input_path.rows;
     if (not (parse.groupClause != None or parse.groupingSets != None or parse.hasAggs or root.hasHavingQual)) {
@@ -953,16 +1062,7 @@ pub safe func create_distinct_paths(root: PRoot, input_rel: RelOptInfo, target: 
                 let sp = make_ordered_path(root, distinct_rel, input_path, cheapest_input_path, useful, limittuples);
                 match (sp) {
                     Some(sorted_path) => {
-                        if (root.distinct_pathkeys == None) {
-                            let one = makeConst(INT8OID, -1, 0, 8, [1, 0, 0, 0, 0, 0, 0, 0], false, true);
-                            let lp = create_limit_path(root, distinct_rel, sorted_path, None, Some(one),
-                                LIMIT_OPTION_COUNT, 0, 1);
-                            add_path(distinct_rel, lp);
-                        } else {
-                            let up = create_unique_path(root, distinct_rel, sorted_path,
-                                list_length(root.distinct_pathkeys), numDistinctRows);
-                            add_path(distinct_rel, up);
-                        }
+                        add_path(distinct_rel, distinctOverSorted(root, distinct_rel, sorted_path, numDistinctRows));
                     }
                     None => { }
                 }
@@ -978,18 +1078,6 @@ pub safe func create_distinct_paths(root: PRoot, input_rel: RelOptInfo, target: 
             AGG_HASHED, AGGSPLIT_SIMPLE, root.processed_distinctClause, None, None, numDistinctRows);
         add_path(distinct_rel, ap);
     }
-    # create_partial_distinct_paths
-    if (input_rel.consider_parallel and input_rel.partial_pathlist != None and not parse.hasDistinctOn) {
-        throw notYet("partial DISTINCT paths");
-    }
-    if (distinct_rel.pathlist == None) {
-        throw planReport("0A000", "could not implement DISTINCT",
-            "Some of the datatypes only support hashing, while others only support sorting.", "planner.c", 5124,
-            "create_distinct_paths");
-    }
-    consider_foreign_upper_paths(root, UPPERREL_DISTINCT, input_rel, distinct_rel, ForeignUpperExtra());
-    set_cheapest(distinct_rel);
-    return distinct_rel;
 }
 
 # ---------------------------------------------------------------- ordered aggregates
