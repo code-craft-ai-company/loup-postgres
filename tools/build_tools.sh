@@ -19,6 +19,9 @@ for tool in "$@"; do
         pg_regress) main=source/test/regress/pg_regress_main.lphc ;;
         pg_isolation_regress) main=source/test/isolation/isolation_main.lphc ;;
         isolationtester) main=source/test/isolation/isolationtester.lphc ;;
+        test_json_parser_perf) main=source/test/modules/test_json_parser/perf.lphc ;;
+        # (upstream links the _shlib one with libpq's copy of the parser)
+        test_json_parser_*) main=source/test/modules/test_json_parser/incremental.lphc ;;
         *) main="source/bin/$tool/main.lphc" ;;
     esac
     [ -f "$main" ] || main="source/contrib/$tool/main.lphc"
