@@ -4,6 +4,8 @@ Found 2026-12-13 on Loup Lite 1.36.1, `loup build --runtime libos` (wave 14e). I
 like the family of native-and-guard-clobbers-var.md (a local assigned only inside an `and`-guarded branch
 changes value though the branch does not run). Not reduced further: each native build takes 1-2.5 hours.
 
+Cause and fix (2026-12-23): see native-and-guard-clobbers-var.md.
+
 ## Symptom
 
 `evalIsJson` (source/backend/executor/execExprJson.loup, ExecEvalJsonIsPredicate), as it was on main:

@@ -30,6 +30,7 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   hoist `let b = v.buf` out of per-element loops. Natively a local assigned only inside an `if` whose guard is an
   `and` (`if (res and (a or b)) { res = f(); }`, `if (x == 0 and y != 0) { x = f(); }`) can come out wrong when the
   guard is false (two cases: garbage operator OIDs, wrong `IS JSON` answers; status/loup-asks/native-and-guard-*.md).
+  The cause is loup-llbe's join threading, which `tools/env.sh` turns off (`LOUP_LLBE_NO_JOIN_THREAD=1`): build with it.
   If a value is right under `loup test` but wrong natively, suspect this first; return the decision from a helper.
   `int` arithmetic is checked (overflow throws): decide SQL overflow first (`source/common/int.loup`). `bnot INT64_MIN`
   throws under `loup run` (write `-1 - x`); calling a fn-typed struct field on a value bound from `opt!` does not lower

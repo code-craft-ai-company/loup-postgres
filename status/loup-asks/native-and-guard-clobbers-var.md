@@ -3,6 +3,21 @@
 Found 2026-12-07 on Loup Lite 1.36.1, `loup build --runtime libos`. Interpreted (`loup run` / `loup test`)
 is correct.
 
+## Cause and fix (2026-12-23)
+
+`loup-llbe`, not loup-llvm: the generated LLVM text is right. The pass is the join threading of the `exe:` path at -O1
+(`loup_llbe/cfgopt.loup`, `jthread_join_func`, loup#1200 (2r)). A join `%p = phi; %c = icmp eq %p, K; br` may be
+bypassed when `%p` is used only in the join and its two successors. The pass counted a use inside a successor's phi as a
+use in that successor, but a phi reads its value at the end of the block the edge comes from. For
+`if (res and x) { res = f(); }` the last block's phi reads `%p` on the edge from the test of `x` too; once an edge goes
+around the join that use has no definition on its path, and the cleanups replace it by the value of an edge that is
+left. The fix rules out a join whose phi is read by another phi on an edge from any block but the join.
+
+`LOUP_LLBE_NO_JOIN_THREAD=1` turns the pass off in every released toolchain; `tools/env.sh` sets it. The fix, with a unit
+test and an end-to-end case, is on loup's branch `claude/upbeat-fermat-kkbd4s`. Found on the fourth case,
+`have_relevant_joinclause` (optimizer/path/joinrels.loup), which made GEQO try joins that upstream refuses. The nested
+ifs and helpers of the other three cases can stay as they are.
+
 ## Symptom
 
 `lookupTypeCacheOperators` (source/backend/parser/parse_oper.loup) for a type with no default btree or hash

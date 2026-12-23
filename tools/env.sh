@@ -20,3 +20,6 @@ export TMPDIR="$LOUP_PG_SCRATCH/tmp"
 # runs `loup build` in one of two flock slots under $LOUP_PG_SCRATCH. Scripts that call the real binary directly
 # must go through tools/bin/loup instead.
 export PATH="${_LOUP_PG_ROOT}/tools/bin:$PATH"
+# loup-llbe's join threading loses a value that a later phi reads (status/loup-asks/native-and-guard-clobbers-var.md):
+# `if (res and x) { res = f(); }` leaves `res` true. Off until a Loup release has the fix.
+export LOUP_LLBE_NO_JOIN_THREAD=1
