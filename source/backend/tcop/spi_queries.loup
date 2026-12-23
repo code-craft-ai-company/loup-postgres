@@ -1,0 +1,247 @@
+@mode(host.dual)
+
+# The queries that built-in functions run read-only through the server programming interface, and their look at the
+# session's cursors (query_to_xml, cursor_to_xml). Upstream: src/backend/executor/spi.c (SPI_execute with read_only,
+# SPI_prepare and SPI_cursor_open, SPI_cursor_find, SPI_cursor_fetch).
+
+from backend.access.common.printtup import (DestReceiver);
+from backend.executor.execMain import (ExecutorEnd, ExecutorRun, ExecutorStart);
+from backend.executor.execnodes import (ParamListInfo, TupleDesc, TupleTableSlot, slot_getsomeattrs);
+from backend.nodes.generated.node_enums import (CMD_DELETE, CMD_INSERT, CMD_SELECT, CMD_UPDATE, CMD_UTILITY);
+from backend.nodes.generated.nodetags import (T_CopyStmt, T_TransactionStmt);
+from backend.nodes.generated.parsenodes import (CopyStmt, Query, RawStmt);
+from backend.nodes.generated.plannodes import (PlannedStmt);
+from backend.nodes.generated.primnodes import (TargetEntry);
+from backend.nodes.list import (listCells);
+from backend.nodes.nodeFuncs import (exprType, exprTypmod);
+from backend.nodes.nodes import (NodeList, isA);
+from backend.optimizer.plan.planner import (standard_planner);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.parser.analyze import (analysisEnv, parse_analyze_fixedparams);
+from backend.parser.parse_node import (ParseEnv);
+from backend.parser.raw_parser import (raw_parser);
+from backend.rewrite.rewriteHandler import (QueryRewrite);
+from backend.tcop.command_readonly import (checkNonVolatileCommand);
+from backend.tcop.pquery_fetch import (FETCH_FORWARD, PortalRunFetch);
+from backend.tcop.utility import (CreateCommandTag);
+from backend.utils.errcodes import (ERRCODE_INVALID_CURSOR_DEFINITION);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.fmgr.fmgrsession import (SqlFunctionRows);
+from backend.utils.mmgr.portalmem import (Portal, PortalTable);
+
+## Collects a statement's rows: the first `ncols` columns of each, every row when `allRows`, else the first.
+pub class RowsReceiver : DestReceiver {
+    pub let ncols: int;
+    pub let allRows: bool;
+    pub var nrows: int = 0;
+    pub var values: list[int] = [];
+    pub var refs: list[Datum] = [];
+    pub var isnull: list[bool] = [];
+
+    pub func constructor(ncols: int, allRows: bool) {
+        super();
+        self.ncols = ncols;
+        self.allRows = allRows;
+    }
+
+    override pub modifier func receiveSlot(edits slot: TupleTableSlot): bool {
+        # a statement that must run to completion (lazyEvalPlans) goes on after the one row that is wanted
+        if (self.nrows > 0 and not self.allRows) { return true; }
+        slot_getsomeattrs(edits: slot, self.ncols);
+        for (var i = 0; i < self.ncols; i = i + 1) {
+            self.values.push(slot.values[i]);
+            self.refs.push(slot.refs[i]);
+            self.isnull.push(slot.isnull[i]);
+        }
+        self.nrows = self.nrows + 1;
+        return true;
+    }
+}
+
+## Copy the rows of `recv` to `out`.
+pub safe func moveReceivedRows(recv: RowsReceiver, edits out: SqlFunctionRows): void {
+    for (var k = 0; k < recv.nrows; k = k + 1) {
+        for (var j = 0; j < recv.ncols; j = j + 1) {
+            let at = k * recv.ncols + j;
+            out.addValue(recv.values[at], recv.refs[at], recv.isnull[at]);
+        }
+        out.endRow();
+    }
+}
+
+## The analysis environment of a statement that a function of `env`'s statement runs, with parameters of
+## `argtypes`.
+pub safe func spiAnalysisEnv(env: ParseEnv, argtypes: list[int]): ParseEnv {
+    var aenv = analysisEnv(env.cache, env.searchPath);
+    aenv.paramTypes = argtypes;
+    aenv.dbname = env.dbname;
+    aenv.userid = env.userid;
+    aenv.sessionUserid = env.sessionUserid;
+    aenv.dtsettings = env.dtsettings;
+    return aenv;
+}
+
+## The result columns of a target list, without rows.
+pub safe func rowsOfTargetList(tl: NodeList?): SqlFunctionRows {
+    var types: list[int] = [];
+    var typmods: list[int] = [];
+    var names: list[string] = [];
+    for (c in listCells(tl)) {
+        let tle: TargetEntry = c! as TargetEntry;
+        if (not tle.resjunk) {
+            types.push(exprType(tle.expr));
+            typmods.push(exprTypmod(tle.expr));
+            names.push(tle.resname ?? "");
+        }
+    }
+    var out = SqlFunctionRows(types, true, 0);
+    out.setTypmods(typmods);
+    out.setNames(names);
+    return out;
+}
+
+## SPI_execute returns an error code instead of throwing for COPY to or from the client and for transaction
+## statements.
+func refusedWithCode(q: Query): bool {
+    if (q.commandType != CMD_UTILITY) { return false; }
+    if (isA(q.utilityStmt, T_TransactionStmt)) { return true; }
+    if (not isA(q.utilityStmt, T_CopyStmt)) { return false; }
+    let c: CopyStmt = q.utilityStmt! as CopyStmt;
+    return c.filename == None;
+}
+
+func plannedUtility(q: Query): PlannedStmt {
+    var p = PlannedStmt();
+    safe {
+        p.commandType = CMD_UTILITY;
+        p.utilityStmt = q.utilityStmt;
+        p.canSetTag = true;
+    }
+    return p;
+}
+
+## SPI_execute(sql, true, 0) in the active snapshot: the rows of the last statement, or None when that is not
+## SPI_OK_SELECT.
+pub safe func spiSelectRows(env: ParseEnv, penv: PlannerEnv, sql: string): SqlFunctionRows? {
+    let aenv = spiAnalysisEnv(env, []);
+    var out: SqlFunctionRows? = None;
+    for (r in listCells(raw_parser(sql))) {
+        let raw: RawStmt = r! as RawStmt;
+        let q = parse_analyze_fixedparams(raw, sql, aenv);
+        if (refusedWithCode(q)) { return None; }
+        if (q.commandType == CMD_UTILITY) {
+            checkNonVolatileCommand(plannedUtility(q), "spi.c", 2673, "_SPI_execute_plan");
+            continue;
+        }
+        let rewritten = QueryRewrite(aenv, q);
+        for (rq in rewritten) {
+            let pstmt = standard_planner(penv, rq, 0);
+            checkNonVolatileCommand(pstmt, "spi.c", 2673, "_SPI_execute_plan");
+            let rows = selectRows(env, pstmt, rq);
+            out = Some(rows);
+        }
+    }
+    return out;
+}
+
+safe func selectRows(env: ParseEnv, pstmt: PlannedStmt, q: Query): SqlFunctionRows {
+    var out = rowsOfTargetList(q.targetList);
+    let pl: Option[ParamListInfo] = Some(ParamListInfo());
+    var qd = ExecutorStart(pstmt, env.cache, pl, 0, false);
+    var recv = RowsReceiver(out.ncols, true);
+    var dest: DestReceiver = recv;
+    ExecutorRun(edits: qd, edits: dest, 0, true);
+    let processed = qd.estate.es_processed;
+    ExecutorEnd(edits: qd, edits: dest);
+    out.setProcessed(processed);
+    moveReceivedRows(recv, edits: out);
+    return out;
+}
+
+## SPI_prepare and SPI_cursor_open(NULL, plan, NULL, NULL, true) of `sql`: the row type of its cursor.
+pub safe func spiDescribeRows(env: ParseEnv, penv: PlannerEnv, sql: string): SqlFunctionRows {
+    let aenv = spiAnalysisEnv(env, []);
+    var queries: list[Query] = [];
+    var statements = 0;
+    for (r in listCells(raw_parser(sql))) {
+        let raw: RawStmt = r! as RawStmt;
+        let q = parse_analyze_fixedparams(raw, sql, aenv);
+        statements = statements + 1;
+        if (q.commandType == CMD_UTILITY) { queries.push(q); } else {
+            for (rq in QueryRewrite(aenv, q)) { queries.push(rq); }
+        }
+    }
+    if (statements != 1 or queries.length() != 1) {
+        throw PgError(makeError(ERRCODE_INVALID_CURSOR_DEFINITION, "cannot open multi-query plan as cursor", "spi.c",
+            1620, "SPI_cursor_open_internal"));
+    }
+    let q = queries[0];
+    if (q.commandType == CMD_UTILITY) {
+        let tag = CreateCommandTag(q.utilityStmt);
+        if (tag != "EXPLAIN" and tag != "SHOW" and tag != "FETCH" and tag != "EXECUTE") {
+            throw notCursorQuery(tag);
+        }
+        checkNonVolatileCommand(plannedUtility(q), "spi.c", 1761, "SPI_cursor_open_internal");
+    }
+    let pstmt = standard_planner(penv, q, 0);
+    if (q.commandType == CMD_SELECT or q.returningList != None) {
+        checkNonVolatileCommand(pstmt, "spi.c", 1761, "SPI_cursor_open_internal");
+        return rowsOfTargetList(q.targetList);
+    }
+    throw notCursorQuery(plannedTag(pstmt));
+}
+
+func plannedTag(pstmt: PlannedStmt): string {
+    if (pstmt.commandType == CMD_INSERT) { return "INSERT"; }
+    if (pstmt.commandType == CMD_UPDATE) { return "UPDATE"; }
+    if (pstmt.commandType == CMD_DELETE) { return "DELETE"; }
+    return "MERGE";
+}
+
+func notCursorQuery(tag: string): PgError {
+    return PgError(makeError(ERRCODE_INVALID_CURSOR_DEFINITION, "cannot open " + tag + " query as cursor", "spi.c", 1629,
+        "SPI_cursor_open_internal"));
+}
+
+## SPI_cursor_find: the columns of cursor `name`; None when there is none. A portal that returns no rows has no
+## columns and is not `composite`.
+pub safe func cursorColumns(portals: PortalTable, name: string): SqlFunctionRows? {
+    match (portals.get(name)) {
+        Some(p) => {
+            let columns = columnsOfPortal(p);
+            return Some(columns);
+        }
+        None => { return None; }
+    }
+}
+
+safe func columnsOfPortal(p: Portal): SqlFunctionRows {
+    match (p.tupDesc) {
+        Some(d) => { return rowsOfDesc(d); }
+        None => {
+            let types: list[int] = [];
+            return SqlFunctionRows(types, false, 0);
+        }
+    }
+}
+
+safe func rowsOfDesc(d: TupleDesc): SqlFunctionRows {
+    var out = SqlFunctionRows(d.atttypid, true, 0);
+    out.setTypmods(d.atttypmod);
+    out.setNames(d.attname);
+    return out;
+}
+
+## SPI_cursor_fetch(portal, true, count): the next rows of cursor `name`, which exists.
+pub safe func cursorRows(portals: PortalTable, name: string, count: int): SqlFunctionRows {
+    let found = portals.get(name);
+    let p: Portal = found!;
+    var out = columnsOfPortal(p);
+    var recv = RowsReceiver(out.ncols, true);
+    var dest: DestReceiver = recv;
+    let n = PortalRunFetch(p, FETCH_FORWARD, count, edits: dest, false);
+    out.setProcessed(n);
+    moveReceivedRows(recv, edits: out);
+    return out;
+}
