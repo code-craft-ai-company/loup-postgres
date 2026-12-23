@@ -20,7 +20,8 @@ below apply to those files.
 | `libm_aor.loup`, `libm_aor_data.loup` | ARM optimized-routines `math/scalar/ha/{exp,log,pow}*.c` and `math/{exp,log,pow_log}_data.c` | MIT OR Apache-2.0 WITH LLVM-exception (used under MIT) |
 | `libm_fdlibm.loup` | Sun fdlibm 5.3 (netlib) `s_expm1.c`, `e_log10.c`, `e_sinh.c`, `e_cosh.c`, `s_tanh.c` | Sun fdlibm notice |
 | `libm_fp.loup` (`fma` slow path, `scalbn`) | musl 1.2.5 `src/math/fma.c`, `src/math/scalbn.c` | MIT |
-| `xml/*.loup` | libxml2 2.9.14 `parser.c`, `SAX2.c`, `tree.c`, `valid.c`, `entities.c`, `xmlsave.c`, `xpath.c`, `uri.c`, `chvalid.c` | MIT (text in `xml/LICENSE.md`) |
+| `xml/*.loup` | libxml2 2.9.14 `parser.c`, `SAX2.c`, `tree.c`, `valid.c`, `entities.c`, `xmlsave.c`, `HTMLtree.c`, `xpath.c`, `uri.c`, `chvalid.c` | MIT (text in `xml/LICENSE.md`) |
+| `xml/xslt*.loup` | libxslt 1.1.39 `attributes.c`, `attrvt.c`, `functions.c`, `imports.c`, `keys.c`, `namespaces.c`, `numbers.c`, `pattern.c`, `preproc.c`, `templates.c`, `transform.c`, `variables.c`, `xslt.c`, `xsltutils.c` | MIT (text in `xml/LICENSE.md`) |
 
 Sources:
 - CORE-MATH: https://core-math.gitlabpages.inria.fr/, git commit e2e6db2d8dcb.
