@@ -20,10 +20,11 @@ It also has no namespaces, no XPath, no parsing of fragments, and reports one er
 
 ## What is offered
 
-`source/port/xml` (about 8,700 lines, `@mode(host.dual)`): a parser for documents and for content with DTDs, entities,
-namespaces and encodings; a tree; a writer; error reports with lines and context; XPath 1.0. It gives the answers of
-libxml2 2.9.14: 72,000 generated documents (8 differ, all from Ubuntu's patches to its libxml2) and 65,000 XPath cases
-(none differ).
+`source/port/xml` (about 15,400 lines, `@mode(host.dual)`): a parser for documents and for content with DTDs,
+entities, namespaces and encodings; a tree; a writer; error reports with lines and context; XPath 1.0; XSLT 1.0 with
+XML, HTML and text output. It gives the answers of libxml2 2.9.14: 72,000 generated documents (8 differ, all from
+Ubuntu's patches to its libxml2) and 65,000 XPath cases (none differ). XSLT is a port of libxslt 1.1.39: its own 550
+test stylesheets and 31,000 generated ones agree.
 
 - It depends only on `source/port/libm.loup` and one function of `source/port/snprintf.loup` (floats as text).
 - It is a port of libxml2, so its MIT notice (`source/port/xml/LICENSE.md`) has to go with it.
@@ -34,4 +35,5 @@ libxml2 2.9.14: 72,000 generated documents (8 differ, all from Ubuntu's patches 
 1. Take this library into the runtime, for example as `data.xml` with a simple `parse(text): Element` on top, so that
    every Loup program has it. loup-postgresql then imports it from there and drops its copy.
 2. Until then, fix `data.xml` where it loses data without an error (the CDATA, character reference and second root rows).
-3. HTML: the runtime has no HTML parser at all. PostgreSQL does not need one, so nothing here can be offered for it.
+3. HTML: the runtime has no HTML parser at all. PostgreSQL does not need one, so none exists here. The writer
+   for HTML does (`html_save.loup`).

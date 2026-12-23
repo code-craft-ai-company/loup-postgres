@@ -63,15 +63,15 @@ FAMILIES = [
     ("array", ["arrayfuncs", "arrayfuncs_binary", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
-             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "backend.libpq.be_fsstubs",
-             "dbsize", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
+             "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "mcxtfuncs", "backend.libpq.be_fsstubs",
+             "dbsize", "dbsize_database", "collation_version", "backend.catalog.catalog_funcs", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
              "backend.utils.misc.pg_controldata", "backend.utils.misc.pg_config",
              "backend.utils.activity.wait_event_funcs", "backend.libpq.port_info",
              "backend.access.transam.commit_ts", "backend.access.transam.rmgr", "backend.backup.walsummary",
              "backend.commands.extension_fmgr", "backend.replication.slotfuncs",
              "backend.replication.logical.logicalfuncs", "backend.replication.logical.origin",
              "backend.access.transam.snapshot_funcs"]),
-    ("bytea", ["bytea", "encode", "varbit", "uuid", "tid"]),
+    ("bytea", ["typmodin", "bytea", "encode", "varbit", "uuid", "tid"]),
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
     # aggregate support functions (transition, final, inverse, combine)
