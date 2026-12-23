@@ -1,0 +1,293 @@
+@mode(host.dual)
+
+# The state of a btree check, its pages and their items. Upstream: contrib/amcheck/verify_nbtree.c (BtreeCheckState,
+# palloc_btree_page, PageGetItemIdCareful, BTreeTupleGetHeapTIDCareful, bt_normalize_tuple, bt_mkscankey_pivotsearch).
+
+from backend.access.common.detoast import (toast_decompress_datum, varIsCompressed, varIsExternal);
+from backend.access.common.heaptuple import (HeapDesc, varHdrSize, varSizeAny);
+from backend.access.nbtree.nbtpage import (BTP_HAS_FULLXID, BTP_META, BTREE_MAGIC, BTREE_METAPAGE, BTREE_MIN_VERSION,
+    BTREE_VERSION, BTRel, BTScanInsert, BTreeTupleGetHeapTID, BTreeTupleIsPivot, CopyIndexTuple, P_FIRSTDATAKEY,
+    P_HAS_GARBAGE, P_HIKEY, P_ISDELETED, P_ISHALFDEAD, P_ISLEAF, P_RIGHTMOST, SizeOfBTPageOpaque, btFlags, btLevel,
+    indexAttBytes, itBlock, itOffset, metaMagic, metaVersion);
+from backend.lib.bloomfilter import (BloomFilter);
+from backend.storage.page.bufpage import (BLCKSZ, ItemIdGetLength, ItemIdGetOffset, ItemIdIsRedirected, ItemIdIsUsed,
+    PageData, PageGetMaxOffsetNumber, PageGetSpecial, PageIsNew, getU8);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_INDEX_CORRUPTED);
+from backend.utils.error.elog import (PgError, errorDataWithText, makeError);
+from backend.utils.time.snapmgr import (Snapshot);
+from contrib.amcheck.verify_common import (CheckReports, copyOfBlock, tidWordText);
+
+pub const VERIFY_NBTREE: string = "verify_nbtree.c";
+pub const InvalidBlockNumber: int = 4294967295;
+const MaxIndexTuplesPerPage: int = 408;
+
+## BtreeCheckState
+pub class BtreeCheck {
+    pub let cache: SysCache;
+    pub let bt: BTRel;
+    pub let reports: CheckReports;
+    pub let relname: string;
+    ## A version 4 index: its heap TIDs are part of the key.
+    pub let heapkeyspace: bool;
+    ## ShareLock is held on the index and its table: nothing changes.
+    pub let readonly: bool;
+    pub let heapallindexed: bool;
+    pub let rootdescend: bool;
+    pub let checkunique: bool;
+    ## The snapshot of the visibility checks, none or one
+    pub var snapshots: list[Snapshot] = [];
+    ## The page being checked
+    pub var target: PageData;
+    pub var targetblock: int = 0;
+    pub var targetlsn: int = 0;
+    ## The high key of the target's left sibling, if any (readonly)
+    pub var hasLowkey: bool = false;
+    pub var lowkey: PageData;
+    ## The right link and the incomplete split flag of the last child block visited (readonly)
+    pub var prevrightlink: int = InvalidBlockNumber;
+    pub var previncompletesplit: bool = false;
+    ## heapallindexed: the index tuples seen
+    pub var filter: BloomFilter;
+    pub var heaptuplespresent: int = 0;
+
+    pub func constructor(cache: SysCache, bt: BTRel, reports: CheckReports, heapkeyspace: bool, readonly: bool,
+            heapallindexed: bool, rootdescend: bool, checkunique: bool, filter: BloomFilter) {
+        self.cache = cache;
+        self.bt = bt;
+        self.reports = reports;
+        self.relname = reports.relname;
+        self.heapkeyspace = heapkeyspace;
+        self.readonly = readonly;
+        self.heapallindexed = heapallindexed;
+        self.rootdescend = rootdescend;
+        self.checkunique = checkunique;
+        self.filter = filter;
+        self.target = PageData(0);
+        self.lowkey = PageData(0);
+    }
+
+    ## An ERRCODE_INDEX_CORRUPTED error
+    pub func corrupted(message: string, detail: string, line: int, routine: string): PgError {
+        return self.reports.corrupted(message, detail, line, routine);
+    }
+
+    ## _bt_compare
+    pub safe func compare(key: BTScanInsert, page: PageData, offset: int): int {
+        var bt = self.bt;
+        return bt.compare(key, page, offset);
+    }
+}
+
+## _bt_checkpage
+func checkPage(relname: string, page: PageData, blkno: int): void {
+    if (PageIsNew(page)) {
+        let e = makeError(ERRCODE_INDEX_CORRUPTED, "index \"" + relname + "\" contains unexpected zero page at block " +
+            blkno.to_string(), "nbtpage.c", 813, "_bt_checkpage");
+        throw PgError(errorDataWithText(e, e.message, "", "Please REINDEX it."));
+    }
+    if (BLCKSZ - PageGetSpecial(page) != SizeOfBTPageOpaque) {
+        let e = makeError(ERRCODE_INDEX_CORRUPTED, "index \"" + relname + "\" contains corrupted page at block " +
+            blkno.to_string(), "nbtpage.c", 824, "_bt_checkpage");
+        throw PgError(errorDataWithText(e, e.message, "", "Please REINDEX it."));
+    }
+}
+
+func isMeta(page: PageData): bool { return (btFlags(page) & BTP_META) != 0; }
+
+func versionText(page: PageData): string {
+    return "file version " + metaVersion(page).to_string() + ", current version " + BTREE_VERSION.to_string();
+}
+
+## _bt_getmeta: the metapage.
+pub safe func readMetapage(bt: BTRel): PageData {
+    let relname = bt.index.relname;
+    let page = copyOfBlock(bt.index, BTREE_METAPAGE);
+    checkPage(relname, page, BTREE_METAPAGE);
+    if (not isMeta(page) or metaMagic(page) != BTREE_MAGIC) {
+        throw PgError(makeError(ERRCODE_INDEX_CORRUPTED, "index \"" + relname + "\" is not a btree", "nbtpage.c", 156,
+            "_bt_getmeta"));
+    }
+    if (metaVersion(page) < BTREE_MIN_VERSION or metaVersion(page) > BTREE_VERSION) {
+        throw PgError(makeError(ERRCODE_INDEX_CORRUPTED, "version mismatch in index \"" + relname + "\": " +
+            versionText(page) + ", minimal supported version " + BTREE_MIN_VERSION.to_string(), "nbtpage.c", 163,
+            "_bt_getmeta"));
+    }
+    return page;
+}
+
+func checkCopiedMetapage(reports: CheckReports, page: PageData): void {
+    let index = "index \"" + reports.relname + "\"";
+    let routine = "palloc_btree_page";
+    if (not isMeta(page) or metaMagic(page) != BTREE_MAGIC) {
+        throw reports.corrupted(index + " meta page is corrupt", "", 3317, routine);
+    }
+    if (metaVersion(page) < BTREE_MIN_VERSION or metaVersion(page) > BTREE_VERSION) {
+        throw reports.corrupted("version mismatch in " + index + ": " + versionText(page) +
+            ", minimum supported version " + BTREE_MIN_VERSION.to_string(), "", 3324, routine);
+    }
+}
+
+## palloc_btree_page: a copy of the page, which looks sane.
+pub safe func btreePage(st: BtreeCheck, blkno: int): PageData {
+    let reports = st.reports;
+    let relname = st.relname;
+    let page = copyOfBlock(st.bt.index, blkno);
+    checkPage(relname, page, blkno);
+    let block = "block " + blkno.to_string();
+    let inIndex = " in index \"" + relname + "\"";
+    let routine = "palloc_btree_page";
+    if (isMeta(page) and blkno != BTREE_METAPAGE) {
+        throw reports.corrupted("invalid meta page found at " + block + inIndex, "", 3305, routine);
+    }
+    if (blkno == BTREE_METAPAGE) {
+        checkCopiedMetapage(reports, page);
+        return page;
+    }
+    let leaf = P_ISLEAF(page);
+    let deleted = P_ISDELETED(page);
+    let fullxid = (btFlags(page) & BTP_HAS_FULLXID) != 0;
+    if (not deleted or fullxid) {
+        if (leaf and btLevel(page) != 0) {
+            throw reports.corrupted("invalid leaf page level " + btLevel(page).to_string() + " for " + block + inIndex,
+                "", 3346, routine);
+        }
+        if (not leaf and btLevel(page) == 0) {
+            throw reports.corrupted("invalid internal page level 0 for " + block + inIndex, "", 3353, routine);
+        }
+    }
+    let maxoffset = PageGetMaxOffsetNumber(page);
+    if (maxoffset > MaxIndexTuplesPerPage) {
+        throw reports.corrupted("Number of items on " + block + " of index \"" + relname +
+            "\" exceeds MaxIndexTuplesPerPage (" + MaxIndexTuplesPerPage.to_string() + ")", "", 3381, routine);
+    }
+    if (not leaf and not deleted and maxoffset < P_FIRSTDATAKEY(page)) {
+        throw reports.corrupted("internal " + block + inIndex + " lacks high key and/or at least one downlink", "",
+            3388, routine);
+    }
+    if (leaf and not deleted and not P_RIGHTMOST(page) and maxoffset < P_HIKEY) {
+        throw reports.corrupted("non-rightmost leaf " + block + inIndex + " lacks high key item", "", 3394, routine);
+    }
+    if (not leaf and P_ISHALFDEAD(page)) {
+        throw reports.failure(ERRCODE_INDEX_CORRUPTED, "internal page " + block + inIndex + " is half-dead", "",
+            "This can be caused by an interrupted VACUUM in version 9.3 or older, before upgrade. Please REINDEX it.",
+            3407, routine);
+    }
+    if (not leaf and P_HAS_GARBAGE(page)) {
+        throw reports.corrupted("internal page " + block + inIndex + " has garbage items", "", 3418, routine);
+    }
+    if (fullxid and not deleted) {
+        throw reports.corrupted("full transaction id page flag appears in non-deleted " + block + inIndex, "", 3424,
+            routine);
+    }
+    if (deleted and P_ISHALFDEAD(page)) {
+        throw reports.corrupted("deleted page " + block + inIndex + " is half-dead", "", 3430, routine);
+    }
+    return page;
+}
+
+## PageGetItemIdCareful and PageGetItem: where item `offset` of block `blkno` is in the page.
+pub func carefulItem(st: BtreeCheck, blkno: int, page: PageData, offset: int): int {
+    let len = ItemIdGetLength(page, offset);
+    if (ItemIdGetOffset(page, offset) + len > BLCKSZ - SizeOfBTPageOpaque) {
+        throw st.reports.badLinePointer(page, blkno, offset, "line pointer points past end of tuple space", 3484);
+    }
+    if (ItemIdIsRedirected(page, offset) or not ItemIdIsUsed(page, offset) or len == 0) {
+        throw st.reports.badLinePointer(page, blkno, offset, "invalid line pointer storage", 3500);
+    }
+    return ItemIdGetOffset(page, offset);
+}
+
+## BTreeTupleGetHeapTIDCareful: whether the tuple at `o` has a heap TID.
+pub func hasHeapTidCareful(st: BtreeCheck, page: PageData, o: int, nonpivot: bool): bool {
+    let where0 = "block " + st.targetblock.to_string() + " or its right sibling block or child block in index \"" +
+        st.relname + "\"";
+    let routine = "BTreeTupleGetHeapTIDCareful";
+    let pivot = BTreeTupleIsPivot(page, o);
+    if (pivot and nonpivot) { throw st.corrupted(where0 + " has unexpected pivot tuple", "", 3529, routine); }
+    if (not pivot and not nonpivot) {
+        throw st.corrupted(where0 + " has unexpected non-pivot tuple", "", 3536, routine);
+    }
+    let tid = BTreeTupleGetHeapTID(page, o);
+    if (nonpivot and (tid < 0 or tid % 65536 == 0)) {
+        throw st.corrupted(where0 + " contains non-pivot tuple that lacks a heap TID", "", 3544, routine);
+    }
+    return tid >= 0;
+}
+
+## BTreeTupleGetPointsToTID, as a TID word
+pub func pointsTo(page: PageData, o: int): int {
+    if (not BTreeTupleIsPivot(page, o)) { return BTreeTupleGetHeapTID(page, o); }
+    return itBlock(page, o) * 65536 + itOffset(page, o);
+}
+
+## bt_mkscankey_pivotsearch for the tuple at `o`: a key that finds the tuple itself in a search for pivots.
+pub safe func pivotSearchKey(st: BtreeCheck, page: PageData, o: int): BTScanInsert {
+    var bt = st.bt;
+    let tuple = CopyIndexTuple(page, o);
+    var key = bt.mkscankeyPivot(tuple);
+    key.backward = true;
+    if (not bt.info.nullsNotDistinct) {
+        let nulls = key.isnull;
+        for (n in nulls) {
+            if (n) { key.anynullkeys = true; }
+        }
+    }
+    return key;
+}
+
+# ---------------------------------------------------------------- the fingerprints of heapallindexed
+
+func pushInt32(edits out: list[int], v: int): void {
+    out.push(v & 255);
+    out.push((v >> 8) & 255);
+    out.push((v >> 16) & 255);
+    out.push((v >> 24) & 255);
+}
+
+func pushRange(edits out: list[int], page: PageData, from0: int, n: int): void {
+    pushInt32(edits: out, n);
+    for (var i = 0; i < n; i = i + 1) { out.push(getU8(page, from0 + i)); }
+}
+
+## The bytes that stand for a leaf tuple's heap TID and its values, whatever way the values are stored
+## (bt_normalize_tuple): six for a TID, to be set by setElementTid, and those of the values.
+pub func tupleElement(st: BtreeCheck, page: PageData, o: int): list[int] {
+    let desc = st.bt.desc;
+    var out = [0, 0, 0, 0, 0, 0];
+    for (var i = 0; i < desc.natts; i = i + 1) {
+        let at = indexAttBytes(desc, page, o, i);
+        let start = at[0];
+        if (start < 0) {
+            out.push(0);
+            continue;
+        }
+        out.push(1);
+        if (desc.attlen[i] != -1) {
+            pushRange(edits: out, page, start, at[1]);
+            continue;
+        }
+        if (varIsExternal(page, start)) {
+            throw st.corrupted("external varlena datum in tuple that references heap row " +
+                tidWordText(BTreeTupleGetHeapTID(page, o)) + " in index \"" + st.relname + "\"", "", 2872,
+                "bt_normalize_tuple");
+        }
+        if (varIsCompressed(page, start)) {
+            let plain = toast_decompress_datum(page, start);
+            let hdr = varHdrSize(plain, 0);
+            pushRange(edits: out, plain, hdr, varSizeAny(plain, 0) - hdr);
+        } else {
+            let hdr = varHdrSize(page, start);
+            pushRange(edits: out, page, start + hdr, at[1] - hdr);
+        }
+    }
+    return out;
+}
+
+pub func setElementTid(edits element: list[int], tid: int): void {
+    var rest = tid;
+    for (var i = 0; i < 6; i = i + 1) {
+        element[i] = rest & 255;
+        rest = rest >> 8;
+    }
+}

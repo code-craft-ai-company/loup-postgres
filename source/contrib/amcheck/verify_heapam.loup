@@ -1,0 +1,562 @@
+@mode(host.dual)
+
+# verify_heapam: corruption in the pages of a table, its tuples and its out-of-line values. Upstream:
+# contrib/amcheck/verify_heapam.c.
+
+from backend.access.common.detoast import (toastExtInfo, toastExtSize, toastIsCompressed, toastRawSize, toastValueId);
+from backend.access.common.heaptuple import (HEAP_HASEXTERNAL, HEAP_HASNULL, HEAP_HOT_UPDATED, HEAP_ONLY_TUPLE,
+    HEAP_UPDATED, HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HeapDesc, htAttIsNull, htCtidBlock,
+    htCtidPos, htHoff, htInfomask, htInfomask2, htNatts);
+from backend.access.common.toast_internals import (TOAST_MAX_CHUNK_SIZE, toastValueChunks);
+from backend.access.heap.heapam_visibility import (HeapTupleHeaderGetUpdateXid);
+from backend.access.heap.visibilitymap import (VISIBILITYMAP_ALL_FROZEN, VISIBILITYMAP_ALL_VISIBLE,
+    visibilitymap_get_status);
+from backend.access.transam.recovery_state import (RecoveryInProgress);
+from backend.access.transam.xact import (GetTransactionSnapshot);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relfrozenxid, Anum_pg_class_relminmxid);
+from backend.catalog.heap import (classTuple);
+from backend.storage.lmgr.lock_table import (AccessShareLock);
+from backend.storage.page.bufpage import (BLCKSZ, ItemIdGetLength, ItemIdGetOffset, ItemIdGetRedirect, ItemIdIsDead,
+    ItemIdIsRedirected, ItemIdIsUsed, MAXALIGN, PageData, PageGetMaxOffsetNumber, TYPEALIGN, getU8);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_WRONG_OBJECT_TYPE);
+from backend.utils.error.elog import (PgError, errorDataWithText, makeError);
+from backend.utils.fmgr.datum import (Datum, datumText);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, InitMaterializedSRF, fcSession);
+from backend.utils.time.snapmgr import (TransactionIdIsInProgress);
+from contrib.amcheck.heap_xids import (TupleVisibility, XID_ABORTED, XID_COMMITTED, XID_IN_PROGRESS, XidChecker,
+    headerXmin, xminIsInvalid);
+from contrib.amcheck.verify_common import (CheckReports, amcheckInterrupts, copyOfBlock);
+from contrib.storage_relation import (HEAP_AM, INT4_TYPE, INT8_TYPE, noRefs, openStorageRelation, relkindError,
+    relkindHasTableAm);
+
+const SOURCE_FILE: string = "verify_heapam.c";
+const ROUTINE: string = "verify_heapam";
+const TEXT_TYPE: int = 25;
+const HEADER_SIZE: int = 23;
+const VARLENA_SIZE_LIMIT: int = 1073741823;
+const VARTAG_ONDISK: int = 18;
+const TOAST_POINTER_SIZE: int = 18;
+const TOAST_INVALID_COMPRESSION_ID: int = 2;
+
+func badParameter(message: string, line: int): PgError {
+    return PgError(makeError(ERRCODE_INVALID_PARAMETER_VALUE, message, SOURCE_FILE, line, ROUTINE));
+}
+
+## An out-of-line value to look up once the page is done (ToastedAttribute)
+struct ToastedAttribute {
+    let blkno: int;
+    let offnum: int;
+    let attnum: int;
+    let valueid: int;
+    let extsize: int;
+}
+
+## The rows of the result, one for each corruption found
+struct Corruption {
+    let blkno: int;
+    let offnum: int;
+    ## -1: not about an attribute
+    let attnum: int;
+    let message: string;
+}
+
+## HeapCheckContext
+class HeapCheck {
+    let cache: SysCache;
+    let rel: Relation;
+    let desc: HeapDesc;
+    ## The TOAST table to look values up in, 0 for none
+    let toastrelid: int;
+    var xids: XidChecker;
+    pub var found: list[Corruption] = [];
+    var toasted: list[ToastedAttribute] = [];
+    # The page and the item being checked
+    var page: PageData;
+    var maxoff: int = 0;
+    var blkno: int = 0;
+    var offnum: int = 0;
+    var attnum: int = -1;
+    # Of the tuple: where it is, its length, its number of attributes, and how far its attributes have been read
+    var off: int = 0;
+    var len: int = 0;
+    var natts: int = 0;
+    var offset: int = 0;
+    var couldBePruned: bool = true;
+    # Of the page's items, by offset number
+    var successor: list[int] = [];
+    var predecessor: list[int] = [];
+    var lpValid: list[bool] = [];
+    var xminOk: list[bool] = [];
+    var xminStatus: list[int] = [];
+
+    pub func constructor(cache: SysCache, rel: Relation, toastrelid: int, xids: XidChecker) {
+        self.cache = cache;
+        self.rel = rel;
+        self.desc = rel.desc;
+        self.toastrelid = toastrelid;
+        self.xids = xids;
+        self.page = PageData(0);
+    }
+
+    ## report_corruption
+    modifier func report(message: string): void {
+        self.found.push(Corruption(blkno: self.blkno, offnum: self.offnum, attnum: self.attnum, message: message));
+    }
+
+    ## report_toast_corruption
+    modifier func reportToast(ta: ToastedAttribute, message: string): void {
+        self.found.push(Corruption(blkno: ta.blkno, offnum: ta.offnum, attnum: ta.attnum, message: message));
+    }
+
+    pub safe modifier func checkPage(blkno: int): void {
+        self.blkno = blkno;
+        self.page = copyOfBlock(self.rel, blkno);
+        self.maxoff = PageGetMaxOffsetNumber(self.page);
+        self.successor = [0];
+        self.predecessor = [0];
+        self.lpValid = [false];
+        self.xminOk = [false];
+        self.xminStatus = [0];
+        for (var i = 1; i <= self.maxoff; i = i + 1) {
+            self.successor.push(0);
+            self.predecessor.push(0);
+            self.lpValid.push(false);
+            self.xminOk.push(false);
+            self.xminStatus.push(0);
+        }
+        for (var i = 1; i <= self.maxoff; i = i + 1) {
+            self.offnum = i;
+            self.checkItem(i);
+        }
+        self.attnum = -1;
+        for (var i = 1; i <= self.maxoff; i = i + 1) {
+            self.offnum = i;
+            self.checkChain(i);
+        }
+        for (var i = 1; i <= self.maxoff; i = i + 1) {
+            self.offnum = i;
+            self.checkRoot(i);
+        }
+        let pending = self.toasted;
+        self.toasted = [];
+        for (ta in pending) { self.checkToasted(ta); }
+    }
+
+    # ------------------------------------------------------------ line pointers and update chains
+
+    safe modifier func checkItem(offnum: int): void {
+        if (not ItemIdIsUsed(self.page, offnum) or ItemIdIsDead(self.page, offnum)) { return; }
+        if (ItemIdIsRedirected(self.page, offnum)) {
+            self.checkRedirect(offnum);
+            return;
+        }
+        let len = ItemIdGetLength(self.page, offnum);
+        let off = ItemIdGetOffset(self.page, offnum);
+        if (off != MAXALIGN(off)) {
+            self.report("line pointer to page offset " + off.to_string() + " is not maximally aligned");
+            return;
+        }
+        if (len < MAXALIGN(HEADER_SIZE)) {
+            self.report("line pointer length " + len.to_string() + " is less than the minimum tuple header size " +
+                MAXALIGN(HEADER_SIZE).to_string());
+            return;
+        }
+        if (off + len > BLCKSZ) {
+            self.report("line pointer to page offset " + off.to_string() + " with length " + len.to_string() +
+                " ends beyond maximum page offset " + BLCKSZ.to_string());
+            return;
+        }
+        self.lpValid[offnum] = true;
+        self.off = off;
+        self.len = len;
+        self.natts = htNatts(self.page, off);
+        self.checkTuple(offnum);
+        let next = htCtidPos(self.page, off);
+        if (htCtidBlock(self.page, off) == self.blkno and next != offnum and next >= 1 and next <= self.maxoff) {
+            self.successor[offnum] = next;
+        }
+    }
+
+    modifier func checkRedirect(offnum: int): void {
+        let target = ItemIdGetRedirect(self.page, offnum);
+        let to = target.to_string();
+        if (target < 1) {
+            self.report("line pointer redirection to item at offset " + to + " precedes minimum offset 1");
+            return;
+        }
+        if (target > self.maxoff) {
+            self.report("line pointer redirection to item at offset " + to + " exceeds maximum offset " +
+                self.maxoff.to_string());
+            return;
+        }
+        if (not ItemIdIsUsed(self.page, target)) {
+            self.report("redirected line pointer points to an unused item at offset " + to);
+            return;
+        }
+        if (ItemIdIsDead(self.page, target)) {
+            self.report("redirected line pointer points to a dead item at offset " + to);
+            return;
+        }
+        if (ItemIdIsRedirected(self.page, target)) {
+            self.report("redirected line pointer points to another redirected line pointer at offset " + to);
+            return;
+        }
+        self.lpValid[offnum] = true;
+        self.successor[offnum] = target;
+    }
+
+    func isHeapOnly(off: int): bool { return (htInfomask2(self.page, off) & HEAP_ONLY_TUPLE) != 0; }
+
+    ## The item at `offnum` against the one it points to
+    safe modifier func checkChain(offnum: int): void {
+        let next = self.successor[offnum];
+        if (next == 0) { return; }
+        if (not self.lpValid[next]) { return; }
+        let nextOff = ItemIdGetOffset(self.page, next);
+        let at = " at offset " + next.to_string();
+        let also = ", but offset " + self.predecessor[next].to_string() + " also points there";
+        if (ItemIdIsRedirected(self.page, offnum)) {
+            if (not self.isHeapOnly(nextOff)) {
+                self.report("redirected line pointer points to a non-heap-only tuple" + at);
+            }
+            if (self.predecessor[next] != 0) {
+                self.report("redirect line pointer points to offset " + next.to_string() + also);
+                return;
+            }
+            self.predecessor[next] = offnum;
+            return;
+        }
+        if (ItemIdIsRedirected(self.page, next)) { return; }
+        let off = ItemIdGetOffset(self.page, offnum);
+        let xmax = HeapTupleHeaderGetUpdateXid(self.page, off);
+        let nextXmin = headerXmin(self.page, nextOff);
+        if (xmax == 0 or xmax != nextXmin) { return; }
+        if (self.predecessor[next] != 0) {
+            self.report("tuple points to new version" + at + also);
+            return;
+        }
+        self.predecessor[next] = offnum;
+        let hot = (htInfomask2(self.page, off) & HEAP_HOT_UPDATED) != 0;
+        let heapOnly = self.isHeapOnly(nextOff);
+        if (not hot and heapOnly) { self.report("non-heap-only update produced a heap-only tuple" + at); }
+        if (hot and not heapOnly) { self.report("heap-only update produced a non-heap only tuple" + at); }
+        if (self.xminOk[offnum] and self.xminOk[next]) { self.checkChainXmins(offnum, off, next, nextXmin); }
+    }
+
+    ## A tuple whose inserter did not commit can't have been updated by one that did.
+    safe modifier func checkChainXmins(offnum: int, off: int, next: int, nextXmin: int): void {
+        let xmin = headerXmin(self.page, off);
+        let status = self.xminStatus[offnum];
+        let nextStatus = self.xminStatus[next];
+        let produced = " xmin " + xmin.to_string() + " was updated to produce a tuple at offset " + offnum.to_string();
+        let committed = " with committed xmin " + nextXmin.to_string();
+        if (status == XID_IN_PROGRESS and nextStatus == XID_COMMITTED) {
+            if (TransactionIdIsInProgress(xmin)) { self.report("tuple with in-progress" + produced + committed); }
+        }
+        if (status != XID_ABORTED) { return; }
+        if (nextStatus == XID_IN_PROGRESS) {
+            self.report("tuple with aborted" + produced + " with in-progress xmin " + nextXmin.to_string());
+        } else if (nextStatus == XID_COMMITTED) {
+            self.report("tuple with aborted" + produced + committed);
+        }
+    }
+
+    ## A tuple that no other points to starts its chain.
+    modifier func checkRoot(offnum: int): void {
+        if (not self.xminOk[offnum] or self.predecessor[offnum] != 0) { return; }
+        let status = self.xminStatus[offnum];
+        if (status != XID_COMMITTED and status != XID_IN_PROGRESS) { return; }
+        if (ItemIdIsRedirected(self.page, offnum)) { return; }
+        if (self.isHeapOnly(ItemIdGetOffset(self.page, offnum))) {
+            self.report("tuple is root of chain but is marked as heap-only tuple");
+        }
+    }
+
+    # ------------------------------------------------------------ tuples
+
+    ## check_tuple_header
+    safe modifier func checkHeader(): bool {
+        let page = self.page;
+        let off = self.off;
+        let infomask = htInfomask(page, off);
+        let infomask2 = htInfomask2(page, off);
+        let hoff = htHoff(page, off);
+        var ok = true;
+        if (hoff > self.len) {
+            self.report("data begins at offset " + hoff.to_string() + " beyond the tuple length " +
+                self.len.to_string());
+            ok = false;
+        }
+        if ((infomask & HEAP_XMAX_COMMITTED) != 0 and (infomask & HEAP_XMAX_IS_MULTI) != 0) {
+            self.report("multixact should not be marked committed");
+        }
+        let datum = HEAP_XMAX_COMMITTED | HEAP_XMAX_INVALID;
+        if ((infomask & datum) == datum) { self.report("tuple marked as datum tuple in table"); }
+        # HeapTupleHeaderIsHotUpdated
+        let hot = (infomask2 & HEAP_HOT_UPDATED) != 0 and (infomask & HEAP_XMAX_INVALID) == 0;
+        if (hot and not xminIsInvalid(infomask)) {
+            if (HeapTupleHeaderGetUpdateXid(page, off) == 0) {
+                self.report("tuple has been HOT updated, but xmax is 0");
+            }
+        }
+        if ((infomask2 & HEAP_ONLY_TUPLE) != 0 and (infomask & HEAP_UPDATED) == 0) {
+            self.report("tuple is heap only, but not the result of an update");
+        }
+        let hasNulls = (infomask & HEAP_HASNULL) != 0;
+        var expected = MAXALIGN(HEADER_SIZE);
+        if (hasNulls) { expected = MAXALIGN(HEADER_SIZE + (self.natts + 7) / 8); }
+        if (hoff != expected) {
+            var about = "no nulls";
+            if (hasNulls) { about = "has nulls"; }
+            var count = self.natts.to_string() + " attributes, ";
+            if (self.natts == 1) { count = "1 attribute, "; }
+            self.report("tuple data should begin at byte " + expected.to_string() + ", but actually begins at byte " +
+                hoff.to_string() + " (" + count + about + ")");
+            ok = false;
+        }
+        return ok;
+    }
+
+    ## check_tuple
+    safe modifier func checkTuple(offnum: int): void {
+        if (not self.checkHeader()) { return; }
+        let v: TupleVisibility = self.xids.check(self.page, self.off);
+        if (v.problem != "") { self.report(v.problem); }
+        self.couldBePruned = v.couldBePruned;
+        self.xminOk[offnum] = v.xminOk;
+        self.xminStatus[offnum] = v.xminStatus;
+        if (not v.visible) { return; }
+        if (self.desc.natts < self.natts) {
+            self.report("number of attributes " + self.natts.to_string() + " exceeds maximum " +
+                self.desc.natts.to_string() + " expected for table");
+            return;
+        }
+        self.offset = 0;
+        for (var i = 0; i < self.natts; i = i + 1) {
+            self.attnum = i;
+            if (not self.checkAttribute(i)) { break; }
+        }
+        self.attnum = -1;
+    }
+
+    ## The byte `at` of the tuple's data; 0 past the end of the page
+    func dataByte(at: int): int {
+        let where0 = self.off + htHoff(self.page, self.off) + at;
+        if (where0 >= BLCKSZ) { return 0; }
+        return getU8(self.page, where0);
+    }
+
+    ## VARSIZE_ANY of the value at `at` of the tuple's data
+    func varlenaSize(at: int): int {
+        let b = self.dataByte(at);
+        if (b == 1) { return TOAST_POINTER_SIZE; }
+        if ((b & 1) == 1) { return b >> 1; }
+        let word = b | (self.dataByte(at + 1) << 8) | (self.dataByte(at + 2) << 16) | (self.dataByte(at + 3) << 24);
+        return word >> 2;
+    }
+
+    ## Reports attribute data that reaches past the tuple's end.
+    modifier func pastEnd(attlen: int, how: string): bool {
+        let at = htHoff(self.page, self.off) + self.offset;
+        if (at <= self.len) { return false; }
+        self.report("attribute with length " + (attlen & 4294967295).to_string() + " " + how + " at offset " +
+            at.to_string() + " beyond total tuple length " + self.len.to_string());
+        return true;
+    }
+
+    ## check_tuple_attribute. False: the attributes after it can't be found.
+    modifier func checkAttribute(attnum: int): bool {
+        let attlen = self.desc.attlen[attnum];
+        let align = self.desc.alignby[attnum];
+        if (self.pastEnd(attlen, "starts")) { return false; }
+        let infomask = htInfomask(self.page, self.off);
+        if ((infomask & HEAP_HASNULL) != 0) {
+            if (htAttIsNull(self.page, self.off, attnum)) { return true; }
+        }
+        if (attlen != -1) {
+            self.offset = TYPEALIGN(align, self.offset);
+            if (attlen > 0) {
+                self.offset = self.offset + attlen;
+            } else {
+                while (self.dataByte(self.offset) != 0) { self.offset = self.offset + 1; }
+                self.offset = self.offset + 1;
+            }
+            return not self.pastEnd(attlen, "ends");
+        }
+        if (self.dataByte(self.offset) == 0) { self.offset = TYPEALIGN(align, self.offset); }
+        let start = self.offset;
+        let external = self.dataByte(start) == 1;
+        if (external) {
+            let tag = self.dataByte(start + 1);
+            if (tag != VARTAG_ONDISK) {
+                self.report("toasted attribute has unexpected TOAST tag " + tag.to_string());
+                return false;
+            }
+        }
+        self.offset = start + self.varlenaSize(start);
+        if (self.pastEnd(attlen, "ends")) { return false; }
+        if (external) { self.checkToastPointer(self.off + htHoff(self.page, self.off) + start, infomask); }
+        return true;
+    }
+
+    ## The TOAST pointer at `at` of the page
+    modifier func checkToastPointer(at: int, infomask: int): void {
+        let page = self.page;
+        let valueid = toastValueId(page, at);
+        let value = "toast value " + valueid.to_string();
+        let rawsize = toastRawSize(page, at);
+        if (rawsize > VARLENA_SIZE_LIMIT) {
+            self.report(value + " rawsize " + rawsize.to_string() + " exceeds limit " + VARLENA_SIZE_LIMIT.to_string());
+        }
+        if (toastIsCompressed(page, at)) {
+            let method = toastExtInfo(page, at) >> 30;
+            if (method >= TOAST_INVALID_COMPRESSION_ID) {
+                self.report(value + " has invalid compression method id " + method.to_string());
+            }
+        }
+        if ((infomask & HEAP_HASEXTERNAL) == 0) {
+            self.report(value + " is external but tuple header flag HEAP_HASEXTERNAL not set");
+            return;
+        }
+        if (self.rel.reltoastrelid == 0) {
+            self.report(value + " is external but relation has no toast relation");
+            return;
+        }
+        if (self.toastrelid == 0 or self.couldBePruned) { return; }
+        self.toasted.push(ToastedAttribute(blkno: self.blkno, offnum: self.offnum, attnum: self.attnum,
+            valueid: valueid, extsize: toastExtSize(page, at)));
+    }
+
+    # ------------------------------------------------------------ out-of-line values
+
+    ## check_toasted_attribute, with check_toast_tuple
+    safe modifier func checkToasted(ta: ToastedAttribute): void {
+        let value = "toast value " + ta.valueid.to_string();
+        # (extsize is unsigned: with 0, the last chunk is past every other)
+        let lastSeq = ((ta.extsize - 1) & 4294967295) / TOAST_MAX_CHUNK_SIZE;
+        let chunks = toastValueChunks(self.cache, self.toastrelid, ta.valueid);
+        var expected = 0;
+        for (c in chunks) {
+            if (c.seqIsNull) {
+                self.reportToast(ta, value + " has toast chunk with null sequence number");
+                continue;
+            }
+            let seq = c.seq;
+            if (seq != expected) {
+                self.reportToast(ta, value + " index scan returned chunk " + seq.to_string() + " when expecting chunk "
+                    + expected.to_string());
+            }
+            expected = seq + 1;
+            let chunk = value + " chunk " + seq.to_string();
+            if (c.size < 0) {
+                self.reportToast(ta, chunk + " has null data");
+                continue;
+            }
+            if (seq > lastSeq) {
+                self.reportToast(ta, chunk + " follows last expected chunk " + lastSeq.to_string());
+                continue;
+            }
+            var want = TOAST_MAX_CHUNK_SIZE;
+            if (seq == lastSeq) { want = ta.extsize - lastSeq * TOAST_MAX_CHUNK_SIZE; }
+            if (c.size != want) {
+                self.reportToast(ta, chunk + " has size " + c.size.to_string() + ", but expected size " +
+                    want.to_string());
+            }
+        }
+        if (chunks.length() == 0) {
+            self.reportToast(ta, value + " not found in toast table");
+        } else if (expected <= lastSeq) {
+            self.reportToast(ta, value + " was expected to end at chunk " + lastSeq.to_string() +
+                ", but ended while expecting chunk " + expected.to_string());
+        }
+    }
+}
+
+# ---------------------------------------------------------------- the function
+
+## The bits of the visibility map that make a page be skipped
+func skipBits(skip: string): int {
+    let s = skip.toLowerCase();
+    if (s == "all-visible") { return VISIBILITYMAP_ALL_VISIBLE; }
+    if (s == "all-frozen") { return VISIBILITYMAP_ALL_FROZEN; }
+    if (s == "none") { return 0; }
+    let e = makeError(ERRCODE_INVALID_PARAMETER_VALUE, "invalid skip option", SOURCE_FILE, 302, ROUTINE);
+    throw PgError(errorDataWithText(e, e.message, "",
+        "Valid skip options are \"all-visible\", \"all-frozen\", and \"none\"."));
+}
+
+## The first or last block to check
+func blockArg(fc: FunctionCallInfo, i: int, nblocks: int, unset: int, what: string, line: int): int {
+    if (fc.argnull[i]) { return unset; }
+    let blkno = fc.args[i];
+    if (blkno < 0 or blkno >= nblocks) {
+        throw badParameter(what + " block number must be between 0 and " + (nblocks - 1).to_string(), line);
+    }
+    return blkno;
+}
+
+## Checks the relation: the corruption found.
+safe func checkHeap(fc: FunctionCallInfo, onErrorStop: bool, checkToast: bool, skip: int): list[Corruption] {
+    let cache = fcSession(fc).cache;
+    let none: list[Corruption] = [];
+    let snap = GetTransactionSnapshot();
+    let sr = openStorageRelation(cache, fc.args[0], AccessShareLock);
+    let rel = sr.rel;
+    if (not relkindHasTableAm(rel.relkind) and rel.relkind != "S") {
+        throw relkindError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "cannot check relation \"" + rel.relname + "\"",
+            SOURCE_FILE, 337, ROUTINE), rel.relkind);
+    }
+    if (rel.relkind != "S" and sr.relam != HEAP_AM) {
+        throw PgError(makeError(ERRCODE_FEATURE_NOT_SUPPORTED, "only heap AM is supported", SOURCE_FILE, 349,
+            ROUTINE));
+    }
+    if (rel.relpersistence == "u" and RecoveryInProgress()) {
+        CheckReports(SOURCE_FILE, rel.relname).send("DEBUG1", ERRCODE_READ_ONLY_SQL_TRANSACTION,
+            "cannot verify unlogged relation \"" + rel.relname + "\" during recovery, skipping", "", "", 361, ROUTINE);
+        sr.close();
+        return none;
+    }
+    let nblocks = rel.br.nblocks;
+    if (nblocks == 0) {
+        sr.close();
+        return none;
+    }
+    let first = blockArg(fc, 4, nblocks, 0, "starting", 389);
+    let last = blockArg(fc, 5, nblocks, nblocks - 1, "ending", 402);
+    var toastrelid = 0;
+    if (checkToast) { toastrelid = rel.reltoastrelid; }
+    let tuple = classTuple(cache, rel.relid);
+    let xids = XidChecker(tuple.getInt(Anum_pg_class_relfrozenxid), tuple.getInt(Anum_pg_class_relminmxid), snap.xmin);
+    var check = HeapCheck(cache, rel, toastrelid, xids);
+    for (var blkno = first; blkno <= last; blkno = blkno + 1) {
+        amcheckInterrupts();
+        if (skip != 0 and (visibilitymap_get_status(rel.br, blkno) & skip) != 0) { continue; }
+        check.checkPage(blkno);
+        if (onErrorStop and check.found.length() > 0) { break; }
+    }
+    sr.close();
+    return check.found;
+}
+
+pub func verify_heapam(edits fc: FunctionCallInfo): int {
+    if (fc.argnull[0]) { throw badParameter("relation cannot be null", 273); }
+    if (fc.argnull[1]) { throw badParameter("on_error_stop cannot be null", 279); }
+    if (fc.argnull[2]) { throw badParameter("check_toast cannot be null", 285); }
+    if (fc.argnull[3]) { throw badParameter("skip cannot be null", 291); }
+    let skip = skipBits(datumText(fc.argref[3]));
+    let types = [INT8_TYPE, INT4_TYPE, INT4_TYPE, TEXT_TYPE];
+    var store = InitMaterializedSRF(edits: fc, 0, types);
+    safe {
+        let found = checkHeap(fc, fc.args[1] != 0, fc.args[2] != 0, skip);
+        for (c in found) {
+            var refs = noRefs(4);
+            refs[3] = Datum.Text(c.message);
+            store.putValues([c.blkno, c.offnum, c.attnum, 0], refs, [false, false, c.attnum < 0, false]);
+        }
+        fc.setNull();
+    }
+    return 0;
+}

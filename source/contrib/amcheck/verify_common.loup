@@ -1,0 +1,229 @@
+@mode(host.dual)
+
+# What the checks of indexes share: the locks and the user id they run with, which index is accepted, and their reports.
+# Upstream: contrib/amcheck/verify_common.c.
+
+from backend.access.transam.recovery_state import (RecoveryInProgress);
+from backend.access.transam.xlog import (lsnText);
+from backend.catalog.catstore import (Datum as CatDatum);
+from backend.catalog.generated.pg_am_d import (Anum_pg_am_amname);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relowner);
+from backend.catalog.generated.syscache_ids import (AMOID);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.pg_inherits import (indexTableOid);
+from backend.storage.buffer.bufmgr import (BufferGetPage, ReadBuffer, ReleaseBuffer);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts);
+from backend.storage.page.bufpage import (ItemIdGetFlags, ItemIdGetLength, ItemIdGetOffset, PageData, pageCopy);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.syscache import (SearchSysCache1, SysCache);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INDEX_CORRUPTED,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WRONG_OBJECT_TYPE);
+from backend.utils.error.elog import (ErrorData, PgError, errorDataWithText, makeError);
+from backend.utils.error.notices import (sentToClient);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.utils.init.usercontext import (beginRestrictedOperation, endRestrictedOperation);
+from backend.utils.time.snapmgr import (MyProc);
+from contrib.storage_relation import (StorageRelation, openStorageRelation, relkindError);
+
+const SOURCE_FILE: string = "verify_common.c";
+const SUCCESSFUL_COMPLETION: string = "00000";
+const NO_DATA: string = "02000";
+
+# ---------------------------------------------------------------- reports
+
+## Where a check's reports come from: the C file, and the relation's name.
+pub class CheckReports {
+    pub let file: string;
+    pub let relname: string;
+    ## Whether DEBUG1 and DEBUG2 reports go anywhere
+    let debug1: bool;
+    let debug2: bool;
+
+    pub func constructor(file: string, relname: string) {
+        self.file = file;
+        self.relname = relname;
+        var client = "notice";
+        var log = "warning";
+        match (runningFmgrSession()) {
+            Some(s) => {
+                client = s.gucShow("client_min_messages", true) ?? "notice";
+                log = s.gucShow("log_min_messages", true) ?? "warning";
+            }
+            None => {}
+        }
+        let logs = log.contains("debug");
+        self.debug1 = logs or sentToClient("DEBUG1", client);
+        self.debug2 = logs or sentToClient("DEBUG2", client);
+    }
+
+    ## ereport(ERROR, ERRCODE_INDEX_CORRUPTED, ...)
+    pub func corrupted(message: string, detail: string, line: int, routine: string): PgError {
+        return self.failure(ERRCODE_INDEX_CORRUPTED, message, detail, "", line, routine);
+    }
+
+    pub func failure(code: string, message: string, detail: string, hint: string, line: int,
+            routine: string): PgError {
+        let e = makeError(code, message, self.file, line, routine);
+        return PgError(errorDataWithText(e, message, detail, hint));
+    }
+
+    ## elog(DEBUG1, ...)
+    pub func debug(message: string, line: int, routine: string): void {
+        if (self.debug1) { self.send("DEBUG1", SUCCESSFUL_COMPLETION, message, "", "", line, routine); }
+    }
+
+    ## ereport(DEBUG1, ERRCODE_NO_DATA, ...)
+    pub func debugNoData(message: string, detail: string, hint: string, line: int, routine: string): void {
+        if (self.debug1) { self.send("DEBUG1", NO_DATA, message, detail, hint, line, routine); }
+    }
+
+    ## A DEBUG2 report; `code` is empty for elog.
+    pub func debugMore(code: string, message: string, detail: string, line: int, routine: string): void {
+        if (not self.debug2) { return; }
+        var state = code;
+        if (code == "") { state = SUCCESSFUL_COMPLETION; }
+        self.send("DEBUG2", state, message, detail, "", line, routine);
+    }
+
+    pub func send(severity: string, code: string, message: string, detail: string, hint: string, line: int,
+            routine: string): void {
+        sendReport(ErrorData(severity = severity, sqlstate = code, message = message, detail = detail, hint = hint,
+            file = self.file, line = line, routine = routine));
+    }
+
+    ## The two errors of PageGetItemIdCareful about line pointer `offset` of block `block`.
+    pub func badLinePointer(page: PageData, block: int, offset: int, message: string, line: int): PgError {
+        return self.corrupted(message + " in index \"" + self.relname + "\"", "Index tid=" + tidText(block, offset) +
+            " lp_off=" + ItemIdGetOffset(page, offset).to_string() + ", lp_len=" +
+            ItemIdGetLength(page, offset).to_string() + " lp_flags=" + ItemIdGetFlags(page, offset).to_string() + ".",
+            line, "PageGetItemIdCareful");
+    }
+}
+
+func sendReport(e: ErrorData): void {
+    match (runningFmgrSession()) {
+        Some(s) => { s.emitNotice(e); }
+        None => {}
+    }
+}
+
+## "(block,offset)"
+pub func tidText(block: int, offset: int): string {
+    return "(" + block.to_string() + "," + offset.to_string() + ")";
+}
+
+pub func tidWordText(tid: int): string { return tidText(tid / 65536, tid % 65536); }
+
+## " page lsn=X/X." as the end of a DETAIL
+pub func lsnEnd(name: string, lsn: int): string { return " " + name + " lsn=" + lsnText(lsn) + "."; }
+
+## CHECK_FOR_INTERRUPTS()
+pub safe func amcheckInterrupts(): void { checkForInterrupts(lockBackend(MyProc().pid)); }
+
+## A copy of block `blkno`.
+pub safe func copyOfBlock(rel: Relation, blkno: int): PageData {
+    let buf = ReadBuffer(rel.br, blkno);
+    let page = pageCopy(BufferGetPage(buf));
+    ReleaseBuffer(buf);
+    return page;
+}
+
+# ---------------------------------------------------------------- opening the index
+
+## One kind of check (IndexDoCheckCallback and its state).
+pub class IndexCheck {
+    pub func constructor() { }
+    pub safe func run(cache: SysCache, index: Relation, heap: Relation, readonly: bool): void { }
+}
+
+func commonError(code: string, message: string, line: int, routine: string): ErrorData {
+    return makeError(code, message, SOURCE_FILE, line, routine);
+}
+
+## get_am_name
+func amName(cache: SysCache, am: int): string {
+    match (SearchSysCache1(cache, AMOID, CatDatum.Int(am))) {
+        Some(t) => { return t.getText(Anum_pg_am_amname); }
+        None => { return ""; }
+    }
+}
+
+## amcheck_index_mainfork_expected
+func mainForkExpected(rel: Relation): bool {
+    if (rel.relpersistence != "u" or not RecoveryInProgress()) { return true; }
+    sendReport(ErrorData(severity = "NOTICE", sqlstate = ERRCODE_READ_ONLY_SQL_TRANSACTION,
+        message = "cannot verify unlogged index \"" + rel.relname + "\" during recovery, skipping",
+        file = SOURCE_FILE, line = 44, routine = "amcheck_index_mainfork_expected"));
+    return false;
+}
+
+## index_checkable
+safe func indexCheckable(cache: SysCache, sr: StorageRelation, am: int): bool {
+    let rel = sr.rel;
+    let routine = "index_checkable";
+    if (rel.relkind != "i") {
+        throw relkindError(commonError(ERRCODE_WRONG_OBJECT_TYPE, "expected index as targets for verification", 165,
+            routine), rel.relkind);
+    }
+    if (sr.relam != am) {
+        let e = commonError(ERRCODE_FEATURE_NOT_SUPPORTED, "expected \"" + amName(cache, am) +
+            "\" index as targets for verification", 171, routine);
+        throw PgError(errorDataWithText(e, e.message, "Relation \"" + rel.relname + "\" is a " +
+            amName(cache, sr.relam) + " index.", ""));
+    }
+    if (sr.isOtherTemp()) {
+        let e = commonError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot access temporary tables of other sessions", 178,
+            routine);
+        throw PgError(errorDataWithText(e, e.message, "Index \"" + rel.relname +
+            "\" is associated with temporary relation.", ""));
+    }
+    if (not sr.indexIsValid()) {
+        let e = commonError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot check index \"" + rel.relname + "\"",
+            185, routine);
+        throw PgError(errorDataWithText(e, e.message, "Index is not valid.", ""));
+    }
+    return mainForkExpected(rel);
+}
+
+## index_open: also for something that is no index, which has no table to lock first.
+safe func openIndexOf(cache: SysCache, indrelid: int, lockmode: int): StorageRelation {
+    let sr = openStorageRelation(cache, indrelid, lockmode);
+    if (sr.rel.relkind != "i" and sr.rel.relkind != "I") {
+        throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + sr.rel.relname + "\" is not an index", "indexam.c",
+            202, "validate_relation_as_index"));
+    }
+    return sr;
+}
+
+## amcheck_lock_relation_and_check
+pub safe func checkIndexWith(cache: SysCache, indrelid: int, am: int, lockmode: int, readonly: bool,
+        check: IndexCheck): void {
+    let heapid = indexTableOid(cache, indrelid);
+    if (heapid == 0) {
+        # (it throws: only an index that went away since has no table)
+        let gone = openIndexOf(cache, indrelid, lockmode);
+        throw PgError(commonError(ERRCODE_UNDEFINED_TABLE, "could not open parent table of index \"" +
+            gone.rel.relname + "\"", 128, "amcheck_lock_relation_and_check"));
+    }
+    let heap = openStorageRelation(cache, heapid, lockmode);
+    # The functions of index expressions run as the table's owner
+    let op = beginRestrictedOperation(classTuple(cache, heapid).getOid(Anum_pg_class_relowner));
+    try {
+        let index = openIndexOf(cache, indrelid, lockmode);
+        if (heapid != indexTableOid(cache, indrelid)) {
+            throw PgError(commonError(ERRCODE_UNDEFINED_TABLE, "could not open parent table of index \"" +
+                index.rel.relname + "\"", 128, "amcheck_lock_relation_and_check"));
+        }
+        # A system catalog's index has no pages here
+        let checkable = indexCheckable(cache, index, am);
+        if (checkable and index.rel.br.nblocks > 0) { check.run(cache, index.rel, heap.rel, readonly); }
+        index.close();
+    } catch (PgError as e) {
+        endRestrictedOperation(op);
+        throw e;
+    }
+    endRestrictedOperation(op);
+    heap.close();
+}

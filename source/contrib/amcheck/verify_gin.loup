@@ -1,0 +1,261 @@
+@mode(host.dual)
+
+# gin_index_check: whether a GIN index keeps the order of its keys and TIDs, within pages and against the parents' keys.
+# A large posting list is a chain of leaf pages here, not a tree, so there are no parents to check in it.
+# Upstream: contrib/amcheck/verify_gin.c.
+
+from backend.access.gin.ginbtree import (ginDataPageTids);
+from backend.access.gin.gin_private import (GIN_ROOT_BLKNO, GinKey, GinPageGetRightlink, GinPageIsDeleted,
+    GinPageIsLeaf, GinState, InvalidBlockNumber, ginIsPostingTree, ginNPosting, ginPostingListDecode,
+    ginPostingOffset, ginTupleBlock, gintuple_get_key);
+from backend.access.gin.ginutil import (initGinState);
+from backend.access.nbtree.nbtpage import (CopyIndexTuple, itSize);
+from backend.storage.lmgr.lock_table import (AccessShareLock);
+from backend.storage.page.bufpage import (BLCKSZ, ItemIdGetLength, ItemIdGetOffset, ItemIdIsDead, ItemIdIsRedirected,
+    ItemIdIsUsed, MAXALIGN, PageData, PageGetMaxOffsetNumber, PageGetSpecial, PageIsNew);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (RelationGetIndexInfo);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_INDEX_CORRUPTED, ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, fcSession);
+from contrib.amcheck.verify_common import (CheckReports, IndexCheck, amcheckInterrupts, checkIndexWith, copyOfBlock);
+from contrib.storage_relation import (GIN_AM);
+
+const SOURCE_FILE: string = "verify_gin.c";
+const GIN_OPAQUE_SIZE: int = 8;
+const MaxIndexTuplesPerPage: int = 408;
+const ENTRY_CHECK: string = "gin_check_parent_keys_consistency";
+
+## An entry tree page to visit (GinScanItem).
+class EntryPage {
+    pub let depth: int;
+    pub let blkno: int;
+    pub let parentblk: int;
+    ## The parent's tuple with the page's high key; without one the page is the root or rightmost.
+    pub let hasParent: bool;
+    pub let parenttup: PageData;
+
+    pub func constructor(depth: int, blkno: int, parentblk: int, hasParent: bool, parenttup: PageData) {
+        self.depth = depth;
+        self.blkno = blkno;
+        self.parentblk = parentblk;
+        self.hasParent = hasParent;
+        self.parenttup = parenttup;
+    }
+}
+
+func quoted(reports: CheckReports): string { return "index \"" + reports.relname + "\""; }
+
+## check_index_page
+func checkPage(reports: CheckReports, page: PageData, blkno: int): void {
+    let routine = "check_index_page";
+    let hint = "Please REINDEX it.";
+    let index = quoted(reports);
+    let block = blkno.to_string();
+    if (PageIsNew(page)) {
+        throw reports.failure(ERRCODE_INDEX_CORRUPTED, index + " contains unexpected zero page at block " + block, "",
+            hint, 676, routine);
+    }
+    if (BLCKSZ - PageGetSpecial(page) != GIN_OPAQUE_SIZE) {
+        throw reports.failure(ERRCODE_INDEX_CORRUPTED, index + " contains corrupted page at block " + block, "", hint,
+            687, routine);
+    }
+    let items = PageGetMaxOffsetNumber(page);
+    if (GinPageIsDeleted(page)) {
+        if (not GinPageIsLeaf(page)) {
+            throw reports.corrupted(index + " has deleted internal page " + block, "", 697, routine);
+        }
+        if (items > 0) {
+            throw reports.corrupted(index + " has deleted page " + block + " with tuples", "", 702, routine);
+        }
+    } else if (items > MaxIndexTuplesPerPage) {
+        throw reports.corrupted(index + " has page " + block + " with exceeding count of tuples", "", 708, routine);
+    }
+}
+
+## PageGetItemIdCareful and PageGetItem
+func carefulEntry(reports: CheckReports, blkno: int, page: PageData, offset: int): int {
+    let len = ItemIdGetLength(page, offset);
+    if (ItemIdGetOffset(page, offset) + len > BLCKSZ - GIN_OPAQUE_SIZE) {
+        throw reports.badLinePointer(page, blkno, offset, "line pointer points past end of tuple space", 769);
+    }
+    if (ItemIdIsRedirected(page, offset) or not ItemIdIsUsed(page, offset) or ItemIdIsDead(page, offset) or
+            len == 0) {
+        throw reports.badLinePointer(page, blkno, offset, "invalid line pointer storage", 785);
+    }
+    return ItemIdGetOffset(page, offset);
+}
+
+## The posting list chain from `root` on (in place of gin_check_posting_tree_parent_keys_consistency).
+safe func checkPostingChain(index: Relation, reports: CheckReports, root: int): void {
+    var blkno = root;
+    var last = 0;
+    while (blkno != InvalidBlockNumber) {
+        amcheckInterrupts();
+        let page = copyOfBlock(index, blkno);
+        let tids = ginDataPageTids(page);
+        var i = 1;
+        for (t in tids) {
+            if (t <= last) {
+                throw reports.corrupted(quoted(reports) + " has wrong tuple order in posting tree, block " +
+                    blkno.to_string() + ", offset " + i.to_string(), "", 338,
+                    "gin_check_posting_tree_parent_keys_consistency");
+            }
+            last = t;
+            i = i + 1;
+        }
+        let next = GinPageGetRightlink(page);
+        if (next == blkno) {
+            throw reports.corrupted("circular link chain found in block " + blkno.to_string() + " of " +
+                quoted(reports), "", 338, "gin_check_posting_tree_parent_keys_consistency");
+        }
+        blkno = next;
+    }
+}
+
+## The inline posting list of the leaf tuple at `o` (ginReadTupleWithoutState).
+safe func checkPostingList(reports: CheckReports, blkno: int, page: PageData, o: int): void {
+    let n = ginNPosting(page, o);
+    if (n == 0) { return; }
+    let tids = ginPostingListDecode(page, o + ginPostingOffset(page, o));
+    if (tids.length() != n) {
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "number of items mismatch in GIN entry tuple, " +
+            n.to_string() + " in tuple header, " + tids.length().to_string() + " decoded", SOURCE_FILE, 112,
+            "ginReadTupleWithoutState"));
+    }
+    for (t in tids) {
+        if (t % 65536 == 0) {
+            throw reports.corrupted(quoted(reports) + ": posting list contains invalid heap pointer on block " +
+                blkno.to_string(), "", 632, ENTRY_CHECK);
+        }
+    }
+}
+
+## gin_refind_parent: whether the parent page has a tuple for `child` now, and its key.
+safe func refindParentKey(st: GinState, reports: CheckReports, parentblk: int, child: int, edits key: GinKey): bool {
+    let page = copyOfBlock(st.index, parentblk);
+    if (GinPageIsLeaf(page)) { return false; }
+    let max = PageGetMaxOffsetNumber(page);
+    for (var i = 1; i <= max; i = i + 1) {
+        let o = carefulEntry(reports, parentblk, page, i);
+        if (ginTupleBlock(page, o) == child) {
+            gintuple_get_key(st, page, o, edits: key);
+            return true;
+        }
+    }
+    return false;
+}
+
+## The last key of the page against the parent's: the parent's page may have been split meanwhile.
+safe func checkAgainstParent(st: GinState, reports: CheckReports, item: EntryPage, key: GinKey, offset: int): void {
+    var parent = GinKey();
+    gintuple_get_key(st, item.parenttup, 0, edits: parent);
+    if (st.compareAttEntries(key, parent) <= 0) { return; }
+    var again = GinKey();
+    if (not refindParentKey(st, reports, item.parentblk, item.blkno, edits: again)) {
+        reports.send("NOTICE", "00000", "Unable to find parent tuple for block " + item.blkno.to_string() +
+            " on block " + item.parentblk.to_string() + " due to concurrent split", "", "", 574, ENTRY_CHECK);
+        return;
+    }
+    if (st.compareAttEntries(key, again) > 0) {
+        throw reports.corrupted(quoted(reports) + " has inconsistent records on page " + item.blkno.to_string() +
+            " offset " + offset.to_string(), "", 590, ENTRY_CHECK);
+    }
+}
+
+## The items of an entry tree page; the children of an internal page are added to `stack`.
+safe func checkEntries(st: GinState, reports: CheckReports, item: EntryPage, page: PageData,
+        edits stack: list[EntryPage]): void {
+    let blkno = item.blkno;
+    let leaf = GinPageIsLeaf(page);
+    let rightmost = GinPageGetRightlink(page) == InvalidBlockNumber;
+    let max = PageGetMaxOffsetNumber(page);
+    let where0 = ", block " + blkno.to_string() + ", offset ";
+    var prev = GinKey();
+    var prevAt = 0;
+    var key = GinKey();
+    for (var i = 1; i <= max; i = i + 1) {
+        let o = carefulEntry(reports, blkno, page, i);
+        if (MAXALIGN(ItemIdGetLength(page, i)) != MAXALIGN(itSize(page, o))) {
+            throw reports.corrupted(quoted(reports) + " has inconsistent tuple sizes" + where0 + i.to_string(), "",
+                512, ENTRY_CHECK);
+        }
+        gintuple_get_key(st, page, o, edits: key);
+        # The last key of a rightmost internal page means nothing
+        let plusInfinity = i == max and rightmost and not leaf;
+        if (i > 1 and not plusInfinity) {
+            gintuple_get_key(st, page, prevAt, edits: prev);
+            if (st.compareAttEntries(prev, key) >= 0) {
+                throw reports.corrupted(quoted(reports) + " has wrong tuple order on entry tree page" + where0 +
+                    i.to_string() + ", rightlink " + GinPageGetRightlink(page).to_string(), "", 538, ENTRY_CHECK);
+            }
+        }
+        if (item.hasParent and i == max) { checkAgainstParent(st, reports, item, key, i); }
+        if (not leaf) {
+            let tuple = CopyIndexTuple(page, o);
+            let child = EntryPage(item.depth + 1, ginTupleBlock(page, o), blkno, not (i == max and rightmost), tuple);
+            stack.push(child);
+        } else if (ginIsPostingTree(page, o)) {
+            checkPostingChain(st.index, reports, ginTupleBlock(page, o));
+        } else {
+            checkPostingList(reports, blkno, page, o);
+        }
+        prevAt = o;
+    }
+}
+
+## A page whose last key is below the parent's key was split after the parent was read: its right sibling is to be
+## visited, too.
+safe func noteSplit(st: GinState, reports: CheckReports, item: EntryPage, page: PageData,
+        edits stack: list[EntryPage]): void {
+    let max = PageGetMaxOffsetNumber(page);
+    let rightlink = GinPageGetRightlink(page);
+    if (not item.hasParent or max == 0) { return; }
+    let o = carefulEntry(reports, item.blkno, page, max);
+    if (rightlink == InvalidBlockNumber) { return; }
+    var parent = GinKey();
+    var last = GinKey();
+    gintuple_get_key(st, item.parenttup, 0, edits: parent);
+    gintuple_get_key(st, page, o, edits: last);
+    if (st.compareAttEntries(last, parent) < 0) {
+        let sibling = EntryPage(item.depth, rightlink, item.parentblk, true, item.parenttup);
+        stack.push(sibling);
+    }
+}
+
+## gin_check_parent_keys_consistency
+class GinIndexCheck : IndexCheck {
+    pub func constructor() { super(); }
+
+    override pub safe func run(cache: SysCache, index: Relation, heap: Relation, readonly: bool): void {
+        let st = initGinState(cache, RelationGetIndexInfo(cache, index.relid), index);
+        let reports = CheckReports(SOURCE_FILE, index.relname);
+        var leafdepth = -1;
+        let root = EntryPage(0, GIN_ROOT_BLKNO, InvalidBlockNumber, false, PageData(0));
+        var stack = [root];
+        while (stack.length() > 0) {
+            let item = stack[stack.length() - 1];
+            stack.pop();
+            amcheckInterrupts();
+            let page = copyOfBlock(index, item.blkno);
+            checkPage(reports, page, item.blkno);
+            noteSplit(st, reports, item, page, edits: stack);
+            if (GinPageIsLeaf(page)) {
+                if (leafdepth == -1) { leafdepth = item.depth; }
+                if (item.depth != leafdepth) {
+                    throw reports.corrupted(quoted(reports) +
+                        ": internal pages traversal encountered leaf page unexpectedly on block " +
+                        item.blkno.to_string(), "", 491, ENTRY_CHECK);
+                }
+            }
+            checkEntries(st, reports, item, page, edits: stack);
+        }
+    }
+}
+
+pub func gin_index_check(edits fc: FunctionCallInfo): int {
+    let check = GinIndexCheck();
+    safe { checkIndexWith(fcSession(fc).cache, fc.args[0], GIN_AM, AccessShareLock, false, check); }
+    return 0;
+}
