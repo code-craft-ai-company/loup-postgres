@@ -13,8 +13,10 @@ use in that successor, but a phi reads its value at the end of the block the edg
 around the join that use has no definition on its path, and the cleanups replace it by the value of an edge that is
 left. The fix rules out a join whose phi is read by another phi on an edge from any block but the join.
 
-`LOUP_LLBE_NO_JOIN_THREAD=1` turns the pass off in every released toolchain; `tools/env.sh` sets it. The fix, with a unit
-test and an end-to-end case, is on loup's branch `claude/upbeat-fermat-kkbd4s`. Found on the fourth case,
+loup's main has the fix since 1.36.1 (5f791570d4 "join threading counts a phi operand at its incoming block", and
+f9cfce4c05 for a second case, a join whose other successor reads its phi), so a release after 1.36.1 will have both.
+`LOUP_LLBE_NO_JOIN_THREAD=1` turns the pass off in 1.36.1; `tools/env.sh` sets it: drop that line with the next
+toolchain. Found on the fourth case,
 `have_relevant_joinclause` (optimizer/path/joinrels.loup), which made GEQO try joins that upstream refuses. The nested
 ifs and helpers of the other three cases can stay as they are.
 
