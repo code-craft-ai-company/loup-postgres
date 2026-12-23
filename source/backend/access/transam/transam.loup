@@ -7,12 +7,12 @@
 #
 # Held in memory for the whole server (every session shares one counter and one commit log; statements do
 # not interleave, see specs/storage.md). Transaction IDs are 32-bit as upstream stores them in tuple headers,
-# compared modulo 2^32 as upstream does; the commit log is indexed by the distance from the first XID this
-# server assigned, so it grows by two bits per transaction and nothing is truncated yet (no VACUUM FREEZE).
+# compared modulo 2^32 as upstream does. The commit log keeps only the pages (of 32768 transactions, as upstream's) on
+# which a status was set, until VACUUM truncates it (TruncateCLOG, in whole segments of 32 pages).
 
 from backend.access.transam.recovery_state import (RecoveryInProgress);
-from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
-from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_UNDEFINED_FILE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
 
 pub const InvalidTransactionId: int = 0;
 pub const BootstrapTransactionId: int = 1;
@@ -27,6 +27,16 @@ pub const FirstNormalObjectId: int = 16384;
 ## The first XID handed out by this server (the reference cluster's next XID right after initdb is in this
 ## neighbourhood; the exact value is not observable by the regression suites).
 pub const FIRST_SERVER_XID: int = 660;
+
+## initdb's VACUUM FREEZE left no older XID, in template1.
+pub const INITDB_OLDEST_XID: int = 654;
+pub const INITDB_OLDEST_XID_DB: int = 1;
+
+## The commit log's pages: 32768 XIDs of two bits each in 1024 words; and 32 of them, a segment.
+const CLOG_PAGE_SHIFT: int = 15;
+const CLOG_PAGE_WORDS: int = 1024;
+const CLOG_SEGMENT_SHIFT: int = 20;
+const CLOG_SEGMENTS: int = 4096;
 
 # XidStatus (clog.h)
 pub const TRANSACTION_STATUS_IN_PROGRESS: int = 0;
@@ -100,8 +110,23 @@ pub class TransamState {
     pub var nextOid: int;
     ## initdb's post-bootstrap phase: OIDs below FirstNormalObjectId are handed out (from FirstUnpinnedObjectId).
     pub var initdbOids: bool = false;
-    ## Two status bits per (32-bit) XID from FIRST_SERVER_XID on, 32 per word.
+    ## The commit log's pages, one after the other in the order they were needed: two status bits per XID, 32 XIDs in a
+    ## word. clogDir has for each page number (XID >> 15) 1 + the page's place in `clog`, 0 for a page without any
+    ## status; clogFree the places of pages that were truncated away.
     pub var clog: list[int] = [];
+    pub var clogDir: list[int] = [];
+    pub var clogFree: list[int] = [];
+    ## oldestClogXid: no older XID's status is known.
+    pub var oldestClogXid: int = INITDB_OLDEST_XID;
+    ## The oldest datfrozenxid (oldestXid), its database, and the limits it sets (SetTransactionIdLimit; 0: none yet).
+    pub var oldestXid: int = INITDB_OLDEST_XID;
+    pub var oldestXidDB: int = INITDB_OLDEST_XID_DB;
+    pub var xidVacLimit: int = 0;
+    pub var xidWarnLimit: int = 0;
+    pub var xidStopLimit: int = 0;
+    pub var xidWrapLimit: int = 0;
+    ## Counts the changes of the above, and of the MultiXacts' limits (multixact.loup), for the WAL.
+    pub var limitChanges: int = 0;
     ## Parent XID of each subtransaction XID (SUBTRANS), by full XID offset; 0 for none.
     pub var parents: dict[int, int] = {};
 
@@ -140,20 +165,34 @@ func recoveryIdError(what: string, line: int, routine: string): PgError {
         routine));
 }
 
+## What GetNewTransactionId does with an XID past xidVacLimit, set by varsup.loup: refuse it, or warn.
+pub type XidLimitCheck = fn(int): void;
+var XID_LIMIT_CHECK: list[XidLimitCheck] = [];
+
+pub func setXidLimitCheck(f: XidLimitCheck): void { XID_LIMIT_CHECK = [f]; }
+
 ## GetNewTransactionId: the next XID (as stored in tuples: 32 bits).
 pub safe func GetNewTransactionId(): int {
     if (RecoveryInProgress()) { throw recoveryIdError("TransactionIds", 94, "GetNewTransactionId"); }
     var t = transam();
     let full = t.nextFullXid;
+    let xid = full & 4294967295;
+    if (t.xidVacLimit != 0 and TransactionIdFollowsOrEquals(xid, t.xidVacLimit)) {
+        for (f in XID_LIMIT_CHECK) { f(xid); }
+    }
     var x = full + 1;
     # after a wraparound of the 32-bit form, skip the permanent XIDs and initdb's, which count as committed
     while ((x & 4294967295) < FIRST_SERVER_XID) { x = x + 1; }
     t.nextFullXid = x;
-    let off = (full & 4294967295) - FIRST_SERVER_XID;
-    while ((t.clog.length() << 5) <= off) { t.clog.push(0); }
-    # (an XID used for the second time)
-    if (full > 4294967295) { t.clog[off >> 5] = t.clog[off >> 5] & bnot (3 << ((off & 31) << 1)); }
-    return full & 4294967295;
+    # ExtendCLOG: a page used for the second time begins empty
+    if ((xid & 32767) == 0 or xid == FIRST_SERVER_XID) { freeClogPage(xid >> CLOG_PAGE_SHIFT); }
+    return xid;
+}
+
+## For tests of wraparound (xid_wraparound.c's consume_xids_shortcut): `n` XIDs are gone, unused.
+pub safe func SkipTransactionIds(n: int): void {
+    var t = transam();
+    t.nextFullXid = t.nextFullXid + n;
 }
 
 ## ReadNextTransactionId.
@@ -206,23 +245,129 @@ pub func ReadNextObjectId(): int { return transam().nextOid; }
 
 # ---------------------------------------------------------------- CLOG
 
+## Page `page` has no status any more.
+safe func freeClogPage(page: int): void {
+    var t = transam();
+    if (page >= t.clogDir.length()) { return; }
+    let at = t.clogDir[page] - 1;
+    if (at < 0) { return; }
+    t.clogDir[page] = 0;
+    t.clogFree.push(at);
+}
+
+## Where page `page` is in `clog`, making it.
+safe func clogPageAt(page: int): int {
+    var t = transam();
+    while (t.clogDir.length() <= page) { t.clogDir.push(0); }
+    let known = t.clogDir[page] - 1;
+    if (known >= 0) { return known; }
+    var at = t.clog.length();
+    let free = t.clogFree.length();
+    if (free > 0) {
+        at = t.clogFree[free - 1];
+        t.clogFree.pop();
+        for (var i = 0; i < CLOG_PAGE_WORDS; i = i + 1) { t.clog[at + i] = 0; }
+    } else {
+        for (var i = 0; i < CLOG_PAGE_WORDS; i = i + 1) { t.clog.push(0); }
+    }
+    t.clogDir[page] = at + 1;
+    return at;
+}
+
 ## TransactionIdGetStatus.
 pub func TransactionIdGetStatus(xid: int): int {
     let t = transam();
-    let off = (xid & 4294967295) - FIRST_SERVER_XID;
-    if (off < 0) { return TRANSACTION_STATUS_COMMITTED; }
-    if ((off >> 5) >= t.clog.length()) { return TRANSACTION_STATUS_IN_PROGRESS; }
-    return (t.clog[off >> 5] >> ((off & 31) << 1)) & 3;
+    if (xid < FIRST_SERVER_XID) { return TRANSACTION_STATUS_COMMITTED; }
+    let page = xid >> CLOG_PAGE_SHIFT;
+    var at = 0;
+    if (page < t.clogDir.length()) { at = t.clogDir[page]; }
+    if (at == 0) {
+        if (TransactionIdPrecedes(xid, t.oldestClogXid)) { throw clogPageGone(xid); }
+        return TRANSACTION_STATUS_IN_PROGRESS;
+    }
+    return (t.clog[at - 1 + ((xid & 32767) >> 5)] >> ((xid & 31) << 1)) & 3;
+}
+
+## SlruReportIOError with clog_errdetail_for_io_error: the status of an XID that was truncated away.
+func clogPageGone(xid: int): PgError {
+    let digits = "0123456789ABCDEF";
+    var segment = "";
+    for (var sh = 28; sh >= 20; sh = sh - 4) {
+        let d = (xid >> sh) & 15;
+        segment = segment + digits.substring(d, d + 1);
+    }
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_UNDEFINED_FILE,
+        message = "could not open file \"pg_xact/0" + segment + "\": No such file or directory",
+        detail = "Could not access commit status of transaction " + xid.to_string() + ".",
+        file = "slru.c", line = 1109, routine = "SlruReportIOError"));
 }
 
 safe func setStatus(xid: int, status: int): void {
+    if (xid < FIRST_SERVER_XID) { return; }
     var t = transam();
-    let off = (xid & 4294967295) - FIRST_SERVER_XID;
-    if (off < 0) { return; }
-    while ((off >> 5) >= t.clog.length()) { t.clog.push(0); }
-    let sh = (off & 31) << 1;
-    let w = t.clog[off >> 5];
-    t.clog[off >> 5] = (w & bnot (3 << sh)) | (status << sh);
+    let at = clogPageAt(xid >> CLOG_PAGE_SHIFT) + ((xid & 32767) >> 5);
+    let sh = (xid & 31) << 1;
+    let w = t.clog[at];
+    t.clog[at] = (w & bnot (3 << sh)) | (status << sh);
+}
+
+## TruncateCLOG: the statuses of XIDs before `oldestXact` go, once a whole segment of them can.
+pub safe func TruncateCLOG(oldestXact: int): void {
+    var t = transam();
+    if (not TransactionIdPrecedes(t.oldestClogXid, oldestXact)) { return; }
+    let last = oldestXact >> CLOG_SEGMENT_SHIFT;
+    var segment = t.oldestClogXid >> CLOG_SEGMENT_SHIFT;
+    if (segment == last) { return; }
+    while (segment != last) {
+        for (var i = 0; i < 32; i = i + 1) { freeClogPage(segment * 32 + i); }
+        segment = (segment + 1) & (CLOG_SEGMENTS - 1);
+    }
+    t.oldestClogXid = oldestXact;
+    t.limitChanges = t.limitChanges + 1;
+}
+
+## The commit log for a checkpoint's state: how many pages, then each one's number and words.
+pub safe func putClog(edits out: list[int]): void {
+    let t = transam();
+    let at = out.length();
+    out.push(0);
+    var n = 0;
+    for (var page = 0; page < t.clogDir.length(); page = page + 1) {
+        let from1 = t.clogDir[page] - 1;
+        if (from1 < 0) { continue; }
+        n = n + 1;
+        out.push(page);
+        for (var i = 0; i < CLOG_PAGE_WORDS; i = i + 1) { out.push(t.clog[from1 + i]); }
+    }
+    out[at] = n;
+}
+
+## One page of putClog.
+pub safe func restoreClogPage(page: int, words: list[int]): void {
+    var t = transam();
+    let at = clogPageAt(page);
+    for (var i = 0; i < CLOG_PAGE_WORDS; i = i + 1) { t.clog[at + i] = words[i]; }
+}
+
+## SetTransactionIdLimit's part here: the limits that the oldest datfrozenxid sets. `freezeMaxAge`:
+## autovacuum_freeze_max_age.
+pub safe func setXidLimits(oldest: int, db: int, freezeMaxAge: int): void {
+    var t = transam();
+    var wrap = (oldest + 2147483647) & MaxTransactionId;
+    if (wrap < FirstNormalTransactionId) { wrap = wrap + FirstNormalTransactionId; }
+    var stop = (wrap - 3000000) & MaxTransactionId;
+    if (stop < FirstNormalTransactionId) { stop = (stop - FirstNormalTransactionId) & MaxTransactionId; }
+    var warn = (wrap - 100000000) & MaxTransactionId;
+    if (warn < FirstNormalTransactionId) { warn = (warn - FirstNormalTransactionId) & MaxTransactionId; }
+    var vac = (oldest + freezeMaxAge) & MaxTransactionId;
+    if (vac < FirstNormalTransactionId) { vac = vac + FirstNormalTransactionId; }
+    if (t.oldestXid != oldest or t.oldestXidDB != db) { t.limitChanges = t.limitChanges + 1; }
+    t.oldestXid = oldest;
+    t.oldestXidDB = db;
+    t.xidVacLimit = vac;
+    t.xidWarnLimit = warn;
+    t.xidStopLimit = stop;
+    t.xidWrapLimit = wrap;
 }
 
 ## TransactionIdCommitTree: the transaction and its committed subtransactions are committed.
@@ -277,6 +422,15 @@ pub func SubTransGetParent(xid: int): int {
     let k = fullXidOf(xid);
     if (t.parents.contains(k)) { return t.parents[k]; }
     return InvalidTransactionId;
+}
+
+## TruncateSUBTRANS: no transaction before `oldestXact` runs any more.
+pub safe func TruncateSUBTRANS(oldestXact: int): void {
+    var t = transam();
+    let oldest = fullXidOf(oldestXact);
+    for (k in t.parents.keys()) {
+        if (k < oldest) { t.parents.remove(k); }
+    }
 }
 
 ## SubTransGetTopmostTransaction.

@@ -40,7 +40,7 @@ replayed whole or not at all, so everything in one record is atomic.
 | `SMGR` | database created or dropped (relation forks start in `PAGES` records and end in `XACT` records) |
 | `XACT` | commit, abort, prepare, commit/abort prepared: xid, children, time, dropped relations, catalog changes |
 | `CATALOG` | non-transactional catalog changes (`CatalogTupleUpdateInplace`) |
-| `COUNTERS` | next XID, OID, multixact and its members, catalog tuple id |
+| `COUNTERS` | next XID, OID, multixact and its members, catalog tuple id; the oldest XIDs and MultiXact that are still known |
 | `CHECKPOINT` | redo LSN and counters |
 | `NOOP` | `pg_switch_wal()` (fills the segment), restore points |
 | `STANDBY` | what a standby needs besides the page changes: running transactions (and, for the logical decoder, the next XID and those that changed the catalogs), exclusive relation locks |
@@ -164,4 +164,5 @@ of (`ZeroBuffer`), because a crash may have left it half written.
 ## pg_resetwal
 The state of a checkpoint is in `pg_catalog/state-<redo>`, so besides upstream's work the tool writes that file again
 under the new checkpoint's name, with the new counters. Without `pg_control` it takes the newest state file; the next
-XID, OID and MultiXact come from there unless options give them.
+XID, OID and MultiXact come from there unless options give them. A next MultiXact far from the old ones (`-m`) drops
+them all.

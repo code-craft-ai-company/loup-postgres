@@ -21,6 +21,7 @@ sequential scan, which update is HOT, `relpages` and so plan costs, and `pageins
 | On-access pruning | `source/backend/access/heap/pruneheap.loup` | `access/heap/pruneheap.c` |
 | Table AM dispatch (catalog store or heap) | `source/backend/access/table/tableam.loup` | `access/table/tableam.c` |
 | XIDs, wraparound arithmetic, CLOG, subtrans, OIDs | `source/backend/access/transam/transam.loup` | `access/transam/transam.c`, `clog.c`, `subtrans.c`, `varsup.c` |
+| The limits of transaction IDs near wraparound | `source/backend/access/transam/varsup.loup` | `access/transam/varsup.c` |
 | Transaction states, subtransactions, command IDs | `source/backend/access/transam/xact.loup` | `access/transam/xact.c` |
 | Snapshots, process array, combo CIDs | `source/backend/utils/time/snapmgr.loup` | `utils/time/snapmgr.c`, `storage/ipc/procarray.c`, `utils/time/combocid.c` |
 | Relation cache for heap relations | `source/backend/utils/cache/relcache.loup` | `utils/cache/relcache.c` |
@@ -75,6 +76,12 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
 - **Subtransactions** (SAVEPOINT, and later PL/pgSQL exception blocks) get their own XIDs. At subcommit they
   join the parent's `childXids`. At subabort, CLOG marks them aborted, and their catalog changes, pending
   storage creates and buffer pins are undone.
+- **How old a transaction ID can be.** A database's `datfrozenxid` is the oldest `relfrozenxid` of its tables. When
+  VACUUM moves it, the oldest one of all databases sets the limits for new XIDs (a warning 100 million before the
+  wraparound, refusal 3 million before it), and everything older is forgotten: CLOG in segments of 2^20 XIDs, MultiXacts
+  once there are 32768 to drop, commit timestamps. The limits are in the control file, the checkpoint's state and the
+  `COUNTERS` records. VACUUM of a system catalog has nothing to freeze and only moves its row's `relfrozenxid`.
+- **CLOG** keeps only pages (32768 XIDs) that hold a status; after a wraparound a page begins empty again.
 - **CLOG** records committed, aborted and subcommitted states. A transaction tree commits atomically: every
   child is marked subcommitted, then all become committed.
 - **Command IDs.** `CommandCounterIncrement` follows upstream: the counter advances only if the command
@@ -189,6 +196,5 @@ The tests compare these rows with the reference (`tests/unit/tcop/tables_test.lp
 
 ## Not yet
 
-- VACUUM: eager scanning, MultiXact freeze cutoffs, the failsafe, cost delays, truncation of CLOG and pg_multixact,
-  GiST page deletion, the VERBOSE report for system catalogs. Autovacuum.
+- VACUUM: eager scanning, cost delays, GiST page deletion, the VERBOSE report for system catalogs. Autovacuum.
 - Everything persistence needs (above).

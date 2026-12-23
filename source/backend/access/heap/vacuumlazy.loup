@@ -16,11 +16,12 @@
 
 from backend.access.index.amkind import (BLOOM_AM_KIND, DUMMY_AM_KIND);
 from contrib.bloom.bloom import (blbulkdelete, blvacuumcleanup);
-from backend.access.transam.multixact import (ReadNextMultiXactId);
+from backend.access.transam.multixact import (GetOldestMultiXactId, MultiXactIdPrecedes, ReadNextMultiXactId,
+    multiXactPlus);
 from backend.utils.cache.lsyscache import (get_namespace_name);
 from backend.utils.error.elog import (ErrorData);
 from port.snprintf import (pg_snprintf_fixed);
-from backend.utils.errcodes import (ERRCODE_SUCCESSFUL_COMPLETION);
+from backend.utils.errcodes import (ERRCODE_SUCCESSFUL_COMPLETION, ERRCODE_WARNING);
 from backend.utils.error.notices import (NoticeSink);
 from backend.commands.vacuum_report import (myDatabaseName, reportRusage, reportUsage, reportPercent, reportStart, ReportStart);
 from backend.storage.page.bufpage import (PageData, PageIsNew, PageIsEmpty, PageIsAllVisible, PageSetAllVisible,
@@ -69,6 +70,14 @@ pub class LazyVacuumParams {
     pub var freezeTableAge: int = 150000000;
     ## autovacuum_freeze_max_age (bounds the effective ages).
     pub var freezeMaxAge: int = 200000000;
+    ## The same for MultiXacts (vacuum_multixact_freeze_min_age, vacuum_multixact_freeze_table_age,
+    ## autovacuum_multixact_freeze_max_age).
+    pub var multiFreezeMinAge: int = 5000000;
+    pub var multiFreezeTableAge: int = 150000000;
+    pub var multiFreezeMaxAge: int = 400000000;
+    ## vacuum_failsafe_age and vacuum_multixact_failsafe_age.
+    pub var failsafeAge: int = 1600000000;
+    pub var multiFailsafeAge: int = 1600000000;
     pub var disablePageSkipping: bool = false;
     ## VacOptValue: unspecified until vacuum_rel looks at the storage parameter and the GUC.
     pub var truncate: int = VACOPTVALUE_UNSPECIFIED;
@@ -102,6 +111,9 @@ class LVRelState {
     pub var currentBlock: int = -1;
     pub var oldestXmin: int = 0;
     pub var freezeLimit: int = 0;
+    pub var multiCutoff: int = 0;
+    ## VacuumFailsafeActive.
+    pub var failsafe: bool = false;
     ## The heap TIDs of the dead line pointers found (dead_items), and how many pages hold them.
     pub var deadItems: list[int] = [];
     pub var lpdeadItemPages: int = 0;
@@ -123,12 +135,37 @@ class LVRelState {
     pub func constructor() { }
 }
 
-## vacuum_get_cutoffs for the XID side: OldestXmin, FreezeLimit, and whether the VACUUM is aggressive.
-safe func getCutoffs(rel: Relation, relfrozenxid: int, params: LazyVacuumParams, edits v: LVRelState): void {
+## vacuum_get_cutoffs: OldestXmin, OldestMxact, FreezeLimit, MultiXactCutoff, and whether the VACUUM is aggressive.
+## (MultiXactMemberFreezeThreshold: members are never short.)
+safe func getCutoffs(rel: Relation, relfrozenxid: int, relminmxid: int, params: LazyVacuumParams,
+        edits v: LVRelState, notices: NoticeSink): void {
     let oldestXmin = OldestNonRemovableXid(rel.dbOid, rel.isTemp());
     v.oldestXmin = oldestXmin;
     # the ages count from the next XID, not from OldestXmin
     let nextXid = ReadNextTransactionId();
+    let nextMulti = ReadNextMultiXactId();
+    let oldestMulti = GetOldestMultiXactId();
+    v.newRelminMxid = oldestMulti;
+    var safeXmin = (nextXid - params.freezeMaxAge) & 4294967295;
+    if (not TransactionIdIsNormal(safeXmin)) { safeXmin = FirstNormalTransactionId; }
+    var ns = notices;
+    let closeSoon = "Close open transactions soon to avoid wraparound problems.\n" +
+        "You might also need to commit or roll back old prepared transactions";
+    if (TransactionIdPrecedes(oldestXmin, safeXmin)) {
+        ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_WARNING,
+            message = "cutoff for removing and freezing tuples is far in the past",
+            hint = closeSoon + ", or drop stale replication slots.", file = "vacuum.c", line = 1172,
+            routine = "vacuum_get_cutoffs"));
+    }
+    if (MultiXactIdPrecedes(oldestMulti, multiXactPlus(nextMulti, -params.multiFreezeMaxAge))) {
+        ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_WARNING,
+            message = "cutoff for freezing multixacts is far in the past", hint = closeSoon + ".", file = "vacuum.c",
+            line = 1177, routine = "vacuum_get_cutoffs"));
+    }
+    var multiMinAge = params.multiFreezeMinAge;
+    if (multiMinAge > params.multiFreezeMaxAge / 2) { multiMinAge = params.multiFreezeMaxAge / 2; }
+    v.multiCutoff = multiXactPlus(nextMulti, -multiMinAge);
+    if (MultiXactIdPrecedes(oldestMulti, v.multiCutoff)) { v.multiCutoff = oldestMulti; }
     var freezeMinAge = params.freezeMinAge;
     if (freezeMinAge < 0 or freezeMinAge > params.freezeMaxAge / 2) { freezeMinAge = params.freezeMaxAge / 2; }
     var freezeLimit = (nextXid - freezeMinAge) & 4294967295;
@@ -141,6 +178,40 @@ safe func getCutoffs(rel: Relation, relfrozenxid: int, params: LazyVacuumParams,
     var aggressiveCutoff = (nextXid - freezeTableAge) & 4294967295;
     if (not TransactionIdIsNormal(aggressiveCutoff)) { aggressiveCutoff = FirstNormalTransactionId; }
     v.aggressive = TransactionIdPrecedesOrEquals(relfrozenxid, aggressiveCutoff);
+    if (v.aggressive) { return; }
+    var multiTableAge = params.multiFreezeTableAge;
+    let maxMultiAge = params.multiFreezeMaxAge * 95 / 100;
+    if (multiTableAge > maxMultiAge) { multiTableAge = maxMultiAge; }
+    v.aggressive = not MultiXactIdPrecedes(multiXactPlus(nextMulti, -multiTableAge), relminmxid);
+}
+
+## vacuum_xid_failsafe_check: is the table's relfrozenxid or relminmxid dangerously old?
+safe func failsafeNeeded(relfrozenxid: int, relminmxid: int, params: LazyVacuumParams): bool {
+    var skipAge = params.freezeMaxAge * 105 / 100;
+    if (params.failsafeAge > skipAge) { skipAge = params.failsafeAge; }
+    var xidLimit = (ReadNextTransactionId() - skipAge) & 4294967295;
+    if (not TransactionIdIsNormal(xidLimit)) { xidLimit = FirstNormalTransactionId; }
+    if (TransactionIdPrecedes(relfrozenxid, xidLimit)) { return true; }
+    skipAge = params.multiFreezeMaxAge * 105 / 100;
+    if (params.multiFailsafeAge > skipAge) { skipAge = params.multiFailsafeAge; }
+    return MultiXactIdPrecedes(relminmxid, multiXactPlus(ReadNextMultiXactId(), -skipAge));
+}
+
+## lazy_check_wraparound_failsafe: such a table loses its old XIDs first; index cleanup and truncation wait.
+safe func checkFailsafe(cache: SysCache, rel: Relation, relfrozenxid: int, relminmxid: int, params: LazyVacuumParams,
+        edits v: LVRelState, notices: NoticeSink): void {
+    if (v.failsafe or not failsafeNeeded(relfrozenxid, relminmxid, params)) { return; }
+    v.failsafe = true;
+    v.doIndexVacuuming = false;
+    var ns = notices;
+    ns.emit(ErrorData(severity = "WARNING", sqlstate = ERRCODE_WARNING,
+        message = "bypassing nonessential maintenance of table \"" + myDatabaseName(cache) + "." +
+            nspNameOf(cache, rel.relnamespace) + "." + rel.relname + "\" as a failsafe after " +
+            v.numIndexScans.to_string() + " index scans",
+        detail = "The table's relfrozenxid or relminmxid is too far in the past.",
+        hint = "Consider increasing configuration parameter \"maintenance_work_mem\" or \"autovacuum_work_mem\".\n" +
+            "You might also need to consider other ways for VACUUM to keep up with the allocation of transaction IDs.",
+        file = "vacuumlazy.c", line = 2951, routine = "lazy_check_wraparound_failsafe"));
 }
 
 ## find_next_unskippable_block (no eager scanning): sets nextUnskippableBlock; true when it skipped over an
@@ -252,11 +323,10 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
     let indexoids = RelationGetIndexList(cache, rel.relid);
     let hasindex = indexoids.length() > 0;
     var v = LVRelState();
-    getCutoffs(rel, relfrozenxid, params, edits: v);
+    getCutoffs(rel, relfrozenxid, relminmxid, params, edits: v, notices);
     v.relPages = rel.br.nblocks;
     let origRelPages = v.relPages;
     v.newRelfrozenXid = v.oldestXmin;
-    v.newRelminMxid = ReadNextMultiXactId();
     if (params.disablePageSkipping) {
         v.aggressive = true;
         v.skipwithvm = false;
@@ -271,6 +341,7 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
         }
     }
     v.doIndexVacuuming = params.indexCleanup != VACOPTVALUE_DISABLED;
+    checkFailsafe(cache, rel, relfrozenxid, relminmxid, params, edits: v, notices);
     # lazy_scan_heap
     while (true) {
         let blk = nextBlock(rel, edits: v);
@@ -282,9 +353,9 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
             continue;
         }
         let r = heap_page_prune_and_freeze_vacuum(rel, buf, v.oldestXmin, v.freezeLimit, not hasindex,
-            v.newRelfrozenXid);
+            v.newRelfrozenXid, v.multiCutoff);
         v.newRelfrozenXid = r.newRelfrozenXid;
-        if (r.minMulti != 0 and r.minMulti < v.newRelminMxid) { v.newRelminMxid = r.minMulti; }
+        if (r.minMulti != 0 and MultiXactIdPrecedes(r.minMulti, v.newRelminMxid)) { v.newRelminMxid = r.minMulti; }
         v.liveTuples = v.liveTuples + (r.liveTuples as float);
         v.recentlyDeadTuples = v.recentlyDeadTuples + (r.recentlyDeadTuples as float);
         v.tuplesDeleted = v.tuplesDeleted + r.ndeleted;
@@ -314,7 +385,8 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
     }
     # lazy_vacuum: the index entries that point at the dead line pointers, then the line pointers themselves
     var bulkDeleted = false;
-    let doIndexCleanup = params.indexCleanup != VACOPTVALUE_DISABLED;
+    checkFailsafe(cache, rel, relfrozenxid, relminmxid, params, edits: v, notices);
+    let doIndexCleanup = params.indexCleanup != VACOPTVALUE_DISABLED and not v.failsafe;
     if (hasindex and doIndexCleanup and v.deadItems.length() > 0) {
         # INDEX_CLEANUP ON never bypasses the index pass
         var threshold = v.relPages * BYPASS_THRESHOLD_PERCENT / 100;
@@ -393,7 +465,7 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
     if (v.relPages > 0) { FreeSpaceMapVacuum(rel.br); }
     # should_attempt_truncation / lazy_truncate_heap
     let possiblyFreeable = v.relPages - v.nonemptyPages;
-    if (params.truncate != VACOPTVALUE_DISABLED and possiblyFreeable > 0
+    if (params.truncate != VACOPTVALUE_DISABLED and not v.failsafe and possiblyFreeable > 0
             and (possiblyFreeable >= REL_TRUNCATE_MINIMUM or possiblyFreeable >= v.relPages / REL_TRUNCATE_FRACTION)) {
         let newRelPages = countNondeletablePages(rel, v);
         if (newRelPages < origRelPages) {
@@ -489,7 +561,7 @@ safe func vacuumReport(cache: SysCache, fullname: string, v: LVRelState, origRel
             s = s + "index scan needed: ";
         }
     } else {
-        s = s + "index scan bypassed: ";
+        if (v.failsafe) { s = s + "index scan bypassed by failsafe: "; } else { s = s + "index scan bypassed: "; }
         verb = " have ";
         tail = " dead item identifiers\n";
     }
