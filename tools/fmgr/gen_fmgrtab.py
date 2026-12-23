@@ -95,6 +95,8 @@ FAMILIES = [
     # full text search (tsvector.c, tsquery*.c, tsvector_op.c, tsrank.c, src/backend/tsearch)
     ("tsearch", ["tsvector", "tsquery", "tsvector_op", "tsquery_op", "tsrank", "tsquery_rewrite",
         "backend.tsearch.to_tsany", "backend.tsearch.wparser", "backend.tsearch.ts_stat"]),
+    # the xml type (xml.c)
+    ("xml", ["xml", "xml_xpath", "xmlmap"]),
     # extended statistics: pg_ndistinct, pg_dependencies, pg_mcv_list (pg_ndistinct.c, pg_dependencies.c, mcv.c);
     # statistics import (relation_stats.c, attribute_stats.c, extended_stats_funcs.c)
     ("statistics", ["pg_ndistinct", "pg_dependencies", "backend.statistics.mcv",
@@ -110,6 +112,7 @@ BIND_BYTES_FAMILIES = {"json", "jsonpath"}
 FAMILY_FMGRAPI_EXTRA = {
     "datetime": ["fcDateTimeSettings"],
     "text": ["fcSession"],
+    "xml": ["fcSession"],
     "reg": ["fcSession"],
     "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
     "json": ["fcMaxStackDepth", "fmgrInternalError"],
@@ -152,7 +155,7 @@ RET = {
 }
 
 # SQL types a string / int-array / text-array Loup value stands for
-STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json", "pg_node_tree",
+STRING_TYPES = {"text", "varchar", "bpchar", "name", "cstring", "unknown", "json", "xml", "refcursor", "pg_node_tree",
                 # aclitem: its function-manager form (source/backend/utils/adt/aclitem_codec.loup)
                 "aclitem",
                 # the extended statistics kinds: their stored text (backend/statistics/extstats_data.loup)
@@ -353,7 +356,7 @@ def type_cache(procs, types):
 
 # ---------------------------------------------------------------------------------------------- Loup side
 
-SIG = re.compile(r"^pub func (\w+)\(([^)]*)\): ([^{]+?)\s*\{", re.M)
+SIG = re.compile(r"^pub (?:safe )?func (\w+)\(([^)]*)\): ([^{]+?)\s*\{", re.M)
 
 
 def module_file(module):
