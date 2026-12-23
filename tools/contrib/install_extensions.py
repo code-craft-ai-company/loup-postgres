@@ -18,6 +18,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 
 
+# The directories in contrib/ that no library is named after: intarray's is _int, spi has one library per trigger, and
+# intagg only has SQL files.
+OTHER_DIRS = ["intagg", "intarray", "spi"]
+
+
 def upstream_dir():
     """The PostgreSQL source: the checkout's, or for a git worktree the main checkout's."""
     for base in (ROOT, os.path.join(ROOT, "..", "..", "..")):
@@ -60,7 +65,7 @@ def main():
     dest = os.path.join(args.dir, "extension")
     os.makedirs(dest, exist_ok=True)
     n = 0
-    for module in implemented_modules():
+    for module in implemented_modules() + OTHER_DIRS:
         source = os.path.join(upstream, "contrib", module)
         if os.path.isdir(source):
             n += install(source, args.dir)

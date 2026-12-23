@@ -107,3 +107,18 @@ Differences left:
   (max_connections, both kinds of reserved slots, CONNECTION LIMIT of roles and databases).
 - `tests/native/server_sockets.sh REFERENCE_BINDIR LOUP_DIR` compares all of it with upstream's server.
 - Not done: `ident` authentication, host names in pg_hba.conf, `bonjour`, TCP keepalive settings.
+
+## contrib (E15.2 to E15.5, E15.7)
+- Every module is part of the server (`source/contrib/libraries.loup`); the ones that read pages or relations are reached
+  through `source/contrib/storage_modules.loup`. `tools/contrib/install_extensions.py` copies the control and script files.
+- Only compile-checked and, for the type modules, compared function by function with upstream's; no contrib suite has run
+  against the server since they were written.
+- Simplifications: amcheck looks at GIN posting trees as chains, cannot check system catalogs (they have no pages) and
+  has a fixed oldest XID; pg_walinspect names a record of several operations after the first one; uuid-ossp's time-based
+  UUIDs use a random node; passwordcheck has no cracklib; sslinfo knows only connections without SSL.
+- `basic_archive` is the only `archive_library`; `basebackup_to_shell` adds the target `shell` to BASE_BACKUP;
+  `pg_overexplain` adds DEBUG and RANGE_TABLE to EXPLAIN (and to `auto_explain.log_extension_options`).
+- oid2name and vacuumlo are programs (`tools/build_tools.sh oid2name vacuumlo`).
+  `tests/native/contrib_tools.sh PSQL UPSTREAM_DIR LOUP_DIR PORT` compares them with upstream's: 49 calls, one differs,
+  where upstream's oid2name crashes (`-t`, `-o` and `-f` together).
+- Not done: xml2 (needs E09.17), file_fdw (needs wave 14p's COPY), sepgsql (needs SELinux).
