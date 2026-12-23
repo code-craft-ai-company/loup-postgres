@@ -12,8 +12,9 @@
 # prepare_projection_slot, project_aggregates, ExecReScanAgg, GetAggInitVal), the transition steps of
 # execExprInterp.c (EEOP_AGG_STRICT_INPUT_CHECK_*, EEOP_AGG_PLAIN_TRANS_*, EEOP_AGG_ORDERED_TRANS_*,
 # EEOP_AGG_PRESORTED_DISTINCT_SINGLE) and execGrouping.c.
-# Not done: hash aggregation spilling to disk (a hashed Agg whose groups exceed the memory limit stops with
-# "not supported"), partial aggregation, ordered-set aggregates (their support functions are not in the
+# Hash aggregation spills (hashagg_spill_*, agg_refill_hash_table) as upstream decides it, but the spilled rows stay in
+# this process's memory: there are no tapes. The memory a hash table takes is estimated, not measured.
+# Not done: partial aggregation, ordered-set aggregates (their support functions are not in the
 # function table).
 
 from backend.utils.fmgr.datum import (Datum, noRef);
@@ -45,6 +46,9 @@ from backend.executor.execExprInterp import (ExecEvalExpr, ExecQual, ExecProject
 from backend.executor.execScan import (buildContext, childOf, ExecInitResultTupleSlotTL, ExecAssignProjectionInfo,
     ExecInitPlanQual);
 from backend.executor.execTuplesort import (Tuplesort);
+from backend.executor.execHashTable import (HashRows, hashRowsFor);
+from backend.lib.hyperloglog import (HyperLogLog);
+from common.hashfn import (hash_bytes_uint32);
 from backend.executor.execGrouping import (TupleHashTable, TupleMatcher, eqFunctions, hashFunctions,
     tupleHashBuckets);
 from backend.utils.adt.array_userfuncs import (releaseAggInternalState);
@@ -55,6 +59,9 @@ from backend.catalog.generated.syscache_ids import (PROCOID);
 
 const INTERNALOID: int = 2281;
 const BLCKSZ: int = 8192;
+const HASHAGG_HLL_BIT_WIDTH: int = 5;
+## sizeof(TupleHashEntryData).
+const HASH_BUCKET_SIZE: int = 16;
 
 ## The Aggrefs of the target list and qual (not looking inside an Aggref: its arguments hold no Aggref).
 class AggrefFinder : NodeWalker {
@@ -161,6 +168,49 @@ class AggHash {
     }
 }
 
+## HashAggSpill: the rows of one grouping set whose group did not fit, split into partitions by their hash bits.
+class HashAggSpill {
+    pub let shift: int;
+    pub let mask: int;
+    pub var partitions: list[HashRows] = [];
+    pub var cards: list[HyperLogLog] = [];
+
+    ## hashagg_spill_init.
+    pub func constructor(npartitions: int, partitionBits: int, usedBits: int, desc: TupleDesc) {
+        self.shift = 32 - usedBits - partitionBits;
+        self.mask = (npartitions - 1) << (32 - usedBits - partitionBits);
+        for (var i = 0; i < npartitions; i = i + 1) {
+            self.partitions.push(hashRowsFor(desc));
+            self.cards.push(HyperLogLog(HASHAGG_HLL_BIT_WIDTH));
+        }
+    }
+
+    ## hashagg_spill_tuple.
+    pub safe modifier func putRow(slot: TupleTableSlot, hash: int): void {
+        var partition = 0;
+        if (self.shift < 32) { partition = ((hash & 4294967295) & self.mask) >> self.shift; }
+        var rows = self.partitions[partition];
+        rows.putSlot(slot, hash, 0);
+        var card = self.cards[partition];
+        card.add(hash_bytes_uint32(hash & 4294967295));
+    }
+}
+
+## HashAggBatch: the spilled rows of one partition, still to be aggregated.
+class HashAggBatch {
+    pub let setno: int;
+    pub let usedBits: int;
+    pub let inputCard: float;
+    pub let rows: HashRows;
+
+    pub func constructor(setno: int, usedBits: int, inputCard: float, rows: HashRows) {
+        self.setno = setno;
+        self.usedBits = usedBits;
+        self.inputCard = inputCard;
+        self.rows = rows;
+    }
+}
+
 pub class AggState : PlanState {
     var aggstrategy: int = AGG_PLAIN;
     var agg_done: bool = false;
@@ -230,6 +280,17 @@ pub class AggState : PlanState {
     var hashNgroupsLimit: int = 0;
     var hashNgroupsCurrent: int = 0;
     var hashentrysize: float = 0.0;
+    ## The estimated bytes of a group's entry beside its bucket.
+    var hashEntryMem: float = 0.0;
+    ## hash_spill_mode: new groups go to `hashSpills` (one per hashed set) instead of the table.
+    var hashSpillMode: bool = false;
+    var hashEverSpilled: bool = false;
+    var hashSpills: list[HashAggSpill] = [];
+    var hashBatches: list[HashAggBatch] = [];
+    ## EXPLAIN ANALYZE: hash_batches_used, hash_mem_peak (bytes), hash_disk_used (kilobytes).
+    var hashBatchesUsed: int = 1;
+    var hashMemPeak: int = 0;
+    var hashDiskUsed: int = 0;
     ## Columns grouped by some grouping set (all_grouped_cols), 1-based.
     var allGroupedCols: list[int] = [];
     var noGroupedCols: list[bool] = [];
@@ -287,10 +348,115 @@ pub class AggState : PlanState {
         self.allGroupedCols = allGroupedCols;
     }
 
-    pub modifier func setHashLimits(entrysize: float, memLimit: int, ngroupsLimit: int): void {
+    pub modifier func setHashLimits(entrysize: float, l: HashAggLimits): void {
         self.hashentrysize = entrysize;
-        self.hashMemLimit = memLimit;
-        self.hashNgroupsLimit = ngroupsLimit;
+        self.hashEntryMem = entrysize - (HASH_BUCKET_SIZE as float);
+        self.hashMemLimit = l.memLimit;
+        self.hashNgroupsLimit = l.ngroupsLimit;
+    }
+
+    ## What show_hashagg_info prints of an executed hashed Agg: batches, peak memory and disk space in kilobytes.
+    pub func hashAggStats(): list[int] {
+        return [self.hashBatchesUsed, (self.hashMemPeak + 1023) / 1024, self.hashDiskUsed];
+    }
+
+    ## The memory of the hash tables: buckets, entries and transition states.
+    func hashMemory(): int {
+        var buckets = 0;
+        for (h in self.hashes) { buckets = buckets + h.table.size; }
+        return buckets * HASH_BUCKET_SIZE + (self.hashEntryMem * (self.hashNgroupsCurrent as float)) as int;
+    }
+
+    ## hash_agg_check_limits, hash_agg_enter_spill_mode.
+    safe modifier func checkHashLimits(): void {
+        if (self.hashNgroupsCurrent <= self.hashNgroupsLimit and self.hashMemory() <= self.hashMemLimit) { return; }
+        self.hashSpillMode = true;
+        if (self.hashEverSpilled) { return; }
+        self.hashEverSpilled = true;
+        for (h in self.hashes) { self.hashSpills.push(self.newSpill(h.numGroups, 0)); }
+    }
+
+    safe func newSpill(inputGroups: float, usedBits: int): HashAggSpill {
+        let hashMem = get_hash_memory_limit(self.state);
+        let bits = hashChoosePartitionBits(inputGroups, self.hashentrysize, hashMem, usedBits);
+        return HashAggSpill(1 << bits, bits, usedBits, self.inputDesc);
+    }
+
+    ## hashagg_spill_finish: each partition with rows becomes a batch.
+    safe modifier func finishSpill(s: HashAggSpill, setno: int): void {
+        for (var i = 0; i < s.partitions.length(); i = i + 1) {
+            let rows = s.partitions[i];
+            if (rows.nrows == 0) { continue; }
+            let card = s.cards[i].estimate();
+            self.hashBatches.push(HashAggBatch(setno, 32 - s.shift, card, rows));
+            self.hashBatchesUsed = self.hashBatchesUsed + 1;
+            # what upstream would have written: the hash and the row as a minimal tuple
+            let width = 4 + 16 + 8 * rows.ncols;
+            self.hashDiskUsed = self.hashDiskUsed + (rows.nrows * width + BLCKSZ - 1) / BLCKSZ * (BLCKSZ / 1024);
+        }
+    }
+
+    ## hash_agg_update_metrics.
+    modifier func updateHashMetrics(fromTape: bool, npartitions: int): void {
+        var total = self.hashMemory() + npartitions * BLCKSZ;
+        if (fromTape) { total = total + BLCKSZ; }
+        if (total > self.hashMemPeak) { self.hashMemPeak = total; }
+    }
+
+    ## hashagg_finish_initial_spills.
+    safe modifier func finishInitialSpills(): void {
+        var npartitions = 0;
+        let spills = self.hashSpills;
+        self.hashSpills = [];
+        for (var s = 0; s < spills.length(); s = s + 1) {
+            let sp = spills[s];
+            npartitions = npartitions + sp.partitions.length();
+            self.finishSpill(sp, s);
+        }
+        self.updateHashMetrics(false, npartitions);
+        self.hashSpillMode = false;
+    }
+
+    ## agg_refill_hash_table: aggregate the last batch into empty tables (its groups that do not fit are spilled again);
+    ## false when there is none.
+    safe modifier func refillHashTable(): bool {
+        let nb = self.hashBatches.length();
+        if (nb == 0) { return false; }
+        let batch = self.hashBatches[nb - 1];
+        self.hashBatches = self.hashBatches.slice(0, nb - 1);
+        let l = hashAggSetLimits(self.hashentrysize, batch.inputCard, batch.usedBits,
+            get_hash_memory_limit(self.state));
+        self.hashMemLimit = l.memLimit;
+        self.hashNgroupsLimit = l.ngroupsLimit;
+        self.resetHashTables();
+        var spill: list[HashAggSpill] = [];
+        var hs = self.hashes[batch.setno];
+        var slot = TupleTableSlot(self.inputDesc);
+        var isnew: list[bool] = [false];
+        for (var r = 0; r < batch.rows.nrows; r = r + 1) {
+            batch.rows.storeRow(r, edits: slot);
+            slot.storeVirtual();
+            let hash = batch.rows.hashes[r];
+            self.tmpcontext.ecxt_outertuple = slot;
+            if (self.findHashEntry(edits: hs, edits: slot, hash, edits: isnew)) {
+                self.advanceAggregates(0, true);
+            } else {
+                if (spill.length() == 0) { spill.push(self.newSpill(batch.inputCard, batch.usedBits)); }
+                var sp = spill[0];
+                sp.putRow(slot, hash);
+            }
+        }
+        if (spill.length() > 0) {
+            let sp = spill[0];
+            self.finishSpill(sp, batch.setno);
+            self.updateHashMetrics(true, sp.partitions.length());
+        } else {
+            self.updateHashMetrics(true, 0);
+        }
+        self.hashSpillMode = false;
+        self.current_set = batch.setno;
+        hs.table.startIterate();
+        return true;
     }
 
     pub safe modifier func allocate(numaggs: int, numtrans: int): void {
@@ -782,20 +948,33 @@ pub class AggState : PlanState {
         for (var h = 0; h < self.num_hashes; h = h + 1) {
             var hs = self.hashes[h];
             let hash = hs.table.hashSlot(edits: slot);
-            let e = hs.table.lookupInsert(edits: slot, hash, edits: isnew);
-            if (isnew[0]) {
-                # initialize_hash_entry
-                self.hashNgroupsCurrent = self.hashNgroupsCurrent + 1;
-                if (self.hashNgroupsCurrent > self.hashNgroupsLimit) {
-                    throw execNotSupported("hash aggregation spilling to disk");
-                }
-                hs.trans.grow((e + 1) * self.numtrans);
-                for (var t = 0; t < self.numtrans; t = t + 1) {
-                    self.initTrans(edits: hs.trans, e * self.numtrans + t, t);
-                }
+            if (not self.findHashEntry(edits: hs, edits: slot, hash, edits: isnew)) {
+                var sp = self.hashSpills[h];
+                sp.putRow(slot, hash);
             }
-            hs.curEntry = e;
         }
+    }
+
+    ## The entry of a row in a hashed set, made and initialized if new (initialize_hash_entry); false when the row's
+    ## group is not in the table and spill mode allows no new ones.
+    safe modifier func findHashEntry(edits hs: AggHash, edits slot: TupleTableSlot, hash: int,
+            edits isnew: list[bool]): bool {
+        if (self.hashSpillMode) {
+            let found = hs.table.lookup(edits: slot, hash);
+            hs.curEntry = found;
+            return found >= 0;
+        }
+        let e = hs.table.lookupInsert(edits: slot, hash, edits: isnew);
+        if (isnew[0]) {
+            hs.trans.grow((e + 1) * self.numtrans);
+            for (var t = 0; t < self.numtrans; t = t + 1) {
+                self.initTrans(edits: hs.trans, e * self.numtrans + t, t);
+            }
+            self.hashNgroupsCurrent = self.hashNgroupsCurrent + 1;
+            self.checkHashLimits();
+        }
+        hs.curEntry = e;
+        return true;
     }
 
     ## build_hash_tables on a rescan: empty tables, transition states released.
@@ -829,6 +1008,7 @@ pub class AggState : PlanState {
             self.lookupHashEntries();
             self.advanceAggregates(0, true);
         }
+        self.finishInitialSpills();
         self.table_filled = true;
         self.current_set = 0;
         var h0 = self.hashes[0];
@@ -848,6 +1028,7 @@ pub class AggState : PlanState {
                     hn.table.startIterate();
                     continue;
                 }
+                if (self.refillHashTable()) { continue; }
                 self.agg_done = true;
                 self.ps_ResultTupleSlot.clear();
                 return self.ps_ResultTupleSlot;
@@ -905,6 +1086,7 @@ pub class AggState : PlanState {
                     numReset = numGroupingSets;
                 } else if (self.aggstrategy == AGG_MIXED) {
                     self.initializePhase(0);
+                    self.finishInitialSpills();
                     self.table_filled = true;
                     var h0 = self.hashes[0];
                     h0.table.startIterate();
@@ -1008,7 +1190,7 @@ pub class AggState : PlanState {
         self.agg_done = false;
         if (self.aggstrategy == AGG_HASHED) {
             if (not self.table_filled) { return; }
-            if (outer.chgParam.length() == 0 and not self.paramsChanged(a)) {
+            if (outer.chgParam.length() == 0 and not self.hashEverSpilled and not self.paramsChanged(a)) {
                 var h0 = self.hashes[0];
                 h0.table.startIterate();
                 self.current_set = 0;
@@ -1019,6 +1201,10 @@ pub class AggState : PlanState {
         self.firstSlot.clear();
         if (self.aggstrategy == AGG_HASHED or self.aggstrategy == AGG_MIXED) {
             self.resetHashTables();
+            self.hashSpills = [];
+            self.hashBatches = [];
+            self.hashSpillMode = false;
+            self.hashEverSpilled = false;
             self.table_filled = false;
         }
         if (self.aggstrategy != AGG_HASHED) {
@@ -1061,8 +1247,8 @@ func hashAggEntrySize(numTrans: int, tupleWidth: int, transitionSpace: int): flo
     return (16 + tupleChunkSize + pergroupSize + transitionChunkSize) as float;
 }
 
-## hash_choose_num_partitions (used_bits 0).
-func hashChooseNumPartitions(inputGroups: float, hashentrysize: float, hashMemLimit: int): int {
+## hash_choose_num_partitions: the logarithm of the number of partitions.
+func hashChoosePartitionBits(inputGroups: float, hashentrysize: float, hashMemLimit: int, usedBits: int): int {
     let partitionLimit = ((hashMemLimit as float) * 0.25 - (BLCKSZ as float)) / (BLCKSZ as float);
     let memWanted = 1.5 * inputGroups * hashentrysize;
     var dpartitions = 1.0 + memWanted / (hashMemLimit as float);
@@ -1076,7 +1262,47 @@ func hashChooseNumPartitions(inputGroups: float, hashentrysize: float, hashMemLi
         p = p * 2;
         bits = bits + 1;
     }
-    return 1 << bits;
+    if (bits + usedBits >= 32) { bits = 32 - usedBits; }
+    return bits;
+}
+
+struct HashAggLimits {
+    pub let memLimit: int;
+    pub let ngroupsLimit: int;
+    ## 0: not expected to spill.
+    pub let npartitions: int;
+}
+
+## hash_agg_set_limits.
+func hashAggSetLimits(hashentrysize: float, inputGroups: float, usedBits: int, hashMem: int): HashAggLimits {
+    if (inputGroups * hashentrysize <= (hashMem as float)) {
+        return HashAggLimits(memLimit = hashMem, ngroupsLimit = ((hashMem as float) / hashentrysize) as int,
+            npartitions = 0);
+    }
+    let npartitions = 1 << hashChoosePartitionBits(inputGroups, hashentrysize, hashMem, usedBits);
+    let partitionMem = BLCKSZ + BLCKSZ * npartitions;
+    var memLimit = ((hashMem as float) * 0.75) as int;
+    if (hashMem > 4 * partitionMem) { memLimit = hashMem - partitionMem; }
+    var ngroupsLimit = 1;
+    if ((memLimit as float) > hashentrysize) { ngroupsLimit = ((memLimit as float) / hashentrysize) as int; }
+    return HashAggLimits(memLimit = memLimit, ngroupsLimit = ngroupsLimit, npartitions = npartitions);
+}
+
+## The partitions a hashed Agg plan is expected to need (hash_planned_partitions), for EXPLAIN without execution.
+pub safe func hashAggPlannedPartitions(a: Agg, estateMemory: int): int {
+    var finder = AggrefFinder();
+    finder.listF("targetlist", a.targetlist, 0);
+    finder.listF("qual", a.qual, 0);
+    var numtrans = 0;
+    for (r in finder.aggs) { if (r.aggtransno + 1 > numtrans) { numtrans = r.aggtransno + 1; } }
+    let outerPlan = nodeOf(a.lefttree) as Plan;
+    let entrysize = hashAggEntrySize(numtrans, outerPlan.plan_width, a.transitionSpace);
+    var groups = a.numGroups;
+    for (c in listCells(a.chain)) {
+        let ca = nodeOf(c) as Agg;
+        if (ca.aggstrategy == AGG_HASHED) { groups = groups + ca.numGroups; }
+    }
+    return hashAggSetLimits(entrysize, groups, 0, estateMemory).npartitions;
 }
 
 ## The columns of a grouping set as a membership list by attribute number.
@@ -1244,26 +1470,9 @@ pub safe func ExecInitAgg(node: Node, estate: EState, eflags: int): PlanState {
         var totalGroups = 0.0;
         for (h in hashAggs) { totalGroups = totalGroups + h.numGroups; }
         let hashMem = get_hash_memory_limit(estate);
-        var memLimit = hashMem;
-        var ngroupsLimit = 0;
-        if (totalGroups * entrysize <= (hashMem as float)) {
-            ngroupsLimit = ((hashMem as float) / entrysize) as int;
-        } else {
-            let npartitions = hashChooseNumPartitions(totalGroups, entrysize, hashMem);
-            let partitionMem = BLCKSZ + BLCKSZ * npartitions;
-            if (hashMem > 4 * partitionMem) {
-                memLimit = hashMem - partitionMem;
-            } else {
-                memLimit = ((hashMem as float) * 0.75) as int;
-            }
-            if ((memLimit as float) > entrysize) {
-                ngroupsLimit = ((memLimit as float) / entrysize) as int;
-            } else {
-                ngroupsLimit = 1;
-            }
-        }
-        st.setHashLimits(entrysize, memLimit, ngroupsLimit);
-        let memory = memLimit / hashAggs.length();
+        let limits = hashAggSetLimits(entrysize, totalGroups, 0, hashMem);
+        st.setHashLimits(entrysize, limits);
+        let memory = limits.memLimit / hashAggs.length();
         for (h in hashAggs) {
             # hash_choose_num_buckets, then BuildTupleHashTable's sizing
             var nb = h.numGroups;

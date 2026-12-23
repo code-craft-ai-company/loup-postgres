@@ -1,0 +1,404 @@
+@mode(host.dual)
+
+# Self-join elimination: an inner join of a table with itself on a unique key selects the same row on both sides, so
+# one of the two relations is removed from the join tree and everything that referenced it points to the other one;
+# query_planner then starts over.
+# Upstream: src/backend/optimizer/plan/analyzejoins.c (remove_useless_self_joins, remove_self_joins_recurse,
+# remove_self_joins_one_group, split_selfjoin_quals, match_unique_clauses, remove_self_join_rel,
+# remove_rel_from_jointree, merge_quals, fixup_selfjoin_jointree, fixup_selfjoin_quals, replace_selfjoin_qual).
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset, isA);
+from backend.nodes.list import (listCells);
+from backend.nodes.bitmapset import (bms_add_member, bms_is_member, bms_num_members, bms_members);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.makefuncs import (makeFromExpr);
+from backend.nodes.generated.nodetags import (T_RangeTblRef, T_FromExpr, T_JoinExpr, T_OpExpr, T_RelabelType, T_List);
+from backend.nodes.generated.primnodes import (RangeTblRef, FromExpr, JoinExpr, OpExpr, RelabelType, NullTest);
+from backend.nodes.generated.parsenodes import (RangeTblEntry);
+from backend.nodes.generated.plannodes import (PlanRowMark);
+from backend.nodes.generated.pathnodes import (SpecialJoinInfo, RelOptInfo, RestrictInfo);
+from backend.nodes.generated.node_enums import (JOIN_INNER, RTE_RELATION, IS_NOT_NULL);
+from backend.optimizer.util.optnodes import (planError, exprType, asList, nodeList);
+from backend.optimizer.util.plancore import (PRoot);
+from backend.optimizer.util.relnode import (find_base_rel);
+from backend.optimizer.util.vars import (pull_varnos);
+from backend.optimizer.util.clauses import (contain_volatile_functions, set_opfuncid);
+from backend.optimizer.util.constfold import (func_strict);
+from backend.optimizer.util.lsys import (op_mergejoinable);
+from backend.optimizer.path.equivclass import (generate_join_implied_equalities);
+from backend.optimizer.plan.analyzejoins_unique import (innerrel_unique_for_self_join);
+from backend.parser.parse_relation import (getRTEPermissionInfo);
+from backend.rewrite.rewriteManip_rules import (ChangeVarNodes);
+
+const RELKIND_RELATION: int = 114;
+
+## What a walk over the join tree hands back beside its result: quals to attach further up, and what it found.
+class QualCarrier {
+    pub var quals: Node? = None;
+    pub var found: int = 0;
+
+    pub func constructor() { }
+}
+
+## merge_quals: `quals1` come from the lower join tree level.
+func mergeQuals(quals1: Node?, quals2: Node?): Node? {
+    if (quals1 == None) { return quals2; }
+    if (quals2 == None) { return quals1; }
+    var items: list[Node?] = [];
+    for (q in listCells(asList(quals1))) { items.push(q); }
+    for (q in listCells(asList(quals2))) { items.push(q); }
+    return qualNode(items);
+}
+
+func qualNode(items: list[Node?]): Node? {
+    let l = nodeList(items);
+    match (l) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+# ---------------------------------------------------------------- finding self-joins
+
+## remove_useless_self_joins(root, joinlist): true if a self-join was removed (query_planner then starts over).
+pub safe func remove_useless_self_joins(root: PRoot, joinlist: NodeList?): bool {
+    if (not root.env.settings.enable_self_join_elimination) { return false; }
+    let items = listCells(joinlist);
+    if (items.length() == 0) { return false; }
+    if (items.length() == 1 and not isA(items[0], T_List)) { return false; }
+    return removeSelfJoinsRecurse(root, items);
+}
+
+## remove_self_joins_recurse.
+safe func removeSelfJoinsRecurse(root: PRoot, joinlist: list[Node?]): bool {
+    var removed = false;
+    var relids: list[int] = [];
+    var reloids: list[int] = [];
+    var useroids: list[int] = [];
+    for (jl in joinlist) {
+        if (isA(jl, T_RangeTblRef)) {
+            let rtr: RangeTblRef = jl! as RangeTblRef;
+            let varno = rtr.rtindex;
+            let rte: RangeTblEntry = root.rtes[varno]!;
+            if (rte.rtekind != RTE_RELATION or rte.relkind != RELKIND_RELATION or rte.inh or rte.tablesample != None) { continue; }
+            if (varno == root.q.resultRelation or varno == root.q.mergeTargetRelation) { continue; }
+            var useroid = 0;
+            if (rte.perminfoindex != 0) {
+                let perminfo = getRTEPermissionInfo(root.q.rteperminfos, rte);
+                useroid = perminfo.checkAsUser;
+            }
+            relids.push(varno);
+            reloids.push(rte.relid);
+            useroids.push(useroid);
+        } else if (isA(jl, T_List)) {
+            let sub: NodeList = jl! as NodeList;
+            if (removeSelfJoinsRecurse(root, listCells(Some(sub)))) { removed = true; }
+        } else {
+            throw planError("unrecognized joinlist node type: " + jl!.tag.to_string(), "analyzejoins.c", 2008,
+                "remove_self_joins_recurse");
+        }
+    }
+    if (relids.length() < 2) { return removed; }
+    # the groups of relations with the same OID and user, in the order of those (then range table index)
+    var todo: list[bool] = [];
+    for (r in relids) { todo.push(true); }
+    while (true) {
+        var first = -1;
+        for (var i = 0; i < relids.length(); i = i + 1) {
+            if (not todo[i]) { continue; }
+            if (first < 0 or reloids[i] < reloids[first] or
+                    (reloids[i] == reloids[first] and useroids[i] < useroids[first])) {
+                first = i;
+            }
+        }
+        if (first < 0) { break; }
+        var group: Bitmapset? = None;
+        for (var i = 0; i < relids.length(); i = i + 1) {
+            if (todo[i] and reloids[i] == reloids[first] and useroids[i] == useroids[first]) {
+                group = Some(bms_add_member(group, relids[i]));
+                todo[i] = false;
+            }
+        }
+        if (bms_num_members(group) >= 2 and removeSelfJoinsOneGroup(root, bms_members(group))) { removed = true; }
+    }
+    return removed;
+}
+
+## Whether two relations are on the same side of every outer join.
+func sameSides(root: PRoot, k: int, r: int): bool {
+    for (e in listCells(root.join_info_list)) {
+        let info: SpecialJoinInfo = e! as SpecialJoinInfo;
+        if (bms_is_member(k, info.syn_lefthand) != bms_is_member(r, info.syn_lefthand)) { return false; }
+        if (bms_is_member(k, info.syn_righthand) != bms_is_member(r, info.syn_righthand)) { return false; }
+    }
+    return true;
+}
+
+## The mark type of a relation's row mark, -1 without one.
+func rowMarkType(root: PRoot, rti: int): int {
+    for (e in listCells(root.rowMarks)) {
+        let rm: PlanRowMark = e! as PlanRowMark;
+        if (rm.rti == rti) { return rm.markType; }
+    }
+    return -1;
+}
+
+## remove_self_joins_one_group: `relids` in ascending order.
+safe func removeSelfJoinsOneGroup(root: PRoot, relids: list[int]): bool {
+    var removed = false;
+    for (var ri = 0; ri < relids.length(); ri = ri + 1) {
+        let r = relids[ri];
+        let rrel = find_base_rel(root, r);
+        for (var ki = ri + 1; ki < relids.length(); ki = ki + 1) {
+            let k = relids[ki];
+            if (not sameSides(root, k, r)) { continue; }
+            let kmark = rowMarkType(root, k);
+            let rmark = rowMarkType(root, r);
+            if (kmark >= 0 and rmark >= 0 and kmark != rmark) { continue; }
+            let krel = find_base_rel(root, k);
+            var joinrelids: Bitmapset? = None;
+            joinrelids = Some(bms_add_member(joinrelids, r));
+            joinrelids = Some(bms_add_member(joinrelids, k));
+            let restrictlist = generate_join_implied_equalities(root, joinrelids, rrel.relids, krel, None);
+            if (restrictlist.length() == 0) { continue; }
+            var selfjoinquals: list[RestrictInfo] = [];
+            var others = 0;
+            for (rinfo in restrictlist) {
+                if (isSelfJoinQual(rinfo)) { selfjoinquals.push(rinfo); } else { others = others + 1; }
+            }
+            # the degenerate case without self-join clauses works only if both sides have the same clause
+            for (e in listCells(krel.baserestrictinfo)) {
+                let b: RestrictInfo = e! as RestrictInfo;
+                selfjoinquals.push(b);
+            }
+            let u = innerrel_unique_for_self_join(root, joinrelids, rrel.relids, krel, JOIN_INNER, selfjoinquals,
+                others == 0);
+            if (not u.unique_) { continue; }
+            if (not matchUniqueClauses(rrel, u.extra, krel.relid)) { continue; }
+            removeSelfJoinRel(root, k, r, kmark >= 0, rmark >= 0);
+            removed = true;
+            break;
+        }
+    }
+    return removed;
+}
+
+func stripSelfJoinRelabel(n: Node?): Node? {
+    if (isA(n, T_RelabelType)) {
+        let rt: RelabelType = n! as RelabelType;
+        return rt.arg;
+    }
+    return n;
+}
+
+## split_selfjoin_quals, for one clause: whether both sides are the same expression of the two relations.
+safe func isSelfJoinQual(rinfo: RestrictInfo): bool {
+    if (rinfo.mergeopfamilies == None or bms_num_members(rinfo.clause_relids) != 2) { return false; }
+    if (bms_num_members(rinfo.left_relids) != 1 or bms_num_members(rinfo.right_relids) != 1) { return false; }
+    if (not isA(rinfo.clause, T_OpExpr)) { return false; }
+    let expr: OpExpr = rinfo.clause! as OpExpr;
+    let args = listCells(expr.args);
+    if (args.length() != 2) { return false; }
+    let leftexpr = stripSelfJoinRelabel(args[0]);
+    let rightexpr = stripSelfJoinRelabel(copyObject(args[1]));
+    let l = bms_members(rinfo.left_relids);
+    let r = bms_members(rinfo.right_relids);
+    ChangeVarNodes(rightexpr, r[0], l[0], 0);
+    return equal(leftexpr, rightexpr);
+}
+
+## match_unique_clauses: each base restriction used to prove uniqueness of `relid` has its like on `outer`.
+safe func matchUniqueClauses(outer: RelOptInfo, uclauses: list[RestrictInfo], relid: int): bool {
+    let restrictions = listCells(outer.baserestrictinfo);
+    for (rinfo in uclauses) {
+        let clause = copyObject(rinfo.clause);
+        ChangeVarNodes(clause, relid, outer.relid, 0);
+        var matched = false;
+        for (o in restrictions) {
+            let orinfo: RestrictInfo = o! as RestrictInfo;
+            if (equal(clause, orinfo.clause)) {
+                matched = true;
+                break;
+            }
+        }
+        if (not matched) { return false; }
+    }
+    return true;
+}
+
+# ---------------------------------------------------------------- removing a relation
+
+## remove_self_join_rel: `keep` and `remove` are range table indexes.
+safe func removeSelfJoinRel(root: PRoot, keep: int, remove: int, kmark: bool, rmark: bool): void {
+    var rt = root;
+    var parse = root.q;
+    var orphans = QualCarrier();
+    parse.jointree = removeRelFromJointree(parse.jointree, remove, orphans);
+    if (orphans.found != 1) {
+        throw planError("failed to find relation " + remove.to_string() + " in jointree", "analyzejoins.c", 1248,
+            "remove_self_join_rel");
+    }
+    let qn: Node = parse;
+    ChangeVarNodes(Some(qn), remove, keep, 0);
+    let tl: Node? = root.processed_tlist;
+    ChangeVarNodes(tl, remove, keep, 0);
+    if (root.append_rel_list != None) {
+        let al: Node? = root.append_rel_list;
+        ChangeVarNodes(al, remove, keep, 0);
+    }
+    var rte: RangeTblEntry = root.rtes[remove]!;
+    rte.securityQuals = None;
+    var hoist = QualCarrier();
+    fixupSelfjoinJointree(root, parse.jointree, keep, hoist);
+    if (not rmark) { return; }
+    var marks: list[Node?] = [];
+    for (e in listCells(root.rowMarks)) {
+        var rm: PlanRowMark = e! as PlanRowMark;
+        if (rm.rti == remove) {
+            if (kmark) { continue; }
+            rm.rti = keep;
+            rm.prti = keep;
+        }
+        marks.push(e);
+    }
+    rt.rowMarks = nodeList(marks);
+}
+
+## remove_rel_from_jointree: `out.found` counts the references removed, `out.quals` are those of nodes that became
+## empty (*orphan_quals).
+safe func removeRelFromJointree(jtnode: Node?, relid: int, out: QualCarrier): Node? {
+    if (jtnode == None) { return None; }
+    var o = out;
+    let node: Node = jtnode!;
+    if (node.tag == T_RangeTblRef) {
+        let rtr: RangeTblRef = node as RangeTblRef;
+        if (rtr.rtindex == relid) {
+            o.found = o.found + 1;
+            return None;
+        }
+        return jtnode;
+    }
+    if (node.tag == T_FromExpr) {
+        var f: FromExpr = node as FromExpr;
+        var sub = QualCarrier();
+        var items: list[Node?] = [];
+        for (l in listCells(f.fromlist)) {
+            let child = removeRelFromJointree(l, relid, sub);
+            if (child != None) { items.push(child); }
+        }
+        o.found = o.found + sub.found;
+        f.fromlist = nodeList(items);
+        f.quals = mergeQuals(sub.quals, f.quals);
+        if (items.length() == 0) {
+            o.quals = mergeQuals(f.quals, o.quals);
+            return None;
+        }
+        return jtnode;
+    }
+    if (node.tag == T_JoinExpr) {
+        var j: JoinExpr = node as JoinExpr;
+        var sub = QualCarrier();
+        j.larg = removeRelFromJointree(j.larg, relid, sub);
+        j.rarg = removeRelFromJointree(j.rarg, relid, sub);
+        o.found = o.found + sub.found;
+        if (j.larg != None and j.rarg != None) { return jtnode; }
+        # only an inner join can lose a side here: its quals still filter the other one
+        var surviving = j.larg;
+        if (surviving == None) { surviving = j.rarg; }
+        let children: list[Node?] = [surviving];
+        let fe = makeFromExpr(nodeList(children), mergeQuals(sub.quals, j.quals));
+        let fromNode: Node = fe;
+        return Some(fromNode);
+    }
+    throw planError("unrecognized jointree node type: " + node.tag.to_string(), "analyzejoins.c", 1404,
+        "remove_rel_from_jointree");
+}
+
+## fixup_selfjoin_jointree: move quals that mention `relid` up to a node that covers it, and clean up the qual lists.
+## `out.found` is *found_relid, `out.quals` *hoist_quals.
+safe func fixupSelfjoinJointree(root: PRoot, jtnode: Node?, relid: int, out: QualCarrier): void {
+    if (jtnode == None) { return; }
+    var o = out;
+    let node: Node = jtnode!;
+    if (node.tag == T_RangeTblRef) {
+        let rtr: RangeTblRef = node as RangeTblRef;
+        if (rtr.rtindex == relid) { o.found = 1; }
+        return;
+    }
+    if (node.tag == T_FromExpr) {
+        var f: FromExpr = node as FromExpr;
+        var sub = QualCarrier();
+        for (l in listCells(f.fromlist)) { fixupSelfjoinJointree(root, l, relid, sub); }
+        f.quals = settleQuals(root, f.quals, relid, sub, o);
+        return;
+    }
+    if (node.tag == T_JoinExpr) {
+        var j: JoinExpr = node as JoinExpr;
+        var sub = QualCarrier();
+        fixupSelfjoinJointree(root, j.larg, relid, sub);
+        fixupSelfjoinJointree(root, j.rarg, relid, sub);
+        j.quals = settleQuals(root, j.quals, relid, sub, o);
+        return;
+    }
+    throw planError("unrecognized jointree node type: " + node.tag.to_string(), "analyzejoins.c", 1544,
+        "fixup_selfjoin_jointree");
+}
+
+## The quals of a join tree node that keeps those handed up from below when it covers `relid`, and else hands them and
+## its own ones that mention `relid` further up.
+safe func settleQuals(root: PRoot, quals: Node?, relid: int, below: QualCarrier, up: QualCarrier): Node? {
+    var u = up;
+    if (below.found != 0) {
+        u.found = 1;
+        return fixupSelfjoinQuals(root, mergeQuals(below.quals, quals), relid);
+    }
+    var hoistable: list[Node?] = [];
+    var keepable: list[Node?] = [];
+    for (q in listCells(asList(quals))) {
+        if (bms_is_member(relid, pull_varnos(Some(root), q))) { hoistable.push(q); } else { keepable.push(q); }
+    }
+    let hoisted = mergeQuals(below.quals, qualNode(hoistable));
+    u.quals = mergeQuals(hoisted, u.quals);
+    return fixupSelfjoinQuals(root, qualNode(keepable), relid);
+}
+
+## fixup_selfjoin_quals: "X = X" becomes "X IS NOT NULL", duplicates go.
+safe func fixupSelfjoinQuals(root: PRoot, quals: Node?, relid: int): Node? {
+    var result: list[Node?] = [];
+    for (q in listCells(asList(quals))) {
+        if (not bms_is_member(relid, pull_varnos(Some(root), q))) {
+            result.push(q);
+            continue;
+        }
+        let nq = replaceSelfjoinQual(root, q);
+        var dup = false;
+        for (x in result) { if (equal(x, nq)) { dup = true; } }
+        if (not dup) { result.push(nq); }
+    }
+    return qualNode(result);
+}
+
+## replace_selfjoin_qual.
+safe func replaceSelfjoinQual(root: PRoot, qual: Node?): Node? {
+    if (not isA(qual, T_OpExpr)) { return qual; }
+    let opexpr: OpExpr = qual! as OpExpr;
+    let args = listCells(opexpr.args);
+    if (args.length() != 2) { return qual; }
+    let leftop = args[0];
+    if (not equal(leftop, args[1])) { return qual; }
+    set_opfuncid(root.env, opexpr);
+    if (not func_strict(root.env.cache, opexpr.opfuncid)) { return qual; }
+    if (not op_mergejoinable(root.env.cache, opexpr.opno, exprType(leftop))) { return qual; }
+    if (contain_volatile_functions(root.env, leftop)) { return qual; }
+    var ntest = NullTest();
+    ntest.arg = leftop;
+    ntest.nulltesttype = IS_NOT_NULL;
+    ntest.argisrow = false;
+    ntest.location = -1;
+    let n: Node = ntest;
+    return Some(n);
+}

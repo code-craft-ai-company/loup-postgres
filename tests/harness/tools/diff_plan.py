@@ -609,9 +609,9 @@ def settings_track(stmts):
     return out
 
 
-def record_settings(recs):
-    """The settings string of each record, from its test's SQL file (tests/upstream/.../sql/<test>.sql)."""
-    regress = os.path.join(REPO, 'tests', 'upstream', 'src', 'test', 'regress', 'sql')
+def record_settings(recs, sqldir=None):
+    """The settings string of each record, from its test's SQL file (tests/upstream/.../sql/<test>.sql, or in `sqldir`)."""
+    regress = sqldir or os.path.join(REPO, 'tests', 'upstream', 'src', 'test', 'regress', 'sql')
     tracks = {}
     pos = {}
     out = []
@@ -649,7 +649,7 @@ def compare(a):
     inp = os.path.join(a.workdir, 'compare_input.txt')
     os.makedirs(a.workdir, exist_ok=True)
     with open(inp, 'w', encoding='utf-8', newline='') as f:
-        sets = record_settings(recs)
+        sets = record_settings(recs, a.sqldir)
         for (label, cls, stmt, q, exp), st in zip(recs, sets):
             # the stats section the runner plans the record with (that of its test)
             if a.stats:
@@ -730,6 +730,7 @@ def main():
     p.add_argument('--corpus', required=True)
     p.add_argument('--runner', required=True)
     p.add_argument('--stats')
+    p.add_argument('--sqldir', help='where the captured SQL files are, if not the regress suite')
     p.add_argument('--class', dest='cls', action='append')
     p.add_argument('--workdir', default=os.environ.get('TMPDIR', '.'))
     p.add_argument('--show', type=int, default=0)

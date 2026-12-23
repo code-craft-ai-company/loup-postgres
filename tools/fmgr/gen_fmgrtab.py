@@ -114,7 +114,7 @@ FAMILY_FMGRAPI_EXTRA = {
     "text": ["fcSession"],
     "xml": ["fcSession"],
     "reg": ["fcSession"],
-    "bytea": ["fcDateTimeSettings", "fcByteaOutput"],
+    "bytea": ["fcDateTimeSettings", "fcByteaOutput", "fcSession"],
     "json": ["fcMaxStackDepth", "fmgrInternalError"],
     "jsonpath": ["fmgrInternalError"],
     "tsearch": ["fcSession", "fcMaxStackDepth"],
