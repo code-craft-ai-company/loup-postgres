@@ -1,0 +1,265 @@
+@mode(host.dual)
+
+# pg_stash_advice's background worker, which keeps the stashes in a file of the data directory.
+# Upstream: contrib/pg_stash_advice/stashpersist.c.
+
+from backend.access.transam.xlogshared import (hasXLogStore, xlogShared);
+from backend.postmaster.worker_session import (WorkerHost);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (waitForLatch, waitClock);
+from backend.utils.adt.encode import (bytesToInts);
+from backend.utils.adt.numutils import (pg_strtoint64_safe);
+from backend.utils.errcodes import (ERRCODE_ADMIN_SHUTDOWN, ERRCODE_DATA_CORRUPTED, ERRCODE_IO_ERROR);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.time.snapmgr import (MyProc);
+from contrib.pg_stash_advice.stash import (PGSA_DUMP_FILE, adviceStashes, createStash, resetStashes, setStashWorkerPid,
+    setStashedAdvice, setStashesReady, stashChanges, stashWorkerPid, stashesReady);
+from port.filestore import (ENOENT, errnoText);
+
+const SOURCE_FILE: string = "stashpersist.c";
+const NAMEDATALEN: int = 64;
+const NS_PER_MS: int = 1000000;
+
+func stashReport(severity: string, message: string, line: int, routine: string): ErrorData {
+    return ErrorData(severity = severity, sqlstate = "00000", message = message, file = SOURCE_FILE, line = line,
+        routine = routine);
+}
+
+func stashFileError(what: string, name: string, errno: int, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_IO_ERROR, "could not " + what + " file \"" + name + "\": " + errnoText(errno),
+        SOURCE_FILE, line, routine));
+}
+
+func stashSyntaxError(lineno: int, what: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_DATA_CORRUPTED, "syntax error in file \"" + PGSA_DUMP_FILE + "\" line " +
+        lineno.to_string() + ": " + what, SOURCE_FILE, line, routine));
+}
+
+func fieldError(lineno: int, what: string, line: int): PgError {
+    return stashSyntaxError(lineno, what, line, "pgsa_read_from_disk");
+}
+
+## pgsa_append_tsv_escaped_string
+pub func tsvEscaped(s: string): string {
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r");
+}
+
+## pgsa_unescape_tsv_field
+pub func tsvUnescaped(s: string, lineno: int): string {
+    let parts = s.split("\\");
+    var out = parts[0];
+    var i = 1;
+    while (i < parts.length()) {
+        let part = parts[i];
+        if (part == "") {
+            # a backslash after the backslash, unless the text ends here
+            if (i + 1 == parts.length()) {
+                throw stashSyntaxError(lineno, "trailing backslash", 722, "pgsa_unescape_tsv_field");
+            }
+            out = out + "\\" + parts[i + 1];
+            i = i + 2;
+            continue;
+        }
+        let c = part.substring(0, 1);
+        if (c == "t") {
+            out = out + "\t";
+        } else if (c == "n") {
+            out = out + "\n";
+        } else if (c == "r") {
+            out = out + "\r";
+        } else {
+            throw stashSyntaxError(lineno, "unrecognized escape \"\\" + c + "\"", 728, "pgsa_unescape_tsv_field");
+        }
+        out = out + part.substring(1, part.length());
+        i = i + 1;
+    }
+    return out;
+}
+
+## strtoi64 of the whole text, 0 when it is no such number (0 is no query identifier either).
+func queryIdOf(s: string): int {
+    var at = 0;
+    if (s.startsWith("-") or s.startsWith("+")) { at = 1; }
+    if (at == s.byteLength()) { return 0; }
+    for (var i = at; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) { return 0; }
+    }
+    match (pg_strtoint64_safe(s)) {
+        Ok(v) => { return v; }
+        Err(e) => { return 0; }
+    }
+}
+
+## A line `entry`: stash name, query identifier, advice.
+struct SavedEntry {
+    pub stash: string;
+    pub queryId: int;
+    pub advice: string;
+}
+
+func savedStash(f: list[string], lineno: int, known: list[string]): string {
+    if (f.length() < 2 or f[1] == "") { throw fieldError(lineno, "expected stash name", 372); }
+    if (f.length() > 2) { throw fieldError(lineno, "expected end of line", 379); }
+    if (f[1].byteLength() >= NAMEDATALEN) { throw fieldError(lineno, "stash name too long", 386); }
+    if (known.contains(f[1])) { throw fieldError(lineno, "duplicate stash name \"" + f[1] + "\"", 394); }
+    return f[1];
+}
+
+func savedEntry(f: list[string], lineno: int, known: list[string]): SavedEntry {
+    if (f.length() < 2) { throw fieldError(lineno, "expected stash name", 411); }
+    if (f.length() < 3) { throw fieldError(lineno, "expected query ID", 419); }
+    if (f.length() < 4) { throw fieldError(lineno, "expected advice string", 427); }
+    if (f.length() > 4) { throw fieldError(lineno, "expected end of line", 434); }
+    if (not known.contains(f[1])) { throw fieldError(lineno, "unknown stash \"" + f[1] + "\"", 442); }
+    let queryId = queryIdOf(f[2]);
+    if (queryId == 0) { throw fieldError(lineno, "invalid query ID \"" + f[2] + "\"", 452); }
+    return SavedEntry(stash = f[1], queryId = queryId, advice = tsvUnescaped(f[3], lineno));
+}
+
+## The stashes that the file's text holds, in place of all others: how many stashes and entries they are.
+pub func restoreStashes(text: string): list[int] {
+    var names: list[string] = [];
+    var entries: list[SavedEntry] = [];
+    let lines = text.split("\n");
+    for (var i = 0; i < lines.length(); i = i + 1) {
+        var line = lines[i];
+        # (what follows the last newline has no line end, so a \r there stays)
+        if (i + 1 < lines.length() and line.endsWith("\r")) { line = line.substring(0, line.length() - 1); }
+        if (line == "") { continue; }
+        let f = line.split("\t");
+        if (f[0] == "stash") {
+            names.push(savedStash(f, i + 1, names));
+        } else if (f[0] == "entry") {
+            entries.push(savedEntry(f, i + 1, names));
+        } else {
+            throw fieldError(i + 1, "unrecognized line type", 474);
+        }
+    }
+    for (n in names) { createStash(n); }
+    for (e in entries) { setStashedAdvice(e.stash, e.queryId, e.advice); }
+    return [names.length(), entries.length()];
+}
+
+## pgsa_read_from_disk
+safe func readStashes(edits host: WorkerHost): void {
+    resetStashes();
+    if (not hasXLogStore()) { return; }
+    let store = xlogShared().store;
+    let st = store.stat(PGSA_DUMP_FILE);
+    if (st.length() < 2) {
+        if (st[0] == ENOENT) { return; }
+        throw stashFileError("open", PGSA_DUMP_FILE, st[0], 276, "pgsa_read_from_disk");
+    }
+    let raw = store.readBytes(PGSA_DUMP_FILE, 0, st[0]);
+    let n = restoreStashes(bytesFromInts(raw).toString());
+    host.log(stashReport("LOG", "loaded " + n[0].to_string() + " advice stashes and " + n[1].to_string() +
+        " entries from \"" + PGSA_DUMP_FILE + "\"", 495, "pgsa_read_from_disk"));
+}
+
+## The file's text for the stashes as they are.
+pub func stashesText(): string {
+    var out: list[string] = [];
+    for (s in adviceStashes()) { out.push("stash\t" + s.name + "\n"); }
+    for (s in adviceStashes()) {
+        for (queryId in s.byQuery.keys()) {
+            out.push("entry\t" + s.name + "\t" + queryId.to_string() + "\t" +
+                tsvEscaped(s.byQuery.get(queryId) ?? "") + "\n");
+        }
+    }
+    return out.join("");
+}
+
+## pgsa_write_to_disk
+safe func writeStashes(edits host: WorkerHost): void {
+    if (not hasXLogStore()) { return; }
+    let store = xlogShared().store;
+    let stashes = adviceStashes();
+    if (stashes.length() == 0) {
+        host.log(stashReport("DEBUG1", "there are no advice stashes to save", 546, "pgsa_write_to_disk"));
+        if (store.unlink(PGSA_DUMP_FILE) == 0) {
+            host.log(stashReport("DEBUG1", "removed \"" + PGSA_DUMP_FILE + "\"", 551, "pgsa_write_to_disk"));
+        }
+        return;
+    }
+    let tmp = PGSA_DUMP_FILE + ".tmp";
+    let data = bytesToInts(stashesText().toBytes());
+    let err = store.writeBytes(tmp, data);
+    if (err != 0) {
+        store.unlink(tmp);
+        throw stashFileError("write to", tmp, err, 790, "pgsa_write_error");
+    }
+    let renamed = store.rename(tmp, PGSA_DUMP_FILE);
+    if (renamed != 0) {
+        throw PgError(makeError(ERRCODE_IO_ERROR, "could not rename file \"" + tmp + "\" to \"" + PGSA_DUMP_FILE +
+            "\": " + errnoText(renamed), "fd.c", 840, "durable_rename"));
+    }
+    store.fsyncDir("");
+    var entries = 0;
+    for (s in stashes) { entries = entries + s.byQuery.keys().length(); }
+    host.log(stashReport("LOG", "saved " + stashes.length().to_string() + " advice stashes and " + entries.to_string() +
+        " entries to \"" + PGSA_DUMP_FILE + "\"", 569, "pgsa_write_to_disk"));
+}
+
+## Waits for the latch: false when the worker is to shut down.
+func napWorker(ms: int): bool {
+    try {
+        waitForLatch(lockBackend(MyProc().pid), ms, "Extension", "Extension");
+    } catch (PgError as e) {
+        if (e.edata.sqlstate == ERRCODE_ADMIN_SHUTDOWN) { return false; }
+        throw e;
+    }
+    return true;
+}
+
+safe func keepSaving(edits host: WorkerHost): void {
+    var seen = 0;
+    if (not stashesReady()) {
+        readStashes(edits: host);
+        seen = stashChanges();
+        setStashesReady(true);
+    }
+    var lastWrite = 0;
+    var first = true;
+    while (true) {
+        host.followConfig();
+        let interval = host.gucs.intValue("pg_stash_advice.persist_interval");
+        if (interval <= 0) {
+            if (not napWorker(-1)) { break; }
+            continue;
+        }
+        var delay = 0;
+        if (not first) { delay = interval * 1000 - (waitClock() - lastWrite) / NS_PER_MS; }
+        if (delay > 0) {
+            if (not napWorker(delay)) { break; }
+            continue;
+        }
+        first = false;
+        let now = stashChanges();
+        if (now != seen) {
+            writeStashes(edits: host);
+            seen = now;
+        }
+        lastWrite = waitClock();
+    }
+    writeStashes(edits: host);
+}
+
+## pg_stash_advice_worker_main
+pub safe func pg_stash_advice_worker_main(edits host: WorkerHost): void {
+    host.log(stashReport("DEBUG1", "pg_stash_advice worker started", 106, "pg_stash_advice_worker_main"));
+    let running = stashWorkerPid();
+    if (running != 0) {
+        host.log(stashReport("LOG", "pg_stash_advice worker is already running under PID " + running.to_string(), 131,
+            "pg_stash_advice_worker_main"));
+        return;
+    }
+    setStashWorkerPid(MyProc().pid);
+    try {
+        keepSaving(edits: host);
+    } catch (PgError as e) {
+        setStashWorkerPid(0);
+        throw e;
+    }
+    setStashWorkerPid(0);
+}

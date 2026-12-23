@@ -496,7 +496,8 @@ EPICS = [
      "start": "2027-07-05", "end": "2027-12-31", "segments": [
         {"key": "E15.s1", "title": "Introspection and monitoring modules", "items": [
             ("E15.1", "pg_stat_statements, auto_explain, pg_buffercache, pg_prewarm", F, "p1", "Tests: contrib suites."),
-            ("E15.2", "pageinspect, pgstattuple, pg_visibility, pg_freespacemap, pg_walinspect, pg_logicalinspect, pg_surgery, amcheck", F, "p2", "Tests: contrib suites."),
+            ("E15.2", "pageinspect, pgrowlocks, pgstattuple, pg_visibility, pg_freespacemap, pg_walinspect, pg_logicalinspect, pg_surgery, amcheck", F, "p2", "Tests: contrib suites."),
+            ("E15.8", "pg_plan_advice, pg_stash_advice, pg_overexplain", F, "p2", "Tests: contrib suites, src/test/modules/test_plan_advice."),
         ]},
         {"key": "E15.s2", "title": "Type and function modules", "items": [
             ("E15.3", "hstore, ltree, citext, cube, seg, isn, intarray, earthdistance", F, "p2", "Tests: contrib suites."),

@@ -35,7 +35,7 @@ Due 2028-06-30. Done when:
 | E12 Server programming: fmgr, SPI, PL/pgSQL | 2027-05-03 | 2027-08-27 | 2 | 4 |
 | E13 Replication and backup | 2027-06-07 | 2027-10-22 | 3 | 6 |
 | E14 Client library and tools in Loup | 2027-06-07 | 2027-11-19 | 5 | 9 |
-| E15 Contrib modules | 2027-07-05 | 2027-12-31 | 3 | 7 |
+| E15 Contrib modules | 2027-07-05 | 2027-12-31 | 3 | 8 |
 | E16 Procedural languages beyond PL/pgSQL | 2027-09-06 | 2028-02-25 | 2 | 5 |
 | E17 Compatibility campaign: every upstream suite at 100% | 2027-08-02 | 2028-04-28 | 4 | 9 |
 | E18 Optional improvements: storage and transactions (opt-in) | 2027-10-04 | 2028-05-26 | 2 | 6 |
@@ -931,11 +931,14 @@ Due 2028-06-30. Done when:
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
 | E15.1 | pg_stat_statements, auto_explain, pg_buffercache, pg_prewarm | feature | p1 | wi_ZRJZFQ17NERV |
-| E15.2 | pageinspect, pgstattuple, pg_visibility, pg_freespacemap, pg_walinspect, pg_logicalinspect, pg_surgery, amcheck | feature | p2 | wi_JW5GTW699DPP |
+| E15.2 | pageinspect, pgrowlocks, pgstattuple, pg_visibility, pg_freespacemap, pg_walinspect, pg_logicalinspect, pg_surgery, amcheck | feature | p2 | wi_JW5GTW699DPP |
+| E15.8 | pg_plan_advice, pg_stash_advice, pg_overexplain | feature | p2 |  |
 
 - **E15.1** Tests: contrib suites.
 
 - **E15.2** Tests: contrib suites.
+
+- **E15.8** Tests: contrib suites, src/test/modules/test_plan_advice.
 
 ### E15.s2 · Type and function modules (2027-09-03 to 2027-11-01)
 
