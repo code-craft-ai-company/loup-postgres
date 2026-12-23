@@ -36,15 +36,18 @@ replayed whole or not at all, so everything in one record is atomic.
 
 | Record | Body |
 | --- | --- |
-| `PAGES` | page changes: locator, fork, block, then a full image or a list of changed byte ranges; new relation lengths; visibility map changes |
+| `PAGES` | page changes: locator, fork, block, then a full image or a list of changed byte ranges; new relation lengths; visibility map changes; the flags name the first heap operation since the last record (pg_waldump and pg_walinspect show it) |
 | `SMGR` | database created or dropped (relation forks start in `PAGES` records and end in `XACT` records) |
 | `XACT` | commit, abort, prepare, commit/abort prepared: xid, children, time, dropped relations, catalog changes |
 | `CATALOG` | non-transactional catalog changes (`CatalogTupleUpdateInplace`) |
 | `COUNTERS` | next XID, OID, multixact and its members, catalog tuple id |
 | `CHECKPOINT` | redo LSN and counters |
 | `NOOP` | `pg_switch_wal()` (fills the segment), restore points |
-| `STANDBY` | what a standby needs besides the page changes: running transactions, exclusive relation locks |
+| `STANDBY` | what a standby needs besides the page changes: running transactions (and, for the logical decoder, the next XID and those that changed the catalogs), exclusive relation locks |
 | `LOGICAL` | with `wal_level = logical`: the rows changed, truncations, messages, relation descriptions, and the replication origins with their progress; crash recovery only uses the origins |
+
+A logical decoder that is consistent writes its snapshot state to `pg_logical/snapshots/X-X.snap` at every running-
+transactions record (`replication/logical/snapbuild.loup`); a checkpoint removes the files that no slot needs.
 
 **Page changes.** `MarkBufferDirty` puts the buffer on the pool's *unlogged* list. `XLogDirtyPages()` turns that list
 into a `PAGES` record. The first record of a page after a checkpoint is its full image (upstream's full-page write,

@@ -1,0 +1,184 @@
+@mode(host.dual)
+
+# pg_surgery: kills or freezes given tuples of a damaged table. Upstream: contrib/pg_surgery/heap_surgery.c.
+
+from backend.access.common.heaptuple import (HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_MOVED, HEAP_MOVED_OFF,
+    HEAP_XACT_MASK, HEAP_XMAX_INVALID, HEAP_XMIN_FROZEN, htInfomask, htInfomask2, htSetCid, htSetCtid, htSetInfomask,
+    htSetInfomask2, htSetXmax, htSetXmin);
+from backend.access.heap.visibilitymap import (VISIBILITYMAP_VALID_BITS, visibilitymap_clear);
+from backend.access.transam.recovery_state import (RecoveryInProgress);
+from backend.catalog.aclchk_check import (ACLCHECK_NOT_OWNER, aclcheck_error, get_relkind_objtype,
+    pg_class_ownercheck);
+from backend.storage.buffer.bufmgr import (BufferGetPage, MarkBufferDirty, ReadBuffer, ReleaseBuffer);
+from backend.storage.lmgr.lock_table import (RowExclusiveLock);
+from backend.storage.page.bufpage import (ItemIdGetOffset, ItemIdGetRedirect, ItemIdIsDead, ItemIdIsRedirected,
+    ItemIdIsUsed, ItemIdSetDead, PageClearAllVisible, PageData, PageGetMaxOffsetNumber, PageIsAllVisible);
+from backend.utils.adt.tid import (tidBlock, tidOffset);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.errcodes import (ERRCODE_DATA_EXCEPTION, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WRONG_OBJECT_TYPE);
+from backend.utils.error.elog import (ErrorData, PgError, errorDataWithText, makeError);
+from backend.utils.fmgr.datum import (arrayRefs, datumArray, datumBytes);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, PGFunction, fcSession);
+from backend.utils.fmgr.fmgrsession import (FmgrSession);
+from backend.utils.init.miscinit import (GetUserId);
+from contrib.storage_relation import (HEAP_AM, heapOnly, openStorageRelation, relkindError, relkindHasTableAm);
+from port.qsort import (pg_qsort_perm_by_key);
+
+const FROZEN_XID: int = 2;
+
+func surgeryError(code: string, message: string, line: int, routine: string): ErrorData {
+    return makeError(code, message, "heap_surgery.c", line, routine);
+}
+
+func surgeryNotice(sess: FmgrSession, code: string, message: string, line: int): void {
+    let n = ErrorData(severity = "NOTICE", sqlstate = code, message = message, file = "heap_surgery.c", line = line,
+        routine = "heap_force_common");
+    safe { sess.emitNotice(n); }
+}
+
+func skipped(sess: FmgrSession, rel: Relation, blkno: int, offno: int, why: string, line: int): void {
+    surgeryNotice(sess, "00000", "skipping tid (" + blkno.to_string() + ", " + offno.to_string() + ") for relation \"" +
+        rel.relname + "\" because " + why, line);
+}
+
+## The tids of the argument (sanity_check_tid_array) in order, each as block * 2^16 + offset.
+func sortedTids(fc: FunctionCallInfo): list[int] {
+    let a = datumArray(fc.argref[1]);
+    for (x in a.nulls) {
+        if (x) {
+            throw PgError(surgeryError(ERRCODE_NULL_VALUE_NOT_ALLOWED, "array must not contain nulls", 394,
+                "sanity_check_tid_array"));
+        }
+    }
+    if (a.ndim > 1) {
+        throw PgError(surgeryError(ERRCODE_DATA_EXCEPTION, "argument must be empty or one-dimensional array", 399,
+            "sanity_check_tid_array"));
+    }
+    var out: list[int] = [];
+    if (a.ndim == 0) { return out; }
+    let refs = arrayRefs(a);
+    for (r in refs) {
+        let t = datumBytes(r);
+        out.push((tidBlock(t) << 16) | tidOffset(t));
+    }
+    var sorted: list[int] = [];
+    for (i in pg_qsort_perm_by_key(out)) { sorted.push(out[i]); }
+    return sorted;
+}
+
+## Whether the item can be operated on; a notice says why not.
+func itemIsUsable(sess: FmgrSession, rel: Relation, page: PageData, blkno: int, offno: int): bool {
+    if (offno == 0 or offno > PageGetMaxOffsetNumber(page)) {
+        skipped(sess, rel, blkno, offno, "the item number is out of range", 200);
+        return false;
+    }
+    if (ItemIdIsRedirected(page, offno)) {
+        skipped(sess, rel, blkno, offno, "it redirects to item " + ItemIdGetRedirect(page, offno).to_string(), 211);
+        return false;
+    }
+    if (ItemIdIsDead(page, offno)) {
+        skipped(sess, rel, blkno, offno, "it is marked dead", 219);
+        return false;
+    }
+    if (not ItemIdIsUsed(page, offno)) {
+        skipped(sess, rel, blkno, offno, "it is marked unused", 226);
+        return false;
+    }
+    return true;
+}
+
+## Makes the tuple one that every transaction sees.
+func freezeTuple(edits page: PageData, blkno: int, offno: int): void {
+    let off = ItemIdGetOffset(page, offno);
+    let mask = htInfomask(page, off);
+    # The ctid may have pointed to a newer version, which would be followed.
+    htSetCtid(edits: page, off, blkno, offno);
+    htSetXmin(edits: page, off, FROZEN_XID);
+    htSetXmax(edits: page, off, 0);
+    if ((mask & HEAP_MOVED) != 0) {
+        # t_xvac takes the place of the command IDs
+        if ((mask & HEAP_MOVED_OFF) != 0) {
+            htSetCid(edits: page, off, 0);
+        } else {
+            htSetCid(edits: page, off, FROZEN_XID);
+        }
+    }
+    htSetInfomask(edits: page, off, (mask & (65535 - HEAP_XACT_MASK)) | HEAP_XMIN_FROZEN | HEAP_XMAX_INVALID);
+    htSetInfomask2(edits: page, off, htInfomask2(page, off) & (65535 - HEAP_HOT_UPDATED - HEAP_KEYS_UPDATED));
+}
+
+## Kills or freezes the items `offnos` (in order) of a page.
+safe func operateOnPage(sess: FmgrSession, rel: Relation, blkno: int, offnos: list[int], kill: bool): void {
+    let buf = ReadBuffer(rel.br, blkno);
+    var page = BufferGetPage(buf);
+    var usable: list[int] = [];
+    for (offno in offnos) { if (itemIsUsable(sess, rel, page, blkno, offno)) { usable.push(offno); } }
+    for (offno in usable) {
+        if (kill) {
+            ItemIdSetDead(edits: page, offno);
+            if (PageIsAllVisible(page)) {
+                visibilitymap_clear(rel.br, blkno, VISIBILITYMAP_VALID_BITS);
+                PageClearAllVisible(edits: page);
+            }
+        } else {
+            freezeTuple(edits: page, blkno, offno);
+        }
+    }
+    if (usable.length() > 0) { MarkBufferDirty(buf); }
+    ReleaseBuffer(buf);
+}
+
+## heap_force_common
+func forceTuples(fc: FunctionCallInfo, kill: bool): int {
+    if (RecoveryInProgress()) {
+        let e = surgeryError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "recovery is in progress", 99,
+            "heap_force_common");
+        throw PgError(errorDataWithText(e, e.message, "",
+            "Heap surgery functions cannot be executed during recovery."));
+    }
+    let tids = sortedTids(fc);
+    let sess = fcSession(fc);
+    let cache = sess.cache;
+    let relid = fc.args[0];
+    safe {
+        let sr = openStorageRelation(cache, relid, RowExclusiveLock);
+        let rel = sr.rel;
+        if (not relkindHasTableAm(rel.relkind)) {
+            throw relkindError(surgeryError(ERRCODE_WRONG_OBJECT_TYPE, "cannot operate on relation \"" +
+                rel.relname + "\"", 113, "heap_force_common"), rel.relkind);
+        }
+        if (sr.relam != HEAP_AM) { throw heapOnly("heap_surgery.c", 120, "heap_force_common"); }
+        if (not pg_class_ownercheck(cache, relid, GetUserId())) {
+            aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(rel.relkind), rel.relname);
+        }
+        var i = 0;
+        while (i < tids.length()) {
+            let blkno = tids[i] >> 16;
+            var offnos: list[int] = [];
+            while (i < tids.length() and (tids[i] >> 16) == blkno) {
+                offnos.push(tids[i] & 65535);
+                i = i + 1;
+            }
+            if (blkno >= rel.br.nblocks) {
+                surgeryNotice(sess, ERRCODE_INVALID_PARAMETER_VALUE, "skipping block " + blkno.to_string() +
+                    " for relation \"" + rel.relname + "\" because the block number is out of range", 173);
+                continue;
+            }
+            operateOnPage(sess, rel, blkno, offnos, kill);
+        }
+        sr.close();
+    }
+    return 0;
+}
+
+func heap_force_kill(edits fc: FunctionCallInfo): int { return forceTuples(fc, true); }
+
+func heap_force_freeze(edits fc: FunctionCallInfo): int { return forceTuples(fc, false); }
+
+## The module's functions by symbol.
+pub func surgeryFunction(symbol: string): Option[PGFunction] {
+    if (symbol == "heap_force_kill") { return Some(heap_force_kill); }
+    if (symbol == "heap_force_freeze") { return Some(heap_force_freeze); }
+    return None;
+}
