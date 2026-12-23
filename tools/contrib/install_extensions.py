@@ -18,9 +18,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 
 
-# The directories in contrib/ that no library is named after: intarray's is _int, spi has one library per trigger, and
-# intagg only has SQL files.
-OTHER_DIRS = ["intagg", "intarray", "spi"]
+# The directories in contrib/ that no library is named after: intarray's is _int, spi has one library per
+# trigger, xml2's is pgxml, and intagg only has SQL files.
+OTHER_DIRS = ["intagg", "intarray", "spi", "xml2"]
 
 
 def upstream_dir():

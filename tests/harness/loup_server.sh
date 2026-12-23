@@ -27,10 +27,15 @@ case "$cmd" in
     "$bin" -p "$port" -c TimeZone=America/Los_Angeles "$@" > "$log" 2>&1 &
     echo $! > "$pidfile"
     # Without the initdb cache next to the binary the first start bootstraps the catalog: ~25 s idle, 50+ s under load.
-    for _ in $(seq 1 $(( ${LOUP_SERVER_START_SECS:-300} * 10 ))); do grep -q "ready to accept connections" "$log" 2>/dev/null && { echo "started pid $(cat "$pidfile") on 127.0.0.1:$port (log $log)"; exit 0; }; sleep 0.1; done
+    for _ in $(seq 1 $(( ${LOUP_SERVER_START_SECS:-300} * 10 ))); do grep -q "ready to accept connections" "$log" 2>/dev/null && { echo "started pid $(cat "$pidfile") on 127.0.0.1:$port (log $log)"; exit 0; }; kill -0 "$(cat "$pidfile")" 2>/dev/null || break; sleep 0.1; done
     echo "server did not become ready; log:" >&2; cat "$log" >&2; exit 1 ;;
   stop)
     [ -f "$pidfile" ] || { echo "not running"; exit 0; }
-    kill "$(cat "$pidfile")" 2>/dev/null || true; rm -f "$pidfile"; echo "stopped" ;;
+    pid="$(cat "$pidfile")"
+    # wait for the end: the next server on this port needs the socket and its lock file
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$pidfile"; echo "stopped" ;;
   *) echo "usage: $0 start|stop [PORT]" >&2; exit 2 ;;
 esac
