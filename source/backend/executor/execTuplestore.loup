@@ -1,18 +1,27 @@
 @mode(host.dual)
 
-# An in-memory store of rows for the executor: what FunctionScan materializes a function's result into, what
-# Sort sorts, Material / CteScan / WorkTableScan / WindowAgg buffer.
+# A store of rows for the executor: what FunctionScan materializes a function's result into, what Sort sorts,
+# Material / CteScan / WorkTableScan / WindowAgg buffer.
 # Upstream: src/backend/utils/sort/tuplestore.c (tuplestore_begin_heap, tuplestore_putvalues,
 # tuplestore_gettupleslot, tuplestore_rescan, read pointers: tuplestore_alloc_read_pointer,
-# tuplestore_select_read_pointer, tuplestore_copy_read_pointer, tuplestore_ateof, tuplestore_advance) for the
-# in-memory case. Rows are kept flat, row-major, in three lanes (`ncols` entries per row), so storing a row
-# allocates nothing beyond list growth. Spilling to disk past work_mem is not done (nor is tuplestore_trim:
-# every row stays readable).
+# tuplestore_select_read_pointer, tuplestore_copy_read_pointer, tuplestore_ateof, tuplestore_advance, tuplestore_trim,
+# tuplestore_get_stats). Rows are kept flat, row-major, in three lanes (`ncols` entries per row), so storing a row
+# allocates nothing beyond list growth. A store that was given a memory limit (setMemory) counts what upstream's
+# tuples would take, and past the limit has its rows in a temporary file, written as upstream writes them; the place of
+# each row in it stays in memory, so any row can be read at any time.
 
 from backend.utils.fmgr.datum import (Datum, noRef);
 from backend.executor.execnodes import (TupleTableSlot, TupleDesc, slot_getallattrs);
+from backend.executor.execTapeRows import (RowCodec);
+from backend.executor.execTupleSize import (MAXALIGN, TupleSizer);
+from backend.storage.file.buffile import (BufFile);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (PgError, makeError);
 
 const MINIMAL_TUPLE_HEADER: int = 16;
+## The elements of memtuples at first, and what the array takes with its chunk header.
+const INITIAL_MEMTUPSIZE: int = 2048;
+const CHUNK_HEADER: int = 8;
 
 ## The bytes of a text value; the other kinds of value by reference are small.
 func textLengthOf(d: Datum): int {
@@ -20,6 +29,11 @@ func textLengthOf(d: Datum): int {
         Datum.Text(s) => { return s.byteLength(); }
         _ => { return 0; }
     }
+}
+
+func trimmedRow(): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, "unexpected end of tuplestore", "tuplestore.c", 1112,
+        "tuplestore_gettuple"));
 }
 
 pub class Tuplestore {
@@ -39,13 +53,158 @@ pub class Tuplestore {
     var rpCurrent: list[int] = [0];
     var rpEof: list[bool] = [false];
     pub var activeptr: int = 0;
+    ## The memory limit (allowedMem; 0: none) and what is left of it.
+    var allowedMem: int = 0;
+    var availMem: int = 0;
+    var memtupsize: int = INITIAL_MEMTUPSIZE;
+    var growmemtuples: bool = true;
+    ## Rows can be read backwards: each has its length after it too.
+    var backward: bool = false;
+    var interXact: bool = false;
+    var maxSpace: int = 0;
+    var usedDisk: bool = false;
+    ## The number of the first row in the lanes, and of the first that is still needed (tuplestore_trim). Row numbers
+    ## count every row that was put.
+    var firstRow: int = 0;
+    var keptRow: int = 0;
+    ## With a limit: the lengths of the rows in the lanes.
+    var rowLens: list[int] = [];
+    ## The file, once there is one, and where each row is in it.
+    var file: list[BufFile] = [];
+    var rowPos: list[int] = [];
+    var codec: list[RowCodec] = [];
+    var sizer: list[TupleSizer] = [];
+    let desc: TupleDesc;
 
     pub func constructor(desc: TupleDesc) {
+        self.desc = desc;
         self.ncols = desc.natts;
         var any = false;
         for (b in desc.attbyval) { if (not b) { any = true; } }
         self.hasRefs = any;
         self.byval = desc.attbyval;
+    }
+
+    ## tuplestore_begin_heap's arguments: rows past `workMem` kilobytes go to a temporary file.
+    pub modifier func setMemory(workMem: int, backward: bool, interXact: bool): void {
+        self.allowedMem = workMem * 1024;
+        self.availMem = self.allowedMem - (self.memtupsize * 8 + CHUNK_HEADER);
+        self.backward = backward;
+        self.interXact = interXact;
+        self.sizer = [TupleSizer(self.desc)];
+        self.codec = [RowCodec(self.desc)];
+    }
+
+    ## tuplestore_in_memory.
+    pub func inMemory(): bool { return self.file.length() == 0; }
+
+    ## tuplestore_updatemax.
+    modifier func updateMax(): void {
+        var n = self.allowedMem - self.availMem;
+        if (self.file.length() > 0) {
+            self.usedDisk = true;
+            n = self.file[0].fileSize();
+        }
+        if (n > self.maxSpace) { self.maxSpace = n; }
+    }
+
+    ## tuplestore_get_stats: the most bytes it took, and whether they were on disk (usedDiskSpace).
+    pub modifier func maxSpaceUsed(): int {
+        self.updateMax();
+        return self.maxSpace;
+    }
+
+    pub func usedDiskSpace(): bool { return self.usedDisk; }
+
+    ## grow_memtuples.
+    modifier func growMemtuples(): void {
+        if (not self.growmemtuples) { return; }
+        let used = self.allowedMem - self.availMem;
+        var size = self.memtupsize * 2;
+        if (used > self.availMem) {
+            size = ((self.memtupsize as float) * ((self.allowedMem as float) / (used as float))) as int;
+            self.growmemtuples = false;
+        }
+        if (size <= self.memtupsize or self.availMem < (size - self.memtupsize) * 8) {
+            self.growmemtuples = false;
+            return;
+        }
+        self.availMem = self.availMem - (size - self.memtupsize) * 8;
+        self.memtupsize = size;
+    }
+
+    ## tuplestore_puttuple_common for the row of `slot`, in a store with a limit.
+    safe modifier func putLimited(edits slot: TupleTableSlot): void {
+        if (self.file.length() > 0) {
+            self.writeRow(edits: slot);
+            self.nrows = self.nrows + 1;
+            return;
+        }
+        let z: TupleSizer = self.sizer[0];
+        let len = MAXALIGN(z.tlen(edits: slot)) + CHUNK_HEADER;
+        self.availMem = self.availMem - len;
+        if (self.nrows - self.firstRow >= self.memtupsize - 1) { self.growMemtuples(); }
+        self.pushRow(edits: slot);
+        self.rowLens.push(len);
+        self.nrows = self.nrows + 1;
+        if (self.nrows - self.firstRow < self.memtupsize and self.availMem >= 0) { return; }
+        self.updateMax();
+        self.dumpRows();
+    }
+
+    ## dumptuples: every row that is still needed goes to a new file.
+    safe modifier func dumpRows(): void {
+        var out = TupleTableSlot(self.desc);
+        let first = self.keptRow;
+        for (var r = 0; r < first; r = r + 1) { self.rowPos.push(-1); }
+        self.file = [BufFile(self.interXact)];
+        for (var r = first; r < self.nrows; r = r + 1) {
+            self.laneRow(r, edits: out);
+            self.writeRow(edits: out);
+        }
+        self.values = [];
+        self.isnull = [];
+        self.refs = [];
+        self.rowLens = [];
+        self.firstRow = self.nrows;
+    }
+
+    ## writetup_heap.
+    safe modifier func writeRow(edits slot: TupleTableSlot): void {
+        let f: BufFile = self.file[0];
+        let c: RowCodec = self.codec[0];
+        f.seek(f.size);
+        self.rowPos.push(f.size);
+        c.form(slot, 0, []);
+        c.writeBody(f, self.backward);
+    }
+
+    ## tuplestore_trim: the rows before `row` are not needed any more (`row` is one less than the least position of a
+    ## read pointer).
+    pub modifier func trim(row: int): void {
+        if (self.file.length() > 0 or row <= self.firstRow) { return; }
+        self.updateMax();
+        for (var r = self.keptRow; r < row; r = r + 1) {
+            self.availMem = self.availMem + self.rowLens[r - self.firstRow];
+        }
+        if (row > self.keptRow) { self.keptRow = row; }
+        let gone = row - self.firstRow;
+        if (gone < (self.nrows - self.firstRow) / 8) { return; }
+        let n = self.values.length();
+        self.values = self.values.slice(gone * self.ncols, n);
+        self.isnull = self.isnull.slice(gone * self.ncols, n);
+        if (self.hasRefs) { self.refs = self.refs.slice(gone * self.ncols, n); }
+        self.rowLens = self.rowLens.slice(gone, self.rowLens.length());
+        self.firstRow = row;
+    }
+
+    ## tuplestore_end: the temporary file goes.
+    pub safe modifier func close(): void {
+        if (self.file.length() == 0) { return; }
+        self.updateMax();
+        let f: BufFile = self.file[0];
+        self.file = [];
+        f.close();
     }
 
     ## Read pointers other than the active one that reached the end now point at the row being added
@@ -76,9 +235,19 @@ pub class Tuplestore {
     }
 
     ## tuplestore_puttupleslot.
-    pub modifier func putSlot(edits slot: TupleTableSlot): void {
+    pub safe modifier func putSlot(edits slot: TupleTableSlot): void {
         slot_getallattrs(edits: slot);
         if (self.rpCurrent.length() > 1) { self.movePointersAtEof(); }
+        if (self.allowedMem > 0) {
+            self.putLimited(edits: slot);
+            return;
+        }
+        self.pushRow(edits: slot);
+        self.nrows = self.nrows + 1;
+    }
+
+    ## The row of `slot` at the end of the lanes.
+    modifier func pushRow(edits slot: TupleTableSlot): void {
         for (var i = 0; i < self.ncols; i = i + 1) {
             self.values.push(slot.values[i]);
             self.isnull.push(slot.isnull[i]);
@@ -86,7 +255,6 @@ pub class Tuplestore {
                 if (self.byval[i]) { self.refs.push(noRef()); } else { self.refs.push(slot.refs[i]); }
             }
         }
-        self.nrows = self.nrows + 1;
     }
 
     ## tuplestore_putvalues for a one-column row.
@@ -135,6 +303,18 @@ pub class Tuplestore {
         self.nrows = self.nrows + 1;
     }
 
+    ## Put the row of `slot` in the place of row `row`.
+    pub modifier func setRow(row: int, edits slot: TupleTableSlot): void {
+        let base = row * self.ncols;
+        for (var i = 0; i < self.ncols; i = i + 1) {
+            self.values[base + i] = slot.values[i];
+            self.isnull[base + i] = slot.isnull[i];
+            if (self.hasRefs) {
+                if (self.byval[i]) { self.refs[base + i] = noRef(); } else { self.refs[base + i] = slot.refs[i]; }
+            }
+        }
+    }
+
     ## Drop the last row stored (a bounded sort discarding the row it was just given).
     pub modifier func truncateLast(): void {
         for (var i = 0; i < self.ncols; i = i + 1) {
@@ -146,7 +326,16 @@ pub class Tuplestore {
     }
 
     ## tuplestore_clear: no rows; every read pointer back at the start.
-    pub modifier func clear(): void {
+    pub safe modifier func clear(): void {
+        if (self.allowedMem > 0) {
+            self.updateMax();
+            self.close();
+            self.availMem = self.allowedMem - (self.memtupsize * 8 + CHUNK_HEADER);
+            self.firstRow = 0;
+            self.keptRow = 0;
+            self.rowLens = [];
+            self.rowPos = [];
+        }
         self.values = [];
         self.isnull = [];
         self.refs = [];
@@ -241,7 +430,22 @@ pub class Tuplestore {
 
     ## Row `row` into `slot`.
     pub safe func storeRow(row: int, edits slot: TupleTableSlot): void {
-        let base = row * self.ncols;
+        if (self.file.length() == 0) {
+            self.laneRow(row, edits: slot);
+            return;
+        }
+        let at = self.rowPos[row];
+        if (at < 0) { throw trimmedRow(); }
+        let f: BufFile = self.file[0];
+        let c: RowCodec = self.codec[0];
+        f.seek(at);
+        c.readBody(f, edits: slot);
+    }
+
+    ## A row in the lanes.
+    safe func laneRow(row: int, edits slot: TupleTableSlot): void {
+        if (row < self.firstRow) { throw trimmedRow(); }
+        let base = (row - self.firstRow) * self.ncols;
         for (var i = 0; i < self.ncols; i = i + 1) {
             slot.values[i] = self.values[base + i];
             slot.isnull[i] = self.isnull[base + i];

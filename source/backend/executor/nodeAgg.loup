@@ -12,8 +12,8 @@
 # prepare_projection_slot, project_aggregates, ExecReScanAgg, GetAggInitVal), the transition steps of
 # execExprInterp.c (EEOP_AGG_STRICT_INPUT_CHECK_*, EEOP_AGG_PLAIN_TRANS_*, EEOP_AGG_ORDERED_TRANS_*,
 # EEOP_AGG_PRESORTED_DISTINCT_SINGLE) and execGrouping.c.
-# Hash aggregation spills (hashagg_spill_*, agg_refill_hash_table) as upstream decides it, but the spilled rows stay in
-# this process's memory: there are no tapes. The memory a hash table takes is estimated, not measured.
+# Hash aggregation spills to tapes (hashagg_spill_*, agg_refill_hash_table) as upstream decides it. The memory a hash
+# table takes is estimated, not measured.
 # Not done: partial aggregation, ordered-set aggregates (their support functions are not in the
 # function table).
 
@@ -32,8 +32,8 @@ from backend.catalog.generated.pg_aggregate_d import (Anum_pg_aggregate_aggtrans
     Anum_pg_aggregate_aggfinalextra, Anum_pg_aggregate_aggtranstype, Anum_pg_aggregate_agginitval);
 from backend.nodes.nodes import (Node, NodeList, NodeWalker, listLength);
 from backend.nodes.list import (listCells);
-from backend.nodes.generated.nodetags import (T_Aggref, T_List);
-from backend.nodes.generated.primnodes import (Aggref, TargetEntry);
+from backend.nodes.generated.nodetags import (T_Aggref, T_List, T_Var);
+from backend.nodes.generated.primnodes import (Aggref, TargetEntry, Var);
 from backend.nodes.generated.plannodes import (Agg, Sort, Plan);
 from backend.nodes.generated.parsenodes import (SortGroupClause);
 from backend.nodes.generated.node_enums import (AGG_PLAIN, AGG_SORTED, AGG_HASHED, AGG_MIXED, AGGSPLIT_SIMPLE);
@@ -48,7 +48,8 @@ from backend.executor.execExprInterp import (ExecEvalExpr, ExecQual, ExecProject
 from backend.executor.execScan import (buildContext, childOf, ExecInitResultTupleSlotTL, ExecAssignProjectionInfo,
     ExecInitPlanQual);
 from backend.executor.execTuplesort import (Tuplesort);
-from backend.executor.execHashTable import (HashRows, hashRowsFor);
+from backend.executor.execTapeRows import (RowCodec);
+from backend.utils.sort.logtape import (LogicalTape, LogicalTapeSet);
 from backend.lib.hyperloglog import (HyperLogLog);
 from common.hashfn import (hash_bytes_uint32);
 from backend.executor.execGrouping import (TupleHashTable, TupleMatcher, eqFunctions, hashFunctions,
@@ -94,6 +95,57 @@ class AggrefFinder : NodeWalker {
                 if (n.tag == T_Aggref) {
                     let a = n as Aggref;
                     self.aggs.push(a);
+                    return;
+                }
+                if (n.tag == T_List) {
+                    let l = n as NodeList;
+                    for (var i = 0; i < l.elems.length(); i = i + 1) { self.visit(l.elems[i]); }
+                    return;
+                }
+                var m = n;
+                safe { m.walk(edits: self); }
+            }
+            None => {}
+        }
+    }
+}
+
+## find_cols: the input columns of the target list and qual, inside aggregates and outside.
+class InputColumnFinder : NodeWalker {
+    pub var needed: list[bool] = [];
+
+    pub func constructor(natts: int) {
+        super();
+        for (var i = 0; i < natts; i = i + 1) { self.needed.push(false); }
+    }
+
+    override pub modifier func nodeF(label: string, v: Node?, flags: int): Node? {
+        self.visit(v);
+        return v;
+    }
+
+    override pub modifier func listF(label: string, v: NodeList?, flags: int): NodeList? {
+        match v {
+            Some(l) => {
+                if (l.tag == T_List) {
+                    for (var i = 0; i < l.elems.length(); i = i + 1) { self.visit(l.elems[i]); }
+                }
+            }
+            None => {}
+        }
+        return v;
+    }
+
+    pub modifier func need(attno: int): void {
+        if (attno > 0 and attno <= self.needed.length()) { self.needed[attno - 1] = true; }
+    }
+
+    modifier func visit(v: Node?): void {
+        match v {
+            Some(n) => {
+                if (n.tag == T_Var) {
+                    let c = n as Var;
+                    if (c.varlevelsup == 0) { self.need(c.varattno); }
                     return;
                 }
                 if (n.tag == T_List) {
@@ -174,27 +226,32 @@ class AggHash {
 class HashAggSpill {
     pub let shift: int;
     pub let mask: int;
-    pub var partitions: list[HashRows] = [];
+    pub var partitions: list[LogicalTape] = [];
+    pub var ntuples: list[int] = [];
     pub var cards: list[HyperLogLog] = [];
 
     ## hashagg_spill_init.
-    pub func constructor(npartitions: int, partitionBits: int, usedBits: int, desc: TupleDesc) {
+    pub func constructor(npartitions: int, partitionBits: int, usedBits: int, tapeset: LogicalTapeSet) {
         self.shift = 32 - usedBits - partitionBits;
         self.mask = (npartitions - 1) << (32 - usedBits - partitionBits);
         for (var i = 0; i < npartitions; i = i + 1) {
-            self.partitions.push(hashRowsFor(desc));
+            self.partitions.push(LogicalTape(tapeset));
+            self.ntuples.push(0);
             self.cards.push(HyperLogLog(HASHAGG_HLL_BIT_WIDTH));
         }
     }
 
-    ## hashagg_spill_tuple.
-    pub safe modifier func putRow(slot: TupleTableSlot, hash: int): void {
+    ## hashagg_spill_tuple: the row that `codec` has made.
+    pub safe modifier func putRow(codec0: RowCodec): void {
+        var codec = codec0;
+        let hash = codec.hash;
         var partition = 0;
         if (self.shift < 32) { partition = ((hash & 4294967295) & self.mask) >> self.shift; }
-        var rows = self.partitions[partition];
-        rows.putSlot(slot, hash, 0);
+        self.ntuples[partition] = self.ntuples[partition] + 1;
         var card = self.cards[partition];
         card.add(hash_bytes_uint32(hash & 4294967295));
+        let t: LogicalTape = self.partitions[partition];
+        codec.writeTape(t);
     }
 }
 
@@ -203,13 +260,13 @@ class HashAggBatch {
     pub let setno: int;
     pub let usedBits: int;
     pub let inputCard: float;
-    pub let rows: HashRows;
+    pub let tape: LogicalTape;
 
-    pub func constructor(setno: int, usedBits: int, inputCard: float, rows: HashRows) {
+    pub func constructor(setno: int, usedBits: int, inputCard: float, tape: LogicalTape) {
         self.setno = setno;
         self.usedBits = usedBits;
         self.inputCard = inputCard;
-        self.rows = rows;
+        self.tape = tape;
     }
 }
 
@@ -289,6 +346,11 @@ pub class AggState : PlanState {
     var hashEverSpilled: bool = false;
     var hashSpills: list[HashAggSpill] = [];
     var hashBatches: list[HashAggBatch] = [];
+    ## The tapes, and what makes the rows on them (hash_tapeset, once it has spilled), and the input columns that are
+    ## needed (colnos_needed; empty: all are).
+    var hashTapeset: list[LogicalTapeSet] = [];
+    var hashCodec: list[RowCodec] = [];
+    var hashColsNeeded: list[bool] = [];
     ## EXPLAIN ANALYZE: hash_batches_used, hash_mem_peak (bytes), hash_disk_used (kilobytes).
     var hashBatchesUsed: int = 1;
     var hashMemPeak: int = 0;
@@ -381,6 +443,9 @@ pub class AggState : PlanState {
         self.hashSpillMode = true;
         if (self.hashEverSpilled) { return; }
         self.hashEverSpilled = true;
+        self.hashTapeset = [LogicalTapeSet(true, false)];
+        self.hashCodec = [RowCodec(self.inputDesc)];
+        self.findHashColumns();
         for (h in self.hashes) { self.hashSpills.push(self.newSpill(h.numGroups, 0)); }
     }
 
@@ -389,22 +454,55 @@ pub class AggState : PlanState {
         let bits = hashChoosePartitionBits(inputGroups, self.hashentrysize, hashMem, usedBits);
         if (IS_INJECTION_POINT_ATTACHED("hash-aggregate-single-partition")) {
             INJECTION_POINT_CACHED("hash-aggregate-single-partition");
-            return HashAggSpill(1, 0, usedBits, self.inputDesc);
+            return HashAggSpill(1, 0, usedBits, self.hashTapeset[0]);
         }
-        return HashAggSpill(1 << bits, bits, usedBits, self.inputDesc);
+        return HashAggSpill(1 << bits, bits, usedBits, self.hashTapeset[0]);
+    }
+
+    ## find_hash_columns' colnos_needed.
+    safe modifier func findHashColumns(): void {
+        let a = nodeOf(self.plan) as Agg;
+        var finder = InputColumnFinder(self.inputDesc.natts);
+        finder.listF("targetlist", a.targetlist, 0);
+        finder.listF("qual", a.qual, 0);
+        for (var h = 0; h < self.num_hashes; h = h + 1) {
+            let grouped = self.hashes[h].groupedCols;
+            for (var i = 0; i < grouped.length(); i = i + 1) { if (grouped[i]) { finder.need(i); } }
+        }
+        self.hashColsNeeded = finder.needed;
+        if (not finder.needed.contains(false)) { self.hashColsNeeded = []; }
+    }
+
+    ## hashagg_spill_tuple.
+    safe modifier func spillRow(sp0: HashAggSpill, edits slot: TupleTableSlot, hash: int): void {
+        var sp = sp0;
+        slot_getallattrs(edits: slot);
+        let codec: RowCodec = self.hashCodec[0];
+        let needed = self.hashColsNeeded;
+        codec.form(slot, hash, needed);
+        sp.putRow(codec);
+    }
+
+    ## hashagg_reset_spill_state.
+    safe modifier func resetSpillState(): void {
+        self.hashSpills = [];
+        self.hashBatches = [];
+        if (self.hashTapeset.length() > 0) {
+            let ts: LogicalTapeSet = self.hashTapeset[0];
+            self.hashTapeset = [];
+            ts.close();
+        }
     }
 
     ## hashagg_spill_finish: each partition with rows becomes a batch.
     safe modifier func finishSpill(s: HashAggSpill, setno: int): void {
         for (var i = 0; i < s.partitions.length(); i = i + 1) {
-            let rows = s.partitions[i];
-            if (rows.nrows == 0) { continue; }
+            if (s.ntuples[i] == 0) { continue; }
             let card = s.cards[i].estimate();
-            self.hashBatches.push(HashAggBatch(setno, 32 - s.shift, card, rows));
+            let t: LogicalTape = s.partitions[i];
+            t.rewindForRead(BLCKSZ);
+            self.hashBatches.push(HashAggBatch(setno, 32 - s.shift, card, t));
             self.hashBatchesUsed = self.hashBatchesUsed + 1;
-            # what upstream would have written: the hash and the row as a minimal tuple
-            let width = 4 + 16 + 8 * rows.ncols;
-            self.hashDiskUsed = self.hashDiskUsed + (rows.nrows * width + BLCKSZ - 1) / BLCKSZ * (BLCKSZ / 1024);
         }
     }
 
@@ -413,6 +511,11 @@ pub class AggState : PlanState {
         var total = self.hashMemory() + npartitions * BLCKSZ;
         if (fromTape) { total = total + BLCKSZ; }
         if (total > self.hashMemPeak) { self.hashMemPeak = total; }
+        if (self.hashTapeset.length() > 0) {
+            let ts: LogicalTapeSet = self.hashTapeset[0];
+            let disk = ts.blocks() * (BLCKSZ / 1024);
+            if (disk > self.hashDiskUsed) { self.hashDiskUsed = disk; }
+        }
     }
 
     ## hashagg_finish_initial_spills.
@@ -446,19 +549,19 @@ pub class AggState : PlanState {
         var hs = self.hashes[batch.setno];
         var slot = TupleTableSlot(self.inputDesc);
         var isnew: list[bool] = [false];
-        for (var r = 0; r < batch.rows.nrows; r = r + 1) {
-            batch.rows.storeRow(r, edits: slot);
-            slot.storeVirtual();
-            let hash = batch.rows.hashes[r];
+        let codec: RowCodec = self.hashCodec[0];
+        let tape: LogicalTape = batch.tape;
+        while (codec.readTape(tape, edits: slot)) {
+            let hash = codec.hash;
             self.tmpcontext.ecxt_outertuple = slot;
             if (self.findHashEntry(edits: hs, edits: slot, hash, edits: isnew)) {
                 self.advanceAggregates(0, true);
             } else {
                 if (spill.length() == 0) { spill.push(self.newSpill(batch.inputCard, batch.usedBits)); }
-                var sp = spill[0];
-                sp.putRow(slot, hash);
+                self.spillRow(spill[0], edits: slot, hash);
             }
         }
+        tape.close();
         if (spill.length() > 0) {
             let sp = spill[0];
             self.finishSpill(sp, batch.setno);
@@ -962,8 +1065,7 @@ pub class AggState : PlanState {
             var hs = self.hashes[h];
             let hash = hs.table.hashSlot(edits: slot);
             if (not self.findHashEntry(edits: hs, edits: slot, hash, edits: isnew)) {
-                var sp = self.hashSpills[h];
-                sp.putRow(slot, hash);
+                self.spillRow(self.hashSpills[h], edits: slot, hash);
             }
         }
     }
@@ -1214,8 +1316,7 @@ pub class AggState : PlanState {
         self.firstSlot.clear();
         if (self.aggstrategy == AGG_HASHED or self.aggstrategy == AGG_MIXED) {
             self.resetHashTables();
-            self.hashSpills = [];
-            self.hashBatches = [];
+            self.resetSpillState();
             self.hashSpillMode = false;
             self.hashEverSpilled = false;
             self.table_filled = false;
@@ -1236,6 +1337,7 @@ pub class AggState : PlanState {
     }
 
     override pub safe modifier func end(): void {
+        self.resetSpillState();
         self.releaseStore(edits: self.pergroups);
         for (var h = 0; h < self.num_hashes; h = h + 1) {
             var hs = self.hashes[h];

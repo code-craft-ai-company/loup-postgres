@@ -1,0 +1,375 @@
+@mode(host.dual)
+
+# Logical tapes: several sequential files in one temporary file, whose blocks are used again as soon as they have been
+# read. Upstream: src/backend/utils/sort/logtape.c (without tapes shared by parallel workers), and the part of
+# src/backend/storage/file/buffile.c that splits a file at 1 GB.
+
+from backend.storage.file.fd import (CloseTempFile, OpenTemporaryFile, TempFile, TempFileReadBlock, TempFileWriteBlock);
+from backend.storage.page.bufpage import (PageData, copyBytes);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (PgError, makeError);
+
+pub const TAPE_BLOCK_BYTES: int = 8192;
+const TAPE_BLOCK_WORDS: int = 1024;
+## A block ends with the numbers of the blocks before and after it in the tape; the last block has minus its bytes for
+## the latter.
+pub const TapeBlockPayloadSize: int = 8176;
+const TRAILER_PREV: int = 1022;
+const TRAILER_NEXT: int = 1023;
+const MaxAllocSize: int = 1073741823;
+## MAX_PHYSICAL_FILESIZE in blocks.
+const SEGMENT_BLOCKS: int = 131072;
+
+func tapeError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "logtape.c", line, routine));
+}
+
+pub class LogicalTapeSet {
+    let interXact: bool;
+    ## The segments of the file.
+    var files: list[TempFile] = [];
+    var nBlocksAllocated: int = 0;
+    var nBlocksWritten: int = 0;
+    var forgetFree: bool = false;
+    ## A heap with the lowest free block first.
+    var freeBlocks: list[int] = [];
+    var nFreeBlocks: int = 0;
+    ## Blocks are given out in runs, so that several tapes written at once do not interleave.
+    pub let preallocate: bool;
+
+    pub func constructor(preallocate: bool, interXact: bool) {
+        self.preallocate = preallocate;
+        self.interXact = interXact;
+    }
+
+    ## LogicalTapeSetClose.
+    pub safe modifier func close(): void {
+        let fs = self.files;
+        self.files = [];
+        for (f in fs) { CloseTempFile(f); }
+    }
+
+    safe modifier func segment(blk: int): TempFile {
+        while (self.files.length() <= blk / SEGMENT_BLOCKS) { self.files.push(OpenTemporaryFile(self.interXact)); }
+        let f: TempFile = self.files[blk / SEGMENT_BLOCKS];
+        return f;
+    }
+
+    ## ltsWriteBlock.
+    pub safe modifier func writeBlock(blk: int, words: list[int]): void {
+        if (blk > self.nBlocksWritten) {
+            var zeros: list[int] = [];
+            for (var i = 0; i < TAPE_BLOCK_WORDS; i = i + 1) { zeros.push(0); }
+            while (blk > self.nBlocksWritten) {
+                let z = self.nBlocksWritten;
+                TempFileWriteBlock(self.segment(z), z % SEGMENT_BLOCKS, zeros);
+                self.nBlocksWritten = z + 1;
+            }
+        }
+        TempFileWriteBlock(self.segment(blk), blk % SEGMENT_BLOCKS, words);
+        if (blk == self.nBlocksWritten) { self.nBlocksWritten = blk + 1; }
+    }
+
+    ## ltsReadBlock.
+    pub safe modifier func readBlock(blk: int): list[int] {
+        return TempFileReadBlock(self.segment(blk), blk % SEGMENT_BLOCKS);
+    }
+
+    ## ltsGetFreeBlock.
+    pub modifier func getFreeBlock(): int {
+        if (self.nFreeBlocks == 0) {
+            let n = self.nBlocksAllocated;
+            self.nBlocksAllocated = n + 1;
+            return n;
+        }
+        self.nFreeBlocks = self.nFreeBlocks - 1;
+        let size = self.nFreeBlocks;
+        let blocknum = self.freeBlocks[0];
+        if (size == 0) { return blocknum; }
+        let holeval = self.freeBlocks[size];
+        var hole = 0;
+        while (true) {
+            let left = 2 * hole + 1;
+            if (left >= size) { break; }
+            var child = left;
+            if (left + 1 < size) { if (self.freeBlocks[left + 1] <= self.freeBlocks[left]) { child = left + 1; } }
+            let c = self.freeBlocks[child];
+            if (c >= holeval) { break; }
+            self.freeBlocks[hole] = c;
+            hole = child;
+        }
+        self.freeBlocks[hole] = holeval;
+        return blocknum;
+    }
+
+    ## ltsReleaseBlock.
+    pub modifier func releaseBlock(blocknum: int): void {
+        if (self.forgetFree) { return; }
+        var hole = self.nFreeBlocks;
+        self.nFreeBlocks = hole + 1;
+        if (self.freeBlocks.length() <= hole) { self.freeBlocks.push(0); }
+        while (hole != 0) {
+            let parent = (hole - 1) / 2;
+            let p = self.freeBlocks[parent];
+            if (p < blocknum) { break; }
+            self.freeBlocks[hole] = p;
+            hole = parent;
+        }
+        self.freeBlocks[hole] = blocknum;
+    }
+
+    ## LogicalTapeSetForgetFreeSpace: nothing more will be written.
+    pub modifier func forgetFreeSpace(): void { self.forgetFree = true; }
+
+    ## LogicalTapeSetBlocks.
+    pub func blocks(): int { return self.nBlocksWritten; }
+}
+
+pub class LogicalTape {
+    let set: LogicalTapeSet;
+    var writing: bool = true;
+    var frozen: bool = false;
+    var dirty: bool = false;
+    var firstBlockNumber: int = -1;
+    var curBlockNumber: int = -1;
+    var nextBlockNumber: int = -1;
+    var buffer: PageData;
+    var hasBuffer: bool = false;
+    var bufferSize: int = 0;
+    var pos: int = 0;
+    var nbytes: int = 0;
+    var prealloc: list[int] = [];
+    var nprealloc: int = 0;
+    var preallocSize: int = 0;
+
+    ## LogicalTapeCreate.
+    pub func constructor(set: LogicalTapeSet) {
+        self.set = set;
+        self.buffer = PageData(0);
+    }
+
+    ## LogicalTapeClose.
+    pub modifier func close(): void {
+        self.buffer = PageData(0);
+        self.hasBuffer = false;
+    }
+
+    ## ltsGetBlock, ltsGetPreallocBlock.
+    safe modifier func getBlock(): int {
+        let s: LogicalTapeSet = self.set;
+        if (not s.preallocate) { return s.getFreeBlock(); }
+        if (self.nprealloc == 0) {
+            if (self.preallocSize == 0) {
+                self.preallocSize = 8;
+            } else if (self.preallocSize < 128) {
+                self.preallocSize = self.preallocSize * 2;
+            }
+            self.nprealloc = self.preallocSize;
+            # the lowest number is used first
+            while (self.prealloc.length() < self.nprealloc) { self.prealloc.push(0); }
+            for (var i = self.nprealloc; i > 0; i = i - 1) { self.prealloc[i - 1] = s.getFreeBlock(); }
+        }
+        self.nprealloc = self.nprealloc - 1;
+        return self.prealloc[self.nprealloc];
+    }
+
+    ## LogicalTapeWrite of `size` bytes of `src` from `at`.
+    pub safe modifier func write(src: PageData, at0: int, size0: int): void {
+        let s: LogicalTapeSet = self.set;
+        if (not self.hasBuffer) {
+            self.buffer = PageData(TAPE_BLOCK_WORDS);
+            self.hasBuffer = true;
+            self.bufferSize = TAPE_BLOCK_BYTES;
+        }
+        if (self.curBlockNumber == -1) {
+            self.curBlockNumber = self.getBlock();
+            self.firstBlockNumber = self.curBlockNumber;
+            self.buffer.w[TRAILER_PREV] = -1;
+        }
+        var at = at0;
+        var size = size0;
+        while (size > 0) {
+            if (self.pos >= TapeBlockPayloadSize) {
+                if (not self.dirty) {
+                    throw tapeError("invalid logtape state: should be dirty", 797, "LogicalTapeWrite");
+                }
+                let next = self.getBlock();
+                self.buffer.w[TRAILER_NEXT] = next;
+                let w = self.buffer.w;
+                s.writeBlock(self.curBlockNumber, w);
+                self.buffer.w[TRAILER_PREV] = self.curBlockNumber;
+                self.curBlockNumber = next;
+                self.pos = 0;
+                self.nbytes = 0;
+            }
+            var n = TapeBlockPayloadSize - self.pos;
+            if (n > size) { n = size; }
+            copyBytes(edits: self.buffer, self.pos, src, at, n);
+            self.dirty = true;
+            self.pos = self.pos + n;
+            if (self.nbytes < self.pos) { self.nbytes = self.pos; }
+            at = at + n;
+            size = size - n;
+        }
+    }
+
+    safe modifier func writeLast(): void {
+        if (not self.dirty) { return; }
+        let s: LogicalTapeSet = self.set;
+        self.buffer.w[TRAILER_NEXT] = -self.nbytes;
+        let w = self.buffer.w;
+        s.writeBlock(self.curBlockNumber, w);
+    }
+
+    ## LogicalTapeRewindForRead.
+    pub safe modifier func rewindForRead(bufferSize: int): void {
+        var size = bufferSize;
+        if (self.frozen) {
+            size = TAPE_BLOCK_BYTES;
+        } else {
+            if (size < TAPE_BLOCK_BYTES) { size = TAPE_BLOCK_BYTES; }
+            if (size > MaxAllocSize) { size = MaxAllocSize; }
+            size = size - size % TAPE_BLOCK_BYTES;
+        }
+        if (self.writing) {
+            self.writeLast();
+            self.writing = false;
+        }
+        self.buffer = PageData(0);
+        self.hasBuffer = false;
+        self.bufferSize = size;
+        let s: LogicalTapeSet = self.set;
+        for (var i = self.nprealloc; i > 0; i = i - 1) { s.releaseBlock(self.prealloc[i - 1]); }
+        self.prealloc = [];
+        self.nprealloc = 0;
+        self.preallocSize = 0;
+    }
+
+    ## ltsReadFillBuffer.
+    safe modifier func fillBuffer(): bool {
+        let s: LogicalTapeSet = self.set;
+        self.pos = 0;
+        self.nbytes = 0;
+        while (true) {
+            let blk = self.nextBlockNumber;
+            if (blk == -1) { break; }
+            let words = s.readBlock(blk);
+            let first = self.nbytes / 8;
+            # (the next block goes over this one's trailer)
+            while (self.buffer.w.length() < first + TAPE_BLOCK_WORDS) { self.buffer.w.push(0); }
+            for (var i = 0; i < TAPE_BLOCK_WORDS; i = i + 1) { self.buffer.w[first + i] = words[i]; }
+            if (not self.frozen) { s.releaseBlock(blk); }
+            self.curBlockNumber = blk;
+            let next = words[TRAILER_NEXT];
+            if (next < 0) {
+                self.nbytes = self.nbytes - next;
+                self.nextBlockNumber = -1;
+                break;
+            }
+            self.nbytes = self.nbytes + TapeBlockPayloadSize;
+            self.nextBlockNumber = next;
+            if (self.bufferSize - self.nbytes <= TAPE_BLOCK_BYTES) { break; }
+        }
+        return self.nbytes > 0;
+    }
+
+    ## ltsInitReadBuffer.
+    safe modifier func initReadBuffer(): void {
+        self.buffer = PageData(TAPE_BLOCK_WORDS);
+        self.hasBuffer = true;
+        self.nextBlockNumber = self.firstBlockNumber;
+        self.fillBuffer();
+    }
+
+    ## LogicalTapeRead: up to `size` bytes into `dst` from `at`; how many there were.
+    pub safe modifier func read(edits dst: PageData, at: int, size: int): int {
+        if (not self.hasBuffer) { self.initReadBuffer(); }
+        var done = 0;
+        while (done < size) {
+            if (self.pos >= self.nbytes) { if (not self.fillBuffer()) { break; } }
+            var n = self.nbytes - self.pos;
+            if (n > size - done) { n = size - done; }
+            copyBytes(edits: dst, at + done, self.buffer, self.pos, n);
+            self.pos = self.pos + n;
+            done = done + n;
+        }
+        return done;
+    }
+
+    safe modifier func loadBlock(blk: int): void {
+        let s: LogicalTapeSet = self.set;
+        self.buffer.w = s.readBlock(blk);
+        self.curBlockNumber = blk;
+    }
+
+    ## LogicalTapeFreeze: the tape can be read more than once, and backwards.
+    pub safe modifier func freeze(): void {
+        self.writeLast();
+        self.writing = false;
+        self.frozen = true;
+        self.hasBuffer = true;
+        self.bufferSize = TAPE_BLOCK_BYTES;
+        self.pos = 0;
+        self.loadBlock(self.firstBlockNumber);
+        let next = self.buffer.w[TRAILER_NEXT];
+        if (next < 0) {
+            self.nextBlockNumber = -1;
+            self.nbytes = -next;
+        } else {
+            self.nextBlockNumber = next;
+            self.nbytes = TapeBlockPayloadSize;
+        }
+    }
+
+    ## LogicalTapeBackspace over `size` bytes; how many could be.
+    pub safe modifier func backspace(size: int): int {
+        if (not self.hasBuffer) { self.initReadBuffer(); }
+        if (size <= self.pos) {
+            self.pos = self.pos - size;
+            return size;
+        }
+        var seekpos = self.pos;
+        while (size > seekpos) {
+            let prev = self.buffer.w[TRAILER_PREV];
+            if (prev == -1) {
+                if (self.curBlockNumber != self.firstBlockNumber) {
+                    throw tapeError("unexpected end of tape", 1095, "LogicalTapeBackspace");
+                }
+                self.pos = 0;
+                return seekpos;
+            }
+            let cur = self.curBlockNumber;
+            self.loadBlock(prev);
+            let next = self.buffer.w[TRAILER_NEXT];
+            if (next != cur) {
+                throw tapeError("broken tape, next of block " + prev.to_string() + " is " + next.to_string() +
+                    ", expected " + cur.to_string(), 1103, "LogicalTapeBackspace");
+            }
+            self.nbytes = TapeBlockPayloadSize;
+            self.nextBlockNumber = next;
+            seekpos = seekpos + TapeBlockPayloadSize;
+        }
+        self.pos = seekpos - size;
+        return size;
+    }
+
+    ## LogicalTapeSeek to a place that tell() gave.
+    pub safe modifier func seek(blocknum: int, offset: int): void {
+        if (not self.hasBuffer) { self.initReadBuffer(); }
+        if (blocknum != self.curBlockNumber) {
+            self.loadBlock(blocknum);
+            self.nbytes = TapeBlockPayloadSize;
+            self.nextBlockNumber = self.buffer.w[TRAILER_NEXT];
+        }
+        if (offset > self.nbytes) { throw tapeError("invalid tape seek position", 1151, "LogicalTapeSeek"); }
+        self.pos = offset;
+    }
+
+    ## LogicalTapeTell: the block and the offset in it.
+    pub safe modifier func tellBlock(): int {
+        if (not self.hasBuffer) { self.initReadBuffer(); }
+        return self.curBlockNumber;
+    }
+
+    pub func tellOffset(): int { return self.pos; }
+}

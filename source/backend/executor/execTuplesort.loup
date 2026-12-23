@@ -1,15 +1,16 @@
 @mode(host.dual)
 
-# In-memory sorting of rows, with the same comparisons in the same order as upstream so rows that compare
+# Sorting of rows, with the same comparisons in the same order as upstream so rows that compare
 # equal come out in the same order.
 # Upstream: src/backend/utils/sort/tuplesort.c (tuplesort_puttupleslot's TSS_INITIAL / TSS_BOUNDED cases,
 # make_bounded_heap, sort_bounded_heap, tuplesort_heap_insert, tuplesort_heap_replace_top,
 # tuplesort_heap_delete_top, reversedirection), src/include/lib/sort_template.h (the quicksort every
 # tuplesort variant instantiates), src/include/utils/sortsupport.h (ApplySortComparator) and
-# tuplesortvariants.c (comparetup_heap). Spilling to tapes past work_mem is not done: every sort is in
-# memory, as upstream's sorts below work_mem are.
+# tuplesortvariants.c (comparetup_heap, writetup_heap, readtup_heap and their datum counterparts).
 #
-# Rows live in a Tuplestore; the sort permutes `memtuples`, a list of row numbers.
+# Rows live in a Tuplestore; the sort permutes `memtuples`, a list of row numbers. A sort that was given a memory limit
+# (setMemory) counts what upstream's tuples and arrays would take. Past the limit it writes sorted runs to tapes and
+# merges them: the rows of the merge are one per input tape, numbered as the tapes are.
 #
 # tuplesort_sort_memtuples: 40 rows or more whose first key compares as an integer (the sort support of int4
 # and date: ssup_datum_int32_cmp; of int8, timestamp and timestamptz: ssup_datum_signed_cmp) are radix sorted
@@ -27,11 +28,48 @@ from backend.utils.cache.syscache import (SysCache);
 from backend.executor.execnodes import (TupleDesc, TupleTableSlot);
 from backend.executor.execCompare import (SortComparator, sortComparator);
 from backend.executor.execTuplestore import (Tuplestore);
+from backend.executor.execTupleSize import (MAXALIGN, TupleSizer, varlenaSize);
+from backend.access.common.heaptuple import (HeapDesc, T_HOFF, T_INFOMASK2, heap_deform_into, heap_form_tuple);
+from backend.storage.page.bufpage import (PageData, getU32, setU16, setU32, setU8);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.sort.logtape import (LogicalTape, LogicalTapeSet, TAPE_BLOCK_BYTES);
 from backend.lib.hyperloglog import (HyperLogLog);
 from common.hashfn import (hash_bytes, hash_uint32);
 
 ## Below this many rows quicksort is used rather than radix sort (QSORT_THRESHOLD).
 const QSORT_THRESHOLD: int = 40;
+
+# What a sort is doing (TupSortStatus).
+const TSS_INITIAL: int = 0;
+const TSS_BOUNDED: int = 1;
+const TSS_BUILDRUNS: int = 2;
+const TSS_SORTEDINMEM: int = 3;
+const TSS_SORTEDONTAPE: int = 4;
+const TSS_FINALMERGE: int = 5;
+
+const INITIAL_MEMTUPSIZE: int = 1024;
+const SIZEOF_SORTTUPLE: int = 24;
+const MINORDER: int = 6;
+const MAXORDER: int = 500;
+const MERGE_BUFFER_SIZE: int = 262144;
+const SLAB_SLOT_SIZE: int = 1024;
+## Where the body of a tuple on tape starts in its heap tuple (from t_infomask2 on), and where its length goes.
+const TAPE_BODY: int = 18;
+const TAPE_LEN: int = 14;
+
+func sortError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "tuplesort.c", line, routine));
+}
+
+## GetMemoryChunkSpace of `n` bytes that palloc gave from an AllocSet.
+func chunkSpace(n: int): int {
+    # (a block of its own is counted without the block's header)
+    if (n > 8192) { return MAXALIGN(n) + 8; }
+    var size = 8;
+    while (size < n) { size = size * 2; }
+    return size + 8;
+}
 
 func pow256(k: int): int {
     var p = 1;
@@ -76,7 +114,60 @@ pub class Tuplesort {
     pub var boundUsed: bool = false;
     var readpos: int = 0;
 
-    pub func constructor(desc: TupleDesc) { self.store = Tuplestore(desc); }
+    # the memory limit (allowedMem: 0 none), and what is left of it
+    var allowedMem: int = 0;
+    var availMem: int = 0;
+    var tupleMem: int = 0;
+    var memtupsize: int = INITIAL_MEMTUPSIZE;
+    var growmemtuples: bool = true;
+    ## Bounded sorts: each row's memory.
+    var rowMem: list[int] = [];
+    var allowBounded: bool = false;
+    ## tuplesort_begin_datum: the rows are single values.
+    var datumSort: bool = false;
+    var randomAccess: bool = false;
+    var status: int = TSS_INITIAL;
+    var desc: TupleDesc;
+    var sizers: list[TupleSizer] = [];
+    # the external sort
+    var tapeset: list[LogicalTapeSet] = [];
+    var maxTapes: int = 0;
+    var inputTapes: list[LogicalTape] = [];
+    var nInputRuns: int = 0;
+    var outputTapes: list[LogicalTape] = [];
+    var nOutputRuns: int = 0;
+    var destTape: int = 0;
+    var currentRun: int = 0;
+    var tapeBufferMem: int = 0;
+    var tapeDesc: list[HeapDesc] = [];
+    var tapeSlot: list[TupleTableSlot] = [];
+    ## Of each input tape: the tuple read last, as it is on tape, and its length with the length word.
+    var tapeTuple: list[PageData] = [];
+    var tapeTupleLen: list[int] = [];
+    var eofReached: bool = false;
+    var markBlock: int = 0;
+    var markOffset: int = 0;
+    var markEof: bool = false;
+    ## Kept for the statistics when the tapes are gone.
+    var tapeBlocks: int = -1;
+
+    pub func constructor(desc: TupleDesc) {
+        self.store = Tuplestore(desc);
+        self.desc = desc;
+    }
+
+    ## tuplesort_begin_heap's workMem and sortopt, tuplesort_begin_datum's with `datumSort`: past `workMem` kilobytes
+    ## the sort goes on in temporary files.
+    pub modifier func setMemory(workMem: int, randomAccess: bool, allowBounded: bool, datumSort: bool): void {
+        var kb = workMem;
+        if (kb < 64) { kb = 64; }
+        self.allowedMem = kb * 1024;
+        self.availMem = self.allowedMem - chunkSpace(INITIAL_MEMTUPSIZE * SIZEOF_SORTTUPLE);
+        self.randomAccess = randomAccess;
+        self.allowBounded = allowBounded;
+        self.datumSort = datumSort;
+        self.sizers = [TupleSizer(self.desc)];
+    }
 
     ## A sort key (PrepareSortSupportFromOrderingOp): `attno` is 1-based.
     pub modifier func addKey(cache: SysCache, attno: int, sortOperator: int, collation: int, nullsFirst: bool,
@@ -153,6 +244,7 @@ pub class Tuplesort {
 
     ## consider_abort_common, with memtupcount rows already kept: true when the abbreviation is to stop.
     modifier func considerAbort(): bool {
+        if (self.status != TSS_INITIAL) { return false; }
         if (self.memtupcount < self.abbrevNext) { return false; }
         self.abbrevNext = self.abbrevNext * 2;
         if (self.abbrevKind == 4) {
@@ -285,22 +377,388 @@ pub class Tuplesort {
         self.store.putSlot(edits: slot);
         let row = self.store.nrows - 1;
         if (self.abbrevKind != 0) { self.abbreviate(row); }
+        let limited = self.allowedMem > 0;
+        if (limited) {
+            let space = self.tupleSpace(edits: slot);
+            self.availMem = self.availMem - space;
+            self.tupleMem = self.tupleMem + space;
+            if (self.bounded) { self.rowMem.push(space); }
+        }
         if (self.isBoundedHeap) {
             # TSS_BOUNDED: keep the row only if it sorts before the heap's top (the largest kept)
             if (self.compare(row, self.memtuples[0]) <= 0) {
+                self.freeRow(row);
+                if (limited) { self.rowMem.pop(); }
                 self.store.truncateLast();
             } else {
+                self.freeRow(self.memtuples[0]);
                 self.heapReplaceTop(row);
             }
             return;
         }
+        if (limited and self.status == TSS_INITIAL) {
+            if (self.memtupcount >= self.memtupsize - 1) { self.growMemtuples(); }
+        }
         self.memtuples.push(row);
         self.memtupcount = self.memtupcount + 1;
-        if (self.bounded and self.memtupcount > self.bound * 2) { self.makeBoundedHeap(); }
+        if (self.status == TSS_INITIAL) {
+            if (self.bounded and (self.memtupcount > self.bound * 2 or
+                    self.memtupcount > self.bound and limited and self.availMem < 0)) {
+                self.makeBoundedHeap();
+                return;
+            }
+            if (not limited or self.memtupcount < self.memtupsize and self.availMem >= 0) { return; }
+            self.initTapes();
+        }
+        self.dumpTuples(false);
     }
 
-    ## tuplesort_performsort (in memory).
+    ## What tuplesort_puttupleslot / tuplesort_putdatum count for the row of `slot`.
+    safe modifier func tupleSpace(edits slot: TupleTableSlot): int {
+        var len = 0;
+        if (self.datumSort) {
+            if (self.store.byval[0] or slot.isnull[0]) { return 0; }
+            let typid = self.desc.atttypid[0];
+            let v = varlenaSize(typid, slot.refs[0]);
+            # (a short one keeps the 1-byte header it has in a table)
+            len = v;
+            if (v - 3 <= 127) { len = v - 3; }
+        } else {
+            let sizer: TupleSizer = self.sizers[0];
+            len = sizer.tlen(edits: slot);
+        }
+        if (self.allowBounded) { return chunkSpace(len); }
+        # a bump context's chunks have no header
+        return MAXALIGN(len);
+    }
+
+    ## free_sort_tuple.
+    modifier func freeRow(row: int): void {
+        if (self.allowedMem > 0) { self.availMem = self.availMem + self.rowMem[row]; }
+    }
+
+    ## grow_memtuples.
+    modifier func growMemtuples(): void {
+        if (not self.growmemtuples) { return; }
+        let used = self.allowedMem - self.availMem;
+        var size = self.memtupsize * 2;
+        if (used > self.availMem) {
+            size = ((self.memtupsize as float) * ((self.allowedMem as float) / (used as float))) as int;
+            self.growmemtuples = false;
+        }
+        if (size <= self.memtupsize or self.availMem < (size - self.memtupsize) * SIZEOF_SORTTUPLE) {
+            self.growmemtuples = false;
+            return;
+        }
+        self.availMem = self.availMem + chunkSpace(self.memtupsize * SIZEOF_SORTTUPLE) -
+            chunkSpace(size * SIZEOF_SORTTUPLE);
+        self.memtupsize = size;
+    }
+
+    # ------------------------------------------------------------ external sort
+
+    func theTapeset(): LogicalTapeSet {
+        let s: LogicalTapeSet = self.tapeset[0];
+        return s;
+    }
+
+    ## inittapes, inittapestate.
+    safe modifier func initTapes(): void {
+        # tuplesort_merge_order
+        var order = self.allowedMem / (2 * TAPE_BLOCK_BYTES + MERGE_BUFFER_SIZE);
+        if (order < MINORDER) { order = MINORDER; }
+        if (order > MAXORDER) { order = MAXORDER; }
+        self.maxTapes = order;
+        let space = order * TAPE_BLOCK_BYTES;
+        if (space + chunkSpace(self.memtupsize * SIZEOF_SORTTUPLE) < self.allowedMem) {
+            self.availMem = self.availMem - space;
+        }
+        self.tapeset = [LogicalTapeSet(false, false)];
+        var hd = HeapDesc();
+        for (var i = 0; i < self.desc.natts; i = i + 1) {
+            var typid = self.desc.atttypid[i];
+            # (a dropped column's value is always NULL)
+            if (typid == 0) { typid = 23; }
+            hd.addType("", typid, -1);
+            # int2vector, oidvector, tsquery, gtsvector: typstorage plain
+            if (typid == 22 or typid == 30 or typid == 3615 or typid == 3642) { hd.packable[i] = false; }
+        }
+        self.tapeDesc = [hd];
+        self.tapeSlot = [TupleTableSlot(self.desc)];
+        self.status = TSS_BUILDRUNS;
+        self.selectNewTape();
+    }
+
+    ## selectnewtape: the tape of the next run (destTape).
+    safe modifier func selectNewTape(): void {
+        if (self.outputTapes.length() < self.maxTapes) {
+            self.destTape = self.outputTapes.length();
+            self.outputTapes.push(LogicalTape(self.theTapeset()));
+        } else {
+            self.destTape = self.nOutputRuns % self.outputTapes.length();
+        }
+        self.nOutputRuns = self.nOutputRuns + 1;
+    }
+
+    ## `len` bytes of `p` with the length word, after them the length again when the sort can be read backwards.
+    safe modifier func writeTuple(p: PageData, at: int, len: int): void {
+        let t: LogicalTape = self.outputTapes[self.destTape];
+        t.write(p, at, len);
+        if (self.randomAccess) {
+            var w = PageData(1);
+            setU32(edits: w, 0, len);
+            t.write(w, 0, 4);
+        }
+    }
+
+    ## markrunend.
+    safe modifier func markRunEnd(): void {
+        let t: LogicalTape = self.outputTapes[self.destTape];
+        t.write(PageData(1), 0, 4);
+    }
+
+    ## writetup_heap / writetup_datum of a row in memory.
+    safe modifier func writeRow(row: int): void {
+        var slot: TupleTableSlot = self.tapeSlot[0];
+        self.store.storeRow(row, edits: slot);
+        if (self.datumSort and slot.isnull[0]) {
+            var w = PageData(1);
+            setU32(edits: w, 0, 4);
+            self.writeTuple(w, 0, 4);
+            return;
+        }
+        if (self.datumSort and self.store.byval[0]) {
+            var w = PageData(2);
+            setU32(edits: w, 4, 12);
+            w.w[1] = slot.values[0];
+            self.writeTuple(w, 4, 12);
+            return;
+        }
+        let hd: HeapDesc = self.tapeDesc[0];
+        let t = heap_form_tuple(hd, slot.values, slot.refs, slot.isnull);
+        var buf = t.buf;
+        var body = TAPE_BODY;
+        # (a lone value: only the data, after a header without a null bitmap)
+        if (self.datumSort) { body = 24; }
+        setU32(edits: buf, body - 4, t.len - body + 4);
+        self.writeTuple(buf, body - 4, t.len - body + 4);
+    }
+
+    ## getlen.
+    safe modifier func tapeLength(t0: LogicalTape, eofOK: bool): int {
+        var t = t0;
+        var w = PageData(1);
+        if (t.read(edits: w, 0, 4) != 4) { throw sortError("unexpected end of tape", 3173, "getlen"); }
+        let len = getU32(w, 0);
+        if (len == 0 and not eofOK) { throw sortError("unexpected end of data", 3175, "getlen"); }
+        return len;
+    }
+
+    ## readtup_heap / readtup_datum: a tuple whose length word `len` was read, as row `row`.
+    safe modifier func readTuple(t0: LogicalTape, row: int, len: int): void {
+        var t = t0;
+        var slot: TupleTableSlot = self.tapeSlot[0];
+        var body = TAPE_BODY;
+        if (self.datumSort) { body = 24; }
+        let n = len - 4;
+        var p: PageData = self.tapeTuple[row];
+        if (p.nbytes() < body + n) {
+            p = PageData((body + n) / 8 + 9);
+            self.tapeTuple[row] = p;
+        }
+        setU32(edits: p, body - 4, len);
+        self.tapeTupleLen[row] = len;
+        if (n > 0) {
+            if (t.read(edits: p, body, n) != n) { throw sortError("unexpected end of data", 3175, "getlen"); }
+        }
+        if (self.randomAccess) {
+            var w = PageData(1);
+            t.read(edits: w, 0, 4);
+        }
+        slot.clear();
+        slot.nvalid = 0;
+        if (self.datumSort) {
+            if (n == 0) {
+                slot.values[0] = 0;
+                slot.isnull[0] = true;
+                self.store.setRow(row, edits: slot);
+                return;
+            }
+            if (self.store.byval[0]) {
+                slot.values[0] = p.w[3];
+                slot.isnull[0] = false;
+                self.store.setRow(row, edits: slot);
+                return;
+            }
+            # natts 1, no flags
+            setU16(edits: p, T_INFOMASK2, 1);
+            setU16(edits: p, T_INFOMASK2 + 2, 0);
+            setU8(edits: p, T_HOFF, 24);
+        }
+        let hd: HeapDesc = self.tapeDesc[0];
+        heap_deform_into(hd, p, 0, edits: slot, self.desc.natts, 0);
+        self.store.setRow(row, edits: slot);
+        if (self.datumSort) { setU32(edits: p, body - 4, len); }
+    }
+
+    ## mergereadnext: the next tuple of input tape `i` is its row; false at the end of the run.
+    safe modifier func mergeReadNext(i: int): bool {
+        let t: LogicalTape = self.inputTapes[i];
+        let len = self.tapeLength(t, true);
+        if (len == 0) { return false; }
+        self.readTuple(t, i, len);
+        return true;
+    }
+
+    ## dumptuples: a sorted run of what is in memory, once that is full or with `all`.
+    safe modifier func dumpTuples(all: bool): void {
+        if (self.memtupcount < self.memtupsize and self.availMem >= 0 and not all) { return; }
+        if (self.memtupcount == 0 and self.currentRun > 0) { return; }
+        if (self.currentRun > 0) { self.selectNewTape(); }
+        self.currentRun = self.currentRun + 1;
+        self.sortMemtuples();
+        for (var i = 0; i < self.memtupcount; i = i + 1) { self.writeRow(self.memtuples[i]); }
+        self.memtupcount = 0;
+        self.memtuples = [];
+        self.store.clear();
+        self.abbrevHi = [];
+        self.abbrevLo = [];
+        self.availMem = self.availMem + self.tupleMem;
+        self.tupleMem = 0;
+        self.markRunEnd();
+    }
+
+    ## beginmerge: a heap of the first tuples of the runs.
+    safe modifier func beginMerge(): void {
+        var active = self.inputTapes.length();
+        if (self.nInputRuns < active) { active = self.nInputRuns; }
+        for (var i = 0; i < active; i = i + 1) { if (self.mergeReadNext(i)) { self.heapInsert(i); } }
+    }
+
+    ## mergeonerun.
+    safe modifier func mergeOneRun(): void {
+        self.beginMerge();
+        var body = TAPE_BODY;
+        if (self.datumSort) { body = 24; }
+        while (self.memtupcount > 0) {
+            let src = self.memtuples[0];
+            let p: PageData = self.tapeTuple[src];
+            self.writeTuple(p, body - 4, self.tapeTupleLen[src]);
+            self.mergeAdvance(src);
+        }
+        self.markRunEnd();
+    }
+
+    ## The tuple of tape `src`, on top of the heap, was used: the next one takes its place.
+    safe modifier func mergeAdvance(src: int): void {
+        if (self.mergeReadNext(src)) {
+            self.heapReplaceTop(src);
+        } else {
+            self.heapDeleteTop();
+            self.nInputRuns = self.nInputRuns - 1;
+        }
+    }
+
+    ## mergeruns.
+    safe modifier func mergeRuns(): void {
+        if (self.abbrevKind != 0) {
+            self.abbrevKind = 0;
+            self.keyRadix[0] = 0;
+        }
+        let ntapes = self.outputTapes.length();
+        self.availMem = self.availMem + chunkSpace(self.memtupsize * SIZEOF_SORTTUPLE);
+        # init_slab_allocator
+        if (not self.datumSort or not self.store.byval[0]) {
+            self.availMem = self.availMem - (ntapes + 1) * SLAB_SLOT_SIZE;
+        }
+        self.memtupsize = ntapes;
+        self.availMem = self.availMem - chunkSpace(ntapes * SIZEOF_SORTTUPLE);
+        self.tapeBufferMem = self.availMem;
+        self.availMem = 0;
+        self.memtuples = [];
+        for (var i = 0; i < ntapes; i = i + 1) {
+            self.memtuples.push(0);
+            self.store.putNulls();
+            self.tapeTuple.push(PageData(16));
+            self.tapeTupleLen.push(0);
+        }
+        self.memtupcount = 0;
+        while (true) {
+            if (self.nInputRuns == 0) {
+                # a new pass
+                for (t in self.inputTapes) { t.close(); }
+                self.inputTapes = self.outputTapes;
+                self.nInputRuns = self.nOutputRuns;
+                self.outputTapes = [];
+                self.nOutputRuns = 0;
+                let n = self.inputTapes.length();
+                # merge_read_buffer_size
+                var outTapes = (self.nInputRuns + n - 1) / n;
+                if (outTapes > self.maxTapes) { outTapes = self.maxTapes; }
+                var size = (self.tapeBufferMem - TAPE_BLOCK_BYTES * outTapes) / n;
+                if (size < 0) { size = 0; }
+                for (t in self.inputTapes) { t.rewindForRead(size); }
+                if (not self.randomAccess and self.nInputRuns <= n) {
+                    # the last merge can be done as the rows are read
+                    self.theTapeset().forgetFreeSpace();
+                    self.beginMerge();
+                    self.status = TSS_FINALMERGE;
+                    return;
+                }
+            }
+            self.selectNewTape();
+            self.mergeOneRun();
+            if (self.nInputRuns == 0 and self.nOutputRuns <= 1) { break; }
+        }
+        let result: LogicalTape = self.outputTapes[0];
+        result.freeze();
+        self.status = TSS_SORTEDONTAPE;
+        for (t in self.inputTapes) { t.close(); }
+        self.inputTapes = [];
+    }
+
+    ## tuplesort_end: the temporary files go.
+    pub safe modifier func close(): void {
+        if (self.tapeset.length() == 0) { return; }
+        let s = self.theTapeset();
+        self.tapeBlocks = s.blocks();
+        self.tapeset = [];
+        self.inputTapes = [];
+        self.outputTapes = [];
+        s.close();
+    }
+
+    ## tuplesort_get_stats: the method, the kind of space and the kilobytes used.
+    pub func stats(): list[string] {
+        if (self.tapeset.length() > 0 or self.tapeBlocks >= 0) {
+            var blocks = self.tapeBlocks;
+            if (self.tapeset.length() > 0) { blocks = self.theTapeset().blocks(); }
+            var how = "still in progress";
+            if (self.status == TSS_FINALMERGE) { how = "external merge"; }
+            if (self.status == TSS_SORTEDONTAPE) { how = "external sort"; }
+            return [how, "Disk", (blocks * 8).to_string()];
+        }
+        var how = "still in progress";
+        if (self.status == TSS_SORTEDINMEM) { how = "quicksort"; }
+        if (self.boundUsed) { how = "top-N heapsort"; }
+        return [how, "Memory", ((self.allowedMem - self.availMem + 1023) / 1024).to_string()];
+    }
+
+    ## tuplesort_performsort.
     pub safe modifier func performSort(): void {
+        self.readpos = 0;
+        self.eofReached = false;
+        if (self.status == TSS_BUILDRUNS) {
+            self.dumpTuples(true);
+            self.mergeRuns();
+            return;
+        }
+        self.sortMemtuples();
+        self.status = TSS_SORTEDINMEM;
+    }
+
+    ## tuplesort_sort_memtuples, or sort_bounded_heap.
+    safe modifier func sortMemtuples(): void {
         if (self.isBoundedHeap) {
             self.sortBoundedHeap();
         } else if (self.memtupcount > 1) {
@@ -310,11 +768,34 @@ pub class Tuplesort {
                 self.qsort(0, self.memtupcount);
             }
         }
-        self.readpos = 0;
     }
 
     ## tuplesort_gettupleslot (forward).
     pub safe modifier func getSlot(edits slot: TupleTableSlot): bool {
+        if (self.status == TSS_FINALMERGE) {
+            if (self.memtupcount <= 0) {
+                slot.clear();
+                return false;
+            }
+            let src = self.memtuples[0];
+            self.store.storeRow(src, edits: slot);
+            self.mergeAdvance(src);
+            return true;
+        }
+        if (self.status == TSS_SORTEDONTAPE) {
+            if (not self.eofReached) {
+                let t: LogicalTape = self.outputTapes[0];
+                let len = self.tapeLength(t, true);
+                if (len != 0) {
+                    self.readTuple(t, 0, len);
+                    self.store.storeRow(0, edits: slot);
+                    return true;
+                }
+                self.eofReached = true;
+            }
+            slot.clear();
+            return false;
+        }
         if (self.readpos >= self.memtupcount) {
             slot.clear();
             return false;
@@ -325,12 +806,32 @@ pub class Tuplesort {
     }
 
     ## tuplesort_rescan.
-    pub modifier func rescan(): void { self.readpos = 0; }
+    pub safe modifier func rescan(): void {
+        self.readpos = 0;
+        if (self.status != TSS_SORTEDONTAPE) { return; }
+        let t: LogicalTape = self.outputTapes[0];
+        t.rewindForRead(0);
+        self.eofReached = false;
+    }
 
     ## tuplesort_markpos / tuplesort_restorepos (in memory: the read position).
     var markpos: int = 0;
-    pub modifier func markPos(): void { self.markpos = self.readpos; }
-    pub modifier func restorePos(): void { self.readpos = self.markpos; }
+    pub safe modifier func markPos(): void {
+        self.markpos = self.readpos;
+        if (self.status != TSS_SORTEDONTAPE) { return; }
+        let t: LogicalTape = self.outputTapes[0];
+        self.markBlock = t.tellBlock();
+        self.markOffset = t.tellOffset();
+        self.markEof = self.eofReached;
+    }
+
+    pub safe modifier func restorePos(): void {
+        self.readpos = self.markpos;
+        if (self.status != TSS_SORTEDONTAPE) { return; }
+        let t: LogicalTape = self.outputTapes[0];
+        t.seek(self.markBlock, self.markOffset);
+        self.eofReached = self.markEof;
+    }
 
     # ------------------------------------------------------------ radix sort
 
@@ -507,10 +1008,14 @@ pub class Tuplesort {
             if (self.memtupcount < self.bound) {
                 self.heapInsert(t);
             } else if (self.compare(t, self.memtuples[0]) > 0) {
+                # (upstream goes on counting the memory of the row that leaves)
                 self.heapReplaceTop(t);
+            } else {
+                self.freeRow(t);
             }
         }
         self.isBoundedHeap = true;
+        self.status = TSS_BOUNDED;
     }
 
     safe modifier func sortBoundedHeap(): void {
