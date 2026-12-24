@@ -374,13 +374,14 @@ def main():
     ap.add_argument('--ref', required=True); ap.add_argument('--loup')
     ap.add_argument('--batch', type=int, default=100); ap.add_argument('--plans', action='store_true')
     ap.add_argument('--restart', help='shell command that starts the server again after a crash')
+    ap.add_argument('--skip', help='regular expression: answers of the server that are not reported (known gaps)')
     ap.add_argument('--errors', action='store_true', help='only run on the reference and show the statements that fail there')
     a = ap.parse_args()
     g = Gen(a.seed)
     print(''.join(l + '\n' for l in psql(a.ref + ' -q', SETUP).splitlines() if 'ERROR' in l), end='')
     if a.loup: psql(a.loup + ' -q', SETUP)
     head = "set search_path = fzq; set statement_timeout = '20s';\n\\pset null '~'\n\\pset pager off\n"
-    total = bad = plans = failed = 0
+    total = bad = plans = failed = skipped = 0
     for start in range(0, a.count, a.batch):
         qs = [g.dml() if g.p(.2) else g.top() for _ in range(a.batch)]
         sql = [head]
@@ -407,6 +408,7 @@ def main():
                 if x is None and y is None: continue
                 timeout = any('statement timeout' in l for l in (x or []) + (y or []))
                 if same(q.text, x, y, exact): continue
+                if a.skip and y and any(re.search(a.skip, l) for l in y): skipped += 1; continue
                 if k[0] == 'p': plans += 1
                 else: bad += 1
                 print('=== %s%s;\n--- reference (%s)\n%s\n--- loup (%s)\n%s\n' % ('PLAN ' if k[0] == 'p' else
@@ -418,8 +420,10 @@ def main():
                 print('!!! connection lost', flush=True)
                 if a.restart:
                     subprocess.run(a.restart, shell=True)
+                    psql(a.loup + ' -q', SETUP)
                 break
-    print('%d statements, %d fail on the reference, %d results and %d plans differ' % (total, failed, bad, plans))
+    print('%d statements, %d fail on the reference, %d results and %d plans differ, %d skipped' % (total, failed, bad, plans,
+                                                                                                  skipped))
 
 
 if __name__ == '__main__': main()

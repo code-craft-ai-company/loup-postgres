@@ -105,6 +105,10 @@ The server runs for a long time, and these patterns make native code grow on eve
   function. `LOUP_LLVM_P2_DEBUG=fields tools/build.sh` names each rejected field and the function that rejected it.
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
+- Never declare a local of a class, list or Option type without a value (`var t: HeapTuple;`, assigned later in
+  `if` or `match` arms): natively whatever is assigned to it is never freed (INSERT kept 2.6 KB a row;
+  status/loup-asks/native-uninitialised-var-leak.md). Give it a value or return the choice from a helper;
+  `tools/lint/uninitialised_vars.py` finds them.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
   good. Use a closure-free sort (catcache's sortPositionsByKeys).
 - Do not replace a list element in place (`xs[i] = v` on a list of objects leaks the old element). Build a
