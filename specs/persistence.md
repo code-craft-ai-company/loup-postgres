@@ -37,7 +37,7 @@ replayed whole or not at all, so everything in one record is atomic.
 | Record | Body |
 | --- | --- |
 | `PAGES` | page changes: locator, fork, block, then a full image or a list of changed byte ranges; new relation lengths; visibility map changes; the flags name the first heap operation since the last record (pg_waldump and pg_walinspect show it) |
-| `SMGR` | database created or dropped (relation forks start in `PAGES` records and end in `XACT` records) |
+| `SMGR` | database created or dropped, tablespace created (OID, location) or dropped (relation forks start in `PAGES` records and end in `XACT` records) |
 | `XACT` | commit, abort, prepare, commit/abort prepared: xid, children, time, dropped relations, catalog changes |
 | `CATALOG` | non-transactional catalog changes (`CatalogTupleUpdateInplace`) |
 | `COUNTERS` | next XID, OID, multixact and its members, catalog tuple id; the oldest XIDs and MultiXact that are still known |
@@ -82,7 +82,20 @@ Read `global/pg_control`. State *shut down*: load the checkpoint and go on. Othe
 length, CRC and previous LSN; stop at the first record that fails. Pages are changed in the buffer pool, commits set
 CLOG and are folded into the catalog versions, files are created and removed. Then prepared transactions get their
 locks back, the counters move past everything seen, and a checkpoint ends recovery. Unlogged relations are truncated
-afterwards in a transaction of the server's own (`storage/file/reinit.loup`; there are no init forks).
+afterwards in a transaction of the server's own (`storage/file/reinit.loup`). Before the replay,
+`storage/file/reinit_forks.loup` does ResetUnloggedRelations' part for the files: the other forks of a relation that has
+an init fork go, and its main fork is there again, empty.
+
+## Files and tablespaces
+
+A relation's files exist from its creation on, as upstream's do, though empty until the next checkpoint writes the
+pages. An unlogged relation also has an `_init` fork. It is always empty here (upstream's holds an index's
+metapage), and marks the relation for the reset above and for base backups, which leave the other forks out.
+
+`commands/tablespace_dirs.loup` keeps `pg_tblspc`: the symbolic links, the `PG_19_<catalog version>` directories in
+the locations, and in-place tablespaces. A base backup of a server with tablespaces sends each as its own archive and
+a `tablespace_map`; recovery from a backup makes the links from that file. A server without a data directory (`-D`)
+only remembers the locations.
 
 ## Configuration files
 
@@ -136,8 +149,7 @@ with `hot_standby = off`.
 
 ## Not done
 
-Standby mode (`standby.signal` is refused; E13.1), `archive_library`, `archive_cleanup_command`, tablespace maps in
-backups, the `recovery_target_*` functions of hot standby, a walwriter, `wal_compression`; the
+Standby mode (`standby.signal` is refused; E13.1), `archive_library`, the `recovery_target_*` functions of hot standby, a walwriter, `wal_compression`; the
 sizes `pg_relation_size` gives for system catalogs restart from initdb's; temporary relations of sessions cut off by a
 shutdown keep their catalog rows.
 
