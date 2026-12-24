@@ -512,6 +512,120 @@ def locales_module():
         'pub func icuAvailableLocales(): list[string] {\n    return [\n%s\n    ];\n}\n' % ',\n'.join(names))
 
 
+# ---------------------------------------------------------------- case mapping, categories, word boundaries
+
+def c_numbers(source, name):
+    body = re.search(r'%s\[[^\]]*\]=\{(.*?)\};' % name, source, re.S).group(1)
+    return [int(x, 0) for x in re.findall(r'0x[0-9a-f]+|\d+', body)]
+
+
+def get16(units, high, c, highvalue):
+    """UTRIE2_GET16: the data stand behind the index."""
+    if c < 0xd800 or 0xdc00 <= c <= 0xffff:
+        i = units[c >> 5]
+    elif c <= 0xffff:
+        i = units[0x800 + ((c - 0xd800) >> 5)]
+    elif c >= high:
+        return units[highvalue]
+    else:
+        i = units[units[2112 - 32 + (c >> 11)] + ((c >> 5) & 63)]
+    return units[(i << 2) + (c & 31)]
+
+
+def runs(get):
+    """Pairs of the length of a run of code points and its value."""
+    out, start, last = [], 0, get(0)
+    for c in range(1, 0x110000):
+        v = get(c)
+        if v != last:
+            out += [c - start, last]
+            start, last = c, v
+    out += [0x110000 - start, last]
+    return ''.join(map(num, out))
+
+
+def case_module(src):
+    head = open(os.path.join(src, 'common/ucase_props_data.h')).read()
+    units = c_numbers(head, 'ucase_props_trieIndex')
+    parts = re.search(r'ucase_props_trieIndex\+(\d+),\s*nullptr,((?:\s*\w+,){8})', head).group(2)
+    parts = [int(x, 0) for x in re.findall(r'\w+', parts)]
+    out = [HEAD % 'case mapping (ucase_props_data.h), the general categories (uchar_props_data.h) and Greek upper case']
+    out.append(table('icuCaseRuns', 'Runs of code points: length, UCASE properties.',
+                     runs(lambda c: get16(units, parts[6], c, parts[7]))))
+    out.append(chunks('icuCaseExceptions', 'ucase_props_exceptions.',
+                      ''.join(map(num, c_numbers(head, 'ucase_props_exceptions')))))
+    head = open(os.path.join(src, 'common/uchar_props_data.h')).read()
+    chars = c_numbers(head, 'propsTrie_index')
+    parts = re.search(r'propsTrie_index\+(\d+),\s*nullptr,((?:\s*\w+,){8})', head).group(2)
+    parts = [int(x, 0) for x in re.findall(r'\w+', parts)]
+    out.append(chunks('icuCategoryRuns', 'Runs of code points: length, general category (UCharCategory).',
+                      runs(lambda c: get16(chars, parts[6], c, parts[7]) & 31)))
+    greek = open(os.path.join(src, 'common/ustrcase.cpp')).read()
+    bits = {'HAS_VOWEL': 0x1000, 'HAS_YPOGEGRAMMENI': 0x2000, 'HAS_ACCENT': 0x4000, 'HAS_DIALYTIKA': 0x8000}
+    for name, doc in (('data0370', 'U+0370 to U+03FF'), ('data1F00', 'U+1F00 to U+1FFF')):
+        body = re.search(r'%s\[\] = \{(.*?)\};' % name, greek, re.S).group(1)
+        body = re.sub(r'//[^\n]*', '', body)
+        values = []
+        for item in body.split(','):
+            if item.strip():
+                v = 0
+                for x in item.split('|'):
+                    x = x.strip()
+                    v |= bits[x] if x in bits else int(x, 0)
+                values.append(v)
+        assert len(values) == (0x90 if name == 'data0370' else 0x100), len(values)
+        out.append(chunks('icuGreek' + name[4:], 'GreekUpper: the upper case letter of %s, and what the letter has.' % doc,
+                          ''.join(map(num, values))))
+    return ''.join(out)
+
+
+def dat_items(src):
+    d = open(os.path.join(src, 'data/in/icudt74l.dat'), 'rb').read()
+    b = d[struct.unpack_from('<H', d, 0)[0]:]
+    at = {}
+    for i in range(struct.unpack_from('<I', b, 0)[0]):
+        no, do = struct.unpack_from('<II', b, 4 + 8 * i)
+        at[b[no:b.index(b'\0', no)].decode()] = do
+    return b, at
+
+
+def word_module(src):
+    b, at = dat_items(src)
+    out = [HEAD % 'the word boundaries (brkitr/word*.brk)']
+    for name, doc in (('word', 'most locales'), ('word_POSIX', 'en_US_POSIX'), ('word_fi_sv', 'Finnish and Swedish')):
+        r = b[at['icudt74l/brkitr/%s.brk' % name]:]
+        r = r[struct.unpack_from('<H', r, 0)[0]:]
+        header = struct.unpack_from('<20I', r, 0)
+        cats, ftable, trie = header[3], header[4], header[8]
+        states, rowlen, dictstart, lookaheads, flags = struct.unpack_from('<5I', r, ftable)
+        assert flags == 4 and rowlen == 3 + cats        # rows of bytes, and no category for the beginning
+        rows = r[ftable + 20:ftable + 20 + states * rowlen]
+        sig, options, ilen, dlen, _, _, high = struct.unpack_from('<4s6H', r, trie)
+        assert sig == b'3irT' and options & 7 == 2 and (options >> 6) & 3 == 0
+        dlen |= (options & 0xf000) << 4
+        high <<= 9
+        index = struct.unpack_from('<%dH' % ilen, r, trie + 16)
+        data = r[trie + 16 + 2 * ilen:trie + 16 + 2 * ilen + dlen]
+
+        def get(c):
+            if c <= 0xffff:
+                return data[index[c >> 6] + (c & 63)]
+            if c >= high:
+                return data[dlen - 2]
+            block = index[index[(c >> 14) + 1024 - 4] + ((c >> 9) & 31)]
+            i = (c >> 4) & 31
+            if block & 0x8000:
+                block = (block & 0x7fff) + (i & ~7) + (i >> 3)
+                i &= 7
+                return data[((index[block] << (2 + 2 * i)) & 0x30000 | index[block + 1 + i]) + (c & 15)]
+            return data[index[block + i] + (c & 15)]
+        fn = {'word': 'Word', 'word_POSIX': 'WordPosix', 'word_fi_sv': 'WordFiSv'}[name]
+        out.append(chunks('icu%sStates' % fn, 'The state table for %s: the length of a row, then the rows (accepting, '
+                          'look-ahead, tag, next states).' % doc, num(rowlen) + ''.join(map(num, rows))))
+        out.append(chunks('icu%sRuns' % fn, 'Runs of code points: length, category in that table.', runs(get)))
+    return ''.join(out)
+
+
 HEAD = ('@mode(host.dual)\n\n# GENERATED by tools/icu/gen_icu_data.py from ICU 74.2 (Unicode licence, see LICENSE.md):\n'
         '# %s; do not edit.\n\n')
 
@@ -522,7 +636,8 @@ def main():
     bad = 0
     for name, body in (('uca_data.loup', root_module(src)), ('coll_rules_data.loup', rules_module(src)),
                        ('locale_data.loup', locales_module()),
-                       ('locale_codes.loup', codes_module(src))):
+                       ('locale_codes.loup', codes_module(src)), ('case_data.loup', case_module(src)),
+                       ('word_data.loup', word_module(src))):
         path = os.path.join(OUT, name)
         if '--check' in sys.argv:
             if open(path).read() != body:
