@@ -10,10 +10,11 @@
 # PlanCacheComputeResultDesc).
 #
 # Invalidation: upstream tracks each plan's dependencies (relations, functions, types) and invalidates through
-# syscache/relcache callbacks. Here a plan source that uses anything from the catalogs that can change (a relation,
-# a user-defined function, operator or type) remembers the server's catalog generation (catxact.loup:
-# bumped by every catalog write, commit and rollback of one) and is revalidated when it moved, which replans at
-# least as often as upstream; a revalidation whose analysis gives the same result is invisible to clients.
+# syscache/relcache callbacks. Here a plan source has the relations, functions and types its queries and plans use
+# (extract_query_dependencies, PlannedStmt.relationOids and invalItems) and the server's catalog generation it was
+# analyzed at (catxact.loup: bumped by every catalog write, commit and rollback of one), and is revalidated when one
+# of them changed since (catinval.loup). As upstream, a constant of a row type is no dependency: a plan with one stays
+# as it is when the type is altered, and reading the constant is an error then (README.attver.md).
 #
 # The session supplies analysis and planning through PlanCacheHooks (parse analysis needs the session's
 # environment, the planner its settings).
@@ -21,23 +22,25 @@
 from backend.storage.lmgr.lock_table import (lockBackend);
 from backend.utils.time.snapmgr import (MyProc);
 from backend.nodes.nodes import (Node, NodeList, nodeTag, listLength);
-from backend.nodes.list import (listCells);
+from backend.nodes.list import (listCells, listInts);
 from backend.nodes.nodeFuncs import (TreeWalker, expression_tree_walker, query_tree_walker, exprType);
-from backend.nodes.generated.primnodes import (FuncExpr, OpExpr, ScalarArrayOpExpr, Aggref, WindowFunc);
+from backend.nodes.generated.primnodes import (Const, FuncExpr, OpExpr, ScalarArrayOpExpr, Aggref, WindowFunc,
+    CoerceToDomain);
+from backend.catalog.generated.pg_type_d import (REGCLASSOID, OIDOID);
 from backend.nodes.copyfuncs import (copyObject);
+from backend.optimizer.util.datumimage import (readUnsigned);
 from backend.nodes.generated.nodetags import (T_InsertStmt, T_DeleteStmt, T_UpdateStmt, T_MergeStmt, T_SelectStmt,
     T_ReturnStmt, T_PLAssignStmt, T_DeclareCursorStmt, T_ExplainStmt, T_CreateTableAsStmt, T_CallStmt,
     T_Query, T_Const, T_FuncExpr, T_OpExpr, T_DistinctExpr, T_NullIfExpr, T_ScalarArrayOpExpr, T_Aggref, T_WindowFunc,
     T_Param, T_FieldSelect, T_FieldStore, T_RowExpr, T_CoerceViaIO, T_ArrayCoerceExpr, T_ConvertRowtypeExpr,
     T_CoerceToDomain, T_RelabelType);
 from backend.nodes.generated.parsenodes import (RawStmt, Query, RangeTblEntry);
-from backend.nodes.generated.plannodes import (PlannedStmt, Plan);
-from backend.nodes.generated.node_enums import (CMD_UTILITY, RTE_RELATION, PLAN_STMT_CACHE_GENERIC,
-    PLAN_STMT_CACHE_CUSTOM);
+from backend.nodes.generated.plannodes import (PlannedStmt, Plan, PlanInvalItem);
+from backend.nodes.generated.node_enums import (CMD_UTILITY, PLAN_STMT_CACHE_GENERIC, PLAN_STMT_CACHE_CUSTOM);
 from backend.executor.execnodes import (TupleDesc, ParamListInfo);
 from backend.executor.execScan import (ExecCleanTypeFromTL);
-from backend.catalog.generated.catalog_schema import (FirstUnpinnedObjectId);
-from backend.catalog.catxact import (catalogGeneration);
+from backend.catalog.catinval import (unpinnedObjectKey);
+from backend.catalog.catxact import (catalogGeneration, catalogChangedSince);
 from backend.utils.init.miscinit import (GetUserId);
 from backend.utils.misc.rls import (runningRowSecurity);
 from backend.utils.error.elog import (PgError, makeError);
@@ -127,8 +130,10 @@ pub class CachedPlanSource {
     pub var resultDesc: TupleDesc? = None;
     pub var queryList: list[Query] = [];
     pub var isValid: bool = false;
-    ## Whether a catalog change can make the queries stale.
-    pub var dependsOnCatalogs: bool = true;
+    ## The relations, functions and types whose change makes the queries or the generic plan stale
+    ## (relationOids, invalItems: catinval.loup's keys), and whether any catalog change does (a utility statement).
+    pub var dependsOn: list[int] = [];
+    pub var dependsOnAll: bool = true;
     pub var generation: int = 0;
     pub var searchPathAtAnalysis: list[int] = [];
     pub var gplan: CachedPlan? = None;
@@ -168,15 +173,16 @@ func StmtPlanRequiresRevalidation(ps: CachedPlanSource): bool {
     }
 }
 
-## Looks for something in an analyzed statement that a later catalog change could alter: a relation, a function,
-## operator or type that is not built in (what extract_query_dependencies records upstream).
+## extract_query_dependencies: the relations, functions, operators' functions and types of an analyzed statement that
+## a later catalog change could alter.
 class CatalogDependencyFinder : TreeWalker {
-    pub var found: bool = false;
+    pub var keys: list[int] = [];
+    ## A utility statement: anything may matter to it.
+    pub var all: bool = false;
     pub func constructor() { super(); }
 
-    modifier func note(b: bool): bool {
-        if (b) { self.found = true; }
-        return b;
+    modifier func note(key: int): void {
+        if (key != 0 and not self.keys.contains(key)) { self.keys.push(key); }
     }
 
     override pub modifier func visit(n: Node?): bool {
@@ -185,34 +191,49 @@ class CatalogDependencyFinder : TreeWalker {
         let t = node.tag;
         if (t == T_Query) {
             let q: Query = node as Query;
+            if (q.commandType == CMD_UTILITY) {
+                self.all = true;
+                return false;
+            }
             for (c in listCells(q.rtable)) {
                 let rte: RangeTblEntry = c! as RangeTblEntry;
-                if (rte.relid != 0 or rte.rtekind == RTE_RELATION) { return self.note(true); }
+                self.note(rte.relid);
             }
-            if (q.commandType == CMD_UTILITY) { return self.note(true); }
             var qr = false;
             safe { qr = query_tree_walker(q, edits: self, 0); }
             return qr;
         }
-        if (t == T_Const) { return false; }
+        if (t == T_Const) {
+            # the constant relation of nextval('seq') (fix_expr_common's ISREGCLASSCONST)
+            let c: Const = node as Const;
+            if ((c.consttype == REGCLASSOID or c.consttype == OIDOID) and not c.constisnull) {
+                self.note(readUnsigned(c.constvalue, 0, 4));
+            }
+            return false;
+        }
         if (t == T_FuncExpr) {
             let f: FuncExpr = node as FuncExpr;
-            if (f.funcid >= FirstUnpinnedObjectId) { return self.note(true); }
+            self.note(unpinnedObjectKey(f.funcid));
         } else if (t == T_OpExpr or t == T_DistinctExpr or t == T_NullIfExpr) {
             let o: OpExpr = node as OpExpr;
-            if (o.opno >= FirstUnpinnedObjectId) { return self.note(true); }
+            self.note(unpinnedObjectKey(o.opfuncid));
         } else if (t == T_ScalarArrayOpExpr) {
             let sa: ScalarArrayOpExpr = node as ScalarArrayOpExpr;
-            if (sa.opno >= FirstUnpinnedObjectId) { return self.note(true); }
+            self.note(unpinnedObjectKey(sa.opfuncid));
         } else if (t == T_Aggref) {
             let a: Aggref = node as Aggref;
-            if (a.aggfnoid >= FirstUnpinnedObjectId) { return self.note(true); }
+            self.note(unpinnedObjectKey(a.aggfnoid));
         } else if (t == T_WindowFunc) {
             let w: WindowFunc = node as WindowFunc;
-            if (w.winfnoid >= FirstUnpinnedObjectId) { return self.note(true); }
+            self.note(unpinnedObjectKey(w.winfnoid));
+        } else if (t == T_CoerceToDomain) {
+            let d: CoerceToDomain = node as CoerceToDomain;
+            self.note(unpinnedObjectKey(d.resulttype));
         } else if (t == T_Param or t == T_FieldSelect or t == T_FieldStore or t == T_RowExpr or t == T_CoerceViaIO
-            or t == T_ArrayCoerceExpr or t == T_ConvertRowtypeExpr or t == T_CoerceToDomain or t == T_RelabelType) {
-            if (exprType(n) >= FirstUnpinnedObjectId) { return self.note(true); }
+            or t == T_ArrayCoerceExpr or t == T_ConvertRowtypeExpr or t == T_RelabelType) {
+            var typid = 0;
+            safe { typid = exprType(n); }
+            self.note(unpinnedObjectKey(typid));
         }
         var r = false;
         safe { r = expression_tree_walker(n, edits: self); }
@@ -220,14 +241,26 @@ class CatalogDependencyFinder : TreeWalker {
     }
 }
 
-safe func queriesDependOnCatalogs(queries: list[Query]): bool {
-    for (q in queries) {
-        var f = CatalogDependencyFinder();
-        let n: Node? = Some(q);
-        f.visit(n);
-        if (f.found) { return true; }
+## What plan `p` depends on beyond its queries: the relations of its own range table (partitions) and the functions
+## inlined into it (PlannedStmt.relationOids, invalItems), added to `keys`.
+pub safe func addPlanDependencies(p: PlannedStmt, edits keys: list[int]): void {
+    for (o in listInts(p.relationOids)) { if (not keys.contains(o)) { keys.push(o); } }
+    for (c in listCells(p.invalItems)) {
+        let item: PlanInvalItem = c! as PlanInvalItem;
+        if (not keys.contains(item.hashValue)) { keys.push(item.hashValue); }
     }
-    return false;
+}
+
+## Adds what the analyzed query `q` depends on to `keys` (catinval.loup's keys); false when any catalog change may
+## matter to it. To be asked before the query is planned, which changes it.
+pub safe func addQueryDependencies(q: Query, edits keys: list[int]): bool {
+    var f = CatalogDependencyFinder();
+    f.keys = keys;
+    let n: Node? = Some(q);
+    f.visit(n);
+    let found = f.keys;
+    for (k in found) { if (not keys.contains(k)) { keys.push(k); } }
+    return not f.all;
 }
 
 ## CompleteCachedPlan: the analyzed queries, parameter types and result description (fixed_result).
@@ -242,8 +275,26 @@ pub safe func CompleteCachedPlan(ps: CachedPlanSource, queries: list[Query], par
     p.generation = catalogGeneration();
     p.searchPathAtAnalysis = hooks.searchPath();
     noteRowSecurity(p, queries);
-    p.dependsOnCatalogs = queriesDependOnCatalogs(queries);
+    noteDependencies(p, queries);
     p.isValid = true;
+}
+
+## extract_query_dependencies' result, kept with the plan source.
+safe func noteDependencies(ps: CachedPlanSource, queries: list[Query]): void {
+    var p = ps;
+    var keys: list[int] = [];
+    p.dependsOnAll = false;
+    for (q in queries) { if (not addQueryDependencies(q, edits: keys)) { p.dependsOnAll = true; } }
+    p.dependsOn = keys;
+}
+
+## Whether something the plan source uses changed since its queries were analyzed.
+safe func dependenciesChanged(ps: CachedPlanSource): bool {
+    var p = ps;
+    let now = catalogGeneration();
+    if (p.generation == now) { return false; }
+    if (p.dependsOnAll or catalogChangedSince(p.dependsOn, p.generation)) { return true; }
+    return false;
 }
 
 ## The row-level security state the queries were rewritten in.
@@ -303,7 +354,7 @@ pub safe func RevalidateCachedQuery(ps: CachedPlanSource, hooks: PlanCacheHooks)
     if (not StmtPlanRequiresRevalidation(ps)) { return false; }
     var p = ps;
     if (p.isValid and not sameOids(p.searchPathAtAnalysis, hooks.searchPath())) { p.isValid = false; }
-    if (p.isValid and p.dependsOnCatalogs and p.generation != catalogGeneration()) { p.isValid = false; }
+    if (p.isValid and dependenciesChanged(p)) { p.isValid = false; }
     if (p.isValid and p.dependsOnRLS and
         (p.rewriteRoleId != GetUserId() or p.rewriteRowSecurity != runningRowSecurity())) {
         p.isValid = false;
@@ -342,7 +393,7 @@ pub safe func RevalidateCachedQuery(ps: CachedPlanSource, hooks: PlanCacheHooks)
     p.generation = curGen;
     p.searchPathAtAnalysis = hooks.searchPath();
     noteRowSecurity(p, queries);
-    p.dependsOnCatalogs = queriesDependOnCatalogs(queries);
+    noteDependencies(p, queries);
     p.isValid = true;
     return true;
 }
@@ -391,6 +442,12 @@ safe func BuildCachedPlan(ps: CachedPlanSource, boundParams: ParamListInfo?, isC
     for (p in stmts) {
         var s = p;
         s.planOrigin = origin;
+    }
+    if (not ps.dependsOnAll) {
+        var source = ps;
+        var keys = source.dependsOn;
+        for (p in stmts) { addPlanDependencies(p, edits: keys); }
+        source.dependsOn = keys;
     }
     var dependsOnRole = ps.dependsOnRLS;
     for (p in stmts) { if (p.commandType != CMD_UTILITY and p.dependsOnRole) { dependsOnRole = true; } }

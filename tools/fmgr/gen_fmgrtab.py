@@ -55,7 +55,7 @@ FMGR = os.path.join(UTILS, "fmgr")
 FAMILIES = [
     ("int", ["bool", "int", "int8", "oid", "oid8", "xid", "pg_lsn", "backend.access.transam.xlogfuncs"]),
     ("float", ["float", "pseudorandomfuncs"]),
-    ("text", ["varlena", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
+    ("text", ["varlena", "varlena_variadic", "varchar", "name", "char", "oracle_compat", "quote", "cryptohashfuncs", "version",
               "backend.utils.mb.mbutils_sql", "pseudotypes", "ascii"]),
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting", "datetime_zones"]),
@@ -137,6 +137,9 @@ ARG = {
     "Interval": "datumInterval(fc.argref[{i}])",
     "TimeTzADT": "datumTimeTz(fc.argref[{i}])",
 }
+
+# the vector types, whose arguments are checked (check_valid_oidvector), and their element types
+VECTOR_ELEMS = {"oidvector": 26, "int2vector": 21}
 
 # Loup result type -> statements returning value {v} from the adapter
 RET = {
@@ -502,7 +505,11 @@ def plan(proc, fn, types, family=None):
             args.append("b{}".format(i))
             bound_bytes.append(i)
         else:
-            args.append(ARG[ptype].format(i=i))
+            sqltype = proc.argtypes[i] if i < len(proc.argtypes) else None
+            if ptype == "list[int]" and sqltype in VECTOR_ELEMS:
+                args.append("datumVector(fc.argref[{}], {})".format(i, VECTOR_ELEMS[sqltype]))
+            else:
+                args.append(ARG[ptype].format(i=i))
         i += 1
     call = "{}({})".format(name, ", ".join(args))
     inner = result_inner(ret)
@@ -571,7 +578,7 @@ def emit_family(family, modules, adapters, natives):
     w("# the result (backend.utils.fmgr.fmgrapi has the convention).")
     w("")
     w("from backend.utils.fmgr.datum import (Datum, BoolGetDatum, datumText, datumBytes, datumIntArray, "
-      "datumTextArray, datumNumeric, intArrayDatum, textArrayDatum);")
+      "datumVector, datumTextArray, datumNumeric, intArrayDatum, textArrayDatum);")
     w("from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FmgrAdapter, fmgrError, argOptText, "
       "argOptWord, argOptNumeric, variadicTexts);")
     w("from common.ryu_common import (double_to_bits, bits_to_double, float_to_bits, bits_to_float);")

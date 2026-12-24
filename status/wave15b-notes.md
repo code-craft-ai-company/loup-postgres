@@ -26,6 +26,21 @@ so partial aggregation, COPY tests and everything that reads `pg_stat_*` are lef
 `tests/harness/tools/diff_plan.py` compares our planner with the reference's over captured queries:
 1,200 serial plans and 7,084 parallel plans are the same, except 25 with ctid ranges on system catalogs (ours have no pages).
 
+## Fixes after the first full regress run (2026-12-24)
+The whole upstream schedule on a native server built from 753c742 had 156 of 242 tests without a difference. The causes that
+do not belong to waves 14o, 14p and 14q were fixed; checked by the front end, to be verified with the next native build:
+- **Plans depend on what they use.** A cached plan (prepared statement, PL/pgSQL, SQL function) is made again only when one of
+  its relations, functions or types changed (`catalog/catinval.loup`), not at every catalog change.
+- **Altered row types.** A composite value carries the version of its row type; rows, JSON and record input, SQL functions and
+  PL/pgSQL records stamp values with the version they were set up with (upstream's README.attver.md).
+- **The builtin collation provider** (part of E09.20): C.UTF-8 and pg_unicode_fast, with full case mapping
+  (`common/unicode_case.loup`, tables from `tools/unicode/gen_case_tables.py`).
+- **System catalog constraints** in pg_constraint (`bin/initdb/system_constraints.loup`).
+- CLUSTER chooses between sort and index scan as upstream does; BRIN summaries are compressed; `parallel_workers` and
+  tablespace page costs reach the planner; local buffers have a pin limit; the pending `pg_temp` in `current_schema()`.
+- Privileges of views, row security across partitions, RETURNING OLD, MERGE row counts, partition pruning at executor start,
+  EXPLAIN EXECUTE and GENERIC_PLAN, VARIADIC concat/format, `ALTER TYPE ... SET` keeping a domain's dependencies.
+
 ## To run after a native build
 - regress: explain, select_parallel, write_parallel, partition_prune, join_hash, window, tuplesort, privileges, guc, vacuum.
 - isolation: deadlock-parallel, rowtypes-alter, partition-concurrent-attach.
