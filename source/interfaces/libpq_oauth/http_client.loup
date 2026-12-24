@@ -1,0 +1,598 @@
+@mode(host.dual)
+
+# One HTTP request at a time over a socket that does not block, with TLS for https: what the OAuth flow needs of
+# libcurl. No redirections are followed and no proxy is used; each request has its own connection.
+
+from common.wchar_width import (utf8BytesOf);
+from interfaces.libpq.fe_secure_openssl import (ClientStore, ClientTlsHooks, GEN_DNS, GEN_IPADD, OID_SUBJECT_ALT_NAME,
+    wildcard_certificate_match);
+from interfaces.libpq.libpq_int import (LPQ_EAGAIN, LPQ_EINPROGRESS, LPQ_EINTR, LibpqSockets, PGINVALID_SOCKET,
+    PGRES_POLLING_FAILED, PGRES_POLLING_OK, PGRES_POLLING_READING, PGRES_POLLING_WRITING, SockAddr, textOfBytes);
+from port.tls.client import (TlsClient);
+from port.tls.der import (derAt, derContent, derItems);
+from port.tls.handshake import (TlsConfig, TlsHooks);
+from port.tls.session import (TLS12, TLS13);
+from port.tls.x509 import (Certificate);
+from port.tls.x509_name import (commonName);
+
+const STEP_CONNECT: int = 0;
+const STEP_CONNECTING: int = 1;
+const STEP_HANDSHAKE: int = 2;
+const STEP_SEND: int = 3;
+const STEP_RECEIVE: int = 4;
+const STEP_DONE: int = 5;
+
+const SYSTEM_CA_FILE: string = "/etc/ssl/certs/ca-certificates.crt";
+const SYSTEM_CA_PATH: string = "/etc/ssl/certs";
+
+const MAX_HEADER_BYTES: int = 307200;
+
+## The parts of a URL; `problem` when there is something wrong with it.
+pub class HttpUrl {
+    pub var secure: bool = false;
+    pub var host: string = "";
+    pub var port: int = 0;
+    ## Did the URL have a port of its own?
+    pub var hasPort: bool = false;
+    pub var path: string = "/";
+    pub var problem: string = "";
+
+    pub func constructor(url: string) {
+        var rest = url;
+        let at = url.indexOf("://");
+        let scheme = url.substring(0, if (at < 0) { 0 } else { at }).toLowerCase();
+        if (scheme != "http" and scheme != "https") {
+            self.problem = "Unsupported protocol";
+            return;
+        }
+        self.secure = scheme == "https";
+        self.port = if (self.secure) { 443 } else { 80 };
+        rest = url.substring(at + 3, url.length());
+        # the authority ends at the path, the query or the fragment
+        var end = rest.length();
+        for (mark in ["/", "?", "#"]) {
+            let i = rest.indexOf(mark);
+            if (i >= 0 and i < end) { end = i; }
+        }
+        var authority = rest.substring(0, end);
+        var tail = rest.substring(end, rest.length());
+        let hash = tail.indexOf("#");
+        if (hash >= 0) { tail = tail.substring(0, hash); }
+        if (not tail.startsWith("/")) { tail = "/" + tail; }
+        self.path = tail;
+        let user = authority.indexOf("@");
+        if (user >= 0) { authority = authority.substring(user + 1, authority.length()); }
+        var after = "";
+        if (authority.startsWith("[")) {
+            let close = authority.indexOf("]");
+            if (close < 0) {
+                self.problem = "URL using bad/illegal format or missing URL";
+                return;
+            }
+            self.host = authority.substring(1, close);
+            after = authority.substring(close + 1, authority.length());
+        } else {
+            let colon = authority.indexOf(":");
+            self.host = authority;
+            if (colon >= 0) {
+                self.host = authority.substring(0, colon);
+                after = authority.substring(colon, authority.length());
+            }
+        }
+        if (after.length() > 1) {
+            let n = httpDecimalOf(after.substring(1, after.length()));
+            if (not after.startsWith(":") or n < 0 or n > 65535) {
+                self.problem = "URL using bad/illegal format or missing URL";
+                return;
+            }
+            self.port = n;
+            self.hasPort = true;
+        }
+        if (self.host == "") { self.problem = "URL using bad/illegal format or missing URL"; }
+    }
+
+    ## The value of the header Host.
+    pub func hostHeader(): string {
+        var h = self.host;
+        if (h.contains(":")) { h = "[" + h + "]"; }
+        if (self.hasPort) { h = h + ":" + self.port.to_string(); }
+        return h;
+    }
+}
+
+## A number without sign; -1 for something else.
+func httpDecimalOf(s: string): int {
+    let n = s.byteLength();
+    if (n == 0 or n > 15) { return -1; }
+    var v = 0;
+    for (i in 0..n) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+    }
+    return v;
+}
+
+## A hexadecimal number up to a ";" or a blank; -1 for something else.
+func chunkSizeOf(s: string): int {
+    var v = 0;
+    var digits = 0;
+    let n = s.byteLength();
+    for (i in 0..n) {
+        let c = s.byteAt(i) as int;
+        var d = -1;
+        if (c >= 48 and c <= 57) { d = c - 48; }
+        if (c >= 65 and c <= 70) { d = c - 55; }
+        if (c >= 97 and c <= 102) { d = c - 87; }
+        if (d < 0) {
+            if (c == 59 or c == 32 or c == 9) { break; }
+            return -1;
+        }
+        v = v * 16 + d;
+        digits = digits + 1;
+        if (digits > 12) { return -1; }
+    }
+    if (digits == 0) { return -1; }
+    return v;
+}
+
+## Does the certificate name the host? (RFC 6125: the common name counts only without a name of the host's kind.)
+safe func certificateNames(cert: Certificate, host: string, address: list[int]): bool {
+    var wanted = GEN_DNS;
+    if (address.length() > 0) { wanted = GEN_IPADD; }
+    var seen = false;
+    let exts = cert.extensions;
+    for (x in exts) {
+        if (x.oid != OID_SUBJECT_ALT_NAME) { continue; }
+        let v = x.value;
+        for (n in derItems(v, derAt(v, 0, v.length()))) {
+            if (n.tag != wanted) { continue; }
+            seen = true;
+            let data = derContent(v, n);
+            if (wanted == GEN_IPADD) {
+                if (data == address) { return true; }
+            } else if (nameIsHost(data, host)) {
+                return true;
+            }
+        }
+    }
+    if (seen or address.length() > 0) { return false; }
+    match (commonName(cert.subject)) {
+        Some(cn) => { return nameIsHost(cn, host); }
+        None => { return false; }
+    }
+}
+
+func nameIsHost(data: list[int], host: string): bool {
+    if (data.contains(0)) { return false; }
+    let name = textOfBytes(data, 0, data.length());
+    return name.toLowerCase() == host.toLowerCase() or wildcard_certificate_match(name, host);
+}
+
+## A request and its response.
+pub class HttpRequest {
+    let io: LibpqSockets;
+    let url: HttpUrl;
+    let caFile: string;
+    let limit: int;
+    let trace: bool;
+
+    var step: int = STEP_CONNECT;
+    ## The connection's socket, to be polled.
+    pub var sock: int = PGINVALID_SOCKET;
+    var addrs: list[SockAddr] = [];
+    var addrAt: int = -1;
+    var tls: list[TlsClient] = [];
+    # the bytes to send for this step, from `outAt` on
+    var out: list[int] = [];
+    var outAt: int = 0;
+    let message: list[int];
+
+    # the response so far
+    var inBytes: list[int] = [];
+    var headersDone: bool = false;
+    var chunked: bool = false;
+    var bodyLength: int = -1;
+    var bodyAt: int = 0;
+    pub var status: int = 0;
+    pub var contentType: Option[string] = None;
+    pub var body: list[int] = [];
+
+    ## curl_easy_strerror's text, and what the error buffer would hold.
+    pub var problem: string = "";
+    pub var detail: string = "";
+
+    ## `authorization` is the header's value, "" for none; `form` the body of a POST, None for a GET.
+    pub func constructor(io: LibpqSockets, url: string, authorization: string, form: Option[string], caFile: string,
+            limit: int, trace: bool) {
+        self.io = io;
+        self.url = HttpUrl(url);
+        self.caFile = caFile;
+        self.limit = limit;
+        self.trace = trace;
+        var method = "GET ";
+        if (form != None) { method = "POST "; }
+        var text = method + self.url.path + " HTTP/1.1\r\nHost: " + self.url.hostHeader() + "\r\n";
+        if (authorization != "") { text = text + "Authorization: " + authorization + "\r\n"; }
+        text = text + "Connection: close\r\n";
+        match (form) {
+            Some(posted) => {
+                let content: string = posted;
+                text = text + "Content-Length: " + content.byteLength().to_string() +
+                    "\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n" + content;
+            }
+            None => { text = text + "\r\n"; }
+        }
+        self.message = utf8BytesOf(text);
+    }
+
+    modifier func fail(problem: string, detail: string): int {
+        self.problem = problem;
+        self.detail = detail;
+        self.close();
+        return PGRES_POLLING_FAILED;
+    }
+
+    pub modifier func close(): void {
+        if (self.sock != PGINVALID_SOCKET) { safe { var io = self.io; io.close(self.sock); } }
+        self.sock = PGINVALID_SOCKET;
+    }
+
+    ## Prints a part of the conversation, as debug_callback does.
+    func show(prefix: string, data: list[int]): void {
+        if (not self.trace) { return; }
+        let hex = "0123456789ABCDEF";
+        var out: list[int] = [];
+        let lead = utf8BytesOf("[libcurl] " + prefix + " ");
+        var fresh = true;
+        for (c in data) {
+            if (fresh) { for (b in lead) { out.push(b); } }
+            fresh = false;
+            if (c >= 32 and c <= 126) {
+                out.push(c);
+            } else if (c != 13 and c != 10) {
+                for (b in [60, hex.byteAt(c >> 4) as int, hex.byteAt(c & 15) as int, 62]) { out.push(b); }
+            }
+            if (c == 10) {
+                out.push(10);
+                fresh = true;
+            }
+        }
+        if (not fresh) { out.push(10); }
+        let io = self.io;
+        io.warn(bytesFromInts(out).toString());
+    }
+
+    ## Goes on as far as it can: PGRES_POLLING_OK with the whole response, PGRES_POLLING_FAILED, or what to wait for on
+    ## `sock`.
+    pub safe modifier func drive(): int {
+        while (true) {
+            var r = PGRES_POLLING_OK;
+            if (self.step == STEP_CONNECT) {
+                r = self.connect();
+            } else if (self.step == STEP_CONNECTING) {
+                r = self.connected();
+            } else if (self.step == STEP_HANDSHAKE) {
+                r = self.handshake();
+            } else if (self.step == STEP_SEND) {
+                r = self.sendMessage();
+            } else if (self.step == STEP_RECEIVE) {
+                r = self.receive();
+            } else {
+                return PGRES_POLLING_OK;
+            }
+            if (r != PGRES_POLLING_OK) { return r; }
+        }
+    }
+
+    ## Starts to connect to the next address.
+    safe modifier func connect(): int {
+        var io = self.io;
+        if (self.addrAt < 0) {
+            if (self.url.problem != "") { return self.fail(self.url.problem, ""); }
+            let found = io.lookup(self.url.host, self.url.port, false);
+            self.addrs = found.addrs;
+            if (self.addrs.length() == 0) {
+                return self.fail("Couldn't resolve host name", "Could not resolve host: " + self.url.host);
+            }
+        }
+        self.close();
+        self.addrAt = self.addrAt + 1;
+        if (self.addrAt >= self.addrs.length()) {
+            return self.fail("Couldn't connect to server", "Failed to connect to " + self.url.host + " port " +
+                self.url.port.to_string() + ": Couldn't connect to server");
+        }
+        let addr = self.addrs[self.addrAt];
+        let fd = io.open(addr.family);
+        # the next address may do
+        if (fd < 0) { return PGRES_POLLING_OK; }
+        self.sock = fd;
+        let r = io.connect(fd, addr);
+        if (r == 0 or r == -LPQ_EINPROGRESS or r == -LPQ_EINTR) { self.step = STEP_CONNECTING; }
+        return PGRES_POLLING_OK;
+    }
+
+    safe modifier func connected(): int {
+        var io = self.io;
+        if (io.poll(self.sock, false, true, 0) == 0) { return PGRES_POLLING_WRITING; }
+        if (io.pendingError(self.sock) != 0) {
+            self.step = STEP_CONNECT;
+            return PGRES_POLLING_OK;
+        }
+        if (not self.url.secure) {
+            self.show(">", self.message);
+            self.out = self.message;
+            self.step = STEP_SEND;
+            return PGRES_POLLING_OK;
+        }
+        let problem = self.startTls();
+        if (problem != "") {
+            return self.fail("Problem with the SSL CA cert (path? access rights?)",
+                "error setting certificate file: " + self.caFile);
+        }
+        self.step = STEP_HANDSHAKE;
+        return PGRES_POLLING_OK;
+    }
+
+    safe modifier func startTls(): string {
+        let io = self.io;
+        var store = ClientStore(io);
+        var file = self.caFile;
+        if (file == "") {
+            file = SYSTEM_CA_FILE;
+            store.certDirectories = [SYSTEM_CA_PATH];
+        }
+        match (store.fileText(file)) {
+            Some(text) => {
+                let why = store.addPem(text);
+                if (why != "" and self.caFile != "") { return why; }
+            }
+            None => { if (self.caFile != "") { return "no file"; } }
+        }
+        var config = TlsConfig();
+        config.minVersion = TLS12;
+        config.maxVersion = TLS13;
+        config.trust = store;
+        config.verify = true;
+        if (self.hostAddress().length() == 0) { config.serverName = self.url.host; }
+        config.alpn = ["http/1.1"];
+        let hooks: TlsHooks = ClientTlsHooks(io);
+        let client = TlsClient(config, hooks);
+        client.start();
+        self.tls = [client];
+        return "";
+    }
+
+    ## The host as an address, [] for a name.
+    safe func hostAddress(): list[int] {
+        var io = self.io;
+        let found = io.lookup(self.url.host, 0, true);
+        let all = found.addrs;
+        if (all.length() == 0) { return []; }
+        return all[0].ip;
+    }
+
+    ## Sends what is in `out`.
+    safe modifier func flush(): int {
+        var io = self.io;
+        while (self.outAt < self.out.length()) {
+            let out = self.out;
+            let r = io.send(self.sock, out, self.outAt, out.length() - self.outAt);
+            if (r == -LPQ_EINTR) { continue; }
+            if (r == -LPQ_EAGAIN) { return PGRES_POLLING_WRITING; }
+            if (r < 0) { return self.fail("Failed sending data to the peer", "Send failure"); }
+            self.outAt = self.outAt + r;
+        }
+        self.out = [];
+        self.outAt = 0;
+        return PGRES_POLLING_OK;
+    }
+
+    ## Reads into `data`: PGRES_POLLING_OK, with nothing at the end of the stream or after a failure of the network.
+    safe modifier func read(edits data: list[int]): int {
+        var io = self.io;
+        while (true) {
+            let r = io.recv(self.sock, edits: data, 65536);
+            if (r == -LPQ_EINTR) { continue; }
+            if (r == -LPQ_EAGAIN) { return PGRES_POLLING_READING; }
+            return PGRES_POLLING_OK;
+        }
+    }
+
+    ## CURLE_PEER_FAILED_VERIFICATION or CURLE_SSL_CONNECT_ERROR.
+    modifier func tlsFailure(why: string): int {
+        let mark = "certificate verify failed";
+        if (why.startsWith(mark)) {
+            var reason = why.substring(mark.length(), why.length()).trim();
+            if (reason.startsWith("(") and reason.endsWith(")")) { reason = reason.substring(1, reason.length() - 1); }
+            if (reason.startsWith(": ")) { reason = reason.substring(2, reason.length()); }
+            return self.fail("SSL peer certificate or SSH remote key was not OK", "SSL certificate problem: " + reason);
+        }
+        return self.fail("SSL connect error", why);
+    }
+
+    safe modifier func handshake(): int {
+        let client = self.tls[0];
+        let s = client.s;
+        while (true) {
+            let more = s.takeOutput();
+            var out = self.out;
+            for (x in more) { out.push(x); }
+            self.out = out;
+            let w = self.flush();
+            if (s.failure != "") { return self.tlsFailure(s.failure); }
+            if (w != PGRES_POLLING_OK) { return w; }
+            if (s.handshakeDone) { break; }
+            var data: list[int] = [];
+            let r = self.read(edits: data);
+            if (r != PGRES_POLLING_OK) { return r; }
+            if (data.length() == 0) { return self.fail("SSL connect error", "OpenSSL SSL_connect: SSL_ERROR_SYSCALL"); }
+            client.feed(data);
+        }
+        let peer = client.peer;
+        if (peer.length() == 0 or not certificateNames(peer[0], self.url.host, self.hostAddress())) {
+            return self.fail("SSL peer certificate or SSH remote key was not OK",
+                "SSL: no alternative certificate subject name matches target host name '" + self.url.host + "'");
+        }
+        self.show(">", self.message);
+        s.write(self.message);
+        self.out = s.takeOutput();
+        self.step = STEP_SEND;
+        return PGRES_POLLING_OK;
+    }
+
+    safe modifier func sendMessage(): int {
+        let w = self.flush();
+        if (w == PGRES_POLLING_OK) { self.step = STEP_RECEIVE; }
+        return w;
+    }
+
+    safe modifier func receive(): int {
+        while (true) {
+            var data: list[int] = [];
+            let r = self.read(edits: data);
+            if (r != PGRES_POLLING_OK) { return r; }
+            var ended = data.length() == 0;
+            if (self.tls.length() > 0) {
+                let client = self.tls[0];
+                let s = client.s;
+                if (not ended) { client.feed(data); }
+                data = s.takePlain();
+                if (s.failure != "") { return self.fail("Failure when receiving data from the peer", s.failure); }
+                if (s.closed) { ended = true; }
+            }
+            self.show("<", data);
+            var all = self.inBytes;
+            self.inBytes = [];
+            for (x in data) { all.push(x); }
+            self.inBytes = all;
+            if (not self.headersDone) {
+                if (not self.takeHeaders()) { return PGRES_POLLING_FAILED; }
+            }
+            if (self.headersDone) {
+                let done = self.takeBody(ended);
+                if (done != PGRES_POLLING_READING) { return done; }
+            }
+            if (ended) {
+                if (self.inBytes.length() == 0) {
+                    return self.fail("Server returned nothing (no headers, no data)", "Empty reply from server");
+                }
+                return self.fail("Transferred a partial file", "transfer closed with outstanding read data remaining");
+            }
+        }
+    }
+
+    ## Reads the status line and the headers when they are all there. False on failure.
+    modifier func takeHeaders(): bool {
+        while (true) {
+            let b = self.inBytes;
+            var end = -1;
+            for (var i = 3; i < b.length(); i = i + 1) {
+                if (b[i] == 10 and b[i - 1] == 13 and b[i - 2] == 10 and b[i - 3] == 13) {
+                    end = i + 1;
+                    break;
+                }
+            }
+            if (end < 0) {
+                if (b.length() <= MAX_HEADER_BYTES) { return true; }
+                self.fail("Failure when receiving data from the peer", "Too large response headers");
+                return false;
+            }
+            let lines = textOfBytes(b, 0, end).split("\r\n");
+            let words = lines[0].split(" ");
+            var code = -1;
+            if (words.length() > 1 and words[0].startsWith("HTTP/1.")) { code = httpDecimalOf(words[1]); }
+            if (code < 0) {
+                self.fail("Unsupported protocol", "Received HTTP/0.9 when not allowed");
+                return false;
+            }
+            if (code >= 100 and code < 200) {
+                # an interim response
+                self.inBytes = b.slice(end, b.length());
+                continue;
+            }
+            self.status = code;
+            self.readFields(lines);
+            self.bodyAt = end;
+            self.headersDone = true;
+            return true;
+        }
+    }
+
+    modifier func readFields(lines: list[string]): void {
+        for ((i, l) in lines.enumerate()) {
+            let colon = l.indexOf(":");
+            if (i == 0 or colon < 0) { continue; }
+            let name = l.substring(0, colon).toLowerCase();
+            let value = l.substring(colon + 1, l.length()).trim();
+            if (name == "content-type") { self.contentType = Some(value); }
+            if (name == "content-length") { self.bodyLength = httpDecimalOf(value); }
+            if (name == "transfer-encoding" and value.toLowerCase().endsWith("chunked")) { self.chunked = true; }
+        }
+    }
+
+    ## Takes n bytes of the body from `at`. False when there are too many.
+    modifier func keep(at: int, n: int): bool {
+        if (self.body.length() + n > self.limit) {
+            self.fail("response is too large", "");
+            return false;
+        }
+        let b = self.inBytes;
+        var body = self.body;
+        self.body = [];
+        for (var i = at; i < at + n; i = i + 1) { body.push(b[i]); }
+        self.body = body;
+        return true;
+    }
+
+    ## PGRES_POLLING_READING when more is to come.
+    modifier func takeBody(ended: bool): int {
+        if (self.chunked) { return self.takeChunks(); }
+        let have = self.inBytes.length() - self.bodyAt;
+        var take = have;
+        if (self.bodyLength >= 0 and take > self.bodyLength) { take = self.bodyLength; }
+        if (take > self.limit) {
+            self.keep(self.bodyAt, take);
+            return PGRES_POLLING_FAILED;
+        }
+        let whole = (self.bodyLength >= 0 and have >= self.bodyLength) or (self.bodyLength < 0 and ended) or
+            self.status == 204 or self.status == 304;
+        if (not whole) { return PGRES_POLLING_READING; }
+        self.keep(self.bodyAt, take);
+        self.close();
+        self.step = STEP_DONE;
+        return PGRES_POLLING_OK;
+    }
+
+    modifier func takeChunks(): int {
+        while (true) {
+            let b = self.inBytes;
+            var eol = -1;
+            for (var i = self.bodyAt; i + 1 < b.length(); i = i + 1) {
+                if (b[i] == 13 and b[i + 1] == 10) {
+                    eol = i;
+                    break;
+                }
+            }
+            if (eol < 0) { return PGRES_POLLING_READING; }
+            let size = chunkSizeOf(textOfBytes(b, self.bodyAt, eol));
+            if (size < 0) {
+                return self.fail("Failure when receiving data from the peer",
+                    "Malformed encoding found in chunked-encoding");
+            }
+            if (size == 0) {
+                # (trailers are not looked at)
+                self.close();
+                self.step = STEP_DONE;
+                return PGRES_POLLING_OK;
+            }
+            if (size > self.limit) {
+                self.fail("response is too large", "");
+                return PGRES_POLLING_FAILED;
+            }
+            if (b.length() < eol + 2 + size + 2) { return PGRES_POLLING_READING; }
+            if (not self.keep(eol + 2, size)) { return PGRES_POLLING_FAILED; }
+            self.bodyAt = eol + 2 + size + 2;
+        }
+    }
+}

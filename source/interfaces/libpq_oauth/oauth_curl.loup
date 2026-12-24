@@ -1,0 +1,638 @@
+@mode(host.dual)
+
+# The builtin OAuth flow, Device Authorization (RFC 8628): the provider's endpoints from its discovery document, a code
+# for the user to enter in a browser, and asking for the token until the user has done so.
+# Upstream: src/interfaces/libpq-oauth/oauth-curl.c. It does HTTP itself (http_client.loup) in place of libcurl.
+
+from common.jsonapi import (JSON_SEM_ACTION_FAILED, JSON_SUCCESS, JSON_TOKEN_ARRAY_START, JSON_TOKEN_NUMBER,
+    JSON_TOKEN_STRING, json_errdetail, makeJsonLexContext);
+from common.jsonapi_sem import (JsonSemHandler, pg_parse_json_sem);
+from common.wchar import (pgUtf8Verifystr);
+from common.wchar_width import (utf8BytesOf);
+from interfaces.libpq.libpq_int import (LibpqSockets, OAuthBearerRequest, OAuthDevicePrompt, OAuthFlow,
+    PGINVALID_SOCKET, PGRES_POLLING_FAILED, PGRES_POLLING_OK, PGRES_POLLING_READING, PGconn, authDataHooks);
+from interfaces.libpq.oauth_debug import (OAUTHDEBUG_CALL_COUNT, OAUTHDEBUG_UNSAFE_DOS_ENDPOINT, OAUTHDEBUG_UNSAFE_HTTP,
+    OAUTHDEBUG_UNSAFE_TRACE, oauth_parse_debug_flags);
+from interfaces.libpq_oauth.http_client import (HttpRequest);
+
+const MAX_OAUTH_RESPONSE_SIZE: int = 262144;
+const MAX_OAUTH_NESTING_LEVEL: int = 16;
+const INT32_MAX: int = 2147483647;
+const INT32_MIN: int = -2147483648;
+
+const OAUTH_STEP_INIT: int = 0;
+const OAUTH_STEP_DISCOVERY: int = 1;
+const OAUTH_STEP_DEVICE_AUTHORIZATION: int = 2;
+const OAUTH_STEP_TOKEN_REQUEST: int = 3;
+const OAUTH_STEP_WAIT_INTERVAL: int = 4;
+
+const OAUTH_GRANT_TYPE_DEVICE_CODE: string = "urn:ietf:params:oauth:grant-type:device_code";
+
+# ---------------------------------------------------------------- JSON
+
+## json_field: a member of the object that is wanted. Two names may share a `slot`.
+struct JsonField {
+    name: string;
+    kind: int;
+    slot: int;
+    required: bool;
+}
+
+## parse_oauth_json's callbacks: the values of the fields, by their slots.
+class FieldReader : JsonSemHandler {
+    let fields: list[JsonField];
+    pub var problem: string = "";
+    pub var values: list[Option[string]] = [];
+    ## Which slots of an array have been seen.
+    pub var arrays: list[bool] = [];
+    var nested: int = 0;
+    var active: int = -1;
+
+    pub func constructor(fields: list[JsonField]) {
+        super();
+        self.fields = fields;
+        for (f in fields) {
+            self.values.push(None);
+            self.arrays.push(false);
+        }
+    }
+
+    modifier func fail(message: string): int {
+        self.problem = message;
+        return JSON_SEM_ACTION_FAILED;
+    }
+
+    ## report_type_mismatch.
+    modifier func mismatch(): int {
+        let f = self.fields[self.active];
+        var what = "a string";
+        if (f.kind == JSON_TOKEN_NUMBER) { what = "a number"; }
+        if (f.kind == JSON_TOKEN_ARRAY_START) { what = "an array of strings"; }
+        return self.fail("field \"" + f.name + "\" must be " + what);
+    }
+
+    modifier func enter(): int {
+        self.nested = self.nested + 1;
+        if (self.nested > MAX_OAUTH_NESTING_LEVEL) { return self.fail("JSON is too deeply nested"); }
+        return JSON_SUCCESS;
+    }
+
+    override pub modifier func objectStart(): int {
+        # Currently, none of the fields we're interested in can be or contain objects
+        if (self.active >= 0) { return self.mismatch(); }
+        return self.enter();
+    }
+
+    override pub modifier func objectEnd(): int {
+        self.nested = self.nested - 1;
+        return JSON_SUCCESS;
+    }
+
+    override pub modifier func fieldStart(fname: string, isnull: bool): int {
+        # We care only about the top-level fields
+        if (self.nested != 1) { return JSON_SUCCESS; }
+        for ((i, f) in self.fields.enumerate()) {
+            if (f.name != fname) { continue; }
+            # We don't allow duplicate field names; error out if the target has already been set
+            if (self.values[f.slot] != None or self.arrays[f.slot]) {
+                return self.fail("field \"" + f.name + "\" is duplicated");
+            }
+            self.active = i;
+            break;
+        }
+        return JSON_SUCCESS;
+    }
+
+    override pub modifier func arrayStart(): int {
+        if (self.nested == 0) { return self.fail("top-level element must be an object"); }
+        if (self.active >= 0) {
+            # The arrays we care about must not have arrays as values
+            if (self.fields[self.active].kind != JSON_TOKEN_ARRAY_START or self.nested > 1) { return self.mismatch(); }
+        }
+        return self.enter();
+    }
+
+    override pub modifier func arrayEnd(): int {
+        self.active = -1;
+        self.nested = self.nested - 1;
+        return JSON_SUCCESS;
+    }
+
+    override pub modifier func scalar(token: string, tokentype: int): int {
+        if (self.nested == 0) { return self.fail("top-level element must be an object"); }
+        if (self.active < 0) { return JSON_SUCCESS; }
+        let f = self.fields[self.active];
+        if (f.kind == JSON_TOKEN_ARRAY_START) {
+            # Are we actually inside an array? Currently, arrays can only contain strings
+            if (self.nested < 2 or tokentype != JSON_TOKEN_STRING) { return self.mismatch(); }
+            self.arrays[f.slot] = true;
+            return JSON_SUCCESS;
+        }
+        if (tokentype != f.kind) { return self.mismatch(); }
+        self.values[f.slot] = Some(token);
+        self.active = -1;
+        return JSON_SUCCESS;
+    }
+}
+
+func jsonTextField(name: string, slot: int, required: bool): JsonField {
+    return JsonField(name = name, kind = JSON_TOKEN_STRING, slot = slot, required = required);
+}
+
+func jsonNumberField(name: string, slot: int, required: bool): JsonField {
+    return JsonField(name = name, kind = JSON_TOKEN_NUMBER, slot = slot, required = required);
+}
+
+## check_content_type: "" for "application/json", with or without parameters, else the error.
+func contentTypeProblem(given: Option[string]): string {
+    let wanted = "application/json";
+    match (given) {
+        None => { return "no content type was provided"; }
+        Some(t) => {
+            let bad = "unexpected content type: \"" + t + "\"";
+            if (not t.toLowerCase().startsWith(wanted)) { return bad; }
+            # Only a semicolon (optionally preceded by HTTP optional whitespace) is acceptable after the prefix
+            let rest = t.substring(wanted.length(), t.length()).trim();
+            if (rest == "" and t.length() == wanted.length()) { return ""; }
+            if (rest.startsWith(";")) { return ""; }
+            return bad;
+        }
+    }
+}
+
+## A JSON number rounded up or down, and kept in the range of int32.
+pub func wholeNumberOf(text: string, up: bool): int {
+    let v = text.to_float();
+    if (v >= 2147483647.0) { return INT32_MAX; }
+    if (v <= -2147483648.0) { return INT32_MIN; }
+    # (the conversion cuts towards zero)
+    let n = v as int;
+    let back = n as float;
+    if (up and back < v) { return n + 1; }
+    if (not up and back > v) { return n - 1; }
+    return n;
+}
+
+## append_urlencoded: application/x-www-form-urlencoded.
+pub func urlEncoded(s: string): string {
+    let hex = "0123456789ABCDEF";
+    var out: list[int] = [];
+    for (c in utf8BytesOf(s)) {
+        let plain = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or
+            c == 95 or c == 126;
+        if (plain) {
+            out.push(c);
+        } else if (c == 32) {
+            out.push(43);
+        } else {
+            out.push(37);
+            out.push(hex.byteAt(c >> 4) as int);
+            out.push(hex.byteAt(c & 15) as int);
+        }
+    }
+    return bytesFromInts(out).toString();
+}
+
+func base64Of(s: string): string {
+    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = utf8BytesOf(s);
+    let n = b.length();
+    var out: list[int] = [];
+    for (var i = 0; i < n; i = i + 3) {
+        var v = b[i] << 16;
+        if (i + 1 < n) { v = v | (b[i + 1] << 8); }
+        if (i + 2 < n) { v = v | b[i + 2]; }
+        out.push(digits.byteAt(v >> 18) as int);
+        out.push(digits.byteAt((v >> 12) & 63) as int);
+        if (i + 1 < n) { out.push(digits.byteAt((v >> 6) & 63) as int); } else { out.push(61); }
+        if (i + 2 < n) { out.push(digits.byteAt(v & 63) as int); } else { out.push(61); }
+    }
+    return bytesFromInts(out).toString();
+}
+
+func isHttps(url: string): bool { return url.toLowerCase().startsWith("https://"); }
+
+# ---------------------------------------------------------------- the flow
+
+## async_ctx.
+class DeviceFlow : OAuthFlow {
+    let io: LibpqSockets;
+    let clientId: string;
+    let clientSecret: Option[string];
+    let caFile: string;
+    let debugFlags: int;
+
+    var step: int = OAUTH_STEP_INIT;
+    var timer: int = PGINVALID_SOCKET;
+    ## The request in progress or just done.
+    var http: list[HttpRequest] = [];
+    var usedBasicAuth: bool = false;
+
+    # the error: what was being done, and the message
+    var errctx: string = "";
+    var errbuf: string = "";
+    var curlErr: string = "";
+
+    # the provider's answers
+    var issuer: string = "";
+    var tokenEndpoint: string = "";
+    var deviceEndpoint: Option[string] = None;
+    var deviceCode: string = "";
+    var userCode: string = "";
+    var verificationUri: string = "";
+    var verificationComplete: Option[string] = None;
+    var expiresIn: int = 0;
+    var interval: int = 0;
+
+    var userPrompted: bool = false;
+    var calls: int = 0;
+
+    pub func constructor(io: LibpqSockets, clientId: string, clientSecret: Option[string], caFile: string, flags: int) {
+        super();
+        self.io = io;
+        self.clientId = clientId;
+        self.clientSecret = clientSecret;
+        self.caFile = caFile;
+        self.debugFlags = flags;
+    }
+
+    ## actx_error; false.
+    modifier func fail(message: string): bool {
+        self.errbuf = self.errbuf + message;
+        return false;
+    }
+
+    func has(flag: int): bool { return (self.debugFlags & flag) != 0; }
+
+    ## start_request.
+    modifier func start(url: string, authorization: string, form: Option[string]): void {
+        let r = HttpRequest(self.io, url, authorization, form, self.caFile, MAX_OAUTH_RESPONSE_SIZE,
+            self.has(OAUTHDEBUG_UNSAFE_TRACE));
+        self.http = [r];
+    }
+
+    ## parse_oauth_json: the values of the fields; None with the error.
+    safe modifier func parse(fields: list[JsonField]): Option[FieldReader] {
+        let r = self.http[0];
+        let problem = contentTypeProblem(r.contentType);
+        if (problem != "") {
+            self.fail(problem);
+            return None;
+        }
+        let body = r.body;
+        if (body.contains(0)) {
+            self.fail("response contains embedded null");
+            return None;
+        }
+        # pg_parse_json doesn't validate the incoming UTF-8, so we have to check that up front
+        if (pgUtf8Verifystr(body) != body.length()) {
+            self.fail("response is not valid UTF-8");
+            return None;
+        }
+        var lex = makeJsonLexContext(bytesFromInts(body).toString(), true, true);
+        var reader = FieldReader(fields);
+        var handler: JsonSemHandler = reader;
+        let result = pg_parse_json_sem(edits: lex, edits: handler);
+        if (result != JSON_SUCCESS) {
+            if (result == JSON_SEM_ACTION_FAILED) {
+                self.fail(reader.problem);
+            } else {
+                self.fail(json_errdetail(result, lex));
+            }
+            return None;
+        }
+        # Check all required fields
+        for (f in fields) {
+            if (f.required and reader.values[f.slot] == None) {
+                self.fail("field \"" + f.name + "\" is missing");
+                return None;
+            }
+        }
+        return Some(reader);
+    }
+
+    ## finish_discovery, with parse_provider and check_issuer.
+    safe modifier func finishDiscovery(wanted: string): bool {
+        let code = self.http[0].status;
+        if (code != 200) { return self.fail("unexpected response code " + code.to_string()); }
+        # Pull the fields we care about from the document
+        self.errctx = "could not parse OpenID discovery document";
+        let fields = [jsonTextField("issuer", 0, true), jsonTextField("token_endpoint", 1, true),
+            jsonTextField("device_authorization_endpoint", 2, false),
+            JsonField(name = "grant_types_supported", kind = JSON_TOKEN_ARRAY_START, slot = 3, required = false)];
+        match (self.parse(fields)) {
+            None => { return false; }
+            Some(r) => {
+                self.issuer = r.values[0] ?? "";
+                self.tokenEndpoint = r.values[1] ?? "";
+                self.deviceEndpoint = r.values[2];
+            }
+        }
+        # We require strict equality for issuer identifiers -- no path or case normalization, no substitution of default
+        # ports and schemes, etc.
+        if (self.issuer != wanted) {
+            return self.fail("issuer identifier (" + self.issuer + ") does not match oauth_issuer (" + wanted + ")");
+        }
+        return true;
+    }
+
+    ## check_for_device_flow.
+    modifier func checkDeviceFlow(): bool {
+        match (self.deviceEndpoint) {
+            None => {
+                return self.fail("issuer \"" + self.issuer + "\" does not provide a device authorization endpoint");
+            }
+            Some(device) => {
+                if (self.has(OAUTHDEBUG_UNSAFE_HTTP)) { return true; }
+                if (not isHttps(device)) {
+                    return self.fail("device authorization endpoint \"" + device + "\" must use HTTPS");
+                }
+                if (not isHttps(self.tokenEndpoint)) {
+                    return self.fail("token endpoint \"" + self.tokenEndpoint + "\" must use HTTPS");
+                }
+                return true;
+            }
+        }
+    }
+
+    ## add_client_identification, and the request.
+    modifier func post(url: string, form0: string): void {
+        var form = form0;
+        var authorization = "";
+        match (self.clientSecret) {
+            Some(secret) => {
+                # Use HTTP Basic auth to send the client_id and secret (RFC 6749, Sec. 2.3.1). client_id is not added to
+                # the request body in this case. Not only would it be redundant, but some providers in the wild (e.g.
+                # Okta) refuse to accept it. Zero-length secrets are permitted!
+                authorization = "Basic " + base64Of(urlEncoded(self.clientId) + ":" + urlEncoded(secret));
+                self.usedBasicAuth = true;
+            }
+            None => {
+                # If we're not otherwise authenticating, client_id is REQUIRED in the request body
+                if (form != "") { form = form + "&"; }
+                form = form + "client_id=" + urlEncoded(self.clientId);
+                self.usedBasicAuth = false;
+            }
+        }
+        self.start(url, authorization, Some(form));
+    }
+
+    modifier func startDeviceAuthz(scope: Option[string]): void {
+        var form = "";
+        let wanted = scope ?? "";
+        if (wanted != "") { form = "scope=" + urlEncoded(wanted); }
+        self.post(self.deviceEndpoint ?? "", form);
+    }
+
+    modifier func startTokenRequest(): void {
+        self.post(self.tokenEndpoint, "device_code=" + urlEncoded(self.deviceCode) + "&grant_type=" +
+            urlEncoded(OAUTH_GRANT_TYPE_DEVICE_CODE));
+    }
+
+    ## parse_token_error: the error and its description; None when it can't be read.
+    safe modifier func tokenError(): Option[FieldReader] {
+        let fields = [jsonTextField("error", 0, true), jsonTextField("error_description", 1, false)];
+        let r = self.parse(fields);
+        # Since token errors are parsed during other active error paths, only override the errctx if parsing explicitly
+        # fails
+        if (r == None) { self.errctx = "could not parse token error response"; }
+        return r;
+    }
+
+    ## record_token_error.
+    modifier func recordTokenError(error: string, description: Option[string]): bool {
+        match (description) {
+            Some(d) => { self.fail(d + " "); }
+            None => {
+                # Try to get some more helpful detail into the error string. A 401 status in particular implies that the
+                # oauth_client_secret is missing or wrong
+                if (self.http[0].status == 401) {
+                    if (self.usedBasicAuth) {
+                        self.fail("provider rejected the oauth_client_secret ");
+                    } else {
+                        self.fail("provider requires client authentication, and no oauth_client_secret is set ");
+                    }
+                }
+            }
+        }
+        return self.fail("(" + error + ")");
+    }
+
+    ## finish_device_authz, with parse_device_authz.
+    safe modifier func finishDeviceAuthz(): bool {
+        let code = self.http[0].status;
+        if (code == 200) {
+            self.errctx = "could not parse device authorization";
+            # Some services (Google, Azure) spell verification_uri differently. We accept either
+            let fields = [jsonTextField("device_code", 0, true), jsonTextField("user_code", 1, true),
+                jsonTextField("verification_uri", 2, true), jsonNumberField("expires_in", 3, true),
+                jsonTextField("verification_url", 2, true), jsonTextField("verification_uri_complete", 4, false),
+                jsonNumberField("interval", 5, false)];
+            match (self.parse(fields)) {
+                None => { return false; }
+                Some(r) => {
+                    self.deviceCode = r.values[0] ?? "";
+                    self.userCode = r.values[1] ?? "";
+                    self.verificationUri = r.values[2] ?? "";
+                    self.expiresIn = wholeNumberOf(r.values[3] ?? "0", false);
+                    self.verificationComplete = r.values[4];
+                    # RFC 8628 specifies 5 seconds as the default value if the server doesn't provide an interval
+                    self.interval = 5;
+                    match (r.values[5]) {
+                        Some(text) => {
+                            self.interval = wholeNumberOf(text, true);
+                            if (self.interval < 1) {
+                                self.interval = 1;
+                                if (self.has(OAUTHDEBUG_UNSAFE_DOS_ENDPOINT)) { self.interval = 0; }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            return true;
+        }
+        # The device authorization endpoint uses the same error response as the token endpoint. The difference is that
+        # an error here is immediately fatal
+        if (code == 400 or code == 401) {
+            match (self.tokenError()) {
+                None => { return false; }
+                Some(r) => { return self.recordTokenError(r.values[0] ?? "", r.values[1]); }
+            }
+        }
+        # Any other response codes are considered invalid
+        return self.fail("unexpected response code " + code.to_string());
+    }
+
+    ## handle_token_response, with finish_token_request. False only for permanent error conditions.
+    safe modifier func handleTokenResponse(edits request: OAuthBearerRequest): bool {
+        let code = self.http[0].status;
+        if (code == 200) {
+            self.errctx = "could not parse access token response";
+            let fields = [jsonTextField("access_token", 0, true), jsonTextField("token_type", 1, true)];
+            match (self.parse(fields)) {
+                None => { return false; }
+                Some(r) => { request.token = r.values[0]; }
+            }
+            return true;
+        }
+        # An error response uses either 400 Bad Request or 401 Unauthorized
+        if (code != 400 and code != 401) { return self.fail("unexpected response code " + code.to_string()); }
+        match (self.tokenError()) {
+            None => { return false; }
+            Some(r) => {
+                # authorization_pending and slow_down are the only acceptable errors; else we bail. These are
+                # defined in RFC 8628, Sec. 3.5
+                let error = r.values[0] ?? "";
+                if (error == "authorization_pending") { return true; }
+                if (error != "slow_down") { return self.recordTokenError(error, r.values[1]); }
+                # A slow_down error requires us to permanently increase our retry interval by five seconds
+                if (self.interval > INT32_MAX - 5) { return self.fail("slow_down interval overflow"); }
+                self.interval = self.interval + 5;
+                return true;
+            }
+        }
+    }
+
+    ## prompt_user.
+    safe modifier func promptUser(edits conn: PGconn): bool {
+        let prompt = OAuthDevicePrompt(self.verificationUri, self.userCode, self.verificationComplete, self.expiresIn);
+        var res = 0;
+        let hooks = authDataHooks();
+        for (h in hooks) { res = h.promptOAuthDevice(edits: conn, prompt); }
+        if (res == 0) {
+            let io = self.io;
+            io.warn("Visit " + self.verificationUri + " and enter the code: " + self.userCode + "\n");
+        }
+        if (res < 0) { return self.fail("device prompt failed"); }
+        return true;
+    }
+
+    ## The part of a step that waits: PGRES_POLLING_OK when it is over.
+    safe modifier func wait(edits request: OAuthBearerRequest): int {
+        if (self.step == OAUTH_STEP_INIT) { return PGRES_POLLING_OK; }
+        if (self.step == OAUTH_STEP_WAIT_INTERVAL) {
+            # The client application is supposed to wait until our timer expires before calling PQconnectPoll(), but
+            # that might not happen. To avoid sending a token request early, check the timer before continuing
+            request.altsock = self.timer;
+            var io = self.io;
+            if (io.poll(self.timer, true, false, 0) == 0) { return PGRES_POLLING_READING; }
+            return PGRES_POLLING_OK;
+        }
+        let http = self.http[0];
+        let status = http.drive();
+        request.altsock = http.sock;
+        if (status == PGRES_POLLING_FAILED) {
+            self.fail(http.problem);
+            self.curlErr = http.detail;
+        }
+        return status;
+    }
+
+    ## What follows a step that is over. False on failure.
+    safe modifier func advance(edits conn: PGconn, edits request: OAuthBearerRequest): bool {
+        if (self.step == OAUTH_STEP_INIT) {
+            self.errctx = "could not fetch OpenID discovery document";
+            self.start(request.openidConfiguration, "", None);
+            self.step = OAUTH_STEP_DISCOVERY;
+            return true;
+        }
+        if (self.step == OAUTH_STEP_DISCOVERY) {
+            if (not self.finishDiscovery(request.issuer)) { return false; }
+            self.errctx = "cannot run OAuth device authorization";
+            if (not self.checkDeviceFlow()) { return false; }
+            self.errctx = "could not obtain device authorization";
+            self.startDeviceAuthz(request.scope);
+            self.step = OAUTH_STEP_DEVICE_AUTHORIZATION;
+            return true;
+        }
+        if (self.step == OAUTH_STEP_DEVICE_AUTHORIZATION) {
+            if (not self.finishDeviceAuthz()) { return false; }
+        } else if (self.step == OAUTH_STEP_TOKEN_REQUEST) {
+            if (not self.handleTokenResponse(edits: request)) { return false; }
+            if (not self.userPrompted) {
+                # Now that we know the token endpoint isn't broken, give the user the login instructions
+                if (not self.promptUser(edits: conn)) { return false; }
+                self.userPrompted = true;
+            }
+            if (request.token != None) { return true; }
+            # Wait for the required interval before issuing the next request
+            var io = self.io;
+            let r = io.setTimer(self.timer, self.interval * 1000);
+            if (r < 0) { return self.fail("setting timerfd to " + (self.interval * 1000).to_string()); }
+            self.step = OAUTH_STEP_WAIT_INTERVAL;
+            return true;
+        }
+        self.errctx = "could not obtain access token";
+        self.startTokenRequest();
+        self.step = OAUTH_STEP_TOKEN_REQUEST;
+        return true;
+    }
+
+    ## pg_fe_run_oauth_flow_impl.
+    safe modifier func run(edits conn: PGconn, edits request: OAuthBearerRequest): int {
+        while (true) {
+            let status = self.wait(edits: request);
+            var failed = status == PGRES_POLLING_FAILED;
+            if (not failed and status != PGRES_POLLING_OK) { return status; }
+            if (not failed) { failed = not self.advance(edits: conn, edits: request); }
+            if (failed) {
+                # append_actx_error
+                var text = self.errbuf;
+                if (self.errctx != "") { text = self.errctx + ": " + text; }
+                if (self.curlErr != "") { text = text + " (libcurl: " + self.curlErr + ")"; }
+                request.error = Some(text);
+                return PGRES_POLLING_FAILED;
+            }
+            if (request.token != None) { return PGRES_POLLING_OK; }
+        }
+    }
+
+    ## pg_fe_run_oauth_flow.
+    override pub safe modifier func async_(edits conn: PGconn, edits request: OAuthBearerRequest): int {
+        let result = self.run(edits: conn, edits: request);
+        if (self.has(OAUTHDEBUG_CALL_COUNT)) {
+            self.calls = self.calls + 1;
+            if (result == PGRES_POLLING_OK or result == PGRES_POLLING_FAILED) {
+                let io = self.io;
+                io.warn("[libpq] total number of polls: " + self.calls.to_string() + "\n");
+            }
+        }
+        return result;
+    }
+
+    override pub safe modifier func cleanup(edits conn: PGconn): void {
+        for (r in self.http) { r.close(); }
+        self.http = [];
+        if (self.timer != PGINVALID_SOCKET) {
+            var io = self.io;
+            io.close(self.timer);
+            self.timer = PGINVALID_SOCKET;
+        }
+    }
+
+    ## setup_multiplexer.
+    pub safe modifier func setup(): bool {
+        var io = self.io;
+        self.timer = io.openTimer();
+        if (self.timer >= 0) { return true; }
+        self.timer = PGINVALID_SOCKET;
+        return false;
+    }
+}
+
+## pg_start_oauthbearer: gives the request the builtin flow. False with request.error.
+pub safe func pg_start_oauthbearer(edits conn: PGconn, edits request: OAuthBearerRequest): bool {
+    let io = conn.io;
+    let flags = oauth_parse_debug_flags(io);
+    var secret: Option[string] = None;
+    if (conn.opts.isSet("oauth_client_secret")) { secret = Some(conn.opts.value("oauth_client_secret")); }
+    var flow = DeviceFlow(io, conn.opts.value("oauth_client_id"), secret, conn.opts.value("oauth_ca_file"), flags);
+    let held: OAuthFlow = flow;
+    request.flow = [held];
+    if (not flow.setup()) {
+        request.error = Some("could not create timerfd");
+        return false;
+    }
+    return true;
+}

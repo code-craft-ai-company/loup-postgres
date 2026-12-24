@@ -26,14 +26,54 @@ derived from the cluster's random nonce in `global/pg_control`, so it is the sam
 
 Differences:
 
-- `peer` cannot apply: the server has no Unix-domain sockets.
 - `ident` always fails, as it does against a client host without an Ident server.
-- `cert`, `hostssl` and channel binding wait for TLS (E01.12). `hostssl` records are treated as upstream does with `ssl = off`.
 - `gss`, `sspi`, `pam`, `bsd` and `ldap` are refused as "not supported by this build" (the reference is built without them).
-- `oauth` records are refused for want of `oauth_validator_libraries`.
 - Host names match only as `localhost`: the server listens on 127.0.0.1.
+
+## TLS
+
+Upstream: `src/backend/libpq/be-secure*.c`, `src/interfaces/libpq/fe-secure*.c` with OpenSSL, whose place `source/port/tls` takes.
+The library has no I/O: bytes go in and out of a `TlsServer` or `TlsClient`, so unit tests let the two talk to each other.
+
+| Module | What it does |
+|---|---|
+| `modint`, `ec`, `rsa`, `aead`, `hashes` | Numbers modulo n, curves, RSA, AES-GCM and ChaCha20-Poly1305, hashes |
+| `der`, `x509*`, `keys`, `store` | Certificates, names, extensions, chains, revocation lists, private keys (also encrypted), directories of certificates |
+| `wire`, `ciphers`, `session`, `handshake`, `server`, `client` | Records, cipher lists as OpenSSL writes them, the handshakes of TLS 1.2 and 1.3 |
+| `source/backend/libpq/be_secure_openssl.loup`, `be_secure_common.loup` | The server's settings, `pg_hosts.conf`, passphrase commands, reports |
+| `source/interfaces/libpq/fe_secure_openssl.loup` | libpq's: roots, client certificates, host name checks, `PQssl*` |
+
+Messages follow OpenSSL 3.0 ("unexpected eof while reading", "certificate verify failed", ...).
+
+Differences:
+
+- Cipher suites of TLS 1.2 without AEAD (CBC, CCM, ARIA, Camellia, 3DES), DSA certificates, X448 and Ed25519 are not there.
+  `ssl_ciphers` lists that hold only those are refused, as OpenSSL refuses a list with no cipher.
+- TLS 1.0 and 1.1 can be given as limits but are never spoken; OpenSSL 3 at its default security level does not either.
+- A server key with a passphrase needs `ssl_passphrase_command`: the server never asks at a terminal.
+
+## OAuth
+
+Upstream: `src/backend/libpq/auth-oauth.c`, `src/interfaces/libpq/fe-auth-oauth.c`, `src/interfaces/libpq-oauth`.
+
+| Module | What it does |
+|---|---|
+| `source/backend/libpq/auth_oauth.loup` | The server's half of OAUTHBEARER, and which validators are permitted |
+| `source/backend/libpq/oauth_validator.loup` | What a validator module is (`OAuthValidator`) and what it can ask for |
+| `source/contrib/oauth_validators.loup` | Finds the validator modules that are part of the server, by library name |
+| `source/interfaces/libpq/fe_auth_oauth.loup` | libpq's half, and the hook for a flow of the program's own (`AuthDataHook`) |
+| `source/interfaces/libpq_oauth/oauth_curl.loup`, `http_client.loup` | The builtin Device Authorization flow, and the HTTP client it uses instead of libcurl |
+
+Differences:
+
+- The builtin flow does not use a proxy (`https_proxy`), HTTP/2 or compressed answers. Name lookups are not asynchronous.
+- The text in "(libcurl: ...)" and the `trace` output of `PGOAUTHDEBUG` follow libcurl's wording but leave out its times.
+- Validators are Loup modules built into the server; a shared library can't be loaded.
 
 ## Tests
 
 `tests/unit/libpq/hba_test.lpscr` compares 53 records with the rows of a 19.0 server; `auth_test.lpscr` plays the client of
-every exchange, malformed messages included. The upstream suite is `src/test/authentication` (TAP).
+every exchange, malformed messages included. `tests/unit/tls/` has test vectors, the certificates of `src/test/ssl` and
+whole connections. `oauth_test.lpscr` and
+`tests/unit/interfaces/oauth_client_test.lpscr` do the same for OAuth. The upstream suites are `src/test/authentication`,
+`src/test/ssl` and `src/test/modules/oauth_validator` (TAP; `oauth_hook_client` is `source/test/modules/oauth_validator`).

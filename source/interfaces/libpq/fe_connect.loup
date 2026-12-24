@@ -11,8 +11,9 @@ from interfaces.libpq.conninfo import (ConninfoOptions, DEFAULT_PGSOCKET_DIR, DE
     conninfoAddDefaults, conninfoArrayParse, passwordFromFile, pqHomeDirectory, pqIntParamValid, pqIntParamValue);
 from interfaces.libpq.fe_auth import (pg_fe_sendauth);
 from interfaces.libpq.fe_exec import (PQconsumeInput, PQexec, PQgetResult, PQisBusy, PQsendQueryContinue);
-from interfaces.libpq.fe_misc import (pqDropConnection, pqFlush, pqPacketSend, pqParseDone, pqPutEmptyMsg, pqPutMsgEnd,
-    pqReadData, pqWaitTimed);
+from interfaces.libpq.fe_auth_oauth import (run_oauth_flow);
+from interfaces.libpq.fe_misc import (endAsyncAuth, pqDropConnection, pqFlush, pqPacketSend, pqParseDone, pqPutEmptyMsg,
+    pqPutMsgEnd, pqReadData, pqWaitTimed);
 from interfaces.libpq.fe_protocol3 import (pqBuildStartupPacket3, pqGetErrorNotice3, pqGetNegotiateProtocolVersion3);
 from interfaces.libpq.fe_result import (PG_DIAG_SQLSTATE, PQgetvalue, PQntuples, PQresultErrorField,
     pqClearAsyncResult);
@@ -21,7 +22,8 @@ from interfaces.libpq.fe_trace import (pqTraceOutputCharResponse);
 from interfaces.libpq.libpq_int import (AF_INET, AF_INET6, AF_UNIX, AUTH_REQ_GSS, AUTH_REQ_GSS_CONT, AUTH_REQ_MD5,
     AUTH_REQ_OK, AUTH_REQ_PASSWORD, AUTH_REQ_SASL, AUTH_REQ_SASL_CONT, AUTH_REQ_SASL_FIN, AUTH_REQ_SSPI,
     CANCEL_REQUEST_CODE, CHT_HOST_ADDRESS, CHT_HOST_NAME, CHT_UNIX_SOCKET, CONNECTION_ALLOCATED, CONNECTION_AUTH_OK,
-    CONNECTION_AWAITING_RESPONSE, CONNECTION_BAD, CONNECTION_CHECK_STANDBY, CONNECTION_CHECK_TARGET,
+    CONNECTION_AUTHENTICATING, CONNECTION_AWAITING_RESPONSE, CONNECTION_BAD, CONNECTION_CHECK_STANDBY,
+    CONNECTION_CHECK_TARGET,
     CONNECTION_CHECK_WRITABLE, CONNECTION_CONSUME, CONNECTION_MADE, CONNECTION_NEEDED, CONNECTION_OK,
     CONNECTION_SSL_STARTUP, CONNECTION_STARTED, ENC_ERROR, ENC_PLAINTEXT, ENC_SSL, HostLookup, LPQ_EINPROGRESS,
     LPQ_EINTR, LibpqOut, LibpqSockets, NEGOTIATE_SSL_CODE, PGASYNC_BUSY, PGASYNC_IDLE,
@@ -266,6 +268,7 @@ safe func parseRequireAuth(edits conn: PGconn): bool {
         conn.allowedAuthMethods = conn.allowedAuthMethods & (-1 - sasl);
     }
     conn.allowScram = scram;
+    conn.allowOauth = oauth;
     return true;
 }
 
@@ -624,6 +627,7 @@ safe func pqDropServerData(edits conn: PGconn): void {
     conn.pversionNegotiated = false;
     conn.authReqReceived = false;
     conn.clientFinishedAuth = false;
+    conn.oauthWantRetry = false;
     conn.passwordNeeded = false;
     conn.writeFailed = false;
     conn.writeErrMsg = "";
@@ -1149,11 +1153,24 @@ safe func stepAwaiting(edits conn: PGconn): int {
     conn.authReqReceived = true;
     let areq = conn.getInt32();
     # Process the message. If it's a challenge, the client answers it
+    conn.authWaits = false;
     let ok = pg_fe_sendauth(edits: conn, areq, length - 4);
+    if (ok and conn.authWaits) {
+        # We'll come back later once we're ready to respond. Don't consume the request yet
+        conn.status = CONNECTION_AUTHENTICATING;
+        return KEEP_GOING;
+    }
     # OK, we have processed the message; mark data consumed. We don't call pqParseDone here because we already traced
     # this message inside pg_fe_sendauth
     conn.inStart = conn.inCursor;
-    if (not ok) { return connFailed(edits: conn); }
+    if (not ok) {
+        # OAuth connections may perform two-step discovery, where the first connection is a dummy
+        if (conn.oauthWantRetry) {
+            renewConnection(edits: conn);
+            return KEEP_GOING;
+        }
+        return connFailed(edits: conn);
+    }
     # Just make sure that any data sent by pg_fe_sendauth is flushed out. Although this theoretically could block, it
     # really shouldn't since we don't send large auth responses
     if (pqFlush(edits: conn) != 0) { return connFailed(edits: conn); }
@@ -1164,6 +1181,27 @@ safe func stepAwaiting(edits conn: PGconn): int {
         conn.asyncStatus = PGASYNC_BUSY;
     }
     # Look to see if we have more data yet
+    return KEEP_GOING;
+}
+
+## CONNECTION_AUTHENTICATING: goes on with the flow that gets an OAuth token.
+safe func stepAuthenticating(edits conn: PGconn): int {
+    if (conn.oauthRequest == None) {
+        # programmer error; should not happen
+        return connError(edits: conn, "internal error: async authentication has no handler");
+    }
+    # Drive some external authentication work
+    let status = run_oauth_flow(edits: conn, conn.asyncBuiltin);
+    if (status == PGRES_POLLING_FAILED) { return connFailed(edits: conn); }
+    if (status != PGRES_POLLING_OK) {
+        # Caller needs to poll some more
+        return status;
+    }
+    # Done. Tear down the async implementation
+    endAsyncAuth(edits: conn);
+    # Reenter the authentication exchange with the server. We didn't consume the message that started external
+    # authentication, so it'll be reprocessed as if we just received it
+    conn.status = CONNECTION_AWAITING_RESPONSE;
     return KEEP_GOING;
 }
 
@@ -1266,6 +1304,8 @@ safe func stepCheckTarget(edits conn: PGconn): int {
     # Contents of conn->errorMessage are no longer interesting (and it seems some clients expect it to be empty after a
     # successful connection)
     conn.clearErrors();
+    # The token is of no use any more
+    conn.oauthToken = None;
     # We are open for business!
     conn.status = CONNECTION_OK;
     return PGRES_POLLING_OK;
@@ -1355,6 +1395,7 @@ safe func connectStep(edits conn: PGconn): int {
     if (s == CONNECTION_MADE) { return stepMade(edits: conn); }
     if (s == CONNECTION_SSL_STARTUP) { return stepSslStartup(edits: conn); }
     if (s == CONNECTION_AWAITING_RESPONSE) { return stepAwaiting(edits: conn); }
+    if (s == CONNECTION_AUTHENTICATING) { return stepAuthenticating(edits: conn); }
     if (s == CONNECTION_AUTH_OK) { return stepAuthOk(edits: conn); }
     if (s == CONNECTION_CHECK_TARGET) { return stepCheckTarget(edits: conn); }
     if (s == CONNECTION_CONSUME) { return stepConsume(edits: conn); }
@@ -1454,6 +1495,7 @@ pub safe func pqClosePGconn(edits conn: PGconn): void {
     # deallocate result
     pqClearAsyncResult(edits: conn);
     conn.clearErrors();
+    conn.oauthToken = None;
     # Release addrinfo, but since cancel requests never change their addrinfo we don't do that
     if (not conn.cancelRequest) { conn.addrs = []; }
     # Reset all state obtained from server, too
@@ -1585,7 +1627,10 @@ pub func PQserverVersion(conn: PGconn): int {
 
 pub func PQerrorMessage(conn: PGconn): string { return conn.errorMessage; }
 
-pub func PQsocket(conn: PGconn): int { return conn.sock; }
+pub func PQsocket(conn: PGconn): int {
+    if (conn.altsock != PGINVALID_SOCKET) { return conn.altsock; }
+    return conn.sock;
+}
 
 pub func PQbackendPID(conn: PGconn): int {
     if (conn.status != CONNECTION_OK) { return 0; }
