@@ -10,6 +10,9 @@ others let it.
   sessions run, then the statement looks for a cancel request, a termination and the end of `statement_timeout` and the
   other timeouts. The calls stand where upstream has them: for every row a plan node returns, every row a scan
   filters out, every sort comparison, every row of a function in FROM, every PL/pgSQL statement.
-- `VACUUM`, `ANALYZE` and index builds do not call it yet: they keep the server busy until they are done, or until they
-  wait.
+- `VACUUM` gives way at every page of the table, `ANALYZE` at every page and row of the sample, `CREATE INDEX` at every
+  page read and every tuple written. A pass over an index that removes entries does not: these passes read the index in
+  physical order and rely on no page being split behind them (upstream has vacuum cycle IDs and page-level protocols
+  for that).
+- Code that must know whether others ran compares `lockBackend(pid).sleeps` before and after.
 - What upstream keeps in variables of the backend process is kept per backend here, by `MyProc().pid`.
