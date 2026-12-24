@@ -1,5 +1,9 @@
 # Current work — 2026-12-08
 
+## Wave 15b (2026-12-23, cloud session, same branch)
+- status/wave15b-notes.md: XID limits, temporary files, EXPLAIN options, parallel query, plan advice; not verified with a
+  native server build yet.
+
 ## Wave 14u (2026-12-22, cloud session, same branch)
 - status/wave14u-notes.md: isolation suite and regress fixes; not verified with a native server build yet.
 

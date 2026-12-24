@@ -12,12 +12,11 @@
 # WinGetFuncArgInPartition, WinGetFuncArgInFrame, WinGetFuncArgCurrent, initialize_peragg,
 # ExecReScanWindowAgg) and src/backend/utils/adt/windowfuncs.c (the window functions, evaluated here through
 # the WindowObject calls).
-# Aggregates always use their plain transition function: where upstream would remove rows from a moving frame with the
-# inverse transition function, the aggregate is computed again over the new frame, which gives the same values.
 
 from backend.utils.error.elog import (PgError, makeError);
 from backend.utils.errcodes import (ERRCODE_INVALID_ARGUMENT_FOR_NTILE, ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE,
-    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE, ERRCODE_FEATURE_NOT_SUPPORTED);
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_FUNCTION_DEFINITION);
 from backend.utils.fmgr.datum import (Datum, noRef, Float8GetDatum);
 from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, FunctionCallInvoke, setArg, setArgRef);
 from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_info_call, getTypeInputInfo, OidInputFunctionCall);
@@ -29,7 +28,9 @@ from backend.catalog.generated.syscache_ids import (AGGFNOID, PROCOID);
 from backend.catalog.generated.pg_proc_d import (Anum_pg_proc_prosrc);
 from backend.catalog.generated.pg_aggregate_d import (Anum_pg_aggregate_aggtransfn, Anum_pg_aggregate_aggfinalfn,
     Anum_pg_aggregate_aggfinalextra, Anum_pg_aggregate_agginitval, Anum_pg_aggregate_aggfinalmodify,
-    Anum_pg_aggregate_aggtranstype);
+    Anum_pg_aggregate_aggtranstype, Anum_pg_aggregate_aggmtransfn, Anum_pg_aggregate_aggminvtransfn,
+    Anum_pg_aggregate_aggmfinalfn, Anum_pg_aggregate_aggmfinalextra, Anum_pg_aggregate_aggmfinalmodify,
+    Anum_pg_aggregate_aggmtranstype, Anum_pg_aggregate_aggminitval);
 from backend.nodes.nodes import (Node, NodeList, listLength);
 from backend.nodes.list import (listCells);
 from backend.nodes.generated.nodetags import (T_Const, T_Param);
@@ -46,6 +47,12 @@ from backend.executor.execExprInterp import (ExecEvalExpr, ExecQual, ExecProject
 from backend.executor.execScan import (buildContext, childOf, ExecInitResultTupleSlotTL);
 from backend.executor.execTuplestore import (Tuplestore);
 from backend.executor.execGrouping import (TupleMatcher, eqFunctions, zeroBasedCols, intsOr);
+from backend.utils.adt.regproc import (format_procedure);
+from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.optimizer.util.clauses import (contain_volatile_functions, contain_subplans);
+from backend.optimizer.prep.prepagg import (resolve_aggregate_transtype);
+from backend.optimizer.path.equivclass import (IsPolymorphicType);
 from backend.utils.adt.array_userfuncs import (releaseAggInternalState);
 
 # frameOptions (parsenodes.h)
@@ -142,6 +149,14 @@ func argIsStable(args: list[Node?], argno: int): bool {
     return false;
 }
 
+## format_procedure for an error message.
+func procedureText(oid: int): string {
+    match runningFmgrSession() {
+        Some(s) => { return format_procedure(s, oid); }
+        None => { return oid.to_string(); }
+    }
+}
+
 func winError(code: string, msg: string, file: string, line: int, routine: string): PgError {
     return PgError(makeError(code, msg, file, line, routine));
 }
@@ -236,6 +251,9 @@ pub class WindowAggState : PlanState {
     var aggWfuncno: list[int] = [];
     var aggTransFc: list[FunctionCallInfo] = [];
     var aggTransStrict: list[bool] = [];
+    ## The inverse transition function of an aggregate that uses its moving-aggregate implementation.
+    var aggHasInverse: list[bool] = [];
+    var aggInvFc: list[FunctionCallInfo] = [];
     var aggTransByRef: list[bool] = [];
     var aggTransInternal: list[bool] = [];
     var aggInitWord: list[int] = [];
@@ -371,21 +389,45 @@ pub class WindowAggState : PlanState {
         self.fnKind.push(kind);
     }
 
-    ## initialize_peragg (plain transition function only).
+    ## initialize_peragg.
     safe modifier func addAgg(w: WindowFunc, wfuncno: int, args: list[ExprState], cache: SysCache): void {
         let aggTuple = match SearchSysCache1(cache, AGGFNOID, CatDatum.Int(w.winfnoid)) {
             Some(x) => x,
             None => throw execError("cache lookup failed for aggregate " + w.winfnoid.to_string(), "nodeWindowAgg.c",
                 2999, "initialize_peragg")
         };
-        if (aggTuple.getText(Anum_pg_aggregate_aggfinalmodify) != "r") {
-            throw execNotSupported("an aggregate whose final function modifies its state, as a window function");
-        }
         var inputTypes: list[int] = [];
         for (a in listCells(w.args)) { inputTypes.push(exprType(a)); }
         let numArguments = inputTypes.length();
-        let transfnOid = catOid(aggTuple, Anum_pg_aggregate_aggtransfn);
-        let finalfnOid = catOid(aggTuple, Anum_pg_aggregate_aggfinalfn);
+        # The moving-aggregate implementation serves where the frame head can move, unless the arguments could
+        # differ when they are evaluated again; it is also taken when only its final function is read-only.
+        let minvtransfn = catOid(aggTuple, Anum_pg_aggregate_aggminvtransfn);
+        let mfinalmodify = aggTuple.getText(Anum_pg_aggregate_aggmfinalmodify);
+        var finalmodify = aggTuple.getText(Anum_pg_aggregate_aggfinalmodify);
+        var useMa = false;
+        if (minvtransfn == 0) {
+            useMa = false;
+        } else if (mfinalmodify == "r" and finalmodify != "r") {
+            useMa = true;
+        } else if ((self.frameOptions & FRAMEOPTION_START_UNBOUNDED_PRECEDING) == 0) {
+            let wn: Node = w;
+            useMa = not (contain_volatile_functions(PlannerEnv(cache), Some(wn)) or contain_subplans(Some(wn)));
+        }
+        var transfnOid = catOid(aggTuple, Anum_pg_aggregate_aggtransfn);
+        var finalfnOid = catOid(aggTuple, Anum_pg_aggregate_aggfinalfn);
+        var finalextra = aggTuple.getBool(Anum_pg_aggregate_aggfinalextra);
+        var declaredTrans = aggTuple.getOid(Anum_pg_aggregate_aggtranstype);
+        var initAttr = Anum_pg_aggregate_agginitval;
+        var invtransfnOid = 0;
+        if (useMa) {
+            transfnOid = catOid(aggTuple, Anum_pg_aggregate_aggmtransfn);
+            invtransfnOid = minvtransfn;
+            finalfnOid = catOid(aggTuple, Anum_pg_aggregate_aggmfinalfn);
+            finalextra = aggTuple.getBool(Anum_pg_aggregate_aggmfinalextra);
+            finalmodify = mfinalmodify;
+            declaredTrans = aggTuple.getOid(Anum_pg_aggregate_aggmtranstype);
+            initAttr = Anum_pg_aggregate_aggminitval;
+        }
         # check that the aggregate's owner has permission to call its component functions
         let aggProc = match SearchSysCache1(cache, PROCOID, CatDatum.Int(w.winfnoid)) {
             Some(t) => t,
@@ -394,34 +436,49 @@ pub class WindowAggState : PlanState {
         };
         let aggOwner = aggProc.getOid(4);
         checkFunctionExecute(cache, transfnOid, aggOwner, OBJECT_FUNCTION);
+        if (invtransfnOid != 0) { checkFunctionExecute(cache, invtransfnOid, aggOwner, OBJECT_FUNCTION); }
         if (finalfnOid != 0) { checkFunctionExecute(cache, finalfnOid, aggOwner, OBJECT_FUNCTION); }
-        # resolve_aggregate_transtype: a polymorphic transition type takes the input's
-        var transtype = aggTuple.getOid(Anum_pg_aggregate_aggtranstype);
-        let declared = transtype;
-        if (declared == 2277 or declared == 2283 or declared == 5077 or declared == 5078) {
-            if (numArguments > 0) { transtype = inputTypes[0]; }
+        if (finalmodify != "r") {
+            throw winError(ERRCODE_FEATURE_NOT_SUPPORTED, "aggregate function " + procedureText(w.winfnoid)
+                + " does not support use as a window function", "nodeWindowAgg.c", 3107, "initialize_peragg");
+        }
+        var transtype = declaredTrans;
+        if (IsPolymorphicType(declaredTrans)) {
+            transtype = resolve_aggregate_transtype(cache, w.winfnoid, declaredTrans, inputTypes);
         }
         var transTypes: list[int] = [transtype];
         for (t in inputTypes) { transTypes.push(t); }
         let tf = fmgr_info_call(transfnOid, transTypes, false, transtype);
         self.aggTransFc.push(FunctionCallInfo(tf, numArguments + 1, w.inputcollid, None, None));
         self.aggTransStrict.push(tf.fn_strict);
+        self.aggHasInverse.push(invtransfnOid != 0);
+        if (invtransfnOid != 0) {
+            let inv = fmgr_info_call(invtransfnOid, transTypes, false, transtype);
+            if (inv.fn_strict != tf.fn_strict) {
+                throw winError(ERRCODE_INVALID_FUNCTION_DEFINITION,
+                    "strictness of aggregate's forward and inverse transition functions must match",
+                    "nodeWindowAgg.c", 3207, "initialize_peragg");
+            }
+            self.aggInvFc.push(FunctionCallInfo(inv, numArguments + 1, w.inputcollid, None, None));
+        } else {
+            self.aggInvFc.push(FunctionCallInfo(fmgr_info(1242), 0, 0, None, None));
+        }
         self.aggTransByRef.push(not typByVal(transtype));
         self.aggTransInternal.push(transtype == INTERNALOID);
-        if (aggTuple.isNull(Anum_pg_aggregate_agginitval)) {
+        if (aggTuple.isNull(initAttr)) {
             self.aggInitWord.push(0);
             self.aggInitRef.push(noRef());
             self.aggInitNull.push(true);
         } else {
             let io = getTypeInputInfo(transtype);
-            let r = OidInputFunctionCall(io.procOid, Some(aggTuple.getText(Anum_pg_aggregate_agginitval)),
+            let r = OidInputFunctionCall(io.procOid, Some(aggTuple.getText(initAttr)),
                 io.typioparam, -1);
             self.aggInitWord.push(r.word);
             self.aggInitRef.push(r.value);
             self.aggInitNull.push(r.isnull);
         }
         var nfinal = 1;
-        if (aggTuple.getBool(Anum_pg_aggregate_aggfinalextra)) { nfinal = numArguments + 1; }
+        if (finalextra) { nfinal = numArguments + 1; }
         if (finalfnOid != 0) {
             var finalTypes: list[int] = [transtype];
             for (var i = 1; i < nfinal; i = i + 1) { finalTypes.push(inputTypes[i - 1]); }
@@ -950,10 +1007,59 @@ pub class WindowAggState : PlanState {
             if (self.aggTransByRef[a]) { self.aggTransFc[a].argref[0] = self.aggTransRef[a]; }
         }
         let r = FunctionCallInvoke(edits: self.aggTransFc[a]);
+        if (self.aggTransFc[a].isnull and self.aggHasInverse[a]) {
+            throw winError(ERRCODE_NULL_VALUE_NOT_ALLOWED,
+                "moving-aggregate transition function must not return null", "nodeWindowAgg.c", 400,
+                "advance_windowaggregate");
+        }
         self.aggTransCount[a] = self.aggTransCount[a] + 1;
         self.aggTransWord[a] = r;
         self.aggTransNull[a] = self.aggTransFc[a].isnull;
         if (self.aggTransByRef[a]) { self.aggTransRef[a] = self.aggTransFc[a].result; }
+    }
+
+    ## advance_windowaggregate_base: take the row in tmpcontext.ecxt_outertuple out of the aggregate again; false when
+    ## its inverse transition function cannot, so that it must be computed anew.
+    safe modifier func advanceAggBase(a: int): bool {
+        if (self.aggHasFilter[a]) {
+            let ok = ExecEvalExpr(edits: self.aggFilter[a], edits: self.tmpcontext);
+            if (self.aggFilter[a].regnull[0] or ok == 0) { return true; }
+        }
+        let f = self.aggWfuncno[a];
+        let n = self.fnArgs[f].length();
+        var anynull = false;
+        for (var i = 0; i < n; i = i + 1) {
+            var st = self.fnArgs[f][i];
+            let w = ExecEvalExpr(edits: st, edits: self.tmpcontext);
+            if (st.regnull[0]) {
+                self.aggInvFc[a].argnull[i + 1] = true;
+                anynull = true;
+            } else {
+                self.aggInvFc[a].argnull[i + 1] = false;
+                self.aggInvFc[a].args[i + 1] = w;
+                if (st.resultByRef) { self.aggInvFc[a].argref[i + 1] = st.regref[0]; }
+            }
+        }
+        if (anynull and self.aggTransStrict[a]) { return true; }
+        # (it cannot be NULL here: some row went in, and the forward function does not return NULL)
+        if (self.aggTransNull[a]) {
+            throw execError("aggregate transition value is NULL before inverse transition", "nodeWindowAgg.c", 534,
+                "advance_windowaggregate_base");
+        }
+        if (self.aggTransCount[a] == 1) {
+            # the last row: back to the initial state
+            self.initAgg(a);
+            return true;
+        }
+        self.aggInvFc[a].argnull[0] = false;
+        self.aggInvFc[a].args[0] = self.aggTransWord[a];
+        if (self.aggTransByRef[a]) { self.aggInvFc[a].argref[0] = self.aggTransRef[a]; }
+        let r = FunctionCallInvoke(edits: self.aggInvFc[a]);
+        if (self.aggInvFc[a].isnull) { return false; }
+        self.aggTransCount[a] = self.aggTransCount[a] - 1;
+        self.aggTransWord[a] = r;
+        if (self.aggTransByRef[a]) { self.aggTransRef[a] = self.aggInvFc[a].result; }
+        return true;
     }
 
     ## finalize_windowaggregate into the result lanes of wfuncno, saved as the aggregate's result.
@@ -1013,16 +1119,34 @@ pub class WindowAggState : PlanState {
             }
             return;
         }
-        # no inverse transition functions are used: an aggregate restarts whenever its frame head moved
+        # an aggregate restarts when its frame head moved past rows it cannot take out
         var numaggsRestart = 0;
         for (var a = 0; a < self.numaggs; a = a + 1) {
-            if (self.currentpos == 0 or self.aggregatedbase != self.frameheadpos
+            if (self.currentpos == 0 or (self.aggregatedbase != self.frameheadpos and not self.aggHasInverse[a])
                     or (fo & FRAMEOPTION_EXCLUSION) != 0 or self.aggregatedupto <= self.frameheadpos) {
                 self.aggRestart[a] = true;
                 numaggsRestart = numaggsRestart + 1;
             } else {
                 self.aggRestart[a] = false;
             }
+        }
+        # take the rows that left the frame at its head out of the others
+        var ts = self.temp_slot_1;
+        while (numaggsRestart < self.numaggs and self.aggregatedbase < self.frameheadpos) {
+            if (not self.winGetTupleSlot(-1, self.aggregatedbase, edits: ts)) {
+                throw execError("could not re-fetch previously fetched frame row", "nodeWindowAgg.c", 862,
+                    "eval_windowaggregates");
+            }
+            self.tmpcontext.ecxt_outertuple = ts;
+            for (var a = 0; a < self.numaggs; a = a + 1) {
+                if (self.aggRestart[a]) { continue; }
+                if (not self.advanceAggBase(a)) {
+                    self.aggRestart[a] = true;
+                    numaggsRestart = numaggsRestart + 1;
+                }
+            }
+            self.aggregatedbase = self.aggregatedbase + 1;
+            ts.clear();
         }
         self.aggregatedbase = self.frameheadpos;
         if (self.aggHasMark) { self.winSetMarkPosition(-1, self.frameheadpos); }
