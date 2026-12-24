@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unit tests.  tools/test.sh           all files, 4 at a time
 #              tools/test.sh --quick   skip the large reference-derived files (generated_*, roundtrip_*, bki)
-#              tools/test.sh <file|dir>...   just those (the full and --quick runs also run tools/lint/error_locations.py --check and import_cycles.py)
+#              tools/test.sh <file|dir>...   just those (the full and --quick runs also run tools/lint/error_locations.py --check, import_cycles.py and multiline_strings.py)
 # JOBS=<n> overrides the parallelism (each run takes ~100-300 MB).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -12,9 +12,9 @@ jobs="${JOBS:-4}"
 if [ $# -eq 0 ] || [ "${1:-}" = "--quick" ]; then
     python3 -I tools/lint/error_locations.py --check || { echo "error_locations lint failed (see above)" >&2; exit 1; }
     python3 -I tools/lint/import_cycles.py || { echo "import cycle under source/ (see above)" >&2; exit 1; }
+    python3 -I tools/lint/multiline_strings.py || { echo "string literal over several lines (see above)" >&2; exit 1; }
 fi
 if [ "${1:-}" = "--quick" ]; then
-    python3 -I tools/lint/multiline_strings.py || { echo "string literal over several lines (see above)" >&2; exit 1; }
     mapfile -t files < <(find tests/unit -name '*_test.lpscr' ! -name 'generated_*' ! -name 'roundtrip_*' ! -name 'bki_test.lpscr' | sort)
     exec loup test --strict --jobs "$jobs" "${files[@]}"
 fi

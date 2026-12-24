@@ -17,3 +17,6 @@ The walk's result is only used as a set (`lcalled`, `bcalled`), so parking a met
         if (l.contains(fname)) { return; }
         l.push(fname);
 ```
+
+With this and two smaller changes of the same kind, the native build of the server went from 7,071 seconds to between 2,046
+and 2,118 (4 cores, 16 GB, December 2026).

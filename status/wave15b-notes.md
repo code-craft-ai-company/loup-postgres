@@ -41,6 +41,21 @@ do not belong to waves 14o, 14p and 14q were fixed; checked by the front end, to
 - Privileges of views, row security across partitions, RETURNING OLD, MERGE row counts, partition pruning at executor start,
   EXPLAIN EXECUTE and GENERIC_PLAN, VARIADIC concat/format, `ALTER TYPE ... SET` keeping a domain's dependencies.
 
+## Native build of f3e79c6 and its regress run (2026-12-24)
+- The build takes 35 minutes with a loup-llvm that has three fixes (status/loup-asks/native-build-parked-methods-quadratic.md),
+  two hours with the stock 1.36.1. It needs 14 GB and must run alone on a 16 GB machine.
+- Upstream's regress suite, one test at a time: 184 of 242 tests have no difference. What is left belongs to waves 14o, 14p and
+  14q, needs a data directory (`-D`), or needs `create_index` in the harness's setup (select, with, select_distinct_on,
+  select_parallel, explain).
+- Fixed after it, to be verified with the next build: views have no system columns; RETURNING on partitioned tables; whole-row
+  results of SQL functions; parameters of EXECUTE and OPEN FOR EXECUTE; MergeAppend's rescans; empty oidvector constants.
+
+## ICU collations (E09.20, E09.21)
+- `source/port/icu` has the library (collation, case mapping, locale names), compared with ICU 74.2 on 460,000 case mappings
+  and the collation tests without a difference. `utils/adt/pg_locale*.loup` connects it: see specs/collations.md.
+- initdb imports the system's collations and takes `--locale-provider`, `--icu-locale`, `--icu-rules`, `--builtin-locale`.
+- To run after a native build: regress collate.icu.utf8, collate.utf8, collate; src/test/icu; subscription t/012.
+
 ## To run after a native build
 - regress: explain, select_parallel, write_parallel, partition_prune, join_hash, window, tuplesort, privileges, guc, vacuum.
 - isolation: deadlock-parallel, rowtypes-alter, partition-concurrent-attach.
