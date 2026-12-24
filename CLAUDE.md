@@ -45,8 +45,8 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   a parameter it mutates is `edits p` / `f(edits: x)`). A module-level `let` initialised from an IMPORTED const sees
   None (status/loup-asks/module-let-imported-const.md): build such tables lazily. In a class body, use as a value (`FmgrInfo(fn, ...)`) only module functions declared ABOVE the class:
   a later-declared one made 1.36.1's front end bind the class's constructor calls to an unrelated built-in in some
-  module graphs (status/loup-asks/frontend-constructor-resolves-to-builtin.md). That removes one trigger, not the
-  cause: if a unit test fails to compile with a constructor bound to a built-in (`isNan`, `_host_mlog`, ...), change
+  module graphs (status/loup-asks/frontend-constructor-resolves-to-builtin.md). The cause is loup#2607 (a program of
+  more than ~3 million nodes runs into the standard library's ids; fixed on loup `main`, in no release up to 1.36.1), so: if a unit test fails to compile with a constructor bound to a built-in (`isNan`, `_host_mlog`, ...), change
   the test's import order (wave 14j: import tsrank second); moving the classes only moves the bug elsewhere. Floats: never call `core.math` directly, use `source/port/libm.loup`
   (integer-exponent `pow` is inexact and huge exponents throw; the libOS lane's sin/exp/... are not glibc's);
   widen `float32` with an explicit `x as float` (implicit widening keeps the float32 bits under `reinterpret`). Natively every `Result`/`Option`

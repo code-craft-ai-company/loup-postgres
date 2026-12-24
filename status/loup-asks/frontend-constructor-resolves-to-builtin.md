@@ -3,6 +3,16 @@
 Found on Loup Lite 1.36.1 (`loup check` and `loup test`, front end / type checker), 2026-12-16, when integrating
 wave 14h (branch lead-integrate-14h, 228d216 = main 91d02d6 + wave 14h). Not filed.
 
+## Cause found (2026-12-24)
+
+loup#2607, fixed on loup's `main` (259c64c878, then acab12e60b for loup#2622), in no release up to 1.36.1: the ids of a
+program's nodes start at 5,000,000 and each embedded standard-library module's at 6,000,000, 7,000,000, ... A program
+with more than about 3 million nodes runs into the ids of the first standard-library module it imports, and names then
+resolve to whatever has the same id there. It depends on the module graph because the loading order decides which
+declaration gets the clashing id. The whole server crossed the line in the native lane too: the build of 753c742 stopped
+with `type 'int' has no method 'ofMillis'` on `Duration.ofMillis(...)` while `loup check` was clean. With both commits
+applied to 1.36.1's loup-llvm the names resolve.
+
 ## Symptom
 
 `loup check tests/unit/tcop/extended_test.lpscr` (and `loup test --strict tests/unit/tcop/extended_test.lpscr`)
