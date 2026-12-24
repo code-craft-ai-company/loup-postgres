@@ -1,0 +1,653 @@
+@mode(host.dual)
+
+# Keeps the primary's failover slots on a hot standby, so that logical subscribers can go on there after a promotion.
+# Upstream: src/backend/replication/logical/slotsync.c.
+#
+# Upstream moves a slot forward by decoding up to the new position unless a serialized snapshot is there, since its
+# decoder needs one to start from. Here the WAL describes the relations itself, so the primary's positions can always be
+# taken as they are, and "could not build a consistent snapshot" does not occur. No lock on the database is needed
+# either: nothing waits while a slot is in use here.
+
+from backend.access.transam.recovery_state import (recoveryState);
+from backend.access.transam.transam import (TransactionIdPrecedes);
+from backend.access.transam.xlogshared import (IsLogicalDecodingEnabled, enabledLogicalDecodingAt, xlogShared);
+from backend.access.transam.xlogstream import (walSegmentBytes);
+from backend.catalog.generated.pg_database_d import (Anum_pg_database_datname, Anum_pg_database_oid,
+    DatabaseRelationId);
+from backend.catalog.heap import (catalogTuples);
+from backend.postmaster.worker_session import (WorkerBody, WorkerHost, workerExit);
+from backend.replication.libpqwalreceiver.libpqwalreceiver import (PublisherConn, WALRCV_OK_TUPLES,
+    walrcvDbname, walrcv_connect_sql);
+from backend.replication.logical.logical import (GetOldestSafeDecodingTransactionId);
+from backend.replication.logical.logical_ops import (SlotSyncOps, setSlotSyncOps);
+from backend.replication.slot import (ReplicationSlot, ReplicationSlotAcquire, ReplicationSlotCleanupSynced,
+    ReplicationSlotCreate, ReplicationSlotDropAcquired, ReplicationSlotPersist, ReplicationSlotRelease,
+    ReplicationSlotSave, ReplicationSlotSessionCleanup, ReplicationSlotsComputeRequiredLSN,
+    ReplicationSlotsComputeRequiredXmin, RS_INVAL_NONE, RS_TEMPORARY, SS_SKIP_INVALID, SS_SKIP_NONE,
+    SS_SKIP_WAL_NOT_FLUSHED, SS_SKIP_WAL_OR_ROWS_REMOVED, findReplicationSlot, invalidationCauseOf, slotControl);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (SLOTSYNC_STOP_ROUTINE, checkForInterrupts, signalSlotSync, timestampNow,
+    waitForLatch);
+from backend.utils.adt.pg_lsn import (pg_lsn_in, pg_lsn_out);
+from backend.utils.adt.varlena import (quote_literal_cstr);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_UNDEFINED_DATABASE);
+from backend.utils.error.elog import (ErrorData, PgError);
+from backend.utils.error.server_log import (logReport, serverSettings);
+from backend.utils.time.snapmgr import (MyProc);
+
+const MIN_NAPTIME_MS: int = 200;
+const MAX_NAPTIME_MS: int = 30000;
+const RESTART_INTERVAL_SEC: int = 10;
+const WORKER_NAME: string = "slotsync worker";
+
+## SlotSyncCtxStruct.
+pub class SlotSyncState {
+    ## The session that synchronizes, 0: none.
+    pub var pid: int = 0;
+    pub var stopSignaled: bool = false;
+    ## When the worker was started last (Unix time), 0: it may start at once.
+    pub var lastStart: int = 0;
+    ## How long to sleep between two cycles.
+    pub var napMs: int = MIN_NAPTIME_MS;
+
+    pub func constructor() { }
+}
+
+let SLOT_SYNC: SlotSyncState = SlotSyncState();
+
+pub func slotSyncState(): SlotSyncState { return SLOT_SYNC; }
+
+func syncReport(severity: string, sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): ErrorData {
+    return ErrorData(severity = severity, sqlstate = sqlstate, message = message, detail = detail, hint = hint,
+        file = "slotsync.c", line = line, routine = routine);
+}
+
+func slotSyncError(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
+        hint: string = ""): PgError {
+    return PgError(syncReport("ERROR", sqlstate, message, line, routine, detail, hint));
+}
+
+# ---------------------------------------------------------------- the settings
+
+## Those of the server as they are now that the synchronization depends on.
+pub class SlotSyncSettings {
+    pub var on: bool = false;
+    pub var conninfo: string = "";
+    pub var slotname: string = "";
+    pub var feedback: bool = false;
+    pub var clusterName: string = "";
+
+    pub func constructor() {
+        for (g in serverSettings()) {
+            safe {
+                self.on = g.boolValue("sync_replication_slots");
+                self.conninfo = g.stringValue("primary_conninfo");
+                self.slotname = g.stringValue("primary_slot_name");
+                self.feedback = g.boolValue("hot_standby_feedback");
+                self.clusterName = g.stringValue("cluster_name");
+            }
+        }
+    }
+
+    pub func sameSource(o: SlotSyncSettings): bool {
+        return self.conninfo == o.conninfo and self.slotname == o.slotname and self.feedback == o.feedback;
+    }
+}
+
+func mustBeSet(level: string, name: string, line: int): ErrorData {
+    return syncReport(level, ERRCODE_INVALID_PARAMETER_VALUE, "replication slot synchronization requires \"" + name +
+        "\" to be set", line, "ValidateSlotSyncParams");
+}
+
+## ValidateSlotSyncParams: what is wrong, [] when the slots can be synchronized.
+pub func slotSyncObstacle(level: string): list[ErrorData] {
+    if (not IsLogicalDecodingEnabled()) {
+        return [syncReport(level, ERRCODE_INVALID_PARAMETER_VALUE,
+            "replication slot synchronization requires \"effective_wal_level\" >= \"logical\" on the primary", 1254,
+            "ValidateSlotSyncParams", "",
+            "To enable logical decoding on primary, set \"wal_level\" >= \"logical\" or create at least one logical " +
+            "slot when \"wal_level\" = \"replica\".")];
+    }
+    let g = SlotSyncSettings();
+    if (g.slotname == "") { return [mustBeSet(level, "primary_slot_name", 1270)]; }
+    if (not g.feedback) {
+        return [syncReport(level, ERRCODE_INVALID_PARAMETER_VALUE,
+            "replication slot synchronization requires \"hot_standby_feedback\" to be enabled", 1284,
+            "ValidateSlotSyncParams")];
+    }
+    if (g.conninfo == "") { return [mustBeSet(level, "primary_conninfo", 1298)]; }
+    return [];
+}
+
+## CheckAndGetDbnameFromConninfo.
+func dbnameOfConninfo(conninfo: string): string {
+    let name = walrcvDbname(conninfo);
+    if (name != "") { return name; }
+    throw slotSyncError(ERRCODE_INVALID_PARAMETER_VALUE, "replication slot synchronization requires \"dbname\" to be " +
+        "specified in \"primary_conninfo\"", 1230, "CheckAndGetDbnameFromConninfo");
+}
+
+## slotsync_reread_config of pg_sync_replication_slots().
+func checkSettings(before: SlotSyncSettings): void {
+    let now = SlotSyncSettings();
+    if (now.on == before.on and now.sameSource(before)) { return; }
+    throw slotSyncError(ERRCODE_INVALID_PARAMETER_VALUE,
+        "replication slot synchronization will stop because of a parameter change", 1385, "slotsync_reread_config");
+}
+
+# ---------------------------------------------------------------- one slot
+
+## RemoteSlot.
+pub struct RemoteSlot {
+    pub let name: string;
+    pub let plugin: string;
+    pub let database: string;
+    pub let two_phase: bool;
+    pub let failover: bool;
+    pub let restart_lsn: int;
+    pub let confirmed_lsn: int;
+    pub let two_phase_at: int;
+    pub let catalog_xmin: int;
+    pub let invalidated: int;
+}
+
+## GetStandbyFlushRecPtr.
+func standbyFlushed(): int {
+    let rs = recoveryState();
+    let r = rs.receiver;
+    if (r.receivedTimeline == rs.replayTimeline and r.flushed > rs.replayed) { return r.flushed; }
+    return rs.replayed;
+}
+
+## A synchronization of all slots in one session.
+pub class SlotSync {
+    let pid: int;
+    let who: string;
+    ## A slot could not be made sync-ready (slot_persistence_pending).
+    pub var pending: bool = false;
+
+    pub func constructor(pid: int, who: string) {
+        self.pid = pid;
+        self.who = who;
+    }
+
+    pub func say(severity: string, message: string, line: int, routine: string, detail: string = "",
+            sqlstate: string = "00000"): void {
+        logReport(self.who, syncReport(severity, sqlstate, message, line, routine, detail));
+    }
+
+    ## update_local_synced_slot: whether something changed.
+    safe func update(slot: ReplicationSlot, remote: RemoteSlot, dbid: int): bool {
+        var s = slot;
+        let routine = "update_local_synced_slot";
+        let flushed = standbyFlushed();
+        if (remote.confirmed_lsn > flushed) {
+            s.skipReason = SS_SKIP_WAL_NOT_FLUSHED;
+            self.say("LOG", "skipping slot synchronization because the received slot sync LSN " +
+                pg_lsn_out(remote.confirmed_lsn) + " for slot \"" + remote.name +
+                "\" is ahead of the standby position " + pg_lsn_out(flushed), 244, routine, "",
+                ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+            return false;
+        }
+        if (remote.restart_lsn < s.restart_lsn or TransactionIdPrecedes(remote.catalog_xmin, s.catalog_xmin)) {
+            s.skipReason = SS_SKIP_WAL_OR_ROWS_REMOVED;
+            var level = "DEBUG1";
+            if (s.persistency == RS_TEMPORARY) { level = "LOG"; }
+            self.say(level, "could not synchronize replication slot \"" + remote.name + "\"", 288, routine,
+                "Synchronization could lead to data loss, because the remote slot needs WAL at LSN " +
+                pg_lsn_out(remote.restart_lsn) + " and catalog xmin " + remote.catalog_xmin.to_string() +
+                ", but the standby has LSN " + pg_lsn_out(s.restart_lsn) + " and catalog xmin " +
+                s.catalog_xmin.to_string() + ".");
+            return false;
+        }
+        var moved = false;
+        if (remote.confirmed_lsn > s.confirmed_flush or remote.restart_lsn > s.restart_lsn or
+                TransactionIdPrecedes(s.catalog_xmin, remote.catalog_xmin)) {
+            s.restart_lsn = remote.restart_lsn;
+            s.confirmed_flush = remote.confirmed_lsn;
+            s.catalog_xmin = remote.catalog_xmin;
+            moved = true;
+        }
+        s.skipReason = SS_SKIP_NONE;
+        var configured = false;
+        if (dbid != s.database or remote.two_phase != s.two_phase or remote.failover != s.failover or
+                remote.plugin != s.plugin or remote.two_phase_at != s.two_phase_at) {
+            s.plugin = remote.plugin;
+            s.database = dbid;
+            s.two_phase = remote.two_phase;
+            s.two_phase_at = remote.two_phase_at;
+            s.failover = remote.failover;
+            configured = true;
+        }
+        if (configured or moved) {
+            s.markDirty();
+            ReplicationSlotSave(slot);
+        }
+        if (moved) {
+            s.effective_catalog_xmin = remote.catalog_xmin;
+            ReplicationSlotsComputeRequiredXmin();
+            ReplicationSlotsComputeRequiredLSN();
+        }
+        return configured or moved;
+    }
+
+    ## update_and_persist_local_synced_slot.
+    safe modifier func updateAndPersist(slot: ReplicationSlot, remote: RemoteSlot, dbid: int): bool {
+        self.update(slot, remote, dbid);
+        if (slot.skipReason != SS_SKIP_NONE) {
+            self.pending = true;
+            return false;
+        }
+        ReplicationSlotPersist(slot);
+        self.say("LOG", "newly created replication slot \"" + remote.name + "\" is sync-ready now", 714,
+            "update_and_persist_local_synced_slot");
+        return true;
+    }
+
+    ## synchronize_one_slot, of a slot that is here already.
+    pub safe modifier func existing(slot: ReplicationSlot, remote: RemoteSlot, dbid: int): bool {
+        var s = slot;
+        if (not s.synced) {
+            throw slotSyncError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "exiting from slot synchronization because same name slot \"" + remote.name +
+                "\" already exists on the standby", 755, "synchronize_one_slot");
+        }
+        ReplicationSlotAcquire(self.pid, remote.name, true, false);
+        var updated = false;
+        if (s.invalidated == RS_INVAL_NONE and remote.invalidated != RS_INVAL_NONE) {
+            s.invalidated = remote.invalidated;
+            s.markDirty();
+            ReplicationSlotSave(slot);
+            updated = true;
+        }
+        if (s.invalidated != RS_INVAL_NONE) {
+            s.skipReason = SS_SKIP_INVALID;
+            return updated;
+        }
+        if (s.persistency == RS_TEMPORARY) { return self.updateAndPersist(slot, remote, dbid); }
+        if (remote.confirmed_lsn < s.confirmed_flush) {
+            throw slotSyncError(ERRCODE_INTERNAL_ERROR, "cannot synchronize local slot \"" + remote.name + "\"", 827,
+                "synchronize_one_slot", "Local slot's start streaming location LSN(" + pg_lsn_out(s.confirmed_flush) +
+                ") is ahead of remote slot's LSN(" + pg_lsn_out(remote.confirmed_lsn) + ").");
+        }
+        return self.update(slot, remote, dbid);
+    }
+
+    ## synchronize_one_slot, of a new one.
+    pub safe modifier func made(remote: RemoteSlot, dbid: int): bool {
+        if (remote.invalidated != RS_INVAL_NONE) { return false; }
+        let slot = ReplicationSlotCreate(self.pid, remote.name, dbid, RS_TEMPORARY, remote.two_phase, false,
+            remote.failover, true);
+        # what the primary said may be older than a switch of logical decoding that is replayed here already
+        if (remote.restart_lsn <= recoveryState().replayed and
+                (not IsLogicalDecodingEnabled() or remote.restart_lsn < enabledLogicalDecodingAt())) {
+            self.say("LOG", "could not synchronize replication slot \"" + remote.name + "\"", 904,
+                "synchronize_one_slot", "Logical decoding was disabled after the remote slot's restart LSN " +
+                pg_lsn_out(remote.restart_lsn) + ".");
+            ReplicationSlotDropAcquired(self.pid);
+            self.pending = true;
+            return false;
+        }
+        var s = slot;
+        s.plugin = remote.plugin;
+        self.reserveWal(slot, remote.restart_lsn);
+        let horizon = GetOldestSafeDecodingTransactionId();
+        s.effective_catalog_xmin = horizon;
+        s.catalog_xmin = horizon;
+        ReplicationSlotsComputeRequiredXmin();
+        self.updateAndPersist(slot, remote, dbid);
+        return true;
+    }
+
+    ## reserve_wal_for_local_slot: from the primary's position on, or from where the WAL is certain to stay.
+    safe func reserveWal(slot: ReplicationSlot, restart: int): void {
+        var s = slot;
+        let sh = xlogShared();
+        var minimum = sh.control.checkPoint;
+        let slots = sh.stream.slotMinimumLsn;
+        if (slots != 0 and minimum > slots) { minimum = slots; }
+        s.restart_lsn = restart;
+        if (minimum > restart) { s.restart_lsn = minimum; }
+        ReplicationSlotsComputeRequiredLSN();
+        if (sh.stream.lastRemovedSegment >= s.restart_lsn / walSegmentBytes()) {
+            throw slotSyncError(ERRCODE_INTERNAL_ERROR, "WAL required by replication slot " + s.name +
+                " has been removed concurrently", 659, "reserve_wal_for_local_slot");
+        }
+    }
+
+    ## drop_local_obsolete_slots.
+    safe func dropObsolete(remotes: list[RemoteSlot]): void {
+        var gone: list[ReplicationSlot] = [];
+        for (s in slotControl().slots) {
+            if (not s.synced) { continue; }
+            var keep = false;
+            for (r in remotes) {
+                if (r.name != s.name) { continue; }
+                keep = not (r.invalidated == RS_INVAL_NONE and s.invalidated != RS_INVAL_NONE);
+            }
+            if (not keep) { gone.push(s); }
+        }
+        for (s in gone) {
+            let name = s.name;
+            let dbid = s.database;
+            ReplicationSlotAcquire(self.pid, name, true, false);
+            ReplicationSlotDropAcquired(self.pid);
+            self.say("LOG", "dropped replication slot \"" + name + "\" of database with OID " + dbid.to_string(), 582,
+                "drop_local_obsolete_slots");
+        }
+    }
+
+    ## synchronize_slots: whether a slot changed.
+    pub safe modifier func all(cache: SysCache, remotes: list[RemoteSlot]): bool {
+        self.pending = false;
+        self.dropObsolete(remotes);
+        var updated = false;
+        for (r in remotes) {
+            let dbid = databaseOid(cache, r.database);
+            if (dbid == 0) { throw noDatabase("ERROR", r.database, "dbcommands.c", 3217, "get_database_oid"); }
+            let found = findReplicationSlot(r.name);
+            var changed = false;
+            match (found) {
+                Some(s) => { changed = self.existing(s, r, dbid); }
+                None => { changed = self.made(r, dbid); }
+            }
+            ReplicationSlotRelease(self.pid);
+            updated = updated or changed;
+        }
+        return updated;
+    }
+
+    ## wait_for_slot_activity.
+    pub safe func nap(updated: bool): void {
+        var st = SLOT_SYNC;
+        if (updated) {
+            st.napMs = MIN_NAPTIME_MS;
+        } else {
+            st.napMs = st.napMs * 2;
+            if (st.napMs > MAX_NAPTIME_MS) { st.napMs = MAX_NAPTIME_MS; }
+        }
+        waitForLatch(lockBackend(self.pid), st.napMs, "Activity", "ReplicationSlotsyncMain");
+    }
+}
+
+safe func databaseOid(cache: SysCache, name: string): int {
+    for (t in catalogTuples(cache, DatabaseRelationId)) {
+        if (t.getText(Anum_pg_database_datname) == name) { return t.getOid(Anum_pg_database_oid); }
+    }
+    return 0;
+}
+
+func noDatabase(severity: string, name: string, file: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = severity, sqlstate = ERRCODE_UNDEFINED_DATABASE,
+        message = "database \"" + name + "\" does not exist", file = file, line = line, routine = routine));
+}
+
+# ---------------------------------------------------------------- asking the primary
+
+func slotLsnOf(v: string?): int {
+    match (v) {
+        Some(text) => {
+            let r = pg_lsn_in(text);
+            match (r) {
+                Ok(n) => { return n; }
+                Err(e) => { throw PgError(e); }
+            }
+        }
+        None => { return 0; }
+    }
+}
+
+func digitsOf(v: string?): int {
+    let text = v ?? "";
+    var n = 0;
+    for (var i = 0; i < text.byteLength(); i = i + 1) { n = n * 10 + (text.byteAt(i) as int) - 48; }
+    return n;
+}
+
+## fetch_remote_slots; `names`: only those, [] for all.
+safe func fetchRemoteSlots(conn: PublisherConn, names: list[string]): list[RemoteSlot] {
+    var query = "SELECT slot_name, plugin, confirmed_flush_lsn, restart_lsn, catalog_xmin, two_phase, two_phase_at, " +
+        "failover, database, invalidation_reason FROM pg_catalog.pg_replication_slots WHERE failover and NOT temporary";
+    if (names.length() > 0) {
+        var quoted: list[string] = [];
+        for (n in names) { quoted.push(quote_literal_cstr(n)); }
+        query = query + " AND slot_name IN (" + quoted.join(", ") + ")";
+    }
+    let res = conn.exec(query);
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw slotSyncError(ERRCODE_INTERNAL_ERROR,
+            "could not fetch failover logical slots info from the primary server: " + res.err, 1007,
+            "fetch_remote_slots");
+    }
+    var out: list[RemoteSlot] = [];
+    for (row in res.rows) {
+        let r = RemoteSlot(name = row[0] ?? "", plugin = row[1] ?? "", confirmed_lsn = slotLsnOf(row[2]),
+            restart_lsn = slotLsnOf(row[3]), catalog_xmin = digitsOf(row[4]), two_phase = (row[5] ?? "") == "t",
+            two_phase_at = slotLsnOf(row[6]), failover = (row[7] ?? "") == "t", database = row[8] ?? "",
+            invalidated = invalidationCauseOf(row[9] ?? ""));
+        # a slot that is just being made has no positions yet
+        if (r.invalidated == RS_INVAL_NONE and (r.restart_lsn == 0 or r.confirmed_lsn == 0 or r.catalog_xmin == 0)) {
+            continue;
+        }
+        out.push(r);
+    }
+    return out;
+}
+
+## validate_remote_info.
+safe func validateRemoteInfo(conn: PublisherConn, slotname: string): void {
+    let routine = "validate_remote_info";
+    let res = conn.exec("SELECT pg_is_in_recovery(), count(*) = 1 FROM pg_catalog.pg_replication_slots " +
+        "WHERE slot_type='physical' AND slot_name=" + quote_literal_cstr(slotname));
+    if (res.status != WALRCV_OK_TUPLES) {
+        throw slotSyncError(ERRCODE_INTERNAL_ERROR, "could not fetch primary slot name \"" + slotname +
+            "\" info from the primary server: " + res.err, 1172, routine, "",
+            "Check if \"primary_slot_name\" is configured correctly.");
+    }
+    if (res.rows.length() == 0) {
+        throw slotSyncError(ERRCODE_INTERNAL_ERROR,
+            "failed to fetch tuple for the primary server slot specified by \"primary_slot_name\"", 1179, routine);
+    }
+    if (res.text(0, 0) == "t") {
+        throw slotSyncError(ERRCODE_FEATURE_NOT_SUPPORTED, "cannot synchronize replication slots from a standby server",
+            1193, routine);
+    }
+    if (res.text(0, 1) != "t") {
+        throw slotSyncError(ERRCODE_INVALID_PARAMETER_VALUE, "replication slot \"" + slotname +
+            "\" specified by \"primary_slot_name\" does not exist on primary server", 1201, routine);
+    }
+}
+
+safe func connectPrimary(conninfo: string, appname: string, line: int, file: string, routine: string): PublisherConn {
+    let c = walrcv_connect_sql(conninfo, appname);
+    if (c.conn.length() == 0) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_CONNECTION_FAILURE,
+            message = "synchronization worker \"" + appname + "\" could not connect to the primary server: " + c.err,
+            file = file, line = line, routine = routine));
+    }
+    return c.conn[0];
+}
+
+# ---------------------------------------------------------------- pg_sync_replication_slots()
+
+## check_and_set_sync_info of a session.
+safe func beginSync(pid: int): void {
+    var st = SLOT_SYNC;
+    let routine = "check_and_set_sync_info";
+    if (st.stopSignaled) {
+        throw slotSyncError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "replication slot synchronization will not start because promotion was triggered", 1567, routine);
+    }
+    if (st.pid != 0) {
+        throw slotSyncError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot synchronize replication slots concurrently", 1576, routine);
+    }
+    st.pid = pid;
+}
+
+safe func endSync(pid: int): void {
+    var st = SLOT_SYNC;
+    if (st.pid == pid) { st.pid = 0; }
+}
+
+safe func syncUntilReady(cache: SysCache, pid: int, conn: PublisherConn, started: SlotSyncSettings): void {
+    validateRemoteInfo(conn, started.slotname);
+    var sync = SlotSync(pid, "client backend");
+    var names: list[string] = [];
+    while (true) {
+        checkForInterrupts(lockBackend(pid));
+        checkSettings(started);
+        let remotes = fetchRemoteSlots(conn, names);
+        let updated = sync.all(cache, remotes);
+        if (not sync.pending) { return; }
+        if (names.length() == 0) { for (r in remotes) { names.push(r.name); } }
+        sync.nap(updated);
+    }
+}
+
+## pg_sync_replication_slots() after its checks: SyncReplicationSlots.
+pub safe func SyncReplicationSlots(cache: SysCache, pid: int): void {
+    for (e in slotSyncObstacle("ERROR")) { throw PgError(e); }
+    let started = SlotSyncSettings();
+    dbnameOfConninfo(started.conninfo);
+    var appname = "slotsync";
+    if (started.clusterName != "") { appname = started.clusterName + "_slotsync"; }
+    let conn = connectPrimary(started.conninfo, appname, 967, "slotfuncs.c", "pg_sync_replication_slots");
+    try {
+        beginSync(pid);
+        syncUntilReady(cache, pid, conn, started);
+    } catch (PgError as e) {
+        if (SLOT_SYNC.pid == pid) {
+            ReplicationSlotRelease(pid);
+            ReplicationSlotCleanupSynced(pid);
+            endSync(pid);
+        }
+        conn.disconnect();
+        throw e;
+    }
+    ReplicationSlotCleanupSynced(pid);
+    endSync(pid);
+    conn.disconnect();
+}
+
+class StandbySlotSync : SlotSyncOps {
+    pub func constructor() { super(); }
+
+    override pub safe func syncSlots(cache: SysCache, pid: int): void { SyncReplicationSlots(cache, pid); }
+}
+
+## At the server's start.
+pub safe func installSlotSync(): void {
+    let o: SlotSyncOps = StandbySlotSync();
+    setSlotSyncOps(o);
+}
+
+# ---------------------------------------------------------------- the worker
+
+## ReplSlotSyncWorkerMain.
+pub class SlotSyncWorker : WorkerBody {
+    pub func constructor() { super(); }
+
+    ## slotsync_reread_config.
+    safe func followSettings(before: SlotSyncSettings): void {
+        let now = SlotSyncSettings();
+        let routine = "slotsync_reread_config";
+        if (not now.on) {
+            logReport(WORKER_NAME, syncReport("LOG", "00000", "replication slot synchronization worker will stop " +
+                "because \"sync_replication_slots\" is disabled", 1342, routine));
+            throw workerExit();
+        }
+        if (not now.sameSource(before)) {
+            logReport(WORKER_NAME, syncReport("LOG", "00000",
+                "replication slot synchronization worker will restart because of a parameter change", 1361, routine));
+            var st = SLOT_SYNC;
+            st.lastStart = 0;
+            throw workerExit();
+        }
+    }
+
+    safe func work(h0: WorkerHost, pid: int): void {
+        var h = h0;
+        let g = SlotSyncSettings();
+        let dbname = dbnameOfConninfo(g.conninfo);
+        var cache = h.begin();
+        if (databaseOid(cache, dbname) == 0) { throw noDatabase("FATAL", dbname, "postinit.c", 1038, "InitPostgres"); }
+        var appname = WORKER_NAME;
+        if (g.clusterName != "") { appname = g.clusterName + "_" + WORKER_NAME; }
+        let conn = connectPrimary(g.conninfo, appname, 1758, "slotsync.c", "ReplSlotSyncWorkerMain");
+        try {
+            validateRemoteInfo(conn, g.slotname);
+            h.commit();
+            var sync = SlotSync(pid, WORKER_NAME);
+            while (true) {
+                checkForInterrupts(lockBackend(pid));
+                h.followConfig();
+                self.followSettings(g);
+                cache = h.begin();
+                let none: list[string] = [];
+                let remotes = fetchRemoteSlots(conn, none);
+                let updated = sync.all(cache, remotes);
+                h.commit();
+                sync.nap(updated);
+            }
+        } catch (PgError as e) {
+            conn.disconnect();
+            throw e;
+        }
+    }
+
+    override pub safe modifier func run(host: WorkerHost): void {
+        let pid = MyProc().pid;
+        if (SLOT_SYNC.stopSignaled) {
+            logReport(WORKER_NAME, syncReport("DEBUG1", "00000",
+                "replication slot synchronization worker will not start because promotion was triggered", 1556,
+                "check_and_set_sync_info"));
+            throw workerExit();
+        }
+        beginSync(pid);
+        logReport(WORKER_NAME, syncReport("LOG", "00000", "slot sync worker started", 1698, "ReplSlotSyncWorkerMain"));
+        try {
+            self.work(host, pid);
+        } catch (PgError as e) {
+            ReplicationSlotSessionCleanup(pid);
+            endSync(pid);
+            if (e.edata.routine == SLOTSYNC_STOP_ROUTINE) {
+                logReport(WORKER_NAME, syncReport("LOG", "00000",
+                    "replication slot synchronization worker will stop because promotion is triggered", 1422,
+                    "ProcessSlotSyncMessage"));
+                throw workerExit();
+            }
+            throw e;
+        }
+    }
+}
+
+## SlotSyncWorkerCanRestart; `now`: Unix time.
+pub safe func SlotSyncWorkerCanRestart(now: int): bool {
+    var st = SLOT_SYNC;
+    if (st.lastStart != 0 and now >= st.lastStart and now - st.lastStart < RESTART_INTERVAL_SEC) { return false; }
+    st.lastStart = now;
+    return true;
+}
+
+## ShutDownSlotSync's first part, at a promotion: whether the slots may still be changing.
+pub safe func stopSlotSync(): bool {
+    var st = SLOT_SYNC;
+    st.stopSignaled = true;
+    if (st.pid == 0) { return false; }
+    signalSlotSync(st.pid);
+    return true;
+}
+
+## update_synced_slots_inactive_since.
+pub safe func updateSyncedSlotsInactiveSince(): void {
+    if (not recoveryState().standby) { return; }
+    let now = timestampNow();
+    for (slot in slotControl().slots) {
+        var s = slot;
+        if (s.synced) { s.setInactiveSince(now); }
+    }
+}
