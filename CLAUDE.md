@@ -103,6 +103,13 @@ The server runs for a long time, and these patterns make native code grow on eve
   write of that list replaces, program-wide (PL/pgSQL leaked 94 B a step, wave 14k;
   status/loup-asks/native-paramlistinfo-refs-writes-not-released.md). Bind a typed `let` or read it in a free
   function. `LOUP_LLVM_P2_DEBUG=fields tools/build.sh` names each rejected field and the function that rejected it.
+- Natively, give each `bytesFromInts` its own list: `out.push(bytesFromInts(none))` twice with the same local list
+  freed that list twice (a replicated row with two NULLs crashed the subscriber: proto_read.loup `readTuple`; a small
+  program does not show it).
+- `d.set(k, v)` on a dict of objects does not lower natively (E-CODEGEN-UNHANDLED-METHOD, seen only after 30 minutes of
+  the server's build): write `d[k] = v`.
+- Do not return a function value that a class keeps in a list as an `Option` from a method: in the server it came back
+  null natively (a small program does not show it). Keep an object with a method instead.
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
 - Never declare a local of a class, list or Option type without a value (`var t: HeapTuple;`, assigned later in
