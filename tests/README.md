@@ -330,3 +330,11 @@ the reference server's catalog, with values from the edges of each type, run on 
 `VERBOSITY verbose` and compared. The same `--seed` gives the same statements. Some differences are not ours: the
 last digit of `cbrt`, `gamma`, `erfc`, `atanh`, `acosh`, `asinh` depends on the reference's libm, and the size of
 `network_cmp`'s and `macaddr_cmp`'s result on its `memcmp`.
+
+`tests/harness/tools/fuzz_queries.py` does the same with whole statements on a few small tables: joins, grouping sets,
+windows, set operations, subqueries, CTEs, `INSERT`, `UPDATE`, `DELETE` and `MERGE`; `--plans` compares the plans too. Its
+statements give the same result with any plan (checked against the reference itself with other planner settings).
+
+`tests/harness/tools/fuzz_protocol.py` sends damaged input: texts for the input functions (`input`), binary values for the
+receive functions (`recv`) and sequences of broken protocol messages (`messages`). The answers, errors with all their
+fields included, must be the reference's, and the server must go on serving.
