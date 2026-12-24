@@ -5,13 +5,18 @@
 
 from backend.access.transam.recovery_state import (RecoveryConflicts, recoveryState);
 from backend.storage.lmgr.lock import (GetLockConflicts, LOCKACQUIRE_NOT_AVAIL, LockAcquire, LockRelease);
-from backend.storage.lmgr.lock_table import (AccessExclusiveLock, LOCKTAG_RELATION, LockTag, lockTag);
-from backend.storage.lmgr.proc import (RECOVERY_CONFLICT_DATABASE, RECOVERY_CONFLICT_LOCK, RECOVERY_CONFLICT_SNAPSHOT,
-    signalRecoveryConflict, timestampNow);
+from backend.storage.lmgr.lock_table import (AccessExclusiveLock, findLockBackend, lockAt, LOCKTAG_RELATION, LockTag,
+    lockTag);
+from backend.storage.buffer.bufmgr import (PinHolders);
+from backend.storage.lmgr.proc import (RECOVERY_CONFLICT_BUFFERPIN, RECOVERY_CONFLICT_BUFFERPIN_DEADLOCK,
+    RECOVERY_CONFLICT_DATABASE, RECOVERY_CONFLICT_LOCK, RECOVERY_CONFLICT_SNAPSHOT,
+    RECOVERY_CONFLICT_STARTUP_DEADLOCK, RECOVERY_CONFLICT_TABLESPACE, setRecoveryPinHolders, signalRecoveryConflict,
+    timestampNow);
+from backend.storage.smgr.smgr import (RelFileLocator);
 from backend.utils.error.elog import (ErrorData);
 from backend.utils.error.server_log import (logReport);
 from backend.utils.misc.guc import (GucSession);
-from backend.utils.time.snapmgr import (BackendsOfDatabase, ConflictingBackends);
+from backend.utils.time.snapmgr import (BackendsOfDatabase, BackendsWithSnapshot, ConflictingBackends);
 
 ## The lock manager's name for the replay. (Prepared transactions have the negative numbers near 0.)
 const REPLAY_PID: int = -2000000000;
@@ -20,6 +25,8 @@ func conflictDescription(reason: int): string {
     if (reason == RECOVERY_CONFLICT_LOCK) { return "recovery conflict on lock"; }
     if (reason == RECOVERY_CONFLICT_SNAPSHOT) { return "recovery conflict on snapshot"; }
     if (reason == RECOVERY_CONFLICT_DATABASE) { return "recovery conflict on database"; }
+    if (reason == RECOVERY_CONFLICT_BUFFERPIN) { return "recovery conflict on buffer pin"; }
+    if (reason == RECOVERY_CONFLICT_TABLESPACE) { return "recovery conflict on tablespace"; }
     return "unknown reason";
 }
 
@@ -28,6 +35,26 @@ func threeDigits(n: int): string {
     if (n < 10) { return "00" + s; }
     if (n < 100) { return "0" + s; }
     return s;
+}
+
+func isWaitingForLock(pid: int): bool {
+    match (findLockBackend(pid)) {
+        Some(b) => { return b.waitLock >= 0; }
+        None => { return false; }
+    }
+}
+
+## Whether `pid` waits for a lock that the replay holds.
+func waitsForReplay(pid: int): bool {
+    match (findLockBackend(pid)) {
+        Some(b) => {
+            if (b.waitLock < 0) { return false; }
+            let tag = lockAt(b.waitLock).tag();
+            let mode = b.waitLockMode;
+            safe { return GetLockConflicts(pid, tag, mode).contains(REPLAY_PID); }
+        }
+        None => { return false; }
+    }
 }
 
 ## An AccessExclusiveLock of a transaction of the primary.
@@ -100,12 +127,21 @@ pub class StandbyConflicts : RecoveryConflicts {
         return now >= rs.receiptTime + delay * 1000;
     }
 
+    ## deadlock_timeout of the present wait has passed.
+    func deadlockDue(): bool {
+        let w = self.w;
+        let g = self.gucs;
+        return w.since != 0 and timestampNow() - w.since >= g.intValue("deadlock_timeout") * 1000;
+    }
+
     ## `pids` are in the way: whether there are none. They are sent away once the replay has waited long enough.
     safe func resolve(reason: int, pids: list[int], atOnce: bool): bool {
         var w = self.w;
         let now = timestampNow();
         let g = self.gucs;
         if (pids.length() == 0) {
+            # (one record may ask about snapshots and then about pins)
+            if (w.reason != reason) { return true; }
             if (w.logged) { self.report(now, pids, false); }
             w.since = 0;
             w.logged = false;
@@ -138,6 +174,9 @@ pub class StandbyConflicts : RecoveryConflicts {
             if (LockAcquire(REPLAY_PID, tag, AccessExclusiveLock, true, true) == LOCKACQUIRE_NOT_AVAIL) {
                 let pids = GetLockConflicts(REPLAY_PID, tag, AccessExclusiveLock);
                 self.resolve(RECOVERY_CONFLICT_LOCK, pids, false);
+                if (self.deadlockDue()) {
+                    for (p in pids) { if (waitsForReplay(p)) { signalRecoveryConflict(p, RECOVERY_CONFLICT_STARTUP_DEADLOCK); } }
+                }
                 return false;
             }
             w.locks.push(ReplayedLock(xid, dbOid, relid));
@@ -148,6 +187,43 @@ pub class StandbyConflicts : RecoveryConflicts {
 
     override pub func database(dbOid: int): bool {
         safe { return self.resolve(RECOVERY_CONFLICT_DATABASE, BackendsOfDatabase(dbOid), true); }
+    }
+
+    ## GetConflictingVirtualXIDs(InvalidTransactionId, InvalidOid): who has a snapshot at all.
+    override pub func tablespace(spc: int): bool {
+        safe {
+            return self.resolve(RECOVERY_CONFLICT_TABLESPACE, BackendsWithSnapshot(), true);
+        }
+    }
+
+    ## The first half of recovery_create_dbdir.
+    override pub func missingDirectory(path: string): bool {
+        let rs = recoveryState();
+        let g = self.gucs;
+        if (rs.consistent and not g.boolValue("allow_in_place_tablespaces")) { return false; }
+        var level = "DEBUG1";
+        if (rs.consistent) { level = "WARNING"; }
+        logReport("startup", ErrorData(severity = level, sqlstate = "00000",
+            message = "creating missing directory: " + path, file = "dbcommands.c", line = 3291,
+            routine = "recovery_create_dbdir"));
+        return true;
+    }
+
+    ## ResolveRecoveryConflictWithBufferPin.
+    override pub func bufferPin(spc: int, dbOid: int, relNumber: int, blk: int): bool {
+        safe {
+            let holders = PinHolders(RelFileLocator(spc, dbOid, relNumber, -1), blk);
+            setRecoveryPinHolders(holders);
+            let free = self.resolve(RECOVERY_CONFLICT_BUFFERPIN, holders, false);
+            if (not free) {
+                if (self.deadlockDue()) {
+                    for (p in holders) {
+                        if (isWaitingForLock(p)) { signalRecoveryConflict(p, RECOVERY_CONFLICT_BUFFERPIN_DEADLOCK); }
+                    }
+                }
+            }
+            return free;
+        }
     }
 
     ## Lets go of the locks of the transactions that `running` lists (`those`), or of all others.
