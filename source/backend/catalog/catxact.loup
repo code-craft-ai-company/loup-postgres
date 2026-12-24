@@ -18,7 +18,8 @@
 # whether its transaction commits or not.
 
 from backend.catalog.catstore import (CatTuple, CatRelation, CatalogVersion, CatalogOverlay, CatalogSnapshot,
-    CatalogStore, Datum);
+    CatalogStore, Datum, datumEquals, datumIsNull, datumText);
+from backend.catalog.catalog_defs import (CatalogDef, CatalogIndex);
 from backend.utils.cache.syscache import (SysCache);
 from backend.catalog.catinval import (changedColumns, isHashedColumn, oidCacheHash, noteObjectChange,
     noteEverythingChanged, objectsChangedSince);
@@ -30,9 +31,11 @@ from backend.nodes.generated.node_enums import (LockTupleShare, LockTupleNoKeyEx
 from backend.storage.lmgr.lock_table import (AccessShareLock, RowShareLock, ExclusiveLock, AccessExclusiveLock, lockTag,
     LOCKTAG_TUPLE);
 from backend.storage.lmgr.lock import (LockHeldByMe);
-from backend.storage.lmgr.lmgr import (XactLockTableWait, LockTuple, UnlockTuple, XLTW_Update, XLTW_Delete);
-from backend.utils.error.elog import (PgError, makeError);
-from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.storage.lmgr.lmgr import (XactLockTableWait, LockTuple, UnlockTuple, XLTW_InsertIndex, XLTW_Update,
+    XLTW_Delete);
+from backend.utils.error.elog import (ErrorData, PgError, errObjectFields, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_UNIQUE_VIOLATION);
+from backend.utils.time.snapmgr import (procXidOf);
 
 ## The shared catalogs (relisshared): pg_authid, pg_auth_members, pg_database, pg_db_role_setting,
 ## pg_tablespace, pg_shdepend, pg_shdescription, pg_shseclabel, pg_replication_origin, pg_subscription,
@@ -306,6 +309,130 @@ pub safe func CatalogTupleInsert(cache: SysCache, pid: int, relid: int, values: 
     return insertTuple(cache, pid, relid, values, none);
 }
 
+## The attribute numbers of a catalog index's key columns.
+func indexKeyAttnums(def: CatalogDef, ix: CatalogIndex): list[int] {
+    var out: list[int] = [];
+    for (name in ix.keyColumns) {
+        for (c in def.columns) { if (c.name == name) { out.push(c.attnum); } }
+    }
+    return out;
+}
+
+func sameCatalogKey(a: list[Datum], b: list[Datum], attnums: list[int]): bool {
+    for (n in attnums) {
+        if (datumIsNull(a[n - 1]) or not datumEquals(a[n - 1], b[n - 1])) { return false; }
+    }
+    return true;
+}
+
+func catalogKeyText(d: Datum): string {
+    match (d) {
+        Datum.Int(v) => { return v.to_string(); }
+        Datum.Bool(v) => { return if (v) { "t" } else { "f" }; }
+        Datum.IntArray(v) => {
+            var parts: list[string] = [];
+            for (n in v) { parts.push(n.to_string()); }
+            return parts.join(" ");
+        }
+        _ => { return datumText(d); }
+    }
+}
+
+func catalogUniqueViolation(def: CatalogDef, ix: CatalogIndex, attnums: list[int], values: list[Datum]): PgError {
+    var vals: list[string] = [];
+    for (n in attnums) { vals.push(catalogKeyText(values[n - 1])); }
+    let e = ErrorData(severity = "ERROR", sqlstate = ERRCODE_UNIQUE_VIOLATION,
+        message = "duplicate key value violates unique constraint \"" + ix.name + "\"",
+        detail = "Key (" + ix.keyColumns.join(", ") + ")=(" + vals.join(", ") + ") already exists.",
+        file = "nbtinsert.c", line = 669, routine = "_bt_check_unique");
+    return PgError(errObjectFields(e, "pg_catalog", def.name, "", "", ix.name));
+}
+
+## The XID of another transaction that has inserted a row of catalog `relid` with the same key as `values`; 0: none.
+## (`dbOid`: the database whose catalogs are meant.)
+safe func keyInserterXid(pid: int, dbOid: int, relid: int, values: list[Datum], attnums: list[int]): int {
+    let s = server();
+    let shared_ = isSharedCatalog(relid);
+    for (p in s.xacts.keys()) {
+        if (p == pid) { continue; }
+        let x = s.xacts[p];
+        if (not x.active or (not shared_ and x.dbOid != dbOid)) { continue; }
+        let mine = x.overlay.inserted;
+        for (t in mine) {
+            if (t.relid == relid and sameCatalogKey(t.values, values, attnums)) {
+                let xid = procXidOf(p);
+                if (xid != 0) { return xid; }
+            }
+        }
+    }
+    return 0;
+}
+
+## Whether a row with the key of `values` was committed that `seen`, the catalog as the snapshot shows it, does not have
+## and that the transaction `x` has not deleted. (New rows are appended, in the order of the commits.)
+safe func committedSince(x: CatXact, seen: CatRelation, values: list[Datum], attnums: list[int]): bool {
+    let rows = catalogStore(x.dbOid).current.relation(seen.relid).tuples;
+    for (var i = rows.length() - 1; i >= 0; i = i - 1) {
+        let t = rows[i];
+        if (seen.findTid(t.tid) != None) { return false; }
+        if (sameCatalogKey(t.values, values, attnums) and not x.overlay.isDeleted(t)) { return true; }
+    }
+    return false;
+}
+
+## _bt_check_unique for the catalogs' unique indexes, against what other sessions do at the same time: a row with the
+## same key of a running transaction is waited for, and one that was committed since the statement's snapshot is an
+## error. (Rows that the snapshot shows are the business of the commands, which look before they insert.)
+safe func checkCatalogUnique(cache: SysCache, x: CatXact, pid: int, t: CatTuple, oldValues: list[Datum]): void {
+    if (x.dbOid < 0 or not hasCatalogStore(x.dbOid)) { return; }
+    let s = server();
+    let seen = cache.version();
+    var others = false;
+    for (p in s.xacts.keys()) {
+        if (p == pid) { continue; }
+        let o = s.xacts[p];
+        if (o.active and not o.overlay.isEmpty()) { others = true; }
+    }
+    if (not others and seen.versionId == catalogStore(x.dbOid).current.versionId) { return; }
+    let rel = seen.relation(t.relid);
+    let def = rel.def;
+    for (ix in def.indexes) {
+        if (not ix.isUnique) { continue; }
+        let attnums = indexKeyAttnums(def, ix);
+        if (oldValues.length() > 0 and sameCatalogKey(oldValues, t.values, attnums)) { continue; }
+        var xid = keyInserterXid(pid, x.dbOid, t.relid, t.values, attnums);
+        while (xid != 0) {
+            XactLockTableWait(xid, XLTW_InsertIndex, t.tid / 50, t.tid % 50 + 1, def.name);
+            xid = keyInserterXid(pid, x.dbOid, t.relid, t.values, attnums);
+        }
+        if (committedSince(x, rel, t.values, attnums)) {
+            throw catalogUniqueViolation(def, ix, attnums, t.values);
+        }
+    }
+}
+
+## Whether a dirty snapshot shows a row of catalog `relid` whose column `attnum` is `d`: a committed one, one of the
+## transaction's own or one that another running transaction has inserted.
+pub safe func catalogKeyTaken(pid: int, relid: int, attnum: int, d: Datum): bool {
+    let x = xactOf(pid);
+    if (keyInserterRow(pid, x.dbOid, relid, attnum, d)) { return true; }
+    let rows = catalogStore(x.dbOid).current.relation(relid).tuples;
+    for (t in rows) { if (datumEquals(t.values[attnum - 1], d) and not x.overlay.isDeleted(t)) { return true; } }
+    return false;
+}
+
+safe func keyInserterRow(pid: int, dbOid: int, relid: int, attnum: int, d: Datum): bool {
+    let s = server();
+    let shared_ = isSharedCatalog(relid);
+    for (p in s.xacts.keys()) {
+        let x = s.xacts[p];
+        if (not x.active or (p != pid and not shared_ and x.dbOid != dbOid)) { continue; }
+        let mine = x.overlay.inserted;
+        for (t in mine) { if (t.relid == relid and datumEquals(t.values[attnum - 1], d)) { return true; } }
+    }
+    return false;
+}
+
 ## A new catalog row (`oldValues`: the row an update replaces, [] for an insert).
 safe func insertTuple(cache: SysCache, pid: int, relid: int, values: list[Datum], oldValues: list[Datum]): CatTuple {
     var s = server();
@@ -313,6 +440,7 @@ safe func insertTuple(cache: SysCache, pid: int, relid: int, values: list[Datum]
     s.nextTid = tid + 1;
     let t = CatTuple(relid, tid, values);
     let x = ensureActive(cache, pid);
+    checkCatalogUnique(cache, x, pid, t, oldValues);
     x.overlay.insert(t);
     bumpCatalogGeneration();
     noteCatalogChange(x, relid, values);
