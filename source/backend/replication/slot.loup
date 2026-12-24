@@ -10,7 +10,9 @@
 from backend.utils.misc.injection_point import (INJECTION_POINT, IS_INJECTION_POINT_ATTACHED);
 from backend.utils.init.binary_upgrade import (isBinaryUpgrade);
 from backend.access.transam.recovery_state import (recoveryState);
-from backend.access.transam.xlogshared import (XLogLogicalInfoActive, setXLogLogicalInfo, xlogShared);
+from backend.access.transam.xlog import (LogLogicalDecodingStatus);
+from backend.access.transam.xlogshared import (IsLogicalDecodingEnabled, setLogicalDecodingEnabled,
+    setXLogLogicalInfo, XLogLogicalInfoActive, xlogShared);
 from backend.access.transam.xlogstream import (walSegmentBytes);
 from backend.replication.slot_name import (CONFLICT_DETECTION_SLOT, slotNameProblem);
 from backend.storage.lmgr.lock_table import (lockBackend);
@@ -99,6 +101,8 @@ pub class SlotControl {
     pub var max_repack_replication_slots: int = 5;
     pub var idle_timeout_secs: int = 0;
     pub var wal_level: string = "replica";
+    ## LogicalDecodingCtl.pending_disable.
+    pub var pendingDisable: bool = false;
     ## synchronized_standby_slots, and up to where they are known to have flushed.
     pub var standby_slots: list[string] = [];
     pub var standbys_flushed: int = 0;
@@ -268,14 +272,21 @@ pub safe func ReplicationSlotSessionCleanup(pid: int): void {
     let c = SLOT_CONTROL;
     var gone: list[ReplicationSlot] = [];
     for (s in c.slots) { if (s.active_pid == pid) { gone.push(s); } }
-    for (s in gone) { dropSlot(s); }
+    var logical = false;
+    for (s in gone) {
+        if (s.isLogical()) { logical = true; }
+        dropSlot(s);
+    }
+    if (logical and not validLogicalSlots()) { RequestDisableLogicalDecoding(); }
 }
 
 ## ReplicationSlotDrop.
 pub safe func ReplicationSlotDrop(pid: int, name: string, nowait: bool): void {
     let s = ReplicationSlotAcquire(pid, name, nowait, false);
+    let logical = s.isLogical();
     clearMine(pid);
     dropSlot(s);
+    if (logical) { RequestDisableLogicalDecoding(); }
 }
 
 ## ReplicationSlotAlter: `failover` and `two_phase` are None when they are not to change.
@@ -390,6 +401,7 @@ pub safe func ReplicationSlotsDropDBSlots(database: int): void {
         gone.push(s);
     }
     for (s in gone) { dropSlot(s); }
+    if (gone.length() > 0 and not validLogicalSlots()) { RequestDisableLogicalDecoding(); }
 }
 
 # ---------------------------------------------------------------- whether changes are logged for decoding
@@ -400,23 +412,90 @@ func validLogicalSlots(): bool {
     return false;
 }
 
-## StartupLogicalDecodingStatus, UpdateLogicalDecodingStatusEndOfRecovery.
-pub safe func StartupLogicalDecodingStatus(): void {
-    let level = SLOT_CONTROL.wal_level;
-    setXLogLogicalInfo(level == "logical" or (level != "minimal" and validLogicalSlots()));
+## StartupLogicalDecodingStatus: `on`: as the last checkpoint had it.
+pub safe func StartupLogicalDecodingStatus(on: bool): void {
+    if (SLOT_CONTROL.wal_level == "minimal") { return; }
+    setXLogLogicalInfo(on);
+    setLogicalDecodingEnabled(on);
+}
+
+## The decision of UpdateLogicalDecodingStatusEndOfRecovery (xlog.loup, FinishStartup, carries it out).
+pub func logicalStatusAtEndOfRecovery(): bool {
+    var c = SLOT_CONTROL;
+    let level = c.wal_level;
+    let on = level == "logical" or (level != "minimal" and validLogicalSlots());
+    if (on != IsLogicalDecodingEnabled()) {
+        safe { c.pendingDisable = false; }
+        logSlot("DEBUG1", "update logical decoding status to " + zeroOne(on) + " at the end of recovery", "", "");
+    }
+    return on;
+}
+
+func zeroOne(on: bool): string { if (on) { return "1"; } else { return "0"; } }
+
+## The replay of XLOG_LOGICAL_DECODING_STATUS_CHANGE: EnableLogicalDecoding or DisableLogicalDecoding, and what
+## follows for the slots of a hot standby.
+pub safe func replayLogicalDecodingStatus(on: bool): void {
+    var c = SLOT_CONTROL;
+    if (on or IsLogicalDecodingEnabled() or XLogLogicalInfoActive()) {
+        setLogicalDecodingEnabled(on);
+        setXLogLogicalInfo(on);
+    }
+    c.pendingDisable = false;
+    logReport("startup", ErrorData(severity = "DEBUG1", sqlstate = "00000",
+        message = "update logical decoding status to " + zeroOne(on) + " during recovery"));
+    if (not on and recoveryState().hotStandby) { InvalidateObsoleteReplicationSlots(RS_INVAL_WAL_LEVEL, 0); }
 }
 
 ## EnsureLogicalDecodingEnabled: the first logical slot switches it on.
 pub safe func EnsureLogicalDecodingEnabled(): void {
-    if (XLogLogicalInfoActive()) { return; }
-    setXLogLogicalInfo(true);
+    var c = SLOT_CONTROL;
+    if (c.wal_level == "logical") { return; }
+    if (recoveryState().active) {
+        if (IsLogicalDecodingEnabled()) { return; }
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "logical decoding on standby requires \"effective_wal_level\" >= \"logical\" on the primary",
+            detail = "Logical decoding was concurrently disabled during the logical replication slot creation.",
+            file = "logicalctl.c", line = 376, routine = "EnsureLogicalDecodingEnabled"));
+    }
+    if (not IsLogicalDecodingEnabled()) {
+        setXLogLogicalInfo(true);
+        try {
+            INJECTION_POINT("logical-decoding-activation");
+        } catch (PgError as e) {
+            # abort_logical_decoding_activation
+            logSlot("DEBUG1", "aborting logical decoding activation process", "", "");
+            RequestDisableLogicalDecoding();
+            throw e;
+        }
+    }
+    c.pendingDisable = false;
+    # (another session may have switched it on meanwhile)
+    if (IsLogicalDecodingEnabled()) { return; }
+    setLogicalDecodingEnabled(true);
+    LogLogicalDecodingStatus(true);
     logSlot("LOG", "logical decoding is enabled upon creating a new logical replication slot", "", "");
 }
 
+## RequestDisableLogicalDecoding: the checkpointer looks whether it has to be disabled.
+safe func RequestDisableLogicalDecoding(): void {
+    var c = SLOT_CONTROL;
+    if (c.wal_level != "replica") { return; }
+    c.pendingDisable = true;
+    logSlot("DEBUG1", "requested disabling logical decoding", "", "");
+}
+
 ## DisableLogicalDecodingIfNecessary, by the checkpointer.
-safe func disableLogicalDecoding(): void {
-    if (not XLogLogicalInfoActive() or SLOT_CONTROL.wal_level == "logical" or validLogicalSlots()) { return; }
+pub safe func DisableLogicalDecodingIfNecessary(): void {
+    var c = SLOT_CONTROL;
+    if (not c.pendingDisable or c.wal_level != "replica" or recoveryState().active) { return; }
+    c.pendingDisable = false;
+    let was = IsLogicalDecodingEnabled();
+    if ((not was and not XLogLogicalInfoActive()) or validLogicalSlots()) { return; }
+    setLogicalDecodingEnabled(false);
+    if (was) { LogLogicalDecodingStatus(false); }
     setXLogLogicalInfo(false);
+    if (not was) { return; }
     logReport("checkpointer", ErrorData(severity = "LOG", sqlstate = "",
         message = "logical decoding is disabled because there are no valid logical replication slots"));
 }
@@ -429,7 +508,7 @@ pub func CheckLogicalDecodingRequirements(repack: bool, database: int): void {
             message = "logical decoding requires a database connection", file = "logical.c", line = 161,
             routine = "CheckLogicalDecodingRequirements"));
     }
-    if (recoveryState().active and not XLogLogicalInfoActive()) {
+    if (recoveryState().active and not IsLogicalDecodingEnabled()) {
         throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             message = "logical decoding on standby requires \"effective_wal_level\" >= \"logical\" on the primary",
             hint = "Set \"wal_level\" >= \"logical\" or create at least one logical slot when \"wal_level\" = " +
@@ -562,6 +641,7 @@ pub safe func InvalidateObsoleteReplicationSlots(causes: int, oldestSegment: int
     let oldestLsn = oldestSegment * walSegmentBytes();
     let now = timestampNow();
     var any = false;
+    var logical = false;
     for (slot in c.slots) {
         var s = slot;
         if (s.invalidated != RS_INVAL_NONE) { continue; }
@@ -583,11 +663,13 @@ pub safe func InvalidateObsoleteReplicationSlots(causes: int, oldestSegment: int
         s.markDirty();
         ReplicationSlotSave(slot);
         any = true;
+        if (s.isLogical()) { logical = true; }
     }
     if (any) {
         ReplicationSlotsComputeRequiredXmin();
         ReplicationSlotsComputeRequiredLSN();
     }
+    if (logical and not validLogicalSlots()) { RequestDisableLogicalDecoding(); }
     return any;
 }
 
@@ -780,7 +862,6 @@ pub safe func CheckPointReplicationSlots(is_shutdown: bool): void {
             logReport("checkpointer", ErrorData(severity = "LOG", sqlstate = d.sqlstate, message = d.message));
         }
     }
-    if (not is_shutdown) { disableLogicalDecoding(); }
     ReplicationSlotsComputeRequiredLSN();
 }
 
@@ -837,7 +918,6 @@ pub safe func StartupReplicationSlots(store: FileStore): void {
         s.setInactiveSince(now);
         c.slots.push(slot);
     }
-    StartupLogicalDecodingStatus();
     ReplicationSlotsComputeRequiredXmin();
     ReplicationSlotsComputeRequiredLSN();
 }
