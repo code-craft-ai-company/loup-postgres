@@ -1,0 +1,757 @@
+@mode(host.dual)
+
+# The server's side of TLS connections: its certificates and keys, the settings for each host name, the handshake and
+# what is known of a client's certificate. Upstream: src/backend/libpq/be-secure-openssl.c and
+# be-secure.c.
+# The protocol itself is in port/tls; its messages are OpenSSL's.
+#
+# Passphrases are asked for by ssl_passphrase_command only: the server doesn't prompt on the terminal.
+
+import system.time;
+
+from backend.access.transam.xlogshared import (xlogShared);
+from backend.libpq.be_secure_common import (HOSTSFILE_DISABLED, HOSTSFILE_LOAD_FAILED, HOSTSFILE_LOAD_OK, HostsFile,
+    HostsLine, check_ssl_key_file_permissions, fileAccessReport, hostsContext, load_hosts, run_ssl_passphrase_command,
+    tlsLevel);
+from backend.utils.error.elog import (ERRCODE_PROTOCOL_VIOLATION, ErrorData);
+from backend.utils.error.server_log import (logReport);
+from backend.utils.misc.guc import (GucSession, asciiLower, cleanAscii);
+from common.bytestr import (byteSub);
+from port.filestore import (errnoText);
+from port.tls.ciphers import (cipherList, cipherSuiteList, groupList);
+from port.tls.der import (DER_INTEGER, DER_SEQUENCE, PemBlock, derContent, derItems, derTagged, pemBlocks);
+from port.tls.ec import (bytesOfHex);
+from port.tls.handshake import (TlsConfig, TlsHooks);
+from port.tls.keys import (KeyResult, PassphraseSource, PrivateKey, keysMatch, privateKeyOfPem);
+from port.tls.modint import (ModInt, bytesOfLimbs, limbsOf);
+from port.tls.rsa import (bitLength, trimmedZeros);
+from port.tls.server import (TlsServer);
+from port.tls.session import (TLS12, TLS13);
+from port.tls.store import (CertificateChain, DirectoryStore, certificateChainOf, completedChain, isVersionReason,
+    serverCertificateHash, tlsVersionNumber);
+from port.tls.x509 import (Certificate, KEY_EC, serialDecimal);
+from port.tls.x509_name import (commonName, equalBytes, nameRfc2253, nameSlashes);
+from port.tls.x509_verify import (VerifyResult, verifyErrorString);
+
+const SOURCE: string = "be-secure-openssl.c";
+const CONFIG_FILE_ERROR: string = "F0000";
+const PG_ALPN_PROTOCOL: string = "postgresql";
+
+## The prime of FILE_DH2048 (RFC 3526's 2048-bit group); its generator is 2.
+const DH2048: string =
+    "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404dd" +
+    "ef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed" +
+    "ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f" +
+    "83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3b" +
+    "e39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa0510" +
+    "15728e5a8aacaa68ffffffffffffffff";
+
+## One problem with the settings; always false.
+func tlsProblem(level: string, message: string, line: int, routine: string): bool {
+    return tlsProblemWith(level, message, "", "", "", line, routine);
+}
+
+func tlsProblemWith(level: string, message: string, detail: string, hint: string, context: string, line: int,
+        routine: string): bool {
+    logReport("postmaster", ErrorData(severity = level, sqlstate = CONFIG_FILE_ERROR, message = message,
+        detail = detail, hint = hint, context = context, file = SOURCE, line = line, routine = routine));
+    return false;
+}
+
+## The passphrase of a private key, from the host's command.
+class CommandPassphrase : PassphraseSource {
+    let command: string;
+    let isServerStart: bool;
+    ## No passphrase may be asked for now (dummy_ssl_passwd_cb).
+    let never: bool;
+    pub var refused: bool = false;
+    ## The command failed, which ends a server that starts.
+    pub var failed: bool = false;
+
+    pub func constructor(command: string, isServerStart: bool, never: bool) {
+        super();
+        self.command = command;
+        self.isServerStart = isServerStart;
+        self.never = never;
+    }
+
+    override pub safe modifier func ask(): Option[string] {
+        if (self.never) {
+            self.refused = true;
+            return None;
+        }
+        if (self.command == "") { return None; }
+        let a = run_ssl_passphrase_command(self.command, "Enter PEM pass phrase:", self.isServerStart);
+        if (a.failed) { self.failed = true; }
+        return Some(a.text);
+    }
+}
+
+## The trusted certificates, with ssl_crl_dir.
+class ServerStore : DirectoryStore {
+    pub func constructor() { super(); }
+
+    override pub safe func fileText(path: string): Option[string] {
+        let f = readTlsFile(path);
+        if (f.reason != "") { return None; }
+        return Some(f.text);
+    }
+}
+
+class TlsFile {
+    pub var text: string = "";
+    ## Why it could not be read, "" when it was.
+    pub var reason: string = "";
+    pub var err: int = 0;
+
+    pub func constructor() {}
+}
+
+safe func readTlsFile(path: string): TlsFile {
+    var out = TlsFile();
+    var store = xlogShared().store;
+    let st = store.stat(path);
+    if (st.length() < 5) {
+        out.err = st[0];
+        out.reason = errnoText(st[0]);
+        return out;
+    }
+    let h = store.open(path, false);
+    if (h < 0) {
+        out.err = h;
+        out.reason = errnoText(h);
+        return out;
+    }
+    store.close(h);
+    let data = store.readBytes(path, 0, st[0]);
+    out.text = bytesFromInts(data).toString();
+    return out;
+}
+
+## The certificates and revocation lists of a file, added to `store`; why there are none, "" when there are some.
+safe func addTrusted(path: string, edits store: ServerStore): string {
+    let f = readTlsFile(path);
+    if (f.reason != "") { return f.reason; }
+    return store.addPem(f.text);
+}
+
+## The settings for a host; none when they could not be loaded.
+class TlsHost {
+    pub let line: HostsLine;
+    pub var config: Option[TlsConfig] = None;
+
+    pub func constructor(line: HostsLine) { self.line = line; }
+}
+
+## struct hosts and SSL_context.
+class TlsHosts {
+    pub var sni: list[TlsHost] = [];
+    pub var noSni: list[TlsHost] = [];
+    pub var defaultHost: list[TlsHost] = [];
+    pub var sniEnabled: bool = false;
+
+    pub func constructor() {}
+}
+
+class ServerTlsState {
+    ## The settings in use, none before the first are loaded (LoadedSSL).
+    pub var hosts: list[TlsHosts] = [];
+
+    pub func constructor() {}
+}
+
+let theServerTls: ServerTlsState = ServerTlsState();
+
+## LoadedSSL.
+pub func tlsIsLoaded(): bool { return theServerTls.hosts.length() > 0; }
+
+## be_tls_destroy.
+pub func be_tls_destroy(): void {
+    var s = theServerTls;
+    safe { s.hosts = []; }
+}
+
+# ---------------------------------------------------------------- Loading
+
+class TlsLoader {
+    let settings: GucSession;
+    let isServerStart: bool;
+    let euid: int;
+    let level: string;
+    ## The settings that all hosts share.
+    let common: TlsConfig;
+
+    pub func constructor(settings: GucSession, isServerStart: bool, euid: int) {
+        self.settings = settings;
+        self.isServerStart = isServerStart;
+        self.euid = euid;
+        self.level = tlsLevel(isServerStart);
+        self.common = TlsConfig();
+    }
+
+    ## be_tls_init; the settings, or None after a problem, which is in the log.
+    pub safe modifier func load(): Option[TlsHosts] {
+        let g = self.settings;
+        var out = TlsHosts();
+        out.sniEnabled = g.boolValue("ssl_sni");
+        if (not self.loadCommon()) { return None; }
+        var file = HostsFile();
+        file.result = HOSTSFILE_DISABLED;
+        let path = g.stringValue("hosts_file");
+        if (out.sniEnabled) {
+            file = load_hosts(path);
+            if (file.result == HOSTSFILE_LOAD_FAILED) {
+                var why = file.errMsg;
+                if (why == "") { why = "unknown error"; }
+                tlsProblem(self.level, "could not load file \"" + path + "\": " + why, 236, "be_tls_init");
+                return None;
+            }
+        }
+        if (file.result == HOSTSFILE_LOAD_OK) {
+            var seen: dict[string, bool] = {};
+            for (l in file.hosts) {
+                let host = TlsHost(l);
+                let first = l.hostnames[0];
+                let at = hostsContext(l.lineNumber, l.sourceFile);
+                if (first == "*") {
+                    if (out.defaultHost.length() > 0) {
+                        tlsProblemWith(self.level, "multiple default hosts specified", "", "", at, 271, "be_tls_init");
+                        return None;
+                    }
+                    out.defaultHost = [host];
+                } else if (first == "/no_sni/") {
+                    if (out.noSni.length() > 0) {
+                        tlsProblemWith(self.level, "multiple no_sni hosts specified", "", "", at, 285, "be_tls_init");
+                        return None;
+                    }
+                    out.noSni = [host];
+                } else {
+                    for (n in l.hostnames) {
+                        let key = asciiLower(n);
+                        if (seen.contains(key)) {
+                            tlsProblemWith(self.level, "multiple entries for host \"" + n + "\" specified", "", "", at,
+                                309, "be_tls_init");
+                            return None;
+                        }
+                        seen.set(key, true);
+                    }
+                    out.sni.push(host);
+                }
+                if (not self.loadHost(host)) { return None; }
+            }
+            return Some(out);
+        }
+        var l = HostsLine();
+        l.cert = g.stringValue("ssl_cert_file");
+        l.key = g.stringValue("ssl_key_file");
+        l.ca = g.stringValue("ssl_ca_file");
+        l.passphraseCommand = g.stringValue("ssl_passphrase_command");
+        l.passphraseReload = g.boolValue("ssl_passphrase_command_supports_reload");
+        let host = TlsHost(l);
+        if (not self.loadHost(host)) { return None; }
+        out.defaultHost = [host];
+        return Some(out);
+    }
+
+    ## Versions, groups and ciphers.
+    safe modifier func loadCommon(): bool {
+        let g = self.settings;
+        var c = self.common;
+        let low = tlsVersionNumber(g.showOption("ssl_min_protocol_version"), 0x0301);
+        let high = tlsVersionNumber(g.showOption("ssl_max_protocol_version"), TLS13);
+        if (low > high) {
+            return tlsProblemWith(self.level, "could not set SSL protocol version range",
+                "\"ssl_min_protocol_version\" cannot be higher than \"ssl_max_protocol_version\".", "", "", 497,
+                "be_tls_init");
+        }
+        c.minVersion = low;
+        # versions before 1.2 are left to nobody
+        if (low < TLS12) { c.minVersion = TLS12; }
+        c.maxVersion = high;
+        if (not self.loadDh()) { return false; }
+        let groups = groupList(g.stringValue("ssl_groups"));
+        if (groups.length() == 0) {
+            return tlsProblemWith(self.level,
+                "could not set group names specified in ssl_groups: No valid groups found", "",
+                "Ensure that each group name is spelled correctly and supported by the installed version of " +
+                "OpenSSL.", "", 2187, "initialize_ecdh");
+        }
+        c.groups = groups;
+        let suites = cipherList(g.stringValue("ssl_ciphers"));
+        if (suites.length() == 0) {
+            return tlsProblem(self.level, "could not set the TLSv1.2 cipher list (no valid ciphers available)", 551,
+                "be_tls_init");
+        }
+        c.suites12 = suites;
+        let text = g.stringValue("ssl_tls13_ciphers");
+        if (text != "") {
+            let s13 = cipherSuiteList(text);
+            if (s13.length() == 0) {
+                return tlsProblem(self.level, "could not set the TLSv1.3 cipher suites (no valid ciphers available)",
+                    566, "be_tls_init");
+            }
+            c.suites13 = s13;
+        }
+        c.preferServer = g.boolValue("ssl_prefer_server_ciphers");
+        c.alpn = [PG_ALPN_PROTOCOL];
+        return true;
+    }
+
+    ## initialize_dh: false for parameters that can't be used, which ends a server that starts. A reload goes on with
+    ## the built-in ones when the file is no good.
+    safe modifier func loadDh(): bool {
+        var c = self.common;
+        c.dhPrime = bytesOfHex(DH2048);
+        c.dhGenerator = [2];
+        let path = self.settings.stringValue("ssl_dh_params_file");
+        if (path == "") { return true; }
+        let f = readTlsFile(path);
+        if (f.reason != "") {
+            fileAccessReport(self.level, "could not open DH parameters file \"" + path + "\"", f.err, 1528, SOURCE);
+            return not self.isServerStart;
+        }
+        var bad: list[string] = [];
+        for (b in pemBlocks(f.text, edits: bad)) {
+            if (b.label != "DH PARAMETERS") { continue; }
+            let d = b.data;
+            let parts = derItems(d, derTagged(d, 0, d.length(), DER_SEQUENCE));
+            if (parts.length() < 2) { break; }
+            if (parts[0].tag != DER_INTEGER or parts[1].tag != DER_INTEGER) { break; }
+            let p = trimmedZeros(derContent(d, parts[0]));
+            let generator = trimmedZeros(derContent(d, parts[1]));
+            let why = dhProblem(p, generator);
+            if (why.text != "") {
+                tlsProblem(self.level, "invalid DH parameters: " + why.text, why.line, "load_dh_file");
+                return not self.isServerStart;
+            }
+            if (bitLength(p) < 2048) {
+                return tlsProblem(self.level, "DH: could not set DH parameters: dh key too small", 2158,
+                    "initialize_dh");
+            }
+            c.dhPrime = p;
+            c.dhGenerator = generator;
+            return true;
+        }
+        var reason = "no start line";
+        if (bad.length() > 0) { reason = bad[0]; }
+        tlsProblem(self.level, "could not load DH parameters file: " + reason, 1540, "load_dh_file");
+        return not self.isServerStart;
+    }
+
+    ## init_host_context.
+    safe modifier func loadHost(host0: TlsHost): bool {
+        var host = host0;
+        let l = host.line;
+        let g = self.settings;
+        let routine = "init_host_context";
+        var c = TlsConfig();
+        let shared_ = self.common;
+        c.minVersion = shared_.minVersion;
+        c.maxVersion = shared_.maxVersion;
+        c.suites12 = shared_.suites12;
+        c.suites13 = shared_.suites13;
+        c.groups = shared_.groups;
+        c.preferServer = shared_.preferServer;
+        c.alpn = shared_.alpn;
+        c.dhPrime = shared_.dhPrime;
+        c.dhGenerator = shared_.dhGenerator;
+
+        let chain = readChain(l.cert);
+        if (chain.reason != "") {
+            return tlsProblem(self.level, "could not load server certificate file \"" + l.cert + "\": " + chain.reason,
+                735, routine);
+        }
+        if (not check_ssl_key_file_permissions(l.key, self.isServerStart, self.euid)) { return false; }
+        let never = not self.isServerStart and not (l.passphraseReload and l.passphraseCommand != "");
+        var pass = CommandPassphrase(l.passphraseCommand, self.isServerStart, never);
+        let f = readTlsFile(l.key);
+        var k = KeyResult();
+        k.reason = f.reason;
+        if (f.reason == "") { k = privateKeyOfPem(f.text, edits: pass); }
+        if (pass.failed and self.isServerStart) { return false; }
+        if (pass.refused) {
+            return tlsProblem(self.level, "private key file \"" + l.key +
+                "\" cannot be reloaded because it requires a passphrase", 759, routine);
+        }
+        let leaf: Certificate = chain.certs[0];
+        var why = k.reason;
+        if (why == "") {
+            let key: PrivateKey = k.key!;
+            let one = key.public;
+            let other = leaf.key;
+            if ((one.kind == KEY_EC) != (other.kind == KEY_EC)) {
+                return tlsProblem(self.level, "check of private key failed: no certificate assigned", 773, routine);
+            }
+            if (not keysMatch(key, other)) { why = "key values mismatch"; }
+            c.key = Some(key);
+        }
+        if (why != "") {
+            return tlsProblem(self.level, "could not load private key file \"" + l.key + "\": " + why, 764, routine);
+        }
+        let store = ServerStore();
+        if (l.ca != "") {
+            let reason = addTrusted(l.ca, edits: store);
+            if (reason != "" or store.certs.length() == 0) {
+                var text = reason;
+                if (text == "") { text = "no start line"; }
+                return tlsProblem(self.level, "could not load root certificate file \"" + l.ca + "\": " + text, 790,
+                    routine);
+            }
+            var names: list[list[int]] = [];
+            for (x in store.certs) {
+                var known = false;
+                for (n in names) { if (equalBytes(n, x.subject)) { known = true; } }
+                if (not known) { names.push(x.subject); }
+            }
+            c.authorities = names;
+            c.verify = true;
+        }
+        let crlFile = g.stringValue("ssl_crl_file");
+        let crlDir = g.stringValue("ssl_crl_dir");
+        if (crlFile != "") {
+            let reason = addTrusted(crlFile, edits: store);
+            if (reason != "") {
+                if (crlDir == "") {
+                    return tlsProblem(self.level, "could not load SSL certificate revocation list file \"" + crlFile +
+                        "\": " + reason, 829, routine);
+                }
+                return tlsProblem(self.level, "could not load SSL certificate revocation list file \"" + crlFile +
+                    "\" or directory \"" + crlDir + "\": " + reason, 845, routine);
+            }
+        }
+        store.directory = crlDir;
+        store.checkCrl = crlFile != "" or crlDir != "";
+        c.trust = store;
+        c.chain = completedChain(chain.certs, store.certs);
+        host.config = Some(c);
+        return true;
+    }
+}
+
+safe func readChain(path: string): CertificateChain {
+    let f = readTlsFile(path);
+    if (f.reason != "") {
+        var out = CertificateChain();
+        out.reason = f.reason;
+        return out;
+    }
+    return certificateChainOf(f.text);
+}
+
+class DhProblem {
+    pub let text: string;
+    pub let line: int;
+
+    pub func constructor(text: string, line: int) {
+        self.text = text;
+        self.line = line;
+    }
+}
+
+## DH_check, as far as load_dh_file looks at its answer.
+safe func dhProblem(p: list[int], g: list[int]): DhProblem {
+    if (p.length() == 0) { return DhProblem("p is not prime", 1559); }
+    if (p[p.length() - 1] % 2 == 0 or not fermatPrime(p)) { return DhProblem("p is not prime", 1559); }
+    let k = p.length();
+    # 1 < g < p - 1
+    var less = p;
+    less[k - 1] = less[k - 1] - 1;
+    var suitable = g.length() > 0 and g.length() <= k and not (g.length() == 1 and g[0] < 2);
+    if (suitable and g.length() == k) {
+        suitable = false;
+        for ((i, x) in g.enumerate()) {
+            if (x != less[i]) {
+                suitable = x < less[i];
+                break;
+            }
+        }
+    }
+    if (suitable) { return DhProblem("", 0); }
+    var half: list[int] = [];
+    var carry = 0;
+    for (x in p) {
+        half.push(carry * 128 + x / 2);
+        carry = x % 2;
+    }
+    if (half[k - 1] % 2 == 1 and fermatPrime(trimmedZeros(half))) { return DhProblem("", 0); }
+    return DhProblem("neither suitable generator or safe prime", 1568);
+}
+
+## Fermat's test with four bases: enough for a number that the administrator chose.
+safe func fermatPrime(p: list[int]): bool {
+    if (p.length() < 2) { return false; }
+    var less = p;
+    less[p.length() - 1] = less[p.length() - 1] - 1;
+    let one = trimmedZeros([1]);
+    for (b in [2, 3, 5, 7]) {
+        var m = ModInt(p);
+        let base = m.enter(limbsOf([b], m.k));
+        let r = m.leave(m.power(base, less));
+        if (not equalBytes(trimmedZeros(bytesOfLimbs(r, p.length())), one)) { return false; }
+    }
+    return true;
+}
+
+## secure_initialize: loads the settings and puts them to use; false after a problem, which is in the log.
+pub safe func be_tls_init(settings: GucSession, isServerStart: bool, euid: int): bool {
+    var s = theServerTls;
+    var l = TlsLoader(settings, isServerStart, euid);
+    match l.load() {
+        Some(h) => {
+            s.hosts = [h];
+            return true;
+        }
+        None => {}
+    }
+    if (s.hosts.length() > 0) {
+        let old = s.hosts[0];
+        if (old.sniEnabled != settings.boolValue("ssl_sni")) {
+            var state = "off";
+            if (old.sniEnabled) { state = "on"; }
+            tlsProblemWith("WARNING", "SSL configuration not reloaded, SNI remains " + state,
+                "The SSL configuration failed to reload; the previous configuration and SNI state will remain active.",
+                "", "", 614, "be_tls_init");
+        }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- Connections
+
+## The name of a certificate as the log shows it, not too long (prepare_cert_name).
+func prepare_cert_name(name: string): string {
+    var text = name;
+    let n = name.byteLength();
+    if (n > 71) { text = "..." + byteSub(name, n - 68, n); }
+    return cleanAscii(text);
+}
+
+## X509_NAME_to_cstring.
+pub func certificateName(name: list[int]): string {
+    var unknown: list[string] = [];
+    return nameSlashes(name, edits: unknown);
+}
+
+class ServerTlsHooks : TlsHooks {
+    let hosts: TlsHosts;
+    ## The settings in use have a root store (ssl_loaded_verify_locations).
+    pub var verifies: bool = false;
+    ## Why a client's certificate was refused (cert_errdetail).
+    pub var detail: string = "";
+    pub var reports: list[ErrorData] = [];
+
+    pub func constructor(hosts: TlsHosts) {
+        super();
+        self.hosts = hosts;
+    }
+
+    override pub safe modifier func random(n: int): list[int] {
+        let r = runtime.entropy().bytes(n);
+        var out: list[int] = [];
+        for (i in 0..n) { out.push(r[i] as int); }
+        return out;
+    }
+
+    override pub safe modifier func now(): int { return system.time.realtimeNs() / 1000000000; }
+
+    ## sni_clienthello_cb.
+    override pub safe modifier func settingsFor(name: Option[string], bad: bool, given: TlsConfig): Option[TlsConfig] {
+        let hosts = self.hosts;
+        var picked: list[TlsHost] = [];
+        if (not hosts.sniEnabled) {
+            picked = hosts.defaultHost;
+        } else if (bad) {
+            self.alert = 50;
+            return None;
+        } else if (name == None) {
+            picked = hosts.noSni;
+            if (picked.length() == 0) { picked = hosts.defaultHost; }
+            if (picked.length() == 0) {
+                self.alert = 109;
+                self.reports.push(clientReport("no hostname provided in callback, and no fallback configured", "", "",
+                    "", 2079, "sni_clienthello_cb"));
+                return None;
+            }
+        } else {
+            let want = asciiLower(name ?? "");
+            for (h in hosts.sni) {
+                let l = h.line;
+                for (n in l.hostnames) {
+                    if (picked.length() == 0 and asciiLower(n) == want) { picked.push(h); }
+                }
+            }
+            if (picked.length() == 0) { picked = hosts.defaultHost; }
+            if (picked.length() == 0) {
+                self.alert = 112;
+                return None;
+            }
+        }
+        let host: TlsHost = picked[0];
+        let c: TlsConfig = host.config!;
+        self.verifies = c.verify;
+        return Some(c);
+    }
+
+    ## verify_cb.
+    override pub safe modifier func refused(r: VerifyResult): void {
+        var text = "Client certificate verification failed at depth " + r.depth.to_string() + ": " +
+            verifyErrorString(r.error) + ".";
+        match r.cert {
+            Some(c) => {
+                text = text + "\nFailed certificate data (unverified): subject \"" +
+                    prepare_cert_name(certificateName(c.subject)) + "\", serial number " + serialDecimal(c.serial) +
+                    ", issuer \"" + prepare_cert_name(certificateName(c.issuer)) + "\".";
+            }
+            None => {}
+        }
+        self.detail = text;
+    }
+}
+
+func clientReport(message: string, detail: string, hint: string, context: string, line: int,
+        routine: string): ErrorData {
+    return ErrorData(severity = "LOG", sqlstate = ERRCODE_PROTOCOL_VIOLATION, message = message, detail = detail,
+        hint = hint, context = context, file = SOURCE, line = line, routine = routine);
+}
+
+## The TLS part of a client's connection (Port's ssl, peer_cn, peer_dn, alpn_used).
+pub class ServerTls {
+    let tls: TlsServer;
+    let hooks: ServerTlsHooks;
+    let lowest: string;
+    let highest: string;
+    ## The common name of the client's certificate, None without one; its whole name (RFC 2253).
+    pub var peerCn: Option[string] = None;
+    pub var peerDn: string = "";
+    ## The client showed a certificate, which was verified.
+    pub var peerCertValid: bool = false;
+    ## What the server log gets.
+    pub var reports: list[ErrorData] = [];
+
+    pub safe func constructor(settings: GucSession) {
+        let hosts: TlsHosts = theServerTls.hosts[0];
+        let hooks = ServerTlsHooks(hosts);
+        self.hooks = hooks;
+        # the hooks give the settings when the client has said whom it wants
+        self.tls = TlsServer(TlsConfig(), hooks);
+        var low = settings.showOption("ssl_min_protocol_version");
+        var high = settings.showOption("ssl_max_protocol_version");
+        if (low == "") { low = "TLSv1"; }
+        if (high == "") { high = "TLSv1.3"; }
+        self.lowest = low;
+        self.highest = high;
+    }
+
+    ## Bytes from the client.
+    pub safe modifier func feed(data: list[int]): void {
+        let t = self.tls;
+        t.feed(data);
+    }
+
+    pub safe modifier func takeOutput(): list[int] {
+        let s = self.tls.s;
+        return s.takeOutput();
+    }
+
+    ## What the client said, decrypted.
+    pub safe modifier func takePlain(): list[int] {
+        let s = self.tls.s;
+        return s.takePlain();
+    }
+
+    pub safe modifier func write(data: list[int]): void {
+        let s = self.tls.s;
+        s.write(data);
+    }
+
+    pub safe modifier func shutdown(): void {
+        let s = self.tls.s;
+        s.shutdown();
+    }
+
+    pub func handshakeDone(): bool { return self.tls.s.handshakeDone; }
+
+    ## The connection can't be used any more.
+    pub func broken(): bool { return self.tls.s.failure != ""; }
+
+    ## The client ended it.
+    pub func closed(): bool { return self.tls.s.closed; }
+
+    ## The settings of the client's host have a root store (secure_loaded_verify_locations).
+    pub func loadedVerifyLocations(): bool { return self.hooks.verifies; }
+
+    pub func alpnUsed(): bool { return self.tls.alpn != ""; }
+
+    ## be_tls_open_server's report about a handshake that failed; `eof` when the client went away.
+    pub safe modifier func handshakeFailed(eof: bool): void {
+        let h = self.hooks;
+        for (r in h.reports) { self.reports.push(r); }
+        let why = self.tls.s.failure;
+        if (why == "") {
+            self.reports.push(clientReport("could not accept SSL connection: EOF detected", "", "", "", 1013,
+                "be_tls_open_server"));
+            return;
+        }
+        var hint = "";
+        if (isVersionReason(why)) {
+            hint = "This may indicate that the client does not support any SSL protocol version between " +
+                self.lowest + " and " + self.highest + ".";
+        }
+        self.reports.push(clientReport("could not accept SSL connection: " + why, h.detail, hint, "", 1054,
+            "be_tls_open_server"));
+    }
+
+    ## The end of be_tls_open_server: who the client is by its certificate. False when the name is not to be trusted.
+    pub safe modifier func readPeer(): bool {
+        let peer = self.tls.peer;
+        if (peer.length() == 0) { return true; }
+        let c: Certificate = peer[0];
+        match commonName(c.subject) {
+            Some(cn) => {
+                for (b in cn) {
+                    if (b == 0) {
+                        self.reports.push(clientReport("SSL certificate's common name contains embedded null", "", "",
+                            "", 1148, "be_tls_open_server"));
+                        return false;
+                    }
+                }
+                self.peerCn = Some(bytesFromInts(cn).toString());
+            }
+            None => {}
+        }
+        self.peerDn = nameRfc2253(c.subject);
+        self.peerCertValid = true;
+        return true;
+    }
+
+    ## The report about a connection that broke, "" for none.
+    pub func brokenReport(): list[ErrorData] {
+        let why = self.tls.s.failure;
+        if (why == "") { return []; }
+        return [clientReport("SSL error: " + why, "", "", "", 1280, "be_tls_read")];
+    }
+
+    ## be_tls_get_version, be_tls_get_cipher, be_tls_get_cipher_bits.
+    pub func version(): string {
+        if (self.tls.s.version == TLS13) { return "TLSv1.3"; }
+        return "TLSv1.2";
+    }
+
+    pub func cipher(): string { return self.tls.s.suite.name; }
+
+    pub func bits(): int { return self.tls.s.suite.bits; }
+
+    ## The client's certificate, none without one.
+    pub func peer(): list[Certificate] {
+        let all = self.tls.peer;
+        if (all.length() == 0) { return []; }
+        return [all[0]];
+    }
+
+    ## be_tls_get_certificate_hash.
+    pub safe func certificateHash(): list[int] {
+        let config = self.tls.config;
+        let c = Certificate(config.chain[0]);
+        return serverCertificateHash(c);
+    }
+}

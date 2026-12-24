@@ -5,12 +5,15 @@
 # (InitPostgres checks), src/backend/tcop/postgres.c (PostgresMain; exec_simple_query is in simple_query.loup).
 # Messages must match tests/compat/wire/reference-startup.txt.
 
+from common.bytestr import (byteSub);
 from backend.utils.init.binary_upgrade import (isBinaryUpgrade);
 from core.time import (Duration, sleep);
 import system.time;
 from backend.access.transam.recovery_state import (recoveryState);
-from backend.libpq.port_info import (noteBackendPort, forgetBackendPort);
+from backend.libpq.port_info import (forgetBackendPort, noteBackendPort, noteBackendTls);
 from backend.libpq.auth import (ClientAuth);
+from backend.libpq.be_secure_openssl import (ServerTls, tlsIsLoaded);
+from backend.utils.misc.injection_point import (INJECTION_POINT);
 from backend.libpq.be_fe_helpers import (ClientIdentity, setClientIdentity, setScramKeys);
 from backend.libpq.hba import (hbaIsActive);
 from backend.utils.misc.guc_reload import (configClock);
@@ -312,6 +315,11 @@ pub async func backendMain(conn: PqConn, ctx: ServerContext): Task[void] {
             safe { l.disconnection(system.time.realtimeNs() / 1000 - started); }
         }
     }
+    for (r in conn.tlsReports()) {
+        var l = slog;
+        safe { l.report(r, true, "", 0); }
+    }
+    await conn.endTls();
     for (peer in peers) { releasePeer(peer.fd); }
     conn.close();
     leakProbe("session:end");
@@ -369,6 +377,21 @@ async func authenticate(conn: PqConn, a0: ClientAuth, timeout: int, failureDelay
         await conn.send(errorMessage(e));
     }
     return a.ok;
+}
+
+## secure_open_server: the encryption that the client asked for, none when the handshake failed.
+async func openEncryption(conn: PqConn, settings: GucSession, slog: SessionLog): Task[list[ServerTls]] {
+    var made: list[ServerTls] = [];
+    safe {
+        INJECTION_POINT("backend-ssl-startup");
+        made.push(ServerTls(settings));
+    }
+    let t: ServerTls = made[0];
+    let good = await conn.openTls(t);
+    var sl = slog;
+    for (r in t.reports) { safe { sl.report(r, true, "", 0); } }
+    if (not good) { return []; }
+    return made;
 }
 
 ## A FATAL that ends the session: to the server log and to the client.
@@ -470,15 +493,51 @@ async func session(conn: PqConn, ctx: ServerContext, slog0: SessionLog, peers: l
         if (slog.proc.remotePort != "") { from_ = from_ + " port=" + slog.proc.remotePort; }
         safe { slog.line(from_); }
     }
+    let negotiationTrace = ctx.settings.boolValue("trace_connection_negotiation");
+    var local = false;
+    for (peer in peers) { local = peer.remote.family == AF_UNIX; }
+    var secure: list[ServerTls] = [];
+    var gssAsked = false;
+    var sslAsked = false;
     # --- ProcessStartupPacket ---
     var startup = InMsg("", []);
     var gotStartup = false;
     while (not gotStartup) {
-        let hdr = await conn.readExact(4);
-        if (hdr.length() < 4) {
+        let hdr = await conn.readExact(1);
+        if (hdr.length() == 0) { return 0 - 1; }
+        if (hdr[0] == 22 and not (sslAsked or gssAsked)) {
+            # ProcessSSLStartup: a TLS handshake without an SSLRequest
+            conn.unread(hdr);
+            var good = tlsIsLoaded() and not local;
+            if (good) {
+                secure = await openEncryption(conn, ctx.settings, slog);
+                good = secure.length() > 0;
+                for (t in secure) {
+                    if (not t.alpnUsed()) {
+                        good = false;
+                        safe {
+                            slog.line("received direct SSL connection request without ALPN protocol negotiation " +
+                                "extension");
+                        }
+                    }
+                }
+            }
+            if (negotiationTrace) {
+                var word = "rejected";
+                if (good) { word = "accepted"; }
+                safe { slog.line("direct SSL connection " + word); }
+            }
+            if (not good) { return 0 - 1; }
+            sslAsked = true;
+            gssAsked = true;
+            continue;
+        }
+        let more = await conn.readExact(3);
+        if (more.length() < 3) {
+            if (not (sslAsked or gssAsked)) { safe { slog.line("incomplete startup packet"); } }
             return 0 - 1;
         }
-        let len = int32At(hdr, 0);
+        let len = int32At([hdr[0], more[0], more[1], more[2]], 0);
         if (len < 8 or len > MAX_STARTUP_PACKET_LENGTH) {
             safe { slog.line("invalid length of startup packet"); }
             return 0 - 1;
@@ -500,9 +559,38 @@ async func session(conn: PqConn, ctx: ServerContext, slog0: SessionLog, peers: l
             }
             return 0 - 1;
         }
-        if (code == NEGOTIATE_SSL_CODE or code == NEGOTIATE_GSS_CODE) {
-            # No TLS/GSS encryption yet (E01.12, E01.13): answer 'N', and the client continues in the clear.
-            await conn.send(bytesFromInts([78]));
+        if ((code == NEGOTIATE_SSL_CODE and not sslAsked) or (code == NEGOTIATE_GSS_CODE and not gssAsked)) {
+            let isSsl = code == NEGOTIATE_SSL_CODE;
+            # there is no GSSAPI (E01.13): 'N', and the client goes on in the clear
+            let accepted = isSsl and tlsIsLoaded() and not local and secure.length() == 0;
+            if (negotiationTrace) {
+                var said = "GSSENCRequest rejected";
+                if (isSsl) { said = "SSLRequest rejected"; }
+                if (accepted) { said = "SSLRequest accepted"; }
+                safe { slog.line(said); }
+            }
+            if (accepted) {
+                await conn.send(bytesFromInts([83]));
+                secure = await openEncryption(conn, ctx.settings, slog);
+                if (secure.length() == 0) { return 0 - 1; }
+                gssAsked = true;
+            } else {
+                await conn.send(bytesFromInts([78]));
+            }
+            if (isSsl) { sslAsked = true; } else { gssAsked = true; }
+            if (conn.buffered() > 0) {
+                var line = 658;
+                var after = "SSL request";
+                if (not isSsl) {
+                    line = 729;
+                    after = "GSSAPI encryption request";
+                }
+                await refuse(conn, slog, ErrorData(severity = "FATAL", sqlstate = ERRCODE_PROTOCOL_VIOLATION,
+                    message = "received unencrypted data after " + after, detail = "This could be either a " +
+                    "client-software bug or evidence of an attempted man-in-the-middle attack.", file = "backend_startup.c", line = line,
+                    routine = "ProcessStartupPacket"));
+                return 0 - 1;
+            }
             continue;
         }
         startup = InMsg("", body);
@@ -644,10 +732,13 @@ async func session(conn: PqConn, ctx: ServerContext, slog0: SessionLog, peers: l
         let a = ClientAuth(sysCacheFor(catalogStore(1).current), ctx.settings, user, database, address,
             slog.proc.remoteHost, configClock());
         for (peer in peers) { safe { if (peer.remote.family == AF_UNIX) { findPeerUser(peer.fd, a); } } }
+        safe {
+            a.tls = secure;
+            a.logsIdentity = logsConnection(logConns, "authentication");
+        }
         client.push(a);
         if (not await authenticate(conn, a, ctx.settings.intValue("authentication_timeout"),
             ctx.settings.intValue("auth_delay.milliseconds"), slog)) { return 0 - 1; }
-        if (logsConnection(logConns, "authentication")) { safe { slog.line(a.authenticatedLine()); } }
     } else {
         let ok = OutMsg("R");
         ok.int32(0);
@@ -661,8 +752,13 @@ async func session(conn: PqConn, ctx: ServerContext, slog0: SessionLog, peers: l
         for (var i = 0; i < optNames.length(); i = i + 1) {
             if (optNames[i] == "application_name") { text = text + " application_name=" + optValues[i]; }
         }
+        for (t in secure) {
+            text = text + " SSL enabled (protocol=" + t.version() + ", cipher=" + t.cipher() + ", bits=" +
+                t.bits().to_string() + ")";
+        }
         safe { slog.line(text); }
     }
+    for (t in secure) { noteBackendTls(lp.pid, t); }
     safe { lp.psDisplay = "startup"; }
 
     # --- InitPostgres: InitializeSessionUserId (the role from the shared catalog), then the database ---
@@ -964,7 +1060,7 @@ func splitPgOpts(optstr: string): list[string] {
             let c = optstr.byteAt(i);
             if (isOptSpace(c) and not lastWasEscape) { break; }
             if (not lastWasEscape and c == 92) {
-                cur = cur + optstr.substring(start, i);
+                cur = cur + byteSub(optstr, start, i);
                 start = i + 1;
                 lastWasEscape = true;
             } else {
@@ -972,7 +1068,7 @@ func splitPgOpts(optstr: string): list[string] {
             }
             i = i + 1;
         }
-        out.push(cur + optstr.substring(start, i));
+        out.push(cur + byteSub(optstr, start, i));
     }
     return out;
 }

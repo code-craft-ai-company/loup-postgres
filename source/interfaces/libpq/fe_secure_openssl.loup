@@ -1,0 +1,664 @@
+@mode(host.dual)
+
+# libpq's side of TLS connections: the files that belong to a connection, the handshake and the checks of the server's
+# certificate. Upstream: src/interfaces/libpq/fe-secure-openssl.c, fe-secure-common.c.
+# The protocol itself is in port/tls; its messages are OpenSSL's.
+
+from common.bytestr import (byteSub);
+from interfaces.libpq.conninfo import (LibpqEnv, pqHomeDirectory);
+from interfaces.libpq.libpq_int import (ENC_SSL, LPQ_EAGAIN, LPQ_EINTR, LibpqSockets, LibpqTls,
+    PGRES_POLLING_FAILED, PGRES_POLLING_OK, PGRES_POLLING_READING, PGRES_POLLING_WRITING, PGconn, sockStrerror, textOfBytes);
+from port.inet_net_ntop import (pg_inet_net_ntop);
+from port.tls.client import (TlsClient);
+from port.tls.der import (DerItem, derAt, derContent, derItems);
+from port.tls.handshake import (TlsConfig, TlsHooks);
+from port.tls.keys import (KeyResult, PassphraseSource, PrivateKey, keysMatch, privateKeyOfDer, privateKeyOfPem);
+from port.tls.session import (TLS12, TLS13);
+from port.tls.store import (DirectoryStore, certificateChainOf, completedChain, isVersionReason,
+    serverCertificateHash, tlsVersionNumber);
+from port.tls.x509 import (Certificate, KEY_EC);
+from port.tls.x509_name import (commonName);
+
+const USER_CERT_FILE: string = ".postgresql/postgresql.crt";
+const USER_KEY_FILE: string = ".postgresql/postgresql.key";
+const ROOT_CERT_FILE: string = ".postgresql/root.crt";
+const ROOT_CRL_FILE: string = ".postgresql/root.crl";
+const PG_ALPN_PROTOCOL: string = "postgresql";
+const OPENSSL_DIR: string = "/usr/lib/ssl";
+const HOW_ELSE: string = "\nEither provide the file, use the system's trusted roots with sslrootcert=system, or change " +
+    "sslmode to disable server certificate verification.";
+
+const OID_SUBJECT_ALT_NAME: string = "2.5.29.17";
+const GEN_DNS: int = 0x82;
+const GEN_IPADD: int = 0x87;
+
+## The trusted certificates of a connection.
+class ClientStore : DirectoryStore {
+    let env: LibpqEnv;
+
+    pub func constructor(env: LibpqEnv) {
+        super();
+        self.env = env;
+    }
+
+    override pub safe func fileText(path: string): Option[string] {
+        let env = self.env;
+        match (env.readFile(path)) {
+            Some(b) => { return Some(textOfBytes(b, 0, b.length())); }
+            None => { return None; }
+        }
+    }
+}
+
+## The passphrase of the client's key: sslpassword, else what the user says at the terminal.
+class ClientPassphrase : PassphraseSource {
+    let env: LibpqEnv;
+    let given: string;
+    pub var refused: bool = false;
+
+    pub func constructor(env: LibpqEnv, given: string) {
+        super();
+        self.env = env;
+        self.given = given;
+    }
+
+    override pub safe modifier func ask(): Option[string] {
+        let env = self.env;
+        if (self.given != "") {
+            # PEM_BUFSIZE
+            if (self.given.byteLength() < 1024) { return Some(self.given); }
+            env.warn("WARNING: sslpassword truncated\n");
+            return Some(byteSub(self.given, 0, 1023));
+        }
+        let answer = env.askPassphrase("Enter PEM pass phrase:");
+        if (answer == None) { self.refused = true; }
+        return answer;
+    }
+}
+
+class ClientTlsHooks : TlsHooks {
+    let io: LibpqSockets;
+
+    pub func constructor(io: LibpqSockets) {
+        super();
+        self.io = io;
+    }
+
+    override pub safe modifier func random(n: int): list[int] {
+        let io = self.io;
+        return io.randomBytes(n);
+    }
+
+    override pub safe modifier func now(): int {
+        let io = self.io;
+        return io.nowUs() / 1000000;
+    }
+}
+
+class ClientTls : LibpqTls {
+    pub let tls: TlsClient;
+    let env: LibpqEnv;
+    let keyLogFile: string;
+
+    pub func constructor(tls: TlsClient, env: LibpqEnv, keyLogFile: string) {
+        super();
+        self.tls = tls;
+        self.env = env;
+        self.keyLogFile = keyLogFile;
+    }
+
+    override pub safe modifier func feed(data: list[int]): void {
+        let t = self.tls;
+        t.feed(data);
+        self.logKeys();
+        self.collect();
+    }
+
+    override pub safe modifier func plain(): list[int] {
+        let s = self.tls.s;
+        return s.takePlain();
+    }
+
+    override pub safe modifier func write(data: list[int], at: int, n: int): void {
+        let s = self.tls.s;
+        s.write(data.slice(at, at + n));
+        self.collect();
+    }
+
+    override pub safe modifier func collect(): void {
+        let s = self.tls.s;
+        let more = s.takeOutput();
+        if (more.length() == 0) { return; }
+        if (self.outAt >= self.out.length()) {
+            self.out = more;
+            self.outAt = 0;
+            return;
+        }
+        var all = self.out;
+        self.out = [];
+        for (x in more) { all.push(x); }
+        self.out = all;
+    }
+
+    override pub safe modifier func shutdown(): void {
+        let s = self.tls.s;
+        if (s.handshakeDone) { s.shutdown(); }
+        self.collect();
+    }
+
+    override pub func failure(): string { return self.tls.s.failure; }
+
+    override pub func ended(): bool { return self.tls.s.closed; }
+
+    override pub safe func peerHash(): list[int] {
+        let peer = self.tls.peer;
+        if (peer.length() == 0) { return []; }
+        return serverCertificateHash(peer[0]);
+    }
+
+    override pub func attribute(name: string): Option[string] {
+        let s = self.tls.s;
+        if (name == "library") { return Some("OpenSSL"); }
+        if (name == "key_bits") { return Some(s.suite.bits.to_string()); }
+        if (name == "cipher") { return Some(s.suite.name); }
+        if (name == "compression") { return Some("off"); }
+        if (name == "protocol") {
+            if (s.version == TLS13) { return Some("TLSv1.3"); }
+            return Some("TLSv1.2");
+        }
+        if (name == "alpn") { return Some(self.tls.alpn); }
+        return None;
+    }
+
+    ## SSL_CTX_keylog_cb.
+    safe modifier func logKeys(): void {
+        let s = self.tls.s;
+        let lines = s.keyLog;
+        if (lines.length() == 0) { return; }
+        safe { s.keyLog = []; }
+        if (self.keyLogFile == "") { return; }
+        let env = self.env;
+        for (l in lines) {
+            var opened: list[bool] = [];
+            let r = env.appendLine(self.keyLogFile, l, edits: opened);
+            if (r >= 0) { continue; }
+            var what = "WARNING: could not open SSL key logging file \"";
+            if (opened.length() > 0) { what = "WARNING: could not write to SSL key logging file \""; }
+            env.warn(what + self.keyLogFile + "\": " + sockStrerror(-r) + "\n");
+        }
+    }
+}
+
+# ---------------------------------------------------------------- before the handshake
+
+## The file an option names, or the one in the home directory; "" when there is neither.
+func fileOf(conn: PGconn, option: string, home: Option[string], name: string): string {
+    let given = conn.opts.value(option);
+    if (given != "") { return given; }
+    match (home) {
+        Some(h) => { return h + "/" + name; }
+        None => { return ""; }
+    }
+}
+
+## The file's text; `reason` is why it can't be read, "" for none.
+safe func contentsOf(env: LibpqEnv, path: string, edits reason: list[string]): string {
+    match (env.readFile(path)) {
+        Some(b) => { return textOfBytes(b, 0, b.length()); }
+        None => {
+            reason.push("Permission denied");
+            return "";
+        }
+    }
+}
+
+## The root certificates and revocation lists: initialize_SSL's part about them. False on failure.
+safe func loadRoots(edits conn: PGconn, edits config: TlsConfig, home: Option[string]): bool {
+    let env: LibpqEnv = conn.io;
+    let opts = conn.opts;
+    let path = fileOf(conn, "sslrootcert", home, ROOT_CERT_FILE);
+    var store = ClientStore(env);
+    config.trust = store;
+    if (path == "system") {
+        # SSL_CTX_set_default_verify_paths: missing files are no error
+        let file = env.getenv("SSL_CERT_FILE") ?? (OPENSSL_DIR + "/cert.pem");
+        let dirs = env.getenv("SSL_CERT_DIR") ?? (OPENSSL_DIR + "/certs");
+        store.addPem(store.fileText(file) ?? "");
+        var all: list[string] = [];
+        for (d in dirs.split(":")) { if (d != "") { all.push(d); } }
+        store.certDirectories = all;
+        config.verify = true;
+        return true;
+    }
+    if (path == "" or env.fileStat(path).length() < 2) {
+        # verify-ca and verify-full
+        if (not opts.value("sslmode").startsWith("v")) { return true; }
+        if (path == "") {
+            conn.fail("could not get home directory to locate root certificate file" + HOW_ELSE);
+        } else {
+            conn.fail("root certificate file \"" + path + "\" does not exist" + HOW_ELSE);
+        }
+        return false;
+    }
+    var reason: list[string] = [];
+    let text = contentsOf(env, path, edits: reason);
+    var why = "";
+    if (reason.length() > 0) { why = reason[0]; } else { why = store.addPem(text); }
+    if (why != "") {
+        conn.fail("could not read root certificate file \"" + path + "\": " + why);
+        return false;
+    }
+    config.verify = true;
+    # the revocation lists: the check is on when they could be loaded
+    let dir = opts.value("sslcrldir");
+    var file = opts.value("sslcrl");
+    if (file == "" and dir == "") { file = fileOf(conn, "sslcrl", home, ROOT_CRL_FILE); }
+    if (file != "" and store.addPem(store.fileText(file) ?? "") != "") { return true; }
+    store.directory = dir;
+    store.checkCrl = file != "" or dir != "";
+    return true;
+}
+
+## The certificate that the client shows. False on failure; `config` gets the chain when there is one.
+safe func loadCertificate(edits conn: PGconn, edits config: TlsConfig, home: Option[string]): bool {
+    let env: LibpqEnv = conn.io;
+    if (conn.opts.value("sslcertmode").startsWith("d")) { return true; }
+    let path = fileOf(conn, "sslcert", home, USER_CERT_FILE);
+    if (path == "") { return true; }
+    let st = env.fileStat(path);
+    if (st.length() < 2) {
+        # If file is not present, just go on without a client cert; server might or might not accept the connection. Any
+        # other error, however, is grounds for complaint (ENOENT, ENOTDIR)
+        if (st[0] == -2 or st[0] == -20) { return true; }
+        conn.fail("could not open certificate file \"" + path + "\": " + sockStrerror(-st[0]));
+        return false;
+    }
+    var reason: list[string] = [];
+    let text = contentsOf(env, path, edits: reason);
+    var why = "";
+    if (reason.length() > 0) { why = reason[0]; }
+    if (why == "") {
+        let chain = certificateChainOf(text);
+        why = chain.reason;
+        if (why == "") { config.chain = completedChain(chain.certs, config.trust.certs); }
+    }
+    if (why == "") { return true; }
+    conn.fail("could not read certificate file \"" + path + "\": " + why);
+    return false;
+}
+
+## The key of the client's certificate. False on failure.
+safe func loadKey(edits conn: PGconn, edits config: TlsConfig, home: Option[string]): bool {
+    let env: LibpqEnv = conn.io;
+    let path = fileOf(conn, "sslkey", home, USER_KEY_FILE);
+    if (conn.opts.value("sslkey").contains(":")) {
+        # Colon, but not in second character, treat as engine:key
+        let engine = path.split(":");
+        conn.fail("could not load SSL engine \"" + engine[0] + "\": could not load the shared library");
+        return false;
+    }
+    if (path == "") {
+        conn.fail("certificate does not match private key file \"\": no private key assigned");
+        return false;
+    }
+    # read the client key from file
+    let st = env.fileStat(path);
+    if (st.length() < 2) {
+        if (st[0] == -2) {
+            conn.fail("certificate present, but not private key file \"" + path + "\"");
+        } else {
+            conn.fail("could not stat private key file \"" + path + "\": " + sockStrerror(-st[0]));
+        }
+        return false;
+    }
+    let mode = st[0];
+    # Key file must be a regular file
+    if ((mode & 61440) != 32768) {
+        conn.fail("private key file \"" + path + "\" is not a regular file");
+        return false;
+    }
+    # Refuse to load world-readable key files. We accept root-owned files with mode 0640 or less, so that we can access
+    # system-wide certificates if we have a supplementary group membership that allows us to read 'em. For files with
+    # non-root ownership, require mode 0600 or less
+    var forbidden = 63;
+    if (st[1] == 0) { forbidden = 31; }
+    if ((mode & forbidden) != 0) {
+        conn.fail("private key file \"" + path + "\" has group or world access; file must have permissions u=rw (0600) " +
+            "or less if owned by the current user, or permissions u=rw,g=r (0640) or less if owned by root");
+        return false;
+    }
+    var pass = ClientPassphrase(env, conn.opts.value("sslpassword"));
+    var k = KeyResult();
+    match (env.readFile(path)) {
+        None => { k.reason = "Permission denied"; }
+        Some(b) => {
+            k = privateKeyOfPem(textOfBytes(b, 0, b.length()), edits: pass);
+            if (k.reason != "" and not pass.refused) {
+                # The error message for DER is not kept
+                let der = privateKeyOfDer(b, edits: pass);
+                if (der.reason == "") { k = der; }
+            }
+        }
+    }
+    var why = k.reason;
+    if (pass.refused) { why = "processing error"; }
+    if (why == "") {
+        let key: PrivateKey = k.key!;
+        let leaf = Certificate(config.chain[0]);
+        if ((key.public.kind == KEY_EC) != (leaf.key.kind == KEY_EC)) {
+            conn.fail("certificate does not match private key file \"" + path + "\": no certificate assigned");
+            return false;
+        }
+        if (not keysMatch(key, leaf.key)) { why = "key values mismatch"; }
+        config.key = Some(key);
+    }
+    if (why == "") { return true; }
+    conn.fail("could not load private key file \"" + path + "\": " + why);
+    return false;
+}
+
+## Whether SNI may name this host: no IP address.
+func sniHost(host: string): bool {
+    if (host == "" or host.contains(":")) { return false; }
+    let n = host.byteLength();
+    for (i in 0..n) {
+        let c = host.byteAt(i) as int;
+        if (c != 46 and (c < 48 or c > 57)) { return true; }
+    }
+    return false;
+}
+
+## initialize_SSL: the connection gets its TLS part. False on failure.
+safe func initialize_SSL(edits conn: PGconn): bool {
+    let opts = conn.opts;
+    let env: LibpqEnv = conn.io;
+    let home = pqHomeDirectory(env);
+    var config = TlsConfig();
+    let low = opts.value("ssl_min_protocol_version");
+    let high = opts.value("ssl_max_protocol_version");
+    config.minVersion = tlsVersionNumber(low, TLS12);
+    config.maxVersion = tlsVersionNumber(high, TLS13);
+    # versions before 1.2 are never spoken
+    if (config.minVersion < TLS12) { config.minVersion = TLS12; }
+    if (not loadRoots(edits: conn, edits: config, home)) { return false; }
+    if (not loadCertificate(edits: conn, edits: config, home)) { return false; }
+    let host = conn.connhost[conn.whichhost].host;
+    if (opts.value("sslsni").startsWith("1") and sniHost(host)) { config.serverName = host; }
+    config.alpn = [PG_ALPN_PROTOCOL];
+    if (config.chain.length() > 0 and not loadKey(edits: conn, edits: config, home)) { return false; }
+    let hooks = ClientTlsHooks(conn.io);
+    let client = TlsClient(config, hooks);
+    client.start();
+    let t: LibpqTls = ClientTls(client, env, opts.value("sslkeylogfile"));
+    t.collect();
+    conn.tls = Some(t);
+    return true;
+}
+
+# ---------------------------------------------------------------- the server's name
+
+## wildcard_certificate_match: "*." at the start stands for one part of the host's name.
+func wildcard_certificate_match(pattern: string, host: string): bool {
+    let p = pattern.toLowerCase();
+    let s = host.toLowerCase();
+    # If we don't start with a wildcard, it's not a match (rule 1 & 2)
+    if (p.byteLength() < 3 or not p.startsWith("*.")) { return false; }
+    # If pattern is longer than the string, we can never match
+    if (p.byteLength() > s.byteLength()) { return false; }
+    # If string does not end in pattern (minus the wildcard), we don't match
+    if (not s.endsWith(byteSub(p, 1, p.byteLength()))) { return false; }
+    # If there is a dot left of where the pattern started to match, we don't match (rule 3)
+    return not byteSub(s, 0, s.byteLength() - p.byteLength()).contains(".");
+}
+
+## What is known after looking at some names: how many there were, the first, and 1 for a match, -1 for an error.
+class NameCheck {
+    pub var examined: int = 0;
+    pub var first: string = "";
+    pub var result: int = 0;
+
+    pub func constructor() {}
+
+    pub modifier func saw(name: string): void {
+        if (self.first == "") { self.first = name; }
+    }
+}
+
+## pq_verify_peer_name_matches_certificate_name.
+safe func checkName(edits conn: PGconn, edits c: NameCheck, data: list[int], host: string): void {
+    c.examined = c.examined + 1;
+    # Reject embedded NULLs in certificate common or alternative name to prevent attacks like CVE-2009-4034
+    for (b in data) {
+        if (b == 0) {
+            conn.fail("SSL certificate's name contains embedded null");
+            c.result = -1;
+            return;
+        }
+    }
+    let name = textOfBytes(data, 0, data.length());
+    c.saw(name);
+    if (name.toLowerCase() == host.toLowerCase() or wildcard_certificate_match(name, host)) { c.result = 1; }
+}
+
+## The host as an address in network byte order, [] when it is a name (inet_aton, inet_pton).
+safe func hostAddressOf(conn: PGconn, host: string): list[int] {
+    if (host.contains("%")) { return []; }
+    var io = conn.io;
+    let found = io.lookup(host, 0, true);
+    let all = found.addrs;
+    if (all.length() == 0) { return []; }
+    return all[0].ip;
+}
+
+## pq_verify_peer_name_matches_certificate_ip.
+safe func checkIp(edits conn: PGconn, edits c: NameCheck, data: list[int], address: list[int]): void {
+    c.examined = c.examined + 1;
+    if (data.length() != 4 and data.length() != 16) {
+        conn.fail("certificate contains IP address with invalid length " + data.length().to_string());
+        c.result = -1;
+        return;
+    }
+    # Generate a human-readable representation of the certificate's IP
+    var family = 2;
+    if (data.length() == 16) { family = 3; }
+    c.saw(pg_inet_net_ntop(family, data, 8 * data.length()) ?? "");
+    if (address.length() != data.length()) { return; }
+    for ((i, b) in data.enumerate()) { if (address[i] != b) { return; } }
+    c.result = 1;
+}
+
+## pgtls_verify_peer_name_matches_certificate_guts.
+safe func checkNames(edits conn: PGconn, cert: Certificate, host: string): NameCheck {
+    var c = NameCheck();
+    let address = hostAddressOf(conn, host);
+    var hostType = GEN_DNS;
+    if (address.length() > 0) { hostType = GEN_IPADD; }
+    var checkCn = true;
+    let exts = cert.extensions;
+    for (x in exts) {
+        if (x.oid != OID_SUBJECT_ALT_NAME) { continue; }
+        let v = x.value;
+        for (n in derItems(v, derAt(v, 0, v.length()))) {
+            # a name of the same type as our host's: the common name does not count any more
+            if (n.tag == hostType) { checkCn = false; }
+            if (n.tag == GEN_DNS) { checkName(edits: conn, edits: c, derContent(v, n), host); }
+            if (n.tag == GEN_IPADD) { checkIp(edits: conn, edits: c, derContent(v, n), address); }
+            # Either we hit an error or a match, and either way we should not fall back to the CN
+            if (c.result != 0) { return c; }
+        }
+    }
+    if (checkCn) {
+        match (commonName(cert.subject)) {
+            Some(cn) => { checkName(edits: conn, edits: c, cn, host); }
+            None => {}
+        }
+    }
+    return c;
+}
+
+## pq_verify_peer_name_matches_certificate.
+safe func nameMatches(edits conn: PGconn, cert: Certificate): bool {
+    # If told not to verify the peer name, don't do it
+    if (conn.opts.value("sslmode") != "verify-full") { return true; }
+    # Check that we have a hostname to compare with
+    let host = conn.connhost[conn.whichhost].host;
+    if (host == "") {
+        conn.fail("host name must be specified for a verified SSL connection");
+        return false;
+    }
+    let c = checkNames(edits: conn, cert, host);
+    if (c.result != 0) { return c.result == 1; }
+    # No match. Include the name from the server certificate in the error message, to aid debugging broken
+    # configurations. If there are multiple names, only print the first one to avoid an overly long error message
+    let n = c.examined - 1;
+    if (n > 0) {
+        var others = " other name";
+        if (n > 1) { others = " other names"; }
+        conn.fail("server certificate for \"" + c.first + "\" (and " + n.to_string() + others +
+            ") does not match host name \"" + host + "\"");
+    } else if (n == 0) {
+        conn.fail("server certificate for \"" + c.first + "\" does not match host name \"" + host + "\"");
+    } else {
+        conn.fail("could not get server's host name from server certificate");
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------- the handshake
+
+## Sends what waits in the TLS part: 0 when all is sent, or a negative errno.
+pub safe func pqTlsFlush(edits conn: PGconn, edits t: LibpqTls): int {
+    while (t.outAt < t.out.length()) {
+        var io = conn.io;
+        let out = t.out;
+        let r = io.send(conn.sock, out, t.outAt, out.length() - t.outAt);
+        if (r == -LPQ_EINTR) { continue; }
+        if (r < 0) { return r; }
+        t.outAt = t.outAt + r;
+    }
+    t.out = [];
+    t.outAt = 0;
+    return 0;
+}
+
+## open_client_SSL's end: what the connection must be like.
+safe func acceptServer(edits conn: PGconn, t: ClientTls): int {
+    # ALPN is mandatory with direct SSL connections
+    if (conn.currentEncMethod == ENC_SSL and conn.opts.value("sslnegotiation").startsWith("d")) {
+        if (t.tls.alpn == "") {
+            conn.fail("direct SSL connection was established without ALPN protocol negotiation extension");
+            return PGRES_POLLING_FAILED;
+        }
+        if (t.tls.alpn != PG_ALPN_PROTOCOL) {
+            conn.fail("SSL connection was established with unexpected ALPN protocol");
+            return PGRES_POLLING_FAILED;
+        }
+    }
+    # We already checked the server certificate in the handshake, if root.crt exists
+    let peer = t.tls.peer;
+    if (peer.length() == 0) {
+        conn.fail("certificate could not be obtained: no SSL error reported");
+        return PGRES_POLLING_FAILED;
+    }
+    if (not nameMatches(edits: conn, peer[0])) { return PGRES_POLLING_FAILED; }
+    # SSL handshake is complete
+    return PGRES_POLLING_OK;
+}
+
+## open_client_SSL's report of a failure.
+safe func handshakeFailure(edits conn: PGconn, t: ClientTls, err: int): int {
+    let why = t.failure();
+    if (why == "") {
+        if (err != 0) {
+            conn.fail("SSL SYSCALL error: " + sockStrerror(err));
+        } else {
+            conn.fail("SSL SYSCALL error: EOF detected");
+        }
+        return PGRES_POLLING_FAILED;
+    }
+    conn.fail("SSL error: " + why);
+    if (isVersionReason(why)) {
+        # OpenSSL's own limits, for an option that is not given
+        var low = conn.opts.value("ssl_min_protocol_version");
+        var high = conn.opts.value("ssl_max_protocol_version");
+        if (not conn.opts.isSet("ssl_min_protocol_version")) { low = "TLSv1"; }
+        if (not conn.opts.isSet("ssl_max_protocol_version")) { high = "TLSv1.3"; }
+        conn.fail("This may indicate that the server does not support any SSL protocol version between " + low +
+            " and " + high + ".");
+    }
+    return PGRES_POLLING_FAILED;
+}
+
+safe func open_client_SSL(edits conn: PGconn, held: LibpqTls): int {
+    var t: ClientTls = held as ClientTls;
+    var io = conn.io;
+    while (true) {
+        let w = pqTlsFlush(edits: conn, edits: t);
+        if (t.failure() != "") { return handshakeFailure(edits: conn, t, 0); }
+        if (w == -LPQ_EAGAIN) { return PGRES_POLLING_WRITING; }
+        if (w < 0) { return handshakeFailure(edits: conn, t, -w); }
+        if (t.tls.s.handshakeDone) { return acceptServer(edits: conn, t); }
+        var data: list[int] = [];
+        let r = io.recv(conn.sock, edits: data, 65536);
+        if (r == -LPQ_EINTR) { continue; }
+        if (r == -LPQ_EAGAIN) { return PGRES_POLLING_READING; }
+        if (r <= 0) { return handshakeFailure(edits: conn, t, -r); }
+        t.feed(data);
+        # cert_cb
+        if (t.tls.certificateAsked) {
+            conn.sslCertRequested = true;
+            conn.sslCertSent = t.tls.hasCertificate();
+        }
+    }
+}
+
+## pgtls_close.
+pub safe func pqTlsClose(edits conn: PGconn): void {
+    match (conn.tls) {
+        None => { return; }
+        Some(held) => {
+            var t: LibpqTls = held;
+            t.shutdown();
+            pqTlsFlush(edits: conn, edits: t);
+        }
+    }
+    conn.tls = None;
+}
+
+## pqsecure_open_client: begins or goes on with a handshake; what to wait for.
+pub safe func pqsecure_open_client(edits conn: PGconn): int {
+    match (conn.tls) {
+        Some(t) => {}
+        None => {
+            conn.sslCertRequested = false;
+            conn.sslCertSent = false;
+            if (not initialize_SSL(edits: conn)) {
+                # initialize_SSL already put a message in conn->errorMessage
+                pqTlsClose(edits: conn);
+                return PGRES_POLLING_FAILED;
+            }
+        }
+    }
+    let t: LibpqTls = conn.tls!;
+    let r = open_client_SSL(edits: conn, t);
+    if (r == PGRES_POLLING_FAILED) { pqTlsClose(edits: conn); }
+    return r;
+}
+
+# ---------------------------------------------------------------- asking about a connection
+
+## PQsslInUse.
+pub func PQsslInUse(conn: PGconn): bool { return conn.tls != None; }
+
+## PQsslAttribute; None for a connection that isn't encrypted.
+pub func PQsslAttribute(conn: PGconn, name: string): Option[string] {
+    match (conn.tls) {
+        Some(t) => { return t.attribute(name); }
+        None => { return None; }
+    }
+}
+
+pub func PQsslAttributeNames(conn: PGconn): list[string] {
+    if (conn.tls == None) { return []; }
+    return ["library", "key_bits", "cipher", "compression", "protocol", "alpn"];
+}
