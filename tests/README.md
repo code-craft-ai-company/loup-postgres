@@ -322,3 +322,11 @@ ours (`tools/build_tools.sh`): `tests/native/scripts.sh` (createdb, vacuumdb, ..
 connection limits), `pg_upgrade.sh` and `pg_regress.sh` (pg_regress, pg_isolation_regress, isolationtester);
 `contrib_tools.sh` (oid2name, vacuumlo) has its own arguments, see its head. `tests/harness/tap_tests.sh` runs upstream's TAP suites with programs that come
 first on its bin directory; `LOUP_PG_TAP_TCP=` in its environment makes the framework use Unix-domain sockets.
+
+## Random function calls
+
+`python3 tests/harness/tools/fuzz_functions.py --help`: random calls of the functions, operators, aggregates and casts of
+the reference server's catalog, with values from the edges of each type, run on both servers with
+`VERBOSITY verbose` and compared. The same `--seed` gives the same statements. Some differences are not ours: the
+last digit of `cbrt`, `gamma`, `erfc`, `atanh`, `acosh`, `asinh` depends on the reference's libm, and the size of
+`network_cmp`'s and `macaddr_cmp`'s result on its `memcmp`.
