@@ -30,7 +30,8 @@ that `work_mem` is compared with.
 
 ## Differences from upstream
 - A name in a shared catalog (a role, a database) is kept as code points: a session whose encoding lacks a character
-  shows `?`, where upstream shows the bytes as they are.
+  shows `?`, where upstream shows the bytes as they are. The names of a startup packet are read as UTF-8 first; what is
+  not valid there, or names nothing, is read as a SQL_ASCII database would keep it (byte n is U+00nn).
 - jsonb, tsvector, hstore and ltree values keep UTF-8 inside: outside UTF8, `pg_column_size` of one with other than ASCII
   characters differs, and so does `hstore_hash`.
 - Ranges in a regular expression follow the code points (`[ア-ン]` in EUC_JP).

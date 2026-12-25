@@ -47,6 +47,13 @@ implementation.
 The buffer manager keeps every page of a relation in memory. There is no eviction and no shared buffer limit,
 so `shared_buffers` has no effect.
 
+A relation whose file is missing raises `could not open file`, as `mdopenfork` does (`openBlocks`, `requireFile` in
+`bufmgr.loup`); system catalogs have no files.
+
+`pg_xact`, `pg_multixact`, `pg_commit_ts`: the state itself is in the checkpoint's state file. For the programs that look
+at the directories (pg_resetwal, pg_upgrade), a checkpoint keeps the segment files that upstream would have, 8 kB of
+zeros each (`source/backend/access/transam/slru_files.loup`).
+
 ### What persistence needs
 
 A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, except for these additions:
