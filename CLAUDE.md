@@ -91,6 +91,11 @@ The server runs for a long time, and these patterns make native code grow on eve
 - Natively `let k = d[key];` of a dict of objects is a loan too: after `d.remove(key)` (or replacing the entry) `k` is
   freed (COMMIT PREPARED crashed; status/loup-asks/native-dict-entry-loan.md). Build a new object first;
   `tools/lint/dict_loans.py` finds the places.
+- Natively a loop over a global's or a field's list of STRUCTS must not push its loop variable
+  (`for (p in PORTS) { keep.push(p); }`): the loop may run over a temporary copy, whose elements are freed after it
+  (server crash at session end; status/loup-asks/native-loop-push-struct-freed.md). Write `let own = p;
+  keep.push(own);`; `tools/lint/struct_loop_push.py` finds the places. `LOUP_OWN_NO_ELIDE=1` makes small programs
+  behave as the whole server does here.
 - Never pass a list field of a local straight to a call that may raise (`check(item.nspace)` where `item`
   holds a call's result): on the raise edge the local is freed before the field's count is dropped, which writes to
   freed memory (loup#2648; corrupted the heap after "table name specified more than once", wave 13d;
