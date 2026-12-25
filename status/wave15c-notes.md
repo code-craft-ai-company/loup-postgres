@@ -67,5 +67,14 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
   arguments and then compares costs (GetCachedPlan). It shows in pg_stat_statements' `plans` and in auto_explain. Do it
   when a Loup release frees the memory of a plan: until then each custom plan would leak.
 
+## Sessions (E01.3, E01.5)
+- The server crashed at the end of a session after some 40 had come and gone, in every build so far: a compiler bug that
+  only a program of this size shows (status/loup-asks/native-loop-push-struct-freed.md, `tools/lint/struct_loop_push.py`).
+- `tests/native/session_failure.py`: 14 ways to lose a session in the middle of its work; the others go on, with the
+  output of upstream (native build of 40a2fcd).
+- `tests/native/idle_connections.py`, same build: 640-700 kB per idle session (upstream 1.3 MB). Connecting got slower
+  with the open sessions (3 ms at first, 41 ms beside 1000): fixed since, to be verified. `select 1` takes 450 us
+  (upstream 50 us) and leaves about 20 kB that is never freed.
+
 ## Next
 - Build natively, then the suites above that are "fixed since"; recovery 040 without its pg_stat_* checks.

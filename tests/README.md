@@ -338,3 +338,11 @@ statements give the same result with any plan (checked against the reference its
 `tests/harness/tools/fuzz_protocol.py` sends damaged input: texts for the input functions (`input`), binary values for the
 receive functions (`recv`) and sequences of broken protocol messages (`messages`). The answers, errors with all their
 fields included, must be the reference's, and the server must go on serving.
+
+## Failing and idle sessions
+
+- `python3 -I tests/native/session_failure.py PORT [USER [DATABASE]]` (E01.5): four sessions work without a pause while
+  victims fail beside them (errors, lost connections, broken messages, cancelled and terminated backends, too deep
+  recursion); checks that locks go, the others go on and nothing restarts. The output is upstream's.
+- `python3 -I tests/native/idle_connections.py PORT PID [N ...]` (E01.3): memory per idle session, the time to connect
+  and the latency of `select 1` beside N idle sessions. Works with upstream's postmaster too.
