@@ -12,7 +12,8 @@ for the life of the server.
 | libc | C, POSIX, C.UTF-8 (what `locale -a` lists on the platform) | code point | as builtin's C and C.UTF-8 |
 | ICU | every locale of ICU 74.2, with rules and attributes | ICU's collation algorithm | ICU's |
 
-The database encoding is UTF8. Any other libc locale is refused with upstream's message for a locale the system lacks.
+Databases in other encodings than UTF8: `specs/encodings.md`. Any other libc locale is refused with upstream's message for
+a locale the system lacks.
 
 ## ICU without ICU
 `source/port/icu` is a port of the parts of ICU 74.2 that PostgreSQL calls: collation (data-driven comparison and sort keys,
