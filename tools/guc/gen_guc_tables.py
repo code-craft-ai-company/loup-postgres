@@ -99,6 +99,10 @@ def parse_dat(text):
     return recs
 
 
+# macros that stand for an enumerator in a build without LZ4 and ZSTD (access/xlog.h)
+ENUM_ALIASES = {"WAL_COMPRESSION_ON": "WAL_COMPRESSION_PGLZ"}
+
+
 def parse_enum_arrays():
     """{array name: [(name, symbol, hidden, conditional)]} from every config_enum_entry array under src/backend."""
     arrays = {}
@@ -122,7 +126,7 @@ def parse_enum_arrays():
                         continue
                     e = re.match(r'\{\s*"([^"]*)"\s*,\s*([^,]+?)\s*,\s*(true|false)\s*\}', s)
                     if e:
-                        entries.append((e.group(1), e.group(2), e.group(3) == "true", depth > 0))
+                        entries.append((e.group(1), ENUM_ALIASES.get(e.group(2), e.group(2)), e.group(3) == "true", depth > 0))
                 arrays.setdefault(m.group(1), entries)
     return arrays
 
