@@ -3,6 +3,9 @@
 # Buffered message I/O on one client connection.
 # Upstream: src/backend/libpq/pqcomm.c (pq_getbytes, pq_getmessage, pq_putmessage, pq_flush).
 
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_INTERNAL_ERROR);
+from port.filestore import (errnoText);
+from port.listen_sys import (socketHungUp);
 from io.buffer import (Buffer, BufferView);
 from net.tcp import (Stream);
 
@@ -27,12 +30,36 @@ class ConnTls {
     pub func constructor() {}
 }
 
+## Messages that wait for more of the same batch, and what went wrong with the socket.
+class ConnState {
+    pub var held: list[bytes] = [];
+    pub var heldSize: int = 0;
+    pub var reports: list[ErrorData] = [];
+    pub var sendFailed: bool = false;
+    ## The socket's descriptor (-1: not known).
+    pub var fd: int = -1;
+
+    pub func constructor() {}
+}
+
+## The error number in the text of an exception of net.tcp ("... (os error 32)"), 0 when there is none.
+func osErrorOf(text: string): int {
+    let mark = "(os error ";
+    let at = text.indexOf(mark);
+    if (at < 0) { return 0; }
+    let rest = text.substring(at + mark.length(), text.length());
+    let end = rest.indexOf(")");
+    if (end <= 0) { return 0; }
+    return rest.substring(0, end).toInt();
+}
+
 pub class PqConn {
     let stream: Stream;
     let back: PushedBack;
     let inbuf: Buffer;
     let closed: list[bool];
     let secure: ConnTls;
+    let state: ConnState;
 
     pub func constructor(stream: Stream) {
         self.stream = stream;
@@ -40,6 +67,66 @@ pub class PqConn {
         self.inbuf = Buffer(65536);
         self.closed = [false];
         self.secure = ConnTls();
+        self.state = ConnState();
+    }
+
+    pub func setFd(fd: int): void {
+        var st = self.state;
+        safe { st.fd = fd; }
+    }
+
+    ## Whether the client has closed its end (pq_check_connection).
+    pub func peerGone(): bool { return self.state.fd >= 0 and socketHungUp(self.state.fd); }
+
+    ## The reports for the server log since the last call.
+    pub func takeReports(): list[ErrorData] {
+        var st = self.state;
+        let rs = st.reports;
+        safe { st.reports = []; }
+        return rs;
+    }
+
+    pub func sendFailed(): bool { return self.state.sendFailed; }
+
+    func note(what: string, x: string, line: int, routine: string): void {
+        let n = osErrorOf(x);
+        if (n == 0) { return; }
+        var code = ERRCODE_INTERNAL_ERROR;
+        # EPIPE, ECONNABORTED, ECONNRESET, EHOSTUNREACH, ENETUNREACH, ENETDOWN, ENETRESET, EHOSTDOWN, ETIMEDOUT
+        let gone: list[int] = [32, 103, 104, 113, 101, 100, 102, 112, 110];
+        if (gone.contains(n)) { code = ERRCODE_CONNECTION_FAILURE; }
+        var st = self.state;
+        safe {
+            st.reports.push(ErrorData(severity = "LOG", sqlstate = code, message = what + ": " + errnoText(0 - n),
+                file = "pqcomm.c", line = line, routine = routine));
+        }
+    }
+
+    func cannotSend(x: string): void {
+        if (self.closed[0]) { return; }
+        self.closed[0] = true;
+        var st = self.state;
+        safe { st.sendFailed = true; }
+        self.note("could not send data to client", x, 1403, "internal_flush_buffer");
+    }
+
+    ## `msgs` go out with the next message that is sent (pq_putmessage without pq_flush).
+    pub func hold(msgs: list[bytes]): void {
+        var st = self.state;
+        safe {
+            for (m in msgs) {
+                st.held.push(m);
+                st.heldSize = st.heldSize + m.length();
+            }
+        }
+    }
+
+    pub func heldBytes(): int { return self.state.heldSize; }
+
+    ## pq_flush.
+    pub async func flush(): Task[void] {
+        let none: list[bytes] = [];
+        await self.sendAll(none);
     }
 
     ## Bytes that the client sent and nobody read (pq_buffer_remaining_data).
@@ -74,7 +161,7 @@ pub class PqConn {
         try {
             await self.stream.writeAll([BufferView.of(all)]);
         } catch (Exception as e) {
-            self.closed[0] = true;
+            self.cannotSend(e.message);
         }
     }
 
@@ -195,6 +282,7 @@ pub class PqConn {
                     got = await self.stream.read(self.inbuf);
                 } catch (Exception as e) {
                     got = 0;
+                    self.note("could not receive data from client", e.message, 940, "pq_recvbuf");
                 }
                 if (got == 0) {
                     return out;
@@ -219,23 +307,24 @@ pub class PqConn {
         safe { b.data = data; }
     }
 
-    ## Send one or more finished messages (pq_putmessage + pq_flush).
+    ## Send a finished message (pq_putmessage + pq_flush).
     pub async func send(data: bytes): Task[void] {
-        if (self.closed[0]) { return; }
-        if (self.secure.tls.length() > 0) {
-            let one = [data];
-            await self.sendTls(one);
-            return;
-        }
-        try {
-            await self.stream.writeAll([BufferView.of(data)]);
-        } catch (Exception as e) {
-            self.closed[0] = true;
-        }
+        let one = [data];
+        await self.sendAll(one);
     }
 
-    ## Send several finished messages in one write (what upstream's output buffer + pq_flush amounts to).
-    pub async func sendAll(msgs: list[bytes]): Task[void] {
+    ## Send several finished messages in one write, after those that were held.
+    pub async func sendAll(msgs0: list[bytes]): Task[void] {
+        var msgs = msgs0;
+        var st = self.state;
+        if (st.held.length() > 0) {
+            msgs = st.held;
+            for (m in msgs0) { msgs.push(m); }
+            safe {
+                st.held = [];
+                st.heldSize = 0;
+            }
+        }
         if (self.closed[0] or msgs.length() == 0) { return; }
         if (self.secure.tls.length() > 0) {
             await self.sendTls(msgs);
@@ -252,7 +341,7 @@ pub class PqConn {
         try {
             await self.stream.writeAll(views);
         } catch (Exception as e) {
-            self.closed[0] = true;
+            self.cannotSend(e.message);
         }
     }
 
