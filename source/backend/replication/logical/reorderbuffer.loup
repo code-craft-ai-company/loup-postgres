@@ -12,6 +12,8 @@ from backend.access.transam.transam import (TransactionIdDidCommit);
 from backend.access.transam.xlogstream import (LOGICAL_ORIGIN, LOGICAL_SUBABORT, SBK_LOGICAL_STATUS, SBK_RUNNING,
     XK_ABORT_PREPARED, XK_COMMIT, XK_COMMIT_PREPARED, XK_PREPARE, XLR_CHECKPOINT, XLR_LOGICAL, XLR_STANDBY, XLR_XACT, XLogRecord);
 from backend.catalog.catcodec import (WordReader);
+from backend.catalog.catstore import (CatalogSnapshot, CatalogVersion);
+from backend.catalog.catxact import (forgetHistoricLookups, historicCatalogs);
 from backend.replication.logical.logical_wal import (DecodedRelation, LOGICAL_MESSAGE,
     LOGICAL_REL, LOGICAL_REWRITTEN, LOGICAL_TRUNCATE, LogicalChange, readChange, readRelation, recordRelids);
 from backend.replication.logical.output_plugin import (DecodedXact, LogicalDecodingContext);
@@ -61,6 +63,11 @@ pub class ReorderBuffer {
     pub var confirmedXmin: int = 0;
     ## What snapbuild.c keeps of the transactions that changed catalogs.
     pub var builder: SnapBuildState = SnapBuildState();
+    ## The relations the output plugin was given changes of: upstream has them in its caches then. Only for another one it
+    ## reads the catalogs, which is when it notices that the change's transaction has rolled back.
+    pub var seen: dict[int, bool] = {};
+    ## The plugin was given something of the current record.
+    var calledPlugin: bool = false;
     ## In fast-forward mode: something would have been sent.
     pub var processingRequired: bool = false;
     # pg_stat_replication_slots
@@ -134,8 +141,32 @@ pub class ReorderBuffer {
         return no;
     }
 
-    ## LogicalDecodingProcessRecord.
+    ## LogicalDecodingProcessRecord, with the catalogs as they were at the record.
     pub safe modifier func process(r: XLogRecord): void {
+        match (historicCatalogs(self.ctx.slot.database, r.endLsn)) {
+            Some(v) => { self.processWith(r, v); }
+            None => { self.processNow(r); }
+        }
+    }
+
+    safe modifier func processWith(r: XLogRecord, v: CatalogVersion): void {
+        var cache = self.ctx.cache;
+        # (a list: a plain variable would not keep it alive)
+        let keep: list[CatalogSnapshot] = [cache.snapshot];
+        self.calledPlugin = false;
+        cache.setSnapshot(CatalogSnapshot(v, None));
+        try {
+            self.processNow(r);
+        } catch (PgError as e) {
+            cache.setSnapshot(keep[0]);
+            forgetHistoricLookups();
+            throw e;
+        }
+        cache.setSnapshot(keep[0]);
+        if (self.calledPlugin) { forgetHistoricLookups(); }
+    }
+
+    safe modifier func processNow(r: XLogRecord): void {
         try {
             if (r.rtype == XLR_LOGICAL) { self.logical(r); }
             if (r.rtype == XLR_XACT) { self.xact(r); }
@@ -156,6 +187,8 @@ pub class ReorderBuffer {
         if (r.flags == LOGICAL_REL) {
             var t = self.txnOf(top, r.lsn);
             let rel = readRelation(r);
+            # (described again in one transaction: a catalog changed)
+            if (t.rels.contains(rel.relid)) { self.seen.remove(rel.relid); }
             t.rels[rel.relid] = rel;
             return;
         }
@@ -208,7 +241,8 @@ pub class ReorderBuffer {
     }
 
     ## ReorderBufferQueueMessage of one that is not transactional: it goes out at once.
-    safe func plainMessage(m: LogicalChange): void {
+    safe modifier func plainMessage(m: LogicalChange): void {
+        self.calledPlugin = true;
         var c = self.ctx;
         c.enter("message", m.lsn, true, 0, m.lsn, false);
         var p = c.plugin;
@@ -220,7 +254,7 @@ pub class ReorderBuffer {
     ## ReorderBufferQueueChange.
     safe modifier func queue(top: int, c: LogicalChange): void {
         var t = self.txnOf(top, c.lsn);
-        if (t.aborted) { return; }
+        if (t.aborted or t.abortedSubs.contains(c.xid)) { return; }
         t.changes.push(c);
         t.touched = true;
         t.size = t.size + c.size;
@@ -311,6 +345,7 @@ pub class ReorderBuffer {
             } else {
                 self.replay(t, r.lsn, r.endLsn, when);
             }
+            if (changesCatalogs(r.body, 4 + n)) { self.seen = {}; }
         } else if (twophase and not skip and self.decodedAtPrepare(t)) {
             self.finishPrepared(t, r, when, false);
         } else {
@@ -388,6 +423,7 @@ pub class ReorderBuffer {
     ## ReorderBufferReplay: all of the transaction goes to the plugin.
     safe modifier func replay(t0: DecodedXact, lsn: int, endLsn: int, when: int): void {
         var t = t0;
+        self.calledPlugin = true;
         t.finalLsn = lsn;
         t.endLsn = endLsn;
         t.commitTime = when;
@@ -406,7 +442,12 @@ pub class ReorderBuffer {
             p.begin(c, t);
         }
         c.leave();
-        self.apply(t, false);
+        if (not self.apply(t, false)) {
+            # ReorderBufferResetTXN
+            self.emptied(t);
+            t.changes = [];
+            return;
+        }
         self.totalTxns = self.totalTxns + 1;
         self.totalBytes = self.totalBytes + t.size;
         if (t.prepared) {
@@ -430,12 +471,43 @@ pub class ReorderBuffer {
         t.sentPrepare = true;
     }
 
-    ## The changes, one after the other.
-    safe modifier func apply(t: DecodedXact, streaming: bool): void {
+    modifier func noteSeen(ch: LogicalChange): void {
+        let relid = ch.rel.relid;
+        if (relid != 0 and not self.seen.contains(relid)) { self.seen[relid] = true; }
+    }
+
+    ## HandleConcurrentAbort: whether the catalogs would have to be read for the change `ch`, whose transaction, looked at
+    ## before its end, has rolled back.
+    safe modifier func rolledBack(t0: DecodedXact, ch: LogicalChange): bool {
+        if (ch.kind == LOGICAL_MESSAGE) { return false; }
+        var fresh = false;
+        if (ch.kind == LOGICAL_TRUNCATE) {
+            for (rel in ch.rels) {
+                if (not self.seen.contains(rel.relid)) { fresh = true; }
+                self.seen[rel.relid] = true;
+            }
+        } else {
+            let relid = ch.rel.relid;
+            fresh = not self.seen.contains(relid);
+            self.seen[relid] = true;
+        }
+        if (not fresh) { return false; }
+        if (TransactionIdIsInProgress(ch.xid) or TransactionIdDidCommit(ch.xid)) { return false; }
+        # (nothing was read)
+        self.seen = {};
+        var t = t0;
+        if (ch.xid == t.xid) { t.aborted = true; } else { t.abortedSubs[ch.xid] = true; }
+        return true;
+    }
+
+    ## The changes, one after the other; false when one's transaction turned out to have rolled back.
+    safe modifier func apply(t: DecodedXact, streaming: bool): bool {
+        let early = streaming or t.prepared;
         var c = self.ctx;
         var p = c.plugin;
         let changes = t.changes;
         for (ch in changes) {
+            if (early) { if (self.rolledBack(t, ch)) { return false; } } else { self.noteSeen(ch); }
             c.enter(callbackName(ch.kind, streaming), ch.lsn, true, t.xid, ch.lsn, false);
             if (ch.kind == LOGICAL_TRUNCATE) {
                 if (streaming) { p.streamTruncate(c, t, ch); } else { p.truncate(c, t, ch); }
@@ -447,12 +519,15 @@ pub class ReorderBuffer {
             }
             c.leave();
         }
+        return true;
     }
 
     ## ReorderBufferStreamTXN: what there is of the transaction goes out now.
     safe modifier func stream(t0: DecodedXact): void {
         var t = t0;
         let changes = t.changes;
+        var whole = true;
+        self.calledPlugin = true;
         if (changes.length() > 0) {
             var c = self.ctx;
             var p = c.plugin;
@@ -461,7 +536,7 @@ pub class ReorderBuffer {
             c.enter("stream_start", first, true, t.xid, first, false);
             p.streamStart(c, t);
             c.leave();
-            self.apply(t, true);
+            whole = self.apply(t, true);
             c.enter("stream_stop", last, true, t.xid, last, false);
             p.streamStop(c, t);
             c.leave();
@@ -471,9 +546,9 @@ pub class ReorderBuffer {
         self.streamBytes = self.streamBytes + t.size;
         if (not t.streamed) {
             self.streamTxns = self.streamTxns + 1;
-            self.totalTxns = self.totalTxns + 1;
+            if (whole) { self.totalTxns = self.totalTxns + 1; }
         }
-        self.totalBytes = self.totalBytes + t.size;
+        if (whole) { self.totalBytes = self.totalBytes + t.size; }
         t.streamed = true;
         t.changes = [];
         self.emptied(t);

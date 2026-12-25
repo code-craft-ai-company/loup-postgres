@@ -88,6 +88,9 @@ The server runs for a long time, and these patterns make native code grow on eve
   `t` is used frees it when the field was its only owner (REFRESH of a UNION ALL matview, wave 14h;
   status/loup-asks/native-downcast-of-field-borrows.md). Hold it in a list (`let keep: list[Node?] = [o.f];`)
   until `t` is done.
+- Natively `let k = d[key];` of a dict of objects is a loan too: after `d.remove(key)` (or replacing the entry) `k` is
+  freed (COMMIT PREPARED crashed; status/loup-asks/native-dict-entry-loan.md). Build a new object first;
+  `tools/lint/dict_loans.py` finds the places.
 - Never pass a list field of a local straight to a call that may raise (`check(item.nspace)` where `item`
   holds a call's result): on the raise edge the local is freed before the field's count is dropped, which writes to
   freed memory (loup#2648; corrupted the heap after "table name specified more than once", wave 13d;
