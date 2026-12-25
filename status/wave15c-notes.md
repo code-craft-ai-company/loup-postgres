@@ -4,14 +4,15 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 `pg_rewind`, ... are ours; the remaining tools are upstream's).
 
 ## src/test/subscription (native build of fb94287)
-- Pass: 004, 006, 007, 009, 017, 019, 021, 025, 027, 031, 033, 036, 037; on the later build of 2026-12-24 also 002, 003,
-  013, 020, 029, 030, 034.
+- Pass: 004, 005 (databases in other encodings), 006, 007, 009, 012, 017, 019, 021, 025 (but for its last check, below),
+  027, 031, 033, 036, 037; on the later build of 2026-12-24 also 002, 003, 013, 020, 029, 030, 034.
 - Fixed since, to be verified: 001 (COPY into a table without columns), 002, 003, 013, 035 (two NULLs in a replicated row
   crashed the server), 010 (two sessions got one replication origin ID), 020 (a message's LSN), 029, 030
   (`track_commit_timestamp` had no effect with a data directory), 034 (temporal keys: the equality strategy of GiST).
 - Wait for wave 14p (binary COPY, COPY (query) TO, identity columns in COPY): 008, 011, 014, 028.
 - Wait for wave 14q (pg_stat_*): 015, 016, 018, 022, 023, 024, 032, 038, 100 from its 24th check on.
-- 005 needs a database in LATIN1, which the server does not have; 012 needs ICU in the harness's environment.
+- 025's last check found that a walsender which is behind used the publications of the present for older rows. Fixed
+  since (`historicCatalogs` in `catalog/catxact.loup`), to be verified.
 - To run them before 14q, `wait_for_catchup` has to look at `pg_replication_slots.confirmed_flush_lsn`.
 
 ## src/test/recovery
@@ -43,8 +44,13 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 - Wait for wave 14o: parts of postgres_fdw (FULL JOIN against constants, eager and partial aggregation, ordered-set
   aggregates, GROUP BY reordering). For 14p: COPY of foreign tables, COPY FREEZE (pg_visibility). For 14q: amcheck/check_heap,
   earthdistance, pageinspect/oldextversions, postgres_fdw's connection checks.
-- Need server options that the run did not give: auto_explain/alter_reset, basic_archive, pg_walinspect,
-  pg_stat_statements, test_decoding.
+- On a cluster with a data directory (native build of c5753b8): auto_explain, basic_archive, pg_walinspect and
+  pg_stash_advice are identical. pg_stat_statements: utility and level_tracking wait for COPY (query) TO, extended and
+  oldextversions for wave 14q; `parallel` differs because one participant does all the work, and one nested statement has
+  `plans` 0 (below). test_decoding: `prepared` crashed the server and took the later tests with it; run on their own,
+  replorigin, time, messages, repack, spill, truncate and rowtypes_alter are identical. ddl, toast, slot, stream and
+  twophase_stream are fixed since, to be verified; stats waits for 14q; rewrite asks for the size of a system
+  catalog's TOAST table, which has no pages here.
 - Fixed since, to be verified: dblink (IntervalStyle set within a statement), intarray (compressed GiST keys), pg_trgm
   (distance operators that return real), pg_visibility (the scan of an UPDATE's own table), postgres_fdw (asynchronous scans
   below INSERT, row marks of foreign children), seg/security (search_path in CREATE SCHEMA's elements), pg_plan_advice and
@@ -52,6 +58,14 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 - **Foreign keys** probe the parent's index directly (`ri_FastPathCheck`, `utils/adt/ri_constraint_cache.loup`), as upstream;
   the queries of all other cases keep their plan (`tcop/spi_saved.loup`). Before, each row parsed and planned a query: 1.5 ms
   and 170 KB that was never freed.
+
+## Encodings
+- Databases in every server encoding (specs/encodings.md); 13 of them compared with a reference that has ICU.
+
+## Known gap: plans of statements in functions
+- Statements in SQL and PL/pgSQL functions get a generic plan at once. Upstream plans the first five calls for their
+  arguments and then compares costs (GetCachedPlan). It shows in pg_stat_statements' `plans` and in auto_explain. Do it
+  when a Loup release frees the memory of a plan: until then each custom plan would leak.
 
 ## Next
 - Build natively, then the suites above that are "fixed since"; recovery 040 without its pg_stat_* checks.
