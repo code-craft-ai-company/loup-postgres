@@ -1,0 +1,298 @@
+@mode(host.dual)
+
+# What the referential integrity triggers keep of a foreign key (upstream: src/backend/utils/adt/ri_triggers.c,
+# ri_constraint_cache): its pg_constraint row and how to probe the referenced table's index for a key
+# (ri_check_fastpath_index, ri_populate_fastpath_metadata, build_index_scankeys). One cache per session, as a session
+# sees its own uncommitted DDL; an entry is read again after a change of either table or of the index.
+
+from backend.access.common.scankey import (ScanKey);
+from backend.access.index.indexam import (indexEntryDesc);
+from backend.catalog.catinval import (unpinnedObjectKey);
+from backend.catalog.catstore import (Datum as CatDatum, CatTuple);
+from backend.catalog.catxact import (catalogChangedSince, catalogGeneration);
+from backend.catalog.generated.pg_constraint_d import (Anum_pg_constraint_conname, Anum_pg_constraint_conrelid,
+    Anum_pg_constraint_confrelid, Anum_pg_constraint_confupdtype, Anum_pg_constraint_confdeltype,
+    Anum_pg_constraint_confmatchtype, Anum_pg_constraint_conkey, Anum_pg_constraint_confkey,
+    Anum_pg_constraint_conpfeqop, Anum_pg_constraint_conppeqop, Anum_pg_constraint_conffeqop,
+    Anum_pg_constraint_confdelsetcols, Anum_pg_constraint_conperiod, Anum_pg_constraint_contype,
+    Anum_pg_constraint_conindid);
+from backend.catalog.generated.pg_index_d import (Anum_pg_index_indclass);
+from backend.catalog.generated.syscache_ids import (CASTSOURCETARGET, CONSTROID, INDEXRELID);
+from backend.catalog.generated.pg_cast_d import (Anum_pg_cast_castcontext, Anum_pg_cast_castmethod);
+from backend.catalog.pg_constraint_period import (FindFKPeriodOpers);
+from backend.executor.execIndexKeys import (operatorKey);
+from backend.executor.execnodes import (TupleDesc);
+from backend.optimizer.util.lsys import (get_op_opfamily_strategy, op_input_types);
+from backend.storage.ipc.proc_exit import (on_every_proc_exit);
+from backend.utils.cache.lsyscache import (getBaseType, get_opcode, type_is_array, type_is_enum);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexInfo);
+from backend.utils.cache.syscache import (SysCache, SearchSysCache1, SearchSysCache2);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.time.snapmgr import (MyProc);
+
+const BTREE_AM_OID: int = 403;
+const BTEqualStrategyNumber: int = 3;
+
+## FastPathMeta: the scan keys of a probe of the referenced index.
+pub class FastPathProbe {
+    ## RI_FASTPATH_USABLE; the rest is only filled in then.
+    pub var usable: bool = false;
+    pub let index: IndexRelInfo;
+    pub var itupDesc: TupleDesc;
+    ## In index column order; `keyOf[i]` is the position of the key of constraint column i.
+    pub var keys: list[ScanKey] = [];
+    pub var keyOf: list[int] = [];
+    ## The equality operators' functions, in constraint column order (regops).
+    pub var regops: list[int] = [];
+    ## A probe is running: an equality function that itself checks this foreign key needs other keys.
+    pub var busy: bool = false;
+
+    pub func constructor(index: IndexRelInfo, itupDesc: TupleDesc) {
+        self.index = index;
+        self.itupDesc = itupDesc;
+    }
+}
+
+## RI_ConstraintInfo: what a foreign key's triggers need of its pg_constraint row.
+pub class RIConstraintInfo {
+    pub var conoid: int = 0;
+    pub var conname: string = "";
+    pub var pkRelid: int = 0;
+    pub var fkRelid: int = 0;
+    pub var confupdtype: string = "a";
+    pub var confdeltype: string = "a";
+    pub var confmatchtype: string = "s";
+    pub var hasperiod: bool = false;
+    pub var nkeys: int = 0;
+    ## conindid: the referenced table's unique index.
+    pub var indexid: int = 0;
+    pub var pkAttnums: list[int] = [];
+    pub var fkAttnums: list[int] = [];
+    pub var pfEqOprs: list[int] = [];
+    pub var ppEqOprs: list[int] = [];
+    pub var ffEqOprs: list[int] = [];
+    pub var confdelsetcols: list[int] = [];
+    ## PERIOD: anyrange <@ anyrange (or the multirange one), fkattr <@ range_agg(pkattr), and * of the
+    ## PERIOD type (FindFKPeriodOpers).
+    pub var periodContainedByOper: int = 0;
+    pub var aggedPeriodContainedByOper: int = 0;
+    pub var periodIntersectOper: int = 0;
+
+    ## The catalog generation it was read at.
+    pub var generation: int = 0;
+    ## ri_FastPathCheck's part (fastpath_state, fpmeta): empty until the first check.
+    pub var probe: list[FastPathProbe] = [];
+
+    pub func constructor() { }
+}
+
+pub func riStr(s: string?): string {
+    match (s) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+
+pub func riIntArray(t: CatTuple, attnum: int): list[int] {
+    match (t.get(attnum)) {
+        CatDatum.IntArray(a) => { return a; }
+        _ => {}
+    }
+    let none: list[int] = [];
+    return none;
+}
+
+## One session's constraints.
+class ConstraintCache {
+    pub var infos: dict[int, RIConstraintInfo] = {};
+    pub func constructor() { }
+
+    pub modifier func put(conoid: int, info: RIConstraintInfo): void { self.infos[conoid] = info; }
+}
+
+var RI_CONSTRAINT_CACHES: dict[int, ConstraintCache] = {};
+var riCacheHooked: bool = false;
+
+func forgetConstraintCache(pid: int): void { RI_CONSTRAINT_CACHES.remove(pid); }
+
+func sessionConstraintCache(): ConstraintCache {
+    let pid = MyProc().pid;
+    match (RI_CONSTRAINT_CACHES.get(pid)) {
+        Some(c) => { return c; }
+        None => {}
+    }
+    if (not riCacheHooked) {
+        riCacheHooked = true;
+        on_every_proc_exit(forgetConstraintCache);
+    }
+    let c = ConstraintCache();
+    RI_CONSTRAINT_CACHES[pid] = c;
+    return c;
+}
+
+## ri_LoadConstraintInfo: the foreign key constraint `conoid`.
+pub safe func ri_LoadConstraintInfo(cache: SysCache, conoid: int): RIConstraintInfo {
+    var cc = sessionConstraintCache();
+    match (cc.infos.get(conoid)) {
+        Some(known) => {
+            if (not constraintChanged(known)) { return known; }
+        }
+        None => {}
+    }
+    let info = readConstraintInfo(cache, conoid);
+    cc.put(conoid, info);
+    return info;
+}
+
+safe func readConstraintInfo(cache: SysCache, conoid: int): RIConstraintInfo {
+    var info = RIConstraintInfo();
+    info.generation = catalogGeneration();
+    match (SearchSysCache1(cache, CONSTROID, CatDatum.Int(conoid))) {
+        Some(t) => {
+            if (t.getText(Anum_pg_constraint_contype) != "f") {
+                throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "constraint " + conoid.to_string() +
+                    " is not a foreign key constraint", "ri_triggers.c", 2407, "ri_LoadConstraintInfo"));
+            }
+            info.conoid = conoid;
+            info.indexid = t.getOid(Anum_pg_constraint_conindid);
+            info.conname = t.getText(Anum_pg_constraint_conname);
+            info.fkRelid = t.getOid(Anum_pg_constraint_conrelid);
+            info.pkRelid = t.getOid(Anum_pg_constraint_confrelid);
+            info.confupdtype = t.getText(Anum_pg_constraint_confupdtype);
+            info.confdeltype = t.getText(Anum_pg_constraint_confdeltype);
+            info.confmatchtype = t.getText(Anum_pg_constraint_confmatchtype);
+            info.hasperiod = t.getBool(Anum_pg_constraint_conperiod);
+            info.fkAttnums = riIntArray(t, Anum_pg_constraint_conkey);
+            info.pkAttnums = riIntArray(t, Anum_pg_constraint_confkey);
+            info.pfEqOprs = riIntArray(t, Anum_pg_constraint_conpfeqop);
+            info.ppEqOprs = riIntArray(t, Anum_pg_constraint_conppeqop);
+            info.ffEqOprs = riIntArray(t, Anum_pg_constraint_conffeqop);
+            info.confdelsetcols = riIntArray(t, Anum_pg_constraint_confdelsetcols);
+            info.nkeys = info.fkAttnums.length();
+            if (info.hasperiod) {
+                let opclass = riIndexColumnOpclass(cache, t.getOid(Anum_pg_constraint_conindid), info.nkeys);
+                let po = FindFKPeriodOpers(cache, opclass);
+                info.periodContainedByOper = po.containedBy;
+                info.aggedPeriodContainedByOper = po.aggedContainedBy;
+                info.periodIntersectOper = po.intersect;
+            }
+        }
+        None => {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "cache lookup failed for constraint " + conoid.to_string(),
+                "ri_triggers.c", 2403, "ri_LoadConstraintInfo"));
+        }
+    }
+    return info;
+}
+
+## get_index_column_opclass: the operator class of key column `attno` (from 1) of index `indexoid`, 0 (InvalidOid)
+## when there is no such index or column.
+safe func riIndexColumnOpclass(cache: SysCache, indexoid: int, attno: int): int {
+    match (SearchSysCache1(cache, INDEXRELID, CatDatum.Int(indexoid))) {
+        Some(ix) => {
+            let classes = riIntArray(ix, Anum_pg_index_indclass);
+            if (attno <= classes.length()) { return classes[attno - 1]; }
+            return 0;
+        }
+        None => { return 0; }
+    }
+}
+
+## Whether a value of type `srctype` reaches an operator input of type `targettype` without a function
+## (IsBinaryCoercible, for the types an equality operator takes).
+safe func riBinaryCoercible(cache: SysCache, srctype: int, targettype: int): bool {
+    if (srctype == targettype) { return true; }
+    let base = getBaseType(cache, srctype);
+    if (base == targettype) { return true; }
+    if (targettype == ANYARRAYOID_RI) { return type_is_array(cache, base); }
+    if (targettype == ANYENUMOID_RI) { return type_is_enum(cache, base); }
+    match (SearchSysCache2(cache, CASTSOURCETARGET, CatDatum.Int(base), CatDatum.Int(targettype))) {
+        Some(t) => { return t.getText(Anum_pg_cast_castmethod) == "b" and t.getText(Anum_pg_cast_castcontext) == "i"; }
+        None => {}
+    }
+    return false;
+}
+
+const ANYARRAYOID_RI: int = 2277;
+const ANYENUMOID_RI: int = 3500;
+
+## The position of table column `attnum` in the index, -1 when it is not a key column.
+func indexPosition(index: IndexRelInfo, attnum: int): int {
+    for (var i = 0; i < index.nkeyatts; i = i + 1) {
+        if (index.indkey[i] == attnum) { return i; }
+    }
+    return -1;
+}
+
+## ri_check_fastpath_index: whether the fast path can serve the constraint: a btree with the columns' own collations,
+## whose operator family has the constraint's equality operators, and referencing values that need no coercion.
+safe func ri_check_fastpath_index(cache: SysCache, info: RIConstraintInfo, fkRel: Relation, pkRel: Relation,
+        index: IndexRelInfo): bool {
+    if (index.relam != BTREE_AM_OID or index.inCatalogStore) { return false; }
+    for (var i = 0; i < index.nkeyatts; i = i + 1) {
+        if (index.indkey[i] <= 0) { return false; }
+        if (index.collation[i] != pkRel.desc.attcollation[index.indkey[i] - 1]) { return false; }
+    }
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let at = indexPosition(index, info.pkAttnums[i]);
+        if (at < 0) { return false; }
+        if (get_op_opfamily_strategy(cache, info.pfEqOprs[i], index.opfamily[at]) != BTEqualStrategyNumber) {
+            return false;
+        }
+    }
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        let types = op_input_types(cache, info.pfEqOprs[i]);
+        if (not riBinaryCoercible(cache, fkRel.desc.typid[info.fkAttnums[i] - 1], types[1])) { return false; }
+    }
+    return true;
+}
+
+safe func buildProbe(cache: SysCache, info: RIConstraintInfo, fkRel: Relation, pkRel: Relation): FastPathProbe {
+    let index = RelationGetIndexInfo(cache, info.indexid);
+    var p = FastPathProbe(index, TupleDesc());
+    if (not ri_check_fastpath_index(cache, info, fkRel, pkRel, index)) { return p; }
+    p.itupDesc = indexEntryDesc(cache, index);
+    # ri_populate_fastpath_metadata, build_index_scankeys: a btree wants its keys in index column order
+    for (var i = 0; i < info.nkeys; i = i + 1) {
+        p.keyOf.push(indexPosition(index, info.pkAttnums[i]));
+        p.regops.push(get_opcode(cache, info.pfEqOprs[i]));
+    }
+    for (var at = 0; at < info.nkeys; at = at + 1) {
+        for (var i = 0; i < info.nkeys; i = i + 1) {
+            if (p.keyOf[i] != at) { continue; }
+            let k = operatorKey(cache, index, at + 1, info.pfEqOprs[i], 0, index.collation[at],
+                fkRel.desc.typid[info.fkAttnums[i] - 1]);
+            p.keys.push(k);
+        }
+    }
+    p.usable = true;
+    return p;
+}
+
+## The probe of constraint `info`, made when it is first needed (and anew while the kept one is in use).
+pub safe func fastPathProbe(cache: SysCache, info: RIConstraintInfo, fkRel: Relation, pkRel: Relation): FastPathProbe {
+    if (info.probe.length() > 0) {
+        let p = info.probe[0];
+        if (not p.busy) { return p; }
+        return buildProbe(cache, info, fkRel, pkRel);
+    }
+    let made = buildProbe(cache, info, fkRel, pkRel);
+    var i = info;
+    i.probe.push(made);
+    return made;
+}
+
+## Whether the constraint changed since `info` was read.
+pub safe func constraintChanged(info: RIConstraintInfo): bool {
+    var keys = [info.fkRelid, info.pkRelid, info.indexid];
+    if (info.probe.length() > 0) {
+        let p = info.probe[0];
+        for (f in p.regops) {
+            let k = unpinnedObjectKey(f);
+            if (k != 0) { keys.push(k); }
+        }
+    }
+    return catalogChangedSince(keys, info.generation);
+}
