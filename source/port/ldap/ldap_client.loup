@@ -1,0 +1,617 @@
+@mode(host.dual)
+
+# An LDAP connection (RFC 4511) over a socket that does not block: simple bind, search and StartTLS, what upstream asks
+# of OpenLDAP's library. An operation is started, then driven until it has its answer; the caller waits for the socket
+# in between.
+
+from interfaces.libpq.conninfo import (LibpqEnv);
+from interfaces.libpq.fe_secure_openssl import (ClientStore, ClientTlsHooks);
+from interfaces.libpq.libpq_int import (LPQ_EAGAIN, LPQ_EINPROGRESS, LPQ_EINTR, LibpqSockets, PGINVALID_SOCKET,
+    PGRES_POLLING_FAILED, PGRES_POLLING_OK, PGRES_POLLING_READING, PGRES_POLLING_WRITING, SockAddr, textOfBytes);
+from interfaces.libpq_oauth.http_client import (certificateNames);
+from port.ldap.ldap_text import (LDAP_CONNECT_ERROR, LDAP_DECODING_ERROR, LDAP_FILTER_ERROR, LDAP_LOCAL_ERROR,
+    LDAP_SERVER_DOWN, LDAP_SUCCESS, ldapBytes, ldapFilter);
+from port.tls.client import (TlsClient);
+from port.tls.der import (DerItem, derContent, derItems, derMake, derTagged, smallInteger);
+from port.tls.handshake import (TlsConfig, TlsHooks);
+from port.tls.session import (TLS12, TLS13);
+
+const STEP_IDLE: int = 0;
+const STEP_CONNECT: int = 1;
+const STEP_CONNECTING: int = 2;
+const STEP_HANDSHAKE: int = 3;
+const STEP_SEND: int = 4;
+const STEP_RECEIVE: int = 5;
+
+const LDAP_REQ_BIND: int = 0x60;
+const LDAP_REQ_UNBIND: int = 0x42;
+const LDAP_REQ_SEARCH: int = 0x63;
+const LDAP_REQ_EXTENDED: int = 0x77;
+const LDAP_RES_BIND: int = 0x61;
+const LDAP_RES_SEARCH_ENTRY: int = 0x64;
+const LDAP_RES_SEARCH_RESULT: int = 0x65;
+const LDAP_RES_EXTENDED: int = 0x78;
+
+const DER_ENUMERATED: int = 10;
+
+const LDAP_EXOP_START_TLS: string = "1.3.6.1.4.1.1466.20037";
+
+## The largest message taken (OpenLDAP's sockbuf_max_incoming default for a client is no limit).
+const MAX_LDAP_MESSAGE: int = 67108864;
+
+const TLS_CUT_OFF: string = "The TLS connection was non-properly terminated.";
+
+## A server to try.
+pub class LdapTarget {
+    pub let host: string;
+    pub let port: int;
+    pub let secure: bool;
+
+    pub func constructor(host: string, port: int, secure: bool) {
+        self.host = host;
+        self.port = port;
+        self.secure = secure;
+    }
+}
+
+## The library's own settings that matter here: ldap.conf(5).
+pub class LdapOptions {
+    pub var caFile: string = "";
+    pub var caDirectory: string = "";
+    ## TLS_REQCERT is never or allow: the server's certificate is not checked.
+    pub var trustsAnyone: bool = false;
+
+    pub func constructor() {}
+
+    ## One setting, by its name in the file (or in the environment, after LDAP).
+    modifier func take(name: string, value: string): void {
+        let n = name.toUpperCase();
+        if (n == "TLS_CACERT") { self.caFile = value; }
+        if (n == "TLS_CACERTDIR") { self.caDirectory = value; }
+        if (n == "TLS_REQCERT") {
+            let v = value.toLowerCase();
+            if (v == "never" or v == "allow") { self.trustsAnyone = true; }
+            if (v == "try" or v == "demand" or v == "hard") { self.trustsAnyone = false; }
+        }
+    }
+
+    modifier func takeFile(text: string): void {
+        for (raw in text.split("\n")) {
+            let line = raw.trim();
+            if (line == "" or line.startsWith("#")) { continue; }
+            var cut = 0;
+            while (cut < line.byteLength()) {
+                let c = line.byteAt(cut) as int;
+                if (c == 32 or c == 9) { break; }
+                cut = cut + 1;
+            }
+            # (the names are ASCII; a value may hold anything)
+            let name = textOfBytes(ldapBytes(line), 0, cut);
+            let value = textOfBytes(ldapBytes(line), cut, line.byteLength()).trim();
+            self.take(name, value);
+        }
+    }
+}
+
+const LDAP_CONF_FILE: string = "/etc/ldap/ldap.conf";
+
+## ldap_int_initialize: the settings from the system's file, the user's files and the environment.
+pub safe func ldapOptions(env: LibpqEnv): LdapOptions {
+    var o = LdapOptions();
+    if (env.getenv("LDAPNOINIT") != None) { return o; }
+    var files = [LDAP_CONF_FILE];
+    let home = env.getenv("HOME") ?? "";
+    if (home != "") {
+        files.push(home + "/ldaprc");
+        files.push(home + "/.ldaprc");
+    }
+    files.push("ldaprc");
+    let own = env.getenv("LDAPCONF") ?? "";
+    if (own != "") { files.push(own); }
+    let rc = env.getenv("LDAPRC") ?? "";
+    if (rc != "") {
+        if (home != "") {
+            files.push(home + "/" + rc);
+            files.push(home + "/." + rc);
+        }
+        files.push(rc);
+    }
+    for (f in files) {
+        match (env.readFile(f)) {
+            Some(b) => { o.takeFile(textOfBytes(b, 0, b.length())); }
+            None => {}
+        }
+    }
+    for (name in ["TLS_CACERT", "TLS_CACERTDIR", "TLS_REQCERT"]) {
+        match (env.getenv("LDAP" + name)) {
+            Some(v) => { o.take(name, v); }
+            None => {}
+        }
+    }
+    return o;
+}
+
+## An entry that a search found.
+pub class LdapEntry {
+    pub let dn: string;
+    ## The attributes' names, and the values of each.
+    pub var names: list[string] = [];
+    pub var values: list[list[list[int]]] = [];
+
+    pub func constructor(dn: string) { self.dn = dn; }
+
+    ## ldap_get_values_len: None without the attribute.
+    pub func valuesOf(name: string): Option[list[list[int]]] {
+        for ((i, n) in self.names.enumerate()) {
+            if (n.toLowerCase() == name.toLowerCase()) {
+                let v = self.values[i];
+                return Some(v);
+            }
+        }
+        return None;
+    }
+}
+
+func octets(d: list[int], x: DerItem): string { return textOfBytes(d, x.at, x.end); }
+
+pub class LdapConnection {
+    let io: LibpqSockets;
+    let targets: list[LdapTarget];
+    let options: LdapOptions;
+
+    var step: int = STEP_IDLE;
+    var isOpen: bool = false;
+    ## The connection's socket, to be polled.
+    pub var sock: int = PGINVALID_SOCKET;
+    var targetAt: int = -1;
+    var addrs: list[SockAddr] = [];
+    var addrAt: int = 0;
+    var tls: list[TlsClient] = [];
+    var out: list[int] = [];
+    var outAt: int = 0;
+    var inBytes: list[int] = [];
+
+    # the operation that runs: its message, message ID and the tag of its answer
+    var message: list[int] = [];
+    var messageId: int = 0;
+    var answerTag: int = 0;
+    var startsTls: bool = false;
+
+    ## The operation's outcome: an LDAP result code or one of the library's, and the diagnostic message, None for none.
+    pub var result: int = 0;
+    pub var diagnostic: Option[string] = None;
+    pub var entries: list[LdapEntry] = [];
+
+    pub func constructor(io: LibpqSockets, targets: list[LdapTarget], options: LdapOptions) {
+        self.io = io;
+        self.targets = targets;
+        self.options = options;
+    }
+
+    # ------------------------------------------------------------ operations
+
+    modifier func begin(op: list[int], answer: int): void {
+        self.messageId = self.messageId + 1;
+        let id = self.messageId;
+        var body: list[int] = [];
+        for (b in smallDer(2, id)) { body.push(b); }
+        for (b in op) { body.push(b); }
+        self.message = derMake(48, body);
+        self.answerTag = answer;
+        self.result = LDAP_SUCCESS;
+        self.diagnostic = None;
+        self.entries = [];
+        self.startsTls = false;
+        if (self.isOpen) {
+            self.queue(self.message);
+            self.step = STEP_SEND;
+        } else {
+            self.targetAt = -1;
+            self.addrs = [];
+            self.addrAt = 0;
+            self.step = STEP_CONNECT;
+        }
+    }
+
+    ## ldap_simple_bind.
+    pub modifier func bind(dn: string, password: string): void {
+        var body = smallDer(2, 3);
+        for (b in derMake(4, ldapBytes(dn))) { body.push(b); }
+        for (b in derMake(0x80, ldapBytes(password))) { body.push(b); }
+        self.begin(derMake(LDAP_REQ_BIND, body), LDAP_RES_BIND);
+    }
+
+    ## ldap_search; a malformed filter fails at once.
+    pub modifier func search(base: string, scope: int, filter: string, attributes: list[string]): void {
+        var wanted: list[int] = [];
+        for (a in attributes) { for (b in derMake(4, ldapBytes(a))) { wanted.push(b); } }
+        var body = derMake(4, ldapBytes(base));
+        for (b in smallDer(DER_ENUMERATED, scope)) { body.push(b); }
+        # never dereference aliases; no limits; types and values
+        for (b in [DER_ENUMERATED, 1, 0, 2, 1, 0, 2, 1, 0, 1, 1, 0]) { body.push(b); }
+        match (ldapFilter(filter)) {
+            Some(f) => { for (b in f) { body.push(b); } }
+            None => {
+                self.result = LDAP_FILTER_ERROR;
+                self.diagnostic = None;
+                self.entries = [];
+                self.step = STEP_IDLE;
+                return;
+            }
+        }
+        for (b in derMake(48, wanted)) { body.push(b); }
+        self.begin(derMake(LDAP_REQ_SEARCH, body), LDAP_RES_SEARCH_RESULT);
+    }
+
+    ## ldap_start_tls.
+    pub modifier func startTls(): void {
+        self.begin(derMake(LDAP_REQ_EXTENDED, derMake(0x80, ldapBytes(LDAP_EXOP_START_TLS))), LDAP_RES_EXTENDED);
+        self.startsTls = true;
+    }
+
+    ## ldap_unbind.
+    pub modifier func unbind(): void {
+        if (self.isOpen) {
+            var body = smallDer(2, self.messageId + 1);
+            for (b in [LDAP_REQ_UNBIND, 0]) { body.push(b); }
+            self.queue(derMake(48, body));
+            safe { self.flush(); }
+        }
+        self.close();
+    }
+
+    modifier func close(): void {
+        if (self.sock != PGINVALID_SOCKET) { safe { var io = self.io; io.close(self.sock); } }
+        self.sock = PGINVALID_SOCKET;
+        self.isOpen = false;
+        self.tls = [];
+        self.out = [];
+        self.outAt = 0;
+        self.inBytes = [];
+    }
+
+    modifier func finish(code: int, diagnostic: Option[string]): int {
+        self.result = code;
+        self.diagnostic = diagnostic;
+        self.step = STEP_IDLE;
+        return PGRES_POLLING_OK;
+    }
+
+    modifier func down(): int {
+        self.close();
+        return self.finish(LDAP_SERVER_DOWN, None);
+    }
+
+    # ------------------------------------------------------------ the socket
+
+    ## Goes on as far as it can: PGRES_POLLING_OK when the operation has its outcome, else what to wait for on `sock`.
+    pub safe modifier func drive(): int {
+        while (self.step != STEP_IDLE) {
+            var r = PGRES_POLLING_OK;
+            if (self.step == STEP_CONNECT) {
+                r = self.connect();
+            } else if (self.step == STEP_CONNECTING) {
+                r = self.connected();
+            } else if (self.step == STEP_HANDSHAKE) {
+                r = self.handshake();
+            } else if (self.step == STEP_SEND) {
+                r = self.flush();
+                if (r == PGRES_POLLING_FAILED) {
+                    r = self.down();
+                } else if (r == PGRES_POLLING_OK) {
+                    self.step = STEP_RECEIVE;
+                }
+            } else {
+                r = self.receive();
+            }
+            if (r != PGRES_POLLING_OK) { return r; }
+        }
+        return PGRES_POLLING_OK;
+    }
+
+    ## Starts to connect to the next address of the next server.
+    safe modifier func connect(): int {
+        var io = self.io;
+        self.close();
+        while (self.addrAt >= self.addrs.length()) {
+            self.targetAt = self.targetAt + 1;
+            if (self.targetAt >= self.targets.length()) {
+                self.targetAt = -1;
+                self.addrs = [];
+                self.addrAt = 0;
+                return self.finish(LDAP_SERVER_DOWN, None);
+            }
+            let t: LdapTarget = self.targets[self.targetAt];
+            let found = io.lookup(t.host, t.port, false);
+            self.addrs = found.addrs;
+            self.addrAt = 0;
+        }
+        let addr = self.addrs[self.addrAt];
+        self.addrAt = self.addrAt + 1;
+        let fd = io.open(addr.family);
+        if (fd < 0) { return PGRES_POLLING_OK; }
+        self.sock = fd;
+        let r = io.connect(fd, addr);
+        if (r == 0 or r == -LPQ_EINPROGRESS or r == -LPQ_EINTR) { self.step = STEP_CONNECTING; }
+        return PGRES_POLLING_OK;
+    }
+
+    safe modifier func connected(): int {
+        var io = self.io;
+        if (io.poll(self.sock, false, true, 0) == 0) { return PGRES_POLLING_WRITING; }
+        if (io.pendingError(self.sock) != 0) {
+            self.step = STEP_CONNECT;
+            return PGRES_POLLING_OK;
+        }
+        self.isOpen = true;
+        let t: LdapTarget = self.targets[self.targetAt];
+        if (t.secure) {
+            self.openTls();
+            return PGRES_POLLING_OK;
+        }
+        self.queue(self.message);
+        self.step = STEP_SEND;
+        return PGRES_POLLING_OK;
+    }
+
+    modifier func queue(data: list[int]): void {
+        var plain = data;
+        if (self.tls.length() > 0) {
+            let s = self.tls[0].s;
+            safe {
+                s.write(data);
+                plain = s.takeOutput();
+            }
+        }
+        var out = self.out;
+        self.out = [];
+        for (b in plain) { out.push(b); }
+        self.out = out;
+    }
+
+    ## Sends what is in `out`.
+    safe modifier func flush(): int {
+        var io = self.io;
+        while (self.outAt < self.out.length()) {
+            let out = self.out;
+            let r = io.send(self.sock, out, self.outAt, out.length() - self.outAt);
+            if (r == -LPQ_EINTR) { continue; }
+            if (r == -LPQ_EAGAIN) { return PGRES_POLLING_WRITING; }
+            if (r < 0) { return PGRES_POLLING_FAILED; }
+            self.outAt = self.outAt + r;
+        }
+        self.out = [];
+        self.outAt = 0;
+        return PGRES_POLLING_OK;
+    }
+
+    ## Reads into `data`: PGRES_POLLING_OK, with nothing at the end of the stream or after a failure of the network.
+    safe modifier func read(edits data: list[int]): int {
+        var io = self.io;
+        while (true) {
+            let r = io.recv(self.sock, edits: data, 65536);
+            if (r == -LPQ_EINTR) { continue; }
+            if (r == -LPQ_EAGAIN) { return PGRES_POLLING_READING; }
+            return PGRES_POLLING_OK;
+        }
+    }
+
+    # ------------------------------------------------------------ TLS
+
+    safe modifier func openTls(): void {
+        let io = self.io;
+        var store = ClientStore(io);
+        let o = self.options;
+        if (o.caDirectory != "") { store.certDirectories = [o.caDirectory]; }
+        if (o.caFile != "") {
+            match (store.fileText(o.caFile)) {
+                Some(text) => { store.addPem(text); }
+                None => {}
+            }
+        }
+        var config = TlsConfig();
+        config.minVersion = TLS12;
+        config.maxVersion = TLS13;
+        config.trust = store;
+        config.verify = not o.trustsAnyone;
+        if (self.hostAddress().length() == 0) { config.serverName = self.targets[self.targetAt].host; }
+        let hooks: TlsHooks = ClientTlsHooks(io);
+        let client = TlsClient(config, hooks);
+        client.start();
+        self.tls = [client];
+        self.step = STEP_HANDSHAKE;
+    }
+
+    ## The name that the server's certificate must have: this machine's own for "localhost".
+    safe func expectedName(): string {
+        let host = self.targets[self.targetAt].host;
+        if (host.toLowerCase() != "localhost") { return host; }
+        match (self.io.readFile("/proc/sys/kernel/hostname")) {
+            Some(b) => { return textOfBytes(b, 0, b.length()).trim(); }
+            None => { return host; }
+        }
+    }
+
+    ## The server as an address, [] for a name.
+    safe func hostAddress(): list[int] {
+        var io = self.io;
+        let found = io.lookup(self.targets[self.targetAt].host, 0, true);
+        let all = found.addrs;
+        if (all.length() == 0) { return []; }
+        return all[0].ip;
+    }
+
+    ## A handshake that failed: another server may do, unless StartTLS asked for it.
+    modifier func tlsFailed(why: string): int {
+        if (self.startsTls) {
+            self.close();
+            return self.finish(LDAP_CONNECT_ERROR, Some(why));
+        }
+        self.close();
+        if (self.addrAt < self.addrs.length() or self.targetAt + 1 < self.targets.length()) {
+            self.step = STEP_CONNECT;
+            return PGRES_POLLING_OK;
+        }
+        return self.finish(LDAP_SERVER_DOWN, Some(why));
+    }
+
+    safe modifier func handshake(): int {
+        let client = self.tls[0];
+        let s = client.s;
+        while (true) {
+            let more = s.takeOutput();
+            var out = self.out;
+            for (x in more) { out.push(x); }
+            self.out = out;
+            let w = self.flush();
+            if (s.failure != "") { return self.tlsFailed(s.failure); }
+            if (w == PGRES_POLLING_FAILED) { return self.tlsFailed(TLS_CUT_OFF); }
+            if (w != PGRES_POLLING_OK) { return w; }
+            if (s.handshakeDone) { break; }
+            var data: list[int] = [];
+            let r = self.read(edits: data);
+            if (r != PGRES_POLLING_OK) { return r; }
+            if (data.length() == 0) { return self.tlsFailed(TLS_CUT_OFF); }
+            client.feed(data);
+        }
+        if (not self.options.trustsAnyone) {
+            let peer = client.peer;
+            var named = false;
+            if (peer.length() > 0) {
+                named = certificateNames(peer[0], self.expectedName(), self.hostAddress());
+            }
+            if (not named) { return self.tlsFailed("TLS: hostname does not match name in peer certificate"); }
+        }
+        if (self.startsTls) { return self.finish(LDAP_SUCCESS, None); }
+        self.queue(self.message);
+        self.step = STEP_SEND;
+        return PGRES_POLLING_OK;
+    }
+
+    # ------------------------------------------------------------ answers
+
+    safe modifier func receive(): int {
+        while (true) {
+            let taken = self.takeMessages();
+            if (taken != PGRES_POLLING_READING) { return taken; }
+            var data: list[int] = [];
+            let r = self.read(edits: data);
+            if (r != PGRES_POLLING_OK) { return r; }
+            var ended = data.length() == 0;
+            if (self.tls.length() > 0) {
+                let client = self.tls[0];
+                let s = client.s;
+                if (not ended) { client.feed(data); }
+                data = s.takePlain();
+                if (s.failure != "" or s.closed) { ended = true; }
+                # (an answer to a key update)
+                let more = s.takeOutput();
+                var out = self.out;
+                for (x in more) { out.push(x); }
+                self.out = out;
+                self.flush();
+            }
+            var all = self.inBytes;
+            self.inBytes = [];
+            for (x in data) { all.push(x); }
+            self.inBytes = all;
+            if (ended and data.length() == 0) { return self.down(); }
+        }
+    }
+
+    ## Takes the whole messages that are there: PGRES_POLLING_READING when more is needed.
+    safe modifier func takeMessages(): int {
+        while (true) {
+            let b = self.inBytes;
+            if (b.length() < 2) { return PGRES_POLLING_READING; }
+            let size = messageSize(b);
+            if (size < 0 or size > MAX_LDAP_MESSAGE) {
+                self.close();
+                return self.finish(LDAP_DECODING_ERROR, None);
+            }
+            if (size == 0 or size > b.length()) { return PGRES_POLLING_READING; }
+            let one = b.slice(0, size);
+            self.inBytes = b.slice(size, b.length());
+            let parts = derItems(one, derTagged(one, 0, one.length(), 48));
+            if (parts.length() < 2) {
+                self.close();
+                return self.finish(LDAP_DECODING_ERROR, None);
+            }
+            let id = smallInteger(one, parts[0]);
+            let op = parts[1];
+            # a notice of disconnection (or an answer to an operation given up): the end of the stream follows
+            if (id != self.messageId) { continue; }
+            if (op.tag == LDAP_RES_SEARCH_ENTRY) {
+                self.takeEntry(one, op);
+                continue;
+            }
+            if (op.tag != self.answerTag) { continue; }
+            return self.takeResult(one, op);
+        }
+    }
+
+    modifier func takeEntry(d: list[int], op: DerItem): void {
+        let parts = derItems(d, op);
+        if (parts.length() < 1) { return; }
+        var e = LdapEntry(octets(d, parts[0]));
+        if (parts.length() > 1) {
+            for (a in derItems(d, parts[1])) {
+                let pair = derItems(d, a);
+                if (pair.length() < 2) { continue; }
+                var vals: list[list[int]] = [];
+                for (v in derItems(d, pair[1])) { vals.push(derContent(d, v)); }
+                let name = octets(d, pair[0]);
+                safe {
+                    e.names.push(name);
+                    e.values.push(vals);
+                }
+            }
+        }
+        self.entries.push(e);
+    }
+
+    safe modifier func takeResult(d: list[int], op: DerItem): int {
+        let parts = derItems(d, op);
+        if (parts.length() < 3) {
+            self.close();
+            return self.finish(LDAP_DECODING_ERROR, None);
+        }
+        let code = smallInteger(d, parts[0]);
+        let said = octets(d, parts[2]);
+        var diagnostic: Option[string] = None;
+        if (said != "") { diagnostic = Some(said); }
+        if (self.startsTls and code == LDAP_SUCCESS) {
+            if (self.tls.length() > 0) { return self.finish(LDAP_LOCAL_ERROR, diagnostic); }
+            self.openTls();
+            return PGRES_POLLING_OK;
+        }
+        return self.finish(code, diagnostic);
+    }
+}
+
+func smallDer(tag: int, n: int): list[int] {
+    var b: list[int] = [];
+    var v = n;
+    while (v > 0) {
+        b.push(v & 255);
+        v = v >> 8;
+    }
+    if (b.length() == 0) { b.push(0); }
+    if (b[b.length() - 1] >= 128) { b.push(0); }
+    var back: list[int] = [];
+    for (var i = b.length() - 1; i >= 0; i = i - 1) { back.push(b[i]); }
+    return derMake(tag, back);
+}
+
+## The size of the message that begins `b`: 0 when that is not known yet, -1 when it is no message.
+func messageSize(b: list[int]): int {
+    if (b[0] != 48) { return -1; }
+    let n = b[1];
+    if (n < 128) { return n + 2; }
+    let more = n - 128;
+    if (more == 0 or more > 4) { return -1; }
+    if (b.length() < 2 + more) { return 0; }
+    var size = 0;
+    for (i in 0..more) { size = size * 256 + b[2 + i]; }
+    return size + 2 + more;
+}

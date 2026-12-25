@@ -27,8 +27,24 @@ derived from the cluster's random nonce in `global/pg_control`, so it is the sam
 Differences:
 
 - `ident` always fails, as it does against a client host without an Ident server.
-- `gss`, `sspi`, `pam`, `bsd` and `ldap` are refused as "not supported by this build" (the reference is built without them).
+- `gss`, `sspi`, `pam` and `bsd` are refused as "not supported by this build" (the reference is built without them).
 - Host names match only as `localhost`: the server listens on 127.0.0.1.
+
+## LDAP
+
+Upstream links OpenLDAP; `source/port/ldap` takes its place, written from the RFCs and compared with OpenLDAP 2.6.
+
+| Module | What it does |
+|---|---|
+| `ldap_text` | Result codes' texts, URLs (RFC 4516), search filters (RFC 4515), the domain in a base DN |
+| `ldap_client` | A connection (RFC 4511): simple bind, search and StartTLS over a socket that does not block; `ldaps` |
+| `ldap_service` | The LDAP URLs of libpq's service files |
+
+`backend/libpq/auth_ldap.loup` is CheckLDAPAuth. The session's task drives it and lets other sessions run while the LDAP
+server is waited for. Of `ldap.conf`, the user's files and the `LDAP*` environment variables, `TLS_CACERT`, `TLS_CACERTDIR`
+and `TLS_REQCERT` count. The text after "LDAP diagnostics:" is OpenLDAP's for what the server said; for failures of TLS it
+depends on the TLS library OpenLDAP was built with, so ours may differ. `ldap_password_hook` is `setLdapPasswordHook`.
+Name lookups (hosts and SRV records) block, as all of the server's do.
 
 ## TLS
 
