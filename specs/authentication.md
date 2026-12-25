@@ -26,9 +26,9 @@ derived from the cluster's random nonce in `global/pg_control`, so it is the sam
 
 Differences:
 
-- `ident` always fails, as it does against a client host without an Ident server.
 - `gss`, `sspi`, `pam` and `bsd` are refused as "not supported by this build" (the reference is built without them).
-- Host names match only as `localhost`: the server listens on 127.0.0.1.
+- Host names in `pg_hba.conf` and `log_hostname` look names up in `/etc/hosts` and DNS while the server's other sessions
+  wait (at most three seconds for each name server).
 
 ## LDAP
 
