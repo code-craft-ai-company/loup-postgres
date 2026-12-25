@@ -14,6 +14,7 @@ if [ $# -eq 0 ] || [ "${1:-}" = "--quick" ]; then
     python3 -I tools/lint/import_cycles.py || { echo "import cycle under source/ (see above)" >&2; exit 1; }
     python3 -I tools/lint/multiline_strings.py || { echo "string literal over several lines (see above)" >&2; exit 1; }
     python3 -I tools/lint/uninitialised_vars.py || { echo "variable without a value: leaks natively (see above)" >&2; exit 1; }
+    python3 -I tools/lint/slice_enumerate.py || { echo "enumerate() of an untyped slice: no native build (see above)" >&2; exit 1; }
 fi
 if [ "${1:-}" = "--quick" ]; then
     mapfile -t files < <(find tests/unit -name '*_test.lpscr' ! -name 'generated_*' ! -name 'roundtrip_*' ! -name 'bki_test.lpscr' | sort)
