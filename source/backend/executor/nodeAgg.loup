@@ -24,7 +24,7 @@ from backend.utils.fmgr.fmgrapi import (FmgrInfo, FunctionCallInfo, FunctionCall
     setArgNull);
 from backend.utils.fmgr.fmgr import (fmgr_info, fmgr_info_call, getTypeInputInfo, OidInputFunctionCall);
 from backend.utils.cache.syscache import (SysCache, SearchSysCache1);
-from backend.utils.cache.lsyscache import (get_opcode);
+from backend.utils.cache.lsyscache import (get_func_name, get_opcode);
 from backend.catalog.catstore import (CatTuple);
 from backend.catalog.catstore import (Datum as CatDatum);
 from backend.catalog.generated.syscache_ids import (AGGFNOID);
@@ -39,7 +39,7 @@ from backend.nodes.generated.parsenodes import (SortGroupClause);
 from backend.nodes.generated.node_enums import (AGG_PLAIN, AGG_SORTED, AGG_HASHED, AGG_MIXED, AGGSPLIT_SIMPLE);
 from backend.executor.execnodes import (PlanState, EState, ExprState, ExprContext, TupleTableSlot, TupleDesc,
     emptyTupleDesc, ExecCopySlot, slot_getallattrs, slot_getsomeattrs, execError, execNotSupported, ExecProcNode,
-    ExecReScan, EXEC_FLAG_REWIND, get_hash_memory_limit);
+    ExecReScan, EXEC_FLAG_REWIND, execWorkMemSettings, get_hash_memory_limit);
 from backend.executor.execInputColumns import (InputColumnFinder);
 from backend.executor.execScan import (ROWS_BEFORE_SKIPPING);
 from backend.executor.execTypes import (exprType, exprTypmod, typByVal, nodeOf);
@@ -56,6 +56,8 @@ from backend.lib.hyperloglog import (HyperLogLog);
 from common.hashfn import (hash_bytes_uint32);
 from backend.executor.execGrouping import (TupleHashTable, TupleMatcher, eqFunctions, hashFunctions,
     tupleHashBuckets);
+from backend.executor.execHashAggMemory import (HashAggMemory, internalStateChunks);
+from backend.executor.execTupleSize import (byRefValueSize);
 from backend.utils.adt.array_userfuncs import (releaseAggInternalState);
 from backend.catalog.aclchk_check import (checkFunctionExecute);
 from backend.nodes.generated.node_enums import (OBJECT_AGGREGATE, OBJECT_FUNCTION);
@@ -290,8 +292,15 @@ pub class AggState : PlanState {
     var hashNgroupsLimit: int = 0;
     var hashNgroupsCurrent: int = 0;
     var hashentrysize: float = 0.0;
-    ## The estimated bytes of a group's entry beside its bucket.
-    var hashEntryMem: float = 0.0;
+    ## The memory the hash tables would take upstream (none: no hashing), the entry whose transition values are not
+    ## counted yet (their first values arrive after the entry is made), and what those of trans `t` take: the
+    ## chunks of an internal state, or the size of a value of type transType[t].
+    var hashMemory: list[HashAggMemory] = [];
+    var uncountedSet: int = -1;
+    var uncountedEntry: int = 0;
+    var transType: list[int] = [];
+    var transFn: list[int] = [];
+    var transChunks: list[list[int]] = [];
     ## hash_spill_mode: new groups go to `hashSpills` (one per hashed set) instead of the table.
     var hashSpillMode: bool = false;
     var hashEverSpilled: bool = false;
@@ -369,7 +378,6 @@ pub class AggState : PlanState {
 
     pub modifier func setHashLimits(entrysize: float, l: HashAggLimits): void {
         self.hashentrysize = entrysize;
-        self.hashEntryMem = entrysize - (HASH_BUCKET_SIZE as float);
         self.hashMemLimit = l.memLimit;
         self.hashNgroupsLimit = l.ngroupsLimit;
     }
@@ -379,16 +387,60 @@ pub class AggState : PlanState {
         return [self.hashBatchesUsed, (self.hashMemPeak + 1023) / 1024, self.hashDiskUsed];
     }
 
-    ## The memory of the hash tables: buckets, entries and transition states.
-    func hashMemory(): int {
-        var buckets = 0;
-        for (h in self.hashes) { buckets = buckets + h.table.size; }
-        return buckets * HASH_BUCKET_SIZE + (self.hashEntryMem * (self.hashNgroupsCurrent as float)) as int;
+    ## find_hash_columns, build_hash_tables: the hash tables' memory.
+    pub safe modifier func startHashMemory(cache: SysCache): void {
+        let a = nodeOf(self.plan) as Agg;
+        var finder = InputColumnFinder(self.inputDesc.natts);
+        finder.outsideAggregates = true;
+        finder.listF("targetlist", a.targetlist, 0);
+        finder.listF("qual", a.qual, 0);
+        for (c in listOr(a.grpColIdx)) { finder.need(c); }
+        var mem = HashAggMemory(execWorkMemSettings()[0], self.numtrans);
+        for (h in self.hashes) {
+            var needed = finder.needed;
+            if (self.maxsets > 1 or self.num_hashes > 1) {
+                for (c in self.allGroupedCols) { if (not h.groupedCols[c - 1]) { needed[c - 1] = false; } }
+            }
+            var cols: list[int] = [];
+            for (c in h.table.keyColumns()) {
+                cols.push(c);
+                needed[c] = false;
+            }
+            for (var i = 0; i < needed.length(); i = i + 1) { if (needed[i]) { cols.push(i); } }
+            mem.addTable(self.inputDesc, cols, h.numCols, h.table.size);
+        }
+        self.hashMemory = [mem];
+        for (var t = 0; t < self.numtrans; t = t + 1) {
+            if (self.transInternal[t]) {
+                let chunks = internalStateChunks(get_func_name(cache, self.transFn[t]) ?? "");
+                self.transChunks.push(chunks);
+            } else {
+                self.transChunks.push([]);
+            }
+        }
+    }
+
+    ## Counts the transition values of the entry made last.
+    safe modifier func countLastEntry(): void {
+        let setno = self.uncountedSet;
+        if (setno < 0) { return; }
+        self.uncountedSet = -1;
+        var mem: HashAggMemory = self.hashMemory[0];
+        let hs = self.hashes[setno];
+        let base = self.uncountedEntry * self.numtrans;
+        for (var t = 0; t < self.numtrans; t = t + 1) {
+            if (not self.transByRef[t] or hs.trans.nulls[base + t]) { continue; }
+            if (self.transInternal[t]) {
+                for (n in self.transChunks[t]) { mem.addState(n); }
+            } else {
+                mem.addState(byRefValueSize(self.transType[t], hs.trans.refs[base + t]));
+            }
+        }
     }
 
     ## hash_agg_check_limits, hash_agg_enter_spill_mode.
     safe modifier func checkHashLimits(): void {
-        var spill = self.hashNgroupsCurrent > self.hashNgroupsLimit or self.hashMemory() > self.hashMemLimit;
+        var spill = self.hashNgroupsCurrent > self.hashNgroupsLimit or self.hashMemory[0].total() > self.hashMemLimit;
         if (self.hashNgroupsCurrent >= 1000 and IS_INJECTION_POINT_ATTACHED("hash-aggregate-spill-1000")) {
             spill = true;
             INJECTION_POINT_CACHED("hash-aggregate-spill-1000");
@@ -496,14 +548,20 @@ pub class AggState : PlanState {
     }
 
     ## hash_agg_update_metrics.
-    modifier func updateHashMetrics(fromTape: bool, npartitions: int): void {
-        var total = self.hashMemory() + npartitions * BLCKSZ;
+    safe modifier func updateHashMetrics(fromTape: bool, npartitions: int): void {
+        self.countLastEntry();
+        let mem: HashAggMemory = self.hashMemory[0];
+        var total = mem.total() + npartitions * BLCKSZ;
         if (fromTape) { total = total + BLCKSZ; }
         if (total > self.hashMemPeak) { self.hashMemPeak = total; }
         if (self.hashTapeset.length() > 0) {
             let ts: LogicalTapeSet = self.hashTapeset[0];
             let disk = ts.blocks() * (BLCKSZ / 1024);
             if (disk > self.hashDiskUsed) { self.hashDiskUsed = disk; }
+        }
+        if (self.hashNgroupsCurrent > 0) {
+            self.hashentrysize = (HASH_BUCKET_SIZE as float) +
+                (mem.stateBytes() as float) / (self.hashNgroupsCurrent as float);
         }
     }
 
@@ -543,7 +601,7 @@ pub class AggState : PlanState {
         while (codec.readTape(tape, edits: slot)) {
             let hash = codec.hash;
             self.tmpcontext.ecxt_outertuple = slot;
-            if (self.findHashEntry(edits: hs, edits: slot, hash, edits: isnew)) {
+            if (self.findHashEntry(edits: hs, batch.setno, edits: slot, hash, edits: isnew)) {
                 self.advanceAggregates(0, true);
             } else {
                 if (spill.length() == 0) { spill.push(self.newSpill(batch.inputCard, batch.usedBits)); }
@@ -591,6 +649,8 @@ pub class AggState : PlanState {
             self.lastRef.push(noRef());
             self.lastNull.push(true);
             self.transInternal.push(false);
+            self.transType.push(0);
+            self.transFn.push(0);
             self.sortRequired.push(false);
             self.sortDesc.push(emptyDesc);
             self.sortCols.push([]);
@@ -648,6 +708,8 @@ pub class AggState : PlanState {
         self.transStrict[t] = flinfo.fn_strict;
         self.transByRef[t] = not typByVal(transtype);
         self.transInternal[t] = transtype == INTERNALOID;
+        self.transType[t] = transtype;
+        self.transFn[t] = transfnOid;
         if (not aggTuple.isNull(Anum_pg_aggregate_agginitval)) {
             let io = getTypeInputInfo(transtype);
             let r = OidInputFunctionCall(io.procOid, Some(aggTuple.getText(Anum_pg_aggregate_agginitval)),
@@ -1060,7 +1122,7 @@ pub class AggState : PlanState {
         for (var h = 0; h < self.num_hashes; h = h + 1) {
             var hs = self.hashes[h];
             let hash = hs.table.hashSlot(edits: slot);
-            if (not self.findHashEntry(edits: hs, edits: slot, hash, edits: isnew)) {
+            if (not self.findHashEntry(edits: hs, h, edits: slot, hash, edits: isnew)) {
                 self.spillRow(self.hashSpills[h], edits: slot, hash);
             }
         }
@@ -1068,7 +1130,7 @@ pub class AggState : PlanState {
 
     ## The entry of a row in a hashed set, made and initialized if new (initialize_hash_entry); false when the row's
     ## group is not in the table and spill mode allows no new ones.
-    safe modifier func findHashEntry(edits hs: AggHash, edits slot: TupleTableSlot, hash: int,
+    safe modifier func findHashEntry(edits hs: AggHash, setno: int, edits slot: TupleTableSlot, hash: int,
             edits isnew: list[bool]): bool {
         if (self.hashSpillMode) {
             let found = hs.table.lookup(edits: slot, hash);
@@ -1081,6 +1143,11 @@ pub class AggState : PlanState {
             for (var t = 0; t < self.numtrans; t = t + 1) {
                 self.initTrans(edits: hs.trans, e * self.numtrans + t, t);
             }
+            self.countLastEntry();
+            var mem: HashAggMemory = self.hashMemory[0];
+            mem.addEntry(setno, hs.table.size, edits: slot);
+            self.uncountedSet = setno;
+            self.uncountedEntry = e;
             self.hashNgroupsCurrent = self.hashNgroupsCurrent + 1;
             self.checkHashLimits();
         }
@@ -1098,6 +1165,11 @@ pub class AggState : PlanState {
             hs.curEntry = -1;
         }
         self.hashNgroupsCurrent = 0;
+        self.uncountedSet = -1;
+        if (self.hashMemory.length() > 0) {
+            var mem: HashAggMemory = self.hashMemory[0];
+            mem.reset();
+        }
     }
 
     safe modifier func releaseStore(edits store: TransStore): void {
@@ -1596,6 +1668,7 @@ pub safe func ExecInitAgg(node: Node, estate: EState, eflags: int): PlanState {
                 listOr(h.grpCollations), nbuckets);
             st.addHash(AggHash(table, h.numCols, groupedColsOf(cols, h.numCols, inDesc.natts), h.numGroups));
         }
+        st.startHashMemory(cache);
     }
     if (a.aggstrategy == AGG_HASHED) {
         st.initializePhase(0);
