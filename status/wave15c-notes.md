@@ -4,7 +4,8 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 `pg_rewind`, ... are ours; the remaining tools are upstream's).
 
 ## src/test/subscription (native build of fb94287)
-- Pass: 004, 006, 007, 009, 017, 019, 021, 025, 027, 031, 033, 036, 037.
+- Pass: 004, 006, 007, 009, 017, 019, 021, 025, 027, 031, 033, 036, 037; on the later build of 2026-12-24 also 002, 003,
+  013, 020, 029, 030, 034.
 - Fixed since, to be verified: 001 (COPY into a table without columns), 002, 003, 013, 035 (two NULLs in a replicated row
   crashed the server), 010 (two sessions got one replication origin ID), 020 (a message's LSN), 029, 030
   (`track_commit_timestamp` had no effect with a data directory), 034 (temporal keys: the equality strategy of GiST).
@@ -14,8 +15,10 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 - To run them before 14q, `wait_for_catchup` has to look at `pg_replication_slots.confirmed_flush_lsn`.
 
 ## src/test/recovery
-- Pass: 002, 003, 005, 008, 010, 014, 015, 016, 021, 032, 033, 034, 036, 037, 044, 045, 052, 054, 060.
-- Fixed since, to be verified: 009 (check 30), 018, 026, 031 (lock conflicts on a standby), 035, 053, 056.
+- Pass: 002, 003, 005, 008, 009, 010, 014, 015, 016, 018, 021, 032, 033, 034, 036, 037, 044, 045, 052,
+  053, 054, 056, 060.
+- Fixed since, to be verified: 026 (a record cut off at a segment's end), 031 (aborts reach the standby). 035 stops at its
+  last scenario, which needs the injection point `promotion-after-wal-segment-cleanup` and pg_stat_activity.
 - Wait for wave 14q: 001, 004, 006, 007, 012, 017, 019, 020, 023, 024, 025, 028, 029, 030, 038, 041, 042, 046-051, 055, 057,
   059; 027 in part.
 - Not applicable by design: 013 and 022 (they kill one backend process: here every session lives in one process), 039 and
@@ -31,6 +34,24 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
   snapshots, tablespaces and databases, logical decoding switched on and off at run time.
 - **Log lines of walsenders** (`replication/walsender_log.loup`): slots acquired and released, the steps to a consistent
   point, exported snapshots.
+
+- **Authentication**: LDAP (`port/ldap`, written from the RFCs), ident, host names in pg_hba.conf, `log_hostname`.
+- **WAL**: transaction aborts are logged when a standby may need them; OVERWRITE_CONTRECORD marks a record that a crash cut
+  off.
+
+## contrib suites (native build of d7c972f)
+- Wait for wave 14o: parts of postgres_fdw (FULL JOIN against constants, eager and partial aggregation, ordered-set
+  aggregates, GROUP BY reordering). For 14p: COPY of foreign tables, COPY FREEZE (pg_visibility). For 14q: amcheck/check_heap,
+  earthdistance, pageinspect/oldextversions, postgres_fdw's connection checks.
+- Need server options that the run did not give: auto_explain/alter_reset, basic_archive, pg_walinspect,
+  pg_stat_statements, test_decoding.
+- Fixed since, to be verified: dblink (IntervalStyle set within a statement), intarray (compressed GiST keys), pg_trgm
+  (distance operators that return real), pg_visibility (the scan of an UPDATE's own table), postgres_fdw (asynchronous scans
+  below INSERT, row marks of foreign children), seg/security (search_path in CREATE SCHEMA's elements), pg_plan_advice and
+  pg_stash_advice (the server ran out of memory).
+- **Foreign keys** probe the parent's index directly (`ri_FastPathCheck`, `utils/adt/ri_constraint_cache.loup`), as upstream;
+  the queries of all other cases keep their plan (`tcop/spi_saved.loup`). Before, each row parsed and planned a query: 1.5 ms
+  and 170 KB that was never freed.
 
 ## Next
 - Build natively, then the suites above that are "fixed since"; recovery 040 without its pg_stat_* checks.

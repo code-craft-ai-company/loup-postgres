@@ -121,6 +121,10 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
   is older than the removable horizon and the page is short of free space. It prunes HOT chains and
   defragments the page (PageRepairFragmentation), and it records the page's free space in the FSM as upstream
   does.
+  - Index and bitmap scans prune a page when they come to it. Only scans of a table that the query does not change set the
+    visibility map (`ScanState.hintReadOnly`).
+  - Slots hold no pin, so pruning can move a tuple that a slot still refers to: `HeapSlotDeformer` finds it by its line
+    pointer.
   - VACUUM freezes, sets the visibility map (PD_ALL_VISIBLE, relallvisible, relallfrozen) and truncates.
 - **FSM.** One leaf page per relation, ported from fsmpage.c (the binary tree of category bytes, with
   `fp_next_slot`). Upper levels are only refreshed by FreeSpaceMapVacuum, as in upstream, so searches see the
