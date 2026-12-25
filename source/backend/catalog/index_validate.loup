@@ -1,0 +1,131 @@
+@mode(host.dual)
+
+# The second pass over the table of a concurrent index build: the rows that others inserted while the index was built,
+# without knowing it, get their entries.
+# Upstream: src/backend/catalog/index.c (validate_index), src/backend/access/heap/heapam_handler.c
+# (heapam_index_validate_scan).
+
+from backend.access.common.heaptuple import (HEAP_ONLY_TUPLE, htInfomask2);
+from backend.access.heap.heapam import (HeapSlotDeformer);
+from backend.access.heap.heapam_visibility import (HeapTupleSatisfiesVisibility);
+from backend.access.heap.pruneheap import (heap_get_root_tuples, heap_page_prune_opt);
+from backend.access.index.bulkdelete_tids import (noteIndexTids, notedIndexTids);
+from backend.access.index.index_bulk_delete import (index_bulk_delete);
+from backend.access.table.tableam import (heapTupleDesc);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relowner);
+from backend.catalog.heap import (classTuple);
+from backend.executor.execIndexing import (ExecInsertIndexTuples, openIndexToValidate);
+from backend.executor.execnodes import (TupleTableSlot, slot_getallattrs);
+from backend.storage.buffer.bufmgr import (BufferGetPage, ReadBuffer, ReleaseBuffer);
+from backend.storage.page.bufpage import (ItemIdGetOffset, ItemIdIsNormal, PageGetMaxOffsetNumber);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.relcache_index import (IndexRelInfo, RelationGetIndexInfo);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_DATA_CORRUPTED);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.fmgrsession import (debugReport);
+from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
+from backend.utils.init.usercontext import (beginRestrictedOperation, endRestrictedOperation);
+from backend.utils.time.snapmgr import (Snapshot);
+
+func tidBefore(a: int, b: int): int {
+    if (a < b) { return -1; }
+    if (a > b) { return 1; }
+    return 0;
+}
+
+## validate_index: every row that `snapshot` sees gets its entry in the index, if it has none. The index must take
+## insertions already, from all transactions the snapshot does not see. Runs as the table's owner.
+pub safe func validate_index(cache: SysCache, heapoid: int, indexoid: int, snapshot: Snapshot): void {
+    let ct = classTuple(cache, heapoid);
+    let op = beginRestrictedOperation(ct.getOid(Anum_pg_class_relowner));
+    try {
+        validateAsOwner(cache, heapoid, indexoid, snapshot);
+    } catch (PgError as e) {
+        endRestrictedOperation(op);
+        throw e;
+    }
+    endRestrictedOperation(op);
+}
+
+safe func validateAsOwner(cache: SysCache, heapoid: int, indexoid: int, snapshot: Snapshot): void {
+    let heap = RelationIdGetRelation(cache, heapoid);
+    let index = RelationIdGetRelation(cache, indexoid);
+    let info = RelationGetIndexInfo(cache, indexoid);
+    var tids = tidsOfIndex(cache, info, heap, index);
+    let itups = tids.length();
+    tids.sort(tidBefore);
+    let counts = insertMissing(cache, info, heap, tids, snapshot);
+    debugReport("DEBUG2", "validate_index found " + counts[0].to_string() + " heap tuples, " + itups.to_string() +
+        " index tuples; inserted " + counts[1].to_string() + " missing tuples", "index.c", 3587, "validate_index");
+}
+
+## The heap TIDs that the index has entries for.
+safe func tidsOfIndex(cache: SysCache, info: IndexRelInfo, heap: Relation, index: Relation): list[int] {
+    let nodead: list[int] = [];
+    noteIndexTids();
+    try {
+        let stats = index_bulk_delete(cache, info, heap, index, nodead);
+    } catch (PgError as e) {
+        let dropped = notedIndexTids();
+        throw e;
+    }
+    return notedIndexTids();
+}
+
+## heapam_index_validate_scan. Returns the numbers of rows seen and of entries inserted.
+safe func insertMissing(cache: SysCache, info: IndexRelInfo, heap: Relation, tids: list[int],
+        snapshot: Snapshot): list[int] {
+    let target = openIndexToValidate(cache, heap, info);
+    var slot = TupleTableSlot(heapTupleDesc(heap));
+    var hd = HeapSlotDeformer(heap.desc, heap.relid);
+    slot.setDeformer(hd);
+    let ntids = tids.length();
+    var next = 0;
+    var htups = 0;
+    var inserted = 0;
+    let nblocks = heap.br.nblocks;
+    for (var blk = 0; blk < nblocks; blk = blk + 1) {
+        CHECK_FOR_INTERRUPTS();
+        let buf = ReadBuffer(heap.br, blk);
+        heap_page_prune_opt(heap, buf, false);
+        var page = BufferGetPage(buf);
+        let roots = heap_get_root_tuples(page);
+        let maxoff = PageGetMaxOffsetNumber(page);
+        # by offset number: whether the index has the row
+        var inIndex: list[bool] = [];
+        for (var i = 0; i <= maxoff; i = i + 1) { inIndex.push(false); }
+        while (next < ntids) {
+            let t = tids[next];
+            if (t / 65536 > blk) { break; }
+            if (t / 65536 == blk and t % 65536 <= maxoff) { inIndex[t % 65536] = true; }
+            next = next + 1;
+        }
+        for (var offnum = 1; offnum <= maxoff; offnum = offnum + 1) {
+            if (not ItemIdIsNormal(page, offnum)) { continue; }
+            let off = ItemIdGetOffset(page, offnum);
+            if (not HeapTupleSatisfiesVisibility(edits: page, off, snapshot)) { continue; }
+            htups = htups + 1;
+            var root = offnum;
+            if ((htInfomask2(page, off) & HEAP_ONLY_TUPLE) != 0) {
+                root = roots[offnum - 1];
+                if (root == 0) {
+                    throw PgError(makeError(ERRCODE_DATA_CORRUPTED, "failed to find parent tuple for heap-only " +
+                        "tuple at (" + blk.to_string() + "," + offnum.to_string() + ") in table \"" + heap.relname + "\"",
+                        "heapam_handler.c", 1828, "heapam_index_validate_scan"));
+                }
+            }
+            if (inIndex[root]) { continue; }
+            hd.setTuple(page, off, blk, offnum);
+            slot.storeDeformable();
+            slot_getallattrs(edits: slot);
+            let values = slot.values;
+            let refs = slot.refs;
+            let nulls = slot.isnull;
+            ExecInsertIndexTuples(cache, target, values, refs, nulls, blk * 65536 + root, false);
+            inserted = inserted + 1;
+        }
+        ReleaseBuffer(buf);
+    }
+    return [htups, inserted];
+}
