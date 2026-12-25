@@ -116,6 +116,9 @@ The server runs for a long time, and these patterns make native code grow on eve
   `if` or `match` arms): natively whatever is assigned to it is never freed (INSERT kept 2.6 KB a row;
   status/loup-asks/native-uninitialised-var-leak.md). Give it a value or return the choice from a helper;
   `tools/lint/uninitialised_vars.py` finds them.
+- Never store or return `optional ?? []` when the list holds strings or objects: natively its elements are freed while the
+  list lives on (corrupted `synchronized_standby_slots` and the heap; status/loup-asks/native-option-default-list-elements-freed.md).
+  Use `match`; `tools/lint/option_default_lists.py` finds them.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
   good. Use a closure-free sort (catcache's sortPositionsByKeys).
 - Do not replace a list element in place (`xs[i] = v` on a list of objects leaks the old element). Build a

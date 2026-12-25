@@ -6,27 +6,29 @@
 
 from backend.access.transam.recovery_state import (recoveryState);
 from backend.access.transam.timeline import (readTimeLineHistory);
-from backend.access.transam.transam import (ReadNextTransactionId);
+from backend.access.transam.transam import (ReadNextTransactionId, TransactionIdOlder, TransactionIdPrecedes);
 from backend.access.transam.xlog import (LogStandbySnapshot);
 from backend.access.transam.xlogarchive import (ArchiveSource);
 from backend.access.transam.xlogrecovery import (ArchiveReader);
 from backend.access.transam.xlogshared import (xlogShared);
-from backend.access.transam.xlogstream import (XLogReader, walSegmentBytes);
+from backend.access.transam.xlogstream import (SBK_RUNNING, XLogReader, XLogRecord, XLR_CHECKPOINT, XLR_STANDBY,
+    walSegmentBytes);
 from backend.commands.variable import (splitGucList);
 from backend.replication.logical.logical_ops import (LogicalOps, setLogicalOps);
 from backend.replication.logical.logical_wal import (LogLogicalMessage);
 from backend.replication.logical.origin import (installReplicationOrigins);
 from backend.replication.logical.output_plugin import (LogicalDecodingContext, OutputPlugin, OutputWriter, PluginOption,
     findOutputPlugin);
-from backend.replication.logical.reorderbuffer import (ReorderBuffer, STREAMING_IMMEDIATE);
-from backend.replication.slot import (EnsureLogicalDecodingEnabled, ReplicationSlot,
+from backend.replication.logical.reorderbuffer import (ReorderBuffer, STREAMING_IMMEDIATE, nextXidOf);
+from backend.replication.slot import (DecodableWalEnd, EnsureLogicalDecodingEnabled, ReplicationSlot,
     ReplicationSlotAcquire, ReplicationSlotCreate, ReplicationSlotRelease, ReplicationSlotReserveWal,
-    ReplicationSlotSave, ReplicationSlotsComputeRequiredLSN, RS_EPHEMERAL, RS_TEMPORARY, myReplicationSlot);
+    ReplicationSlotSave, ReplicationSlotsComputeRequiredLSN, ReplicationSlotsComputeRequiredXmin,
+    RS_EPHEMERAL, RS_TEMPORARY, myReplicationSlot);
 from backend.replication.standby_slots import (WaitForStandbyConfirmation);
 from backend.replication.walsender_log import (LogicalDecodingLogLevel, replicationReport);
 from backend.storage.lmgr.lmgr import (XactLockTableWait);
 from backend.storage.lmgr.lock_table import (lockBackend);
-from backend.storage.lmgr.proc import (checkForInterrupts);
+from backend.storage.lmgr.proc import (checkForInterrupts, waitForLatch);
 from backend.utils.adt.pg_lsn import (pg_lsn_out);
 from backend.utils.cache.syscache import (SysCache);
 from backend.utils.errcodes import (ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -37,7 +39,7 @@ from backend.utils.fmgr.datum import (Datum, noRef);
 from backend.utils.fmgr.fmgrapi import (SrfResultStore);
 from backend.utils.fmgr.fmgrsession import (runningFmgrSession);
 from backend.utils.misc.injection_point import (INJECTION_POINT);
-from backend.utils.time.snapmgr import (MyProc, RunningXids);
+from backend.utils.time.snapmgr import (MyProc, OlderOfSlotXmins, RunningXids);
 from contrib.libraries import (moduleLibrary);
 
 func logicalError(sqlstate: string, message: string, line: int, routine: string, detail: string = "",
@@ -105,10 +107,27 @@ func memorySetting(shown: string): int {
 }
 
 ## A context and its reorder buffer, and where it has read to.
+## The timeline that the WAL to decode ends on.
+func decodedTimeline(): int {
+    let rs = recoveryState();
+    if (rs.active) { return rs.replayTimeline; }
+    return xlogShared().control.timeline;
+}
+
+## The slot may be older than timeline `tli`: its WAL is then read from the files of the earlier ones.
+safe func decodingReader(tli: int, at: int): XLogReader {
+    let sh = xlogShared();
+    let archive = ArchiveSource(sh.store, "");
+    let history = readTimeLineHistory(sh.store, archive, tli);
+    let made: XLogReader = ArchiveReader(sh.store, archive, history, at);
+    return made;
+}
+
 pub class Decoding {
     pub let ctx: LogicalDecodingContext;
     pub var rb: ReorderBuffer;
     pub var reader: XLogReader;
+    var timeline: int = 0;
 
     pub func constructor(ctx: LogicalDecodingContext, startAt: int, restart: int) {
         self.ctx = ctx;
@@ -122,20 +141,28 @@ pub class Decoding {
             rb.twoPhaseAt = ctx.slot.two_phase_at;
         }
         self.rb = made;
-        let sh = xlogShared();
-        let rs = recoveryState();
-        var tli = sh.control.timeline;
-        if (rs.active) { tli = rs.replayTimeline; }
-        # the slot may be older than the timeline: its WAL is then read from the files of the earlier ones
-        let archive = ArchiveSource(sh.store, "");
-        let history = readTimeLineHistory(sh.store, archive, tli);
-        self.reader = ArchiveReader(sh.store, archive, history, restart);
+        let tli = decodedTimeline();
+        self.timeline = tli;
+        self.reader = decodingReader(tli, restart);
+    }
+
+    ## The next record that ends at `upto` or before.
+    pub safe modifier func nextRecord(upto: int): XLogRecord? {
+        if (self.reader.at >= upto) { return None; }
+        let tli = decodedTimeline();
+        if (tli != self.timeline) {
+            # the standby was promoted, or follows a new primary
+            let at = self.reader.at;
+            self.reader.close();
+            self.timeline = tli;
+            self.reader = decodingReader(tli, at);
+        }
+        return self.reader.next();
     }
 
     ## Read and decode one record that ends at `upto` or before; false when there is none.
     pub safe modifier func step(upto: int): bool {
-        if (self.reader.at >= upto) { return false; }
-        match (self.reader.next()) {
+        match (self.nextRecord(upto)) {
             Some(r) => {
                 self.rb.process(r);
                 return true;
@@ -153,10 +180,10 @@ pub class Decoding {
             let size = walSegmentBytes();
             let sameSegment = s.restart_lsn / size == restart / size;
             s.restart_lsn = restart;
-            let x = self.rb.oldestRunning;
+            let x = self.rb.confirmedXmin;
             var newXmin = "0";
-            if (x != 0) {
-                if (s.catalog_xmin != x) { newXmin = "1"; }
+            if (x != 0 and s.catalog_xmin != x) {
+                newXmin = "1";
                 s.catalog_xmin = x;
             }
             if (not sameSegment) { INJECTION_POINT("logical-replication-slot-advance-segment"); }
@@ -164,6 +191,10 @@ pub class Decoding {
             ReplicationSlotSave(s);
             replicationReport("DEBUG1", "updated xmin: " + newXmin + " restart: 1", "", "logical.c", 2012,
                 "LogicalConfirmReceivedLocation");
+            if (newXmin == "1") {
+                s.effective_catalog_xmin = x;
+                ReplicationSlotsComputeRequiredXmin();
+            }
             ReplicationSlotsComputeRequiredLSN();
         }
     }
@@ -222,6 +253,8 @@ safe func createInitDecodingContext(slot: ReplicationSlot, cache: SysCache, plug
     s.plugin = plugin;
     if (restartLsn == 0) { ReplicationSlotReserveWal(slot); } else { s.restart_lsn = restartLsn; }
     s.catalog_xmin = GetOldestSafeDecodingTransactionId();
+    s.effective_catalog_xmin = s.catalog_xmin;
+    ReplicationSlotsComputeRequiredXmin();
     s.markDirty();
     ReplicationSlotSave(slot);
     let p = loadOutputPlugin(plugin);
@@ -235,7 +268,9 @@ safe func createInitDecodingContext(slot: ReplicationSlot, cache: SysCache, plug
 
 ## GetOldestSafeDecodingTransactionId.
 pub safe func GetOldestSafeDecodingTransactionId(): int {
-    var oldest = ReadNextTransactionId();
+    var oldest = OlderOfSlotXmins(ReadNextTransactionId());
+    # (the standby's own list of what runs may be too long)
+    if (recoveryState().active) { return oldest; }
     for (x in RunningXids()) { if (((x - oldest) & 2147483648) != 0) { oldest = x; } }
     return oldest;
 }
@@ -298,6 +333,87 @@ safe func waitForRunning(what: string, line: int): bool {
     return true;
 }
 
+## DecodingContextFindStartpoint on a standby, which cannot write a snapshot record: reads on until the primary's
+## records say that every transaction which ran at the start has ended (SnapBuildFindSnapshot).
+safe func findStandbyStartpoint(slot: ReplicationSlot, dec: Decoding): void {
+    var s = slot;
+    var d = dec;
+    let be = lockBackend(MyProc().pid);
+    replicationReport("DEBUG1", "searching for logical decoding starting point, starting at " +
+        pg_lsn_out(s.restart_lsn), "", "logical.c", 746, "DecodingContextFindStartpoint");
+    # 0: no record yet; 1: SNAPBUILD_BUILDING_SNAPSHOT; 2: SNAPBUILD_FULL_SNAPSHOT
+    var phase = 0;
+    var phaseXid = 0;
+    var start = 0;
+    while (true) {
+        checkForInterrupts(be);
+        let got = d.nextRecord(DecodableWalEnd());
+        if (got == None) {
+            # (promoted meanwhile: nobody else may write such a record soon)
+            if (not recoveryState().active) { LogStandbySnapshot(); }
+            waitForLatch(be, 1, "", "");
+            continue;
+        }
+        let r: XLogRecord = got!;
+        let at = runningAt(r);
+        if (at < 0) { continue; }
+        let body = r.body;
+        let next = nextXidOf(body, at);
+        let n = body[at];
+        var oldest = next;
+        for (var i = 0; i < n; i = i + 1) { oldest = TransactionIdOlder(oldest, body[at + 1 + i]); }
+        if (TransactionIdPrecedes(oldest, s.catalog_xmin)) {
+            replicationReport("DEBUG1", "skipping snapshot at " + pg_lsn_out(r.lsn) +
+                " while building logical decoding snapshot, xmin horizon too low", "initial xmin horizon of " +
+                s.catalog_xmin.to_string() + " vs the snapshot's " + oldest.to_string(), "snapbuild.c", 1317,
+                "SnapBuildFindSnapshot");
+            continue;
+        }
+        var detail = "";
+        var line = 0;
+        if (oldest == next) {
+            detail = "There are no running transactions.";
+            line = 1356;
+            start = r.endLsn;
+        } else if (phase == 0 or not TransactionIdPrecedes(oldest, phaseXid)) {
+            if (phase == 2) {
+                detail = "There are no old transactions anymore.";
+                line = 1453;
+            } else {
+                var what = "starting";
+                var at_ = 1405;
+                if (phase == 1) {
+                    what = "consistent";
+                    at_ = 1429;
+                    start = r.endLsn;
+                }
+                replicationReport("LOG", "logical decoding found initial " + what + " point at " + pg_lsn_out(r.lsn),
+                    "Waiting for transactions (approximately " + n.to_string() + ") older than " + next.to_string() +
+                    " to end.", "snapbuild.c", at_, "SnapBuildFindSnapshot");
+                phase = phase + 1;
+                phaseXid = next;
+            }
+        }
+        if (line == 0) { continue; }
+        replicationReport(LogicalDecodingLogLevel(), "logical decoding found consistent point at " +
+            pg_lsn_out(r.lsn), detail, "snapbuild.c", line, "SnapBuildFindSnapshot");
+        s.restart_lsn = start;
+        s.confirmed_flush = r.endLsn;
+        break;
+    }
+    if (s.two_phase) { s.two_phase_at = s.confirmed_flush; }
+    s.markDirty();
+    ReplicationSlotSave(slot);
+    ReplicationSlotsComputeRequiredLSN();
+}
+
+## Where the list of the running transactions starts in the record, -1: it has none.
+func runningAt(r: XLogRecord): int {
+    if (r.rtype == XLR_STANDBY) { if (r.body[0] == SBK_RUNNING) { return 1; } }
+    if (r.rtype == XLR_CHECKPOINT and r.body.length() > 3) { return 2; }
+    return 0 - 1;
+}
+
 ## DecodingContextFindStartpoint. A transaction that is decoded must have run with row logging on from its start; and
 ## as upstream, a second wait makes sure that those that began during the first one have ended.
 safe func findStartpoint(slot: ReplicationSlot): void {
@@ -336,7 +452,9 @@ pub safe func createLogicalSlot(cache: SysCache, pid: int, name: string, plugin:
     let slot = ReplicationSlotCreate(pid, name, MyProc().databaseId, persistency, twoPhase, false, failover, false);
     EnsureLogicalDecodingEnabled();
     var d = createInitDecodingContext(slot, cache, plugin, restartLsn);
-    if (restartLsn == 0) { findStartpoint(slot); }
+    if (restartLsn == 0) {
+        if (recoveryState().active) { findStandbyStartpoint(slot, d); } else { findStartpoint(slot); }
+    }
     d.close();
     return slot;
 }
@@ -394,7 +512,7 @@ class DecodingOps : LogicalOps {
         for (var i = 0; i + 1 < options.length(); i = i + 2) {
             opts.push(PluginOption(name = options[i], value = options[i + 1]));
         }
-        let endOfWal = xlogShared().stream.flushedLsn;
+        let endOfWal = DecodableWalEnd();
         let slot = ReplicationSlotAcquire(pid, name, true, true);
         let writer = StoreWriter(store);
         let out: OutputWriter = writer;

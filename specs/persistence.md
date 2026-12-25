@@ -43,11 +43,16 @@ replayed whole or not at all, so everything in one record is atomic.
 | `COUNTERS` | next XID, OID, multixact and its members, catalog tuple id; the oldest XIDs and MultiXact that are still known |
 | `CHECKPOINT` | redo LSN and counters |
 | `NOOP` | `pg_switch_wal()` (fills the segment), restore points |
-| `STANDBY` | what a standby needs besides the page changes: running transactions (and, for the logical decoder, the next XID and those that changed the catalogs), exclusive relation locks |
+| `STANDBY` | what a standby needs besides the page changes: running transactions (and, for the logical decoder, the next XID and those that changed the catalogs), exclusive relation locks, rows that go (queries and, for rows of catalogs, logical slots may need them) |
 | `LOGICAL` | with `wal_level = logical`: the rows changed, truncations, messages, relation descriptions, and the replication origins with their progress; crash recovery only uses the origins |
 
 A logical decoder that is consistent writes its snapshot state to `pg_logical/snapshots/X-X.snap` at every running-
 transactions record (`replication/logical/snapbuild.loup`); a checkpoint removes the files that no slot needs.
+
+A standby decodes too: it reads what was replayed, a new slot waits for a running-transactions record of the primary
+(`findStandbyStartpoint` in `replication/logical/logical.loup`), and a slot ends (`rows_removed`) when the primary's
+VACUUM or page pruning removes rows of catalogs, or of `user_catalog_table`s, that it needs, as those are kept only
+for the slots' `catalog_xmin` (`OldestNonRemovableXid(..., catalogs = true)`).
 
 **Page changes.** `MarkBufferDirty` puts the buffer on the pool's *unlogged* list. `XLogDirtyPages()` turns that list
 into a `PAGES` record. The first record of a page after a checkpoint is its full image (upstream's full-page write,

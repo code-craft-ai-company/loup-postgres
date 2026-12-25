@@ -10,6 +10,7 @@
 from backend.utils.misc.injection_point import (INJECTION_POINT, IS_INJECTION_POINT_ATTACHED);
 from backend.utils.init.binary_upgrade import (isBinaryUpgrade);
 from backend.access.transam.recovery_state import (recoveryState);
+from backend.access.transam.transam import (TransactionIdPrecedes);
 from backend.access.transam.xlog import (LogLogicalDecodingStatus);
 from backend.access.transam.xlogshared import (IsLogicalDecodingEnabled, setEnabledLogicalDecodingAt,
     setLogicalDecodingEnabled, setXLogLogicalInfo, XLogLogicalInfoActive, xlogShared);
@@ -17,7 +18,8 @@ from backend.access.transam.xlogstream import (walSegmentBytes);
 from backend.replication.walsender_log import (isWalSender, replicationReport, walSenderCommandLevel);
 from backend.replication.slot_name import (CONFLICT_DETECTION_SLOT, slotNameProblem);
 from backend.storage.lmgr.lock_table import (lockBackend);
-from backend.storage.lmgr.proc import (terminateByPostmaster, timestampNow, waitForLatch);
+from backend.storage.lmgr.proc import (RECOVERY_CONFLICT_LOGICALSLOT, signalRecoveryConflict, terminateByPostmaster,
+    timestampNow, waitForLatch);
 from backend.utils.adt.pg_lsn import (pg_lsn_out);
 from backend.utils.errcodes import (ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, ERRCODE_DATA_CORRUPTED,
     ERRCODE_DUPLICATE_OBJECT, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
@@ -78,6 +80,8 @@ pub class ReplicationSlot {
     pub var repack: bool = false;
     ## The backend that uses it, 0: none.
     pub var active_pid: int = 0;
+    ## The one that was told to let go of it because it is to become invalid (last_signaled_pid).
+    pub var signaledPid: int = 0;
     pub var dirty: bool = false;
     pub var effective_xmin: int = 0;
     pub var effective_catalog_xmin: int = 0;
@@ -670,10 +674,20 @@ pub safe func ReplicationSlotReserveWal(slot: ReplicationSlot): void {
     }
 }
 
-func invalidationCause(causes: int, s: ReplicationSlot, oldestLsn: int, now: int): int {
+## Whether the rows that go at `horizon` in database `dbOid` (0: in a shared catalog) are needed by the slot.
+func needsHorizon(s: ReplicationSlot, dbOid: int, horizon: int): bool {
+    if (not s.isLogical() or (dbOid != 0 and dbOid != s.database)) { return false; }
+    let x = s.effective_xmin;
+    if (x != 0 and not TransactionIdPrecedes(horizon, x)) { return true; }
+    let c = s.effective_catalog_xmin;
+    return c != 0 and not TransactionIdPrecedes(horizon, c);
+}
+
+func invalidationCause(causes: int, s: ReplicationSlot, oldestLsn: int, now: int, dbOid: int, horizon: int): int {
     if ((causes & RS_INVAL_WAL_REMOVED) != 0) {
         if (s.restart_lsn != 0 and s.restart_lsn < oldestLsn) { return RS_INVAL_WAL_REMOVED; }
     }
+    if ((causes & RS_INVAL_HORIZON) != 0) { if (needsHorizon(s, dbOid, horizon)) { return RS_INVAL_HORIZON; } }
     if ((causes & RS_INVAL_WAL_LEVEL) != 0 and s.isLogical()) { return RS_INVAL_WAL_LEVEL; }
     if ((causes & RS_INVAL_IDLE_TIMEOUT) != 0) {
         let limit = SLOT_CONTROL.idle_timeout_secs;
@@ -691,7 +705,8 @@ func invalidationCause(causes: int, s: ReplicationSlot, oldestLsn: int, now: int
 }
 
 ## ReportSlotInvalidation.
-func reportInvalidation(cause: int, terminating: int, s: ReplicationSlot, oldestLsn: int, now: int): void {
+func reportInvalidation(cause: int, terminating: int, s: ReplicationSlot, oldestLsn: int, now: int,
+        horizon: int): void {
     var detail = "";
     var hint = "";
     if (cause == RS_INVAL_WAL_REMOVED) {
@@ -700,6 +715,8 @@ func reportInvalidation(cause: int, terminating: int, s: ReplicationSlot, oldest
         if (ex == 1) { unit = " byte."; }
         detail = "The slot's restart_lsn " + lsnOut(s.restart_lsn) + " exceeds the limit by " + ex.to_string() + unit;
         hint = "You might need to increase \"max_slot_wal_keep_size\".";
+    } else if (cause == RS_INVAL_HORIZON) {
+        detail = "The slot conflicted with xid horizon " + horizon.to_string() + ".";
     } else if (cause == RS_INVAL_WAL_LEVEL) {
         detail = "Logical decoding on standby requires the primary server to either set \"wal_level\" >= \"logical\" " +
             "or have at least one logical slot when \"wal_level\" = \"replica\".";
@@ -713,12 +730,16 @@ func reportInvalidation(cause: int, terminating: int, s: ReplicationSlot, oldest
     if (terminating != 0) {
         message = "terminating process " + terminating.to_string() + " to release replication slot \"" + s.name + "\"";
     }
-    logReport("checkpointer", ErrorData(severity = "LOG", sqlstate = "", message = message, detail = detail,
+    var who = "checkpointer";
+    if (cause == RS_INVAL_HORIZON or cause == RS_INVAL_WAL_LEVEL) { who = "startup"; }
+    logReport(who, ErrorData(severity = "LOG", sqlstate = "", message = message, detail = detail,
         hint = hint));
 }
 
-## InvalidateObsoleteReplicationSlots: whether a slot became invalid. The WAL before `oldestSegment` is to go.
-pub safe func InvalidateObsoleteReplicationSlots(causes: int, oldestSegment: int): bool {
+## InvalidateObsoleteReplicationSlots: whether a slot became invalid. The WAL before `oldestSegment` is to go,
+## or rows of the catalogs of `dbOid` that snapshots as old as `horizon` could see.
+pub safe func InvalidateObsoleteReplicationSlots(causes: int, oldestSegment: int, dbOid: int = 0,
+        horizon: int = 0): bool {
     let c = SLOT_CONTROL;
     let oldestLsn = oldestSegment * walSegmentBytes();
     let now = timestampNow();
@@ -727,16 +748,22 @@ pub safe func InvalidateObsoleteReplicationSlots(causes: int, oldestSegment: int
     for (slot in c.slots) {
         var s = slot;
         if (s.invalidated != RS_INVAL_NONE) { continue; }
-        let cause = invalidationCause(causes, slot, oldestLsn, now);
+        let cause = invalidationCause(causes, slot, oldestLsn, now, dbOid, horizon);
         if (cause == RS_INVAL_NONE) { continue; }
         # pg_upgrade copies the logical slots of this cluster
         if (s.isLogical() and isBinaryUpgrade()) { continue; }
         if (s.active_pid != 0) {
-            reportInvalidation(cause, s.active_pid, slot, oldestLsn, now);
-            terminateByPostmaster(s.active_pid);
+            if (s.signaledPid == s.active_pid) { continue; }
+            s.signaledPid = s.active_pid;
+            reportInvalidation(cause, s.active_pid, slot, oldestLsn, now, horizon);
+            if (cause == RS_INVAL_HORIZON or cause == RS_INVAL_WAL_LEVEL) {
+                signalRecoveryConflict(s.active_pid, RECOVERY_CONFLICT_LOGICALSLOT);
+            } else {
+                terminateByPostmaster(s.active_pid);
+            }
             continue;
         }
-        reportInvalidation(cause, 0, slot, oldestLsn, now);
+        reportInvalidation(cause, 0, slot, oldestLsn, now, horizon);
         s.invalidated = cause;
         if (cause == RS_INVAL_WAL_REMOVED) {
             s.restart_lsn = 0;
@@ -753,6 +780,24 @@ pub safe func InvalidateObsoleteReplicationSlots(causes: int, oldestSegment: int
     }
     if (logical and not validLogicalSlots()) { RequestDisableLogicalDecoding(); }
     return any;
+}
+
+## The replay of the WAL makes slots invalid: whether no session uses one of them (any more).
+pub safe func InvalidateSlotsInReplay(cause: int, dbOid: int, horizon: int): bool {
+    InvalidateObsoleteReplicationSlots(cause, 0, dbOid, horizon);
+    let c = SLOT_CONTROL;
+    for (s in c.slots) {
+        if (s.active_pid == 0 or s.invalidated != RS_INVAL_NONE) { continue; }
+        if (invalidationCause(cause, s, 0, 0, dbOid, horizon) != RS_INVAL_NONE) { return false; }
+    }
+    return true;
+}
+
+## How far logical decoding may read: GetFlushRecPtr, or GetXLogReplayRecPtr during recovery.
+pub func DecodableWalEnd(): int {
+    let rs = recoveryState();
+    if (rs.active) { return rs.replayed; }
+    return xlogShared().stream.flushedLsn;
 }
 
 ## Whether a session uses a slot that needs WAL before `oldestSegment`: that WAL cannot go yet.
