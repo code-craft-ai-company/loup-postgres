@@ -78,3 +78,12 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 
 ## Next
 - Build natively, then the suites above that are "fixed since"; recovery 040 without its pg_stat_* checks.
+
+## Build b27 (a9cd07b)
+
+- The crash at the end of a session is gone; connecting takes 11-16 ms with up to 1800 sessions (was 41 ms and rising).
+- test_decoding: only rewrite (8, by design), stats (pgstat) and stream (4, fixed after the build) differ;
+  postgres_fdw and dblink show only gaps of waves 14o, 14p and 14q; recovery 035 passes.
+- Found on it and fixed after: index locks of scans and ANALYZE as pg_locks shows them, a batch of rows for a foreign
+  table is sent before another node's BEFORE ROW trigger runs, the record of a multi-row insert is streamed whole, the
+  statement that PL/pgSQL names for a timeout, SQLSTATE and LOCATION of pg_hba.conf errors, StartTLS over ldaps.
