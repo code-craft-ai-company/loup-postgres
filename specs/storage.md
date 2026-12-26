@@ -208,4 +208,4 @@ The tests compare these rows with the reference (`tests/unit/tcop/tables_test.lp
 ## Not yet
 
 - VACUUM: eager scanning, cost delays, GiST page deletion, the VERBOSE report for system catalogs. Autovacuum.
-- Everything persistence needs (above).
+- What persistence still lacks: specs/persistence.md.

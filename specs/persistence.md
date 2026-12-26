@@ -149,14 +149,37 @@ stops at the `recovery_target_*`. It then starts a new timeline in a new segment
 end-of-recovery checkpoint and only then removes the signal files. An interrupted recovery starts again from
 `pg_control`, which has the backup's start LSN until its BACKUP_END record was replayed.
 
-There is no hot standby, so `recovery_target_action = pause` shuts the server down at the target, as upstream does
-with `hot_standby = off`.
+With `hot_standby` on, `recovery_target_action = pause` waits at the target for `pg_wal_replay_resume()` or a promotion;
+without it the server shuts down there, as upstream does.
+
+## Standby servers and replication
+
+`standby.signal` makes the replay go on for good. `postmaster/standby_tasks.loup` runs it as a task beside the sessions,
+one record at a time (`RecoveryRun.step`), and lets read-only sessions in once the state is consistent.
+
+- Where WAL comes from: `access/transam/standby_source.loup` changes between the archive, `pg_wal` and the primary
+  (`replication/walreceiver.loup`), as upstream's WaitForWALToBecomeAvailable does.
+- Sessions that stand in the way of the replay: `storage/ipc/standby.loup`. The replay never blocks; it asks again. The
+  primary's exclusive locks are held on the standby as well. Queries are not cancelled for removed rows of system
+  catalogs, because the catalogs are not pages here (specs/catalog-store.md).
+- Replication slots, physical and logical, are `replication/slot.loup`; `replication/logical/slotsync.loup` keeps the
+  primary's failover slots on a standby. A synchronized slot takes the primary's positions as they are: the WAL describes
+  the relations itself, so no decoding is needed to get there.
+- A logical decoder reads the catalogs as of the change that it decodes from the committed catalog versions
+  (`historicCatalogs`). These are in memory: after a restart decoding starts with the current ones.
+- Primary and standby must both be this server, as the WAL format is ours. Logical replication works with a real
+  PostgreSQL on either side.
+
+## Files that nothing reads
+
+`pg_subtrans` (written at checkpoints) and `pg_snapshots` (exported snapshots) have upstream's names and contents for
+those who look; the server itself works from memory.
 
 ## Not done
 
-Standby mode (`standby.signal` is refused; E13.1), `archive_library`, the `recovery_target_*` functions of hot standby, a walwriter, `wal_compression`; the
-sizes `pg_relation_size` gives for system catalogs restart from initdb's; temporary relations of sessions cut off by a
-shutdown keep their catalog rows.
+A walwriter, `wal_compression`, reading the WAL ahead of the replay (`recovery_prefetch`); the sizes `pg_relation_size`
+gives for system catalogs restart from initdb's; temporary relations of sessions cut off by a shutdown keep their
+catalog rows.
 
 ## WAL summaries (E06.6)
 
@@ -169,8 +192,8 @@ relations a transaction's end removes, and from CREATE and DROP DATABASE. WAL th
 
 Differences: without an earlier summary the summarizer starts at the last checkpoint, not at the oldest segment; after
 a switch to a new timeline the end of the old one is not summarized; `pg_get_wal_summarizer_state()` gives the
-server's own pid. System catalogs do not appear, because their changes are not page changes here. Incremental backup
-(`BASE_BACKUP INCREMENTAL`, `pg_combinebackup`) waits for the replication protocol.
+server's own pid. System catalogs do not appear, because their changes are not page changes here. Incremental
+backups (`BASE_BACKUP INCREMENTAL`) use the summaries.
 
 ## Page checksums
 A page's `pd_checksum` is upstream's `pg_checksum_page` of the page and its block number. Only `md.loup` knows it: it is

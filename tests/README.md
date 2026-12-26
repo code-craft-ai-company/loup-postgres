@@ -339,6 +339,38 @@ statements give the same result with any plan (checked against the reference its
 receive functions (`recv`) and sequences of broken protocol messages (`messages`). The answers, errors with all their
 fields included, must be the reference's, and the server must go on serving.
 
+## Statement trees and error locations against a reference server
+
+- `python3 -I tests/harness/tools/diff_trees.py REFPORT LOUPPORT raw|parse|rewritten|plan OUTDIR FILE.sql...` runs SQL
+  files on both servers with `debug_print_*` and compares every printed tree, without location fields. Set
+  `PG_ABS_SRCDIR` for upstream's regression files.
+- `python3 -I tests/harness/tools/diff_locations.py REFPORT LOUPPORT OUT FILE.sql...` does the same for the SQLSTATE and
+  LOCATION of every message.
+
+A server on a data directory (`-D`) refuses to run as root, as upstream's does: the scripts that start one switch to
+another user.
+
+## Lints
+
+They need no build and take a few seconds each (`python3 -I tools/lint/NAME`; no output: nothing found). Run them before a
+native build: most stand for a mistake that `loup check` accepts and that shows only after half an hour, or in the
+running server.
+
+| Lint | Finds |
+|---|---|
+| `error_locations.py --check` | an error whose file, line or function is not upstream's |
+| `import_cycles.py` | import cycles, which break name binding |
+| `enum_cases.py` | an enum case that the enum does not have |
+| `multiline_strings.py` | a string literal over several lines |
+| `uninitialised_vars.py` | an object, list or Option local without a value: it leaks |
+| `option_default_lists.py` | `opt ?? []` stored or returned: its elements are freed |
+| `slice_enumerate.py` | `enumerate()` of an untyped slice: no native lowering |
+| `dict_loans.py` | an object used after its dictionary entry went away |
+| `struct_loop_push.py` | the loop variable of a loop over stored structs pushed onto a list |
+| `default_arg_names.py` | a function with default arguments that shares its name with one of another module |
+
+`tools/leakcheck/dupfuncs.py` lists all top-level functions of the same name.
+
 ## Failing and idle sessions
 
 - `python3 -I tests/native/session_failure.py PORT [USER [DATABASE]]` (E01.5): four sessions work without a pause while
