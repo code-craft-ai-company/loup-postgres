@@ -24,7 +24,7 @@ So one physical record format serves every access method: no resource manager ne
 | `PG_VERSION`, `postgresql.conf`, `postgresql.auto.conf`, `pg_hba.conf`, `postmaster.pid`, `postmaster.opts` | as upstream |
 | `global/pg_control` | system identifier, state, last checkpoint and its redo LSN, counters, CRC; replaced by write-temporary, fsync, rename |
 | `base/<db>/<relfilenode>[_fsm\|_vm\|_init][.N]`, `global/...` | relation pages, 1 GB segments |
-| `pg_catalog/<database>-<version>` | one database's catalog version (`catalog/catcodec.loup`), written when it changed |
+| `pg_catalog/<database>-<version>` | one database's catalog version (`catalog/catcodec.loup`), written when it changed, with only the bytes of its words that are not zero (`packWords`); databases that share their catalogs, as those of initdb do until something changes in them, share the file too |
 | `pg_catalog/state-<redo LSN>` | the rest of a checkpoint: which catalog files belong to it, commit status, multixacts, prepared transactions, relation lengths, progress of the replication origins |
 | `pg_wal/<timeline><log><seg>` | segments (16 MB, or `initdb --wal-segsize`) with upstream's names |
 
