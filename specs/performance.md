@@ -18,6 +18,11 @@ Per-row work is dominated by allocating and freeing small objects and lists, not
 | pushing one byte onto a list | 11 ns |
 | writing one byte into an `io.buffer.Buffer` with the host primitive | 2 ns |
 
+Every class object that is freed goes through the program's one finalizer, which finds the class among some 3000 with a
+`switch`. Loup 1.36.1's backend lowers that to one comparison per class, one after the other: 14% of an `UPDATE`'s time.
+Loup's main has a binary search there (c8e3e39345, after 1.36.1); nothing to do here but wait for the release, and to
+free fewer objects.
+
 So on hot paths: pass the slot and read `slot.values[i]` in place, keep one work object per node, and avoid lists that
 live for one row. A `bytes` value takes 8 bytes of memory per byte.
 
@@ -31,6 +36,10 @@ live for one row. A `bytes` value takes 8 bytes of memory per byte.
   searches hash and compare integer keys the same way.
 - Columns that nobody reads are not decoded (`allowColumnSkipping`).
 - Deleting several items from an index page compacts it once.
+- A btree scan whose keys are all on the first column checks a page's first and last tuple and, when both pass, takes the
+  page as a whole (`allPass`).
+- Merge joins compare integer keys without a call; a trimmed tuplestore drops its rows 128 at a time.
+- The pins of a backend are kept in eight slots, not in a dictionary.
 
 ## Pitfall: buffers under the interpreter
 

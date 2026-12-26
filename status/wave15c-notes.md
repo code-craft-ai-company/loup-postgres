@@ -124,3 +124,20 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
   cluster is made by `postgres --initdb`).
 - `log_parser_stats` and its three relatives report; VACUUM VERBOSE, REINDEX and REPACK show CPU time and WAL.
 - 5a7077f must not be used by itself: an insert into a table with a GiST index fails there.
+
+## Builds b34, b35 (a9c1491, 763f1f2) and what they showed
+
+- Regress, each file on a fresh database (`tests/compat/regress-each-2026-12-26.txt`): 183 of 232 files without a
+  difference. What is left in the others belongs to waves 14o, 14p and 14q, except setup-only differences.
+- TAP: src/test/subscription passes but for the files that read pg_stat_* (14q) or COPY what 14p adds; initdb 001,
+  pg_dump 010, amcheck 001/002, postgres_fdw 001/010, pg_resetwal and pg_rewind 001-007, 009-011 pass.
+- **A server whose template1 was dropped lost every catalog change at the next connection**: `ensureCatalogStores` took
+  the missing template1 for a new cluster. Found by pg_dump's 011_restore.
+- The WAL summarizer stopped for good after a segment switch that left more than 8 MB behind.
+- A fast shutdown of a standby did not record how far it had replayed, so pg_rewind saw nothing to rewind.
+- A session that ended while its work waited could be resumed after it was gone: `session_failure.py` runs that.
+- Text that is not valid in the database encoding passes through text functions byte for byte (`rawText`,
+  `byteSub`); an interpreted string cannot hold it, so only native tests can show it.
+- Notices held back until the statement flushes go out before `client_min_messages` changes: upstream decides when
+  the message is raised.
+- The waits of pg_rewind 007/008 need pg_stat_replication: they were run with a Cluster.pm that sleeps instead.
