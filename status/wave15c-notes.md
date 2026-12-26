@@ -109,3 +109,18 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
   over a statement that rules turn into another opened. `tcp_*` settings now show and set the socket's own values.
 - Differences left on purpose: `pg_ndistinct`, `pg_dependencies` and `pg_mcv_list` keep a layout of our own, which a cast
   to bytea shows.
+
+## Builds of 2026-12-26 (4e1c96d, 5a7077f, a736925)
+
+- Speed: specs/performance.md has what costs time natively, the benchmark and the two rounds so far (most queries of the
+  benchmark take 40-70% of what they took; upstream is still 5 to 30 times faster).
+- REFRESH MATERIALIZED VIEW CONCURRENTLY merges with SQL as upstream does; RETURN NEXT checks row types and typmods; a
+  row's column keeps its collation.
+- Materialize under a merge join drops the rows before the mark (before, it kept them all).
+- Configuration files: a scanner after guc-file.l; every report compared with upstream on a file with 40 kinds of
+  mistakes (`tests/unit/utils/guc_reload_test.lpscr`). `include_dir` names its context lines in pg_hba.conf, too.
+- Start and recovery: 111 broken starts compared with upstream, message, SQLSTATE and LOCATION. A server on a data
+  directory refuses to run as root. `postgres --check` works; `--boot` reads its options, then ends with an error (a new
+  cluster is made by `postgres --initdb`).
+- `log_parser_stats` and its three relatives report; VACUUM VERBOSE, REINDEX and REPACK show CPU time and WAL.
+- 5a7077f must not be used by itself: an insert into a table with a GiST index fails there.
