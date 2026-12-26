@@ -152,5 +152,7 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 
 ## The next Loup release (tried from loup's main, 40808f3c49)
 
-Its front end refuses what 1.36.1 lets pass: a binding named `box`, `\{` in a string, a name imported twice. The
-sources are free of these; `tools/lint/double_imports.py` keeps them so.
+Its front end refuses what 1.36.1 lets pass: a binding named `box`, `\{` in a string, a name imported twice, an `asm`
+block in a function without `@unsafe("reason")`. The sources are free of these; `tools/lint/double_imports.py` keeps
+the imports so. Its check of what each function may write grows with the square of the program: loup-llvm needs a fix
+for it to build this server in reasonable time.
