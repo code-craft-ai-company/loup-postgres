@@ -87,3 +87,25 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 - Found on it and fixed after: index locks of scans and ANALYZE as pg_locks shows them, a batch of rows for a foreign
   table is sent before another node's BEFORE ROW trigger runs, the record of a multi-row insert is streamed whole, the
   statement that PL/pgSQL names for a timeout, SQLSTATE and LOCATION of pg_hba.conf errors, StartTLS over ldaps.
+
+## After b28 (7abf690)
+
+- Rows go to the client while the query runs; before, a result was kept whole until the end and copied again and again.
+- CREATE INDEX sorts with `Tuplesort`, whose order and duplicate errors are upstream's (ties by TID).
+- indcheckxmin and transient plans; a snapshot's horizon counts prepared transactions after a restart; a closed session
+  frees its memory (object cycles are never freed: a session must not be reachable from what it owns).
+- Settings: every enum value and check hook compared with upstream. `SET seed`, `quote_all_identifiers`, `array_nulls`,
+  `debug_print_*`, `external_pid_file`, `checkpoint_warning` and `log_lock_failures` had no effect before.
+- `tests/harness/tools/diff_locations.py` over upstream's regression files (b28): some 10,000 messages compared,
+  6 with another source location, all fixed since.
+- Still without effect: `log_startup_progress_interval`, `trace_notify` and `syslog_*`.
+
+## After b29 (87a3ef5): node trees
+
+- `tests/harness/tools/diff_trees.py` compared the parse, rewritten and plan trees of 210 of upstream's regression files.
+  Found and fixed: temporary tables were planned as parallel-safe; rules ignored `session_replication_role`; a stored rule
+  took no locks on its tables; MERGE's actions named the wrong side; a PL/pgSQL record field had its type's collation, not
+  its column's; the body of a new SQL function was not rewritten, so that errors came at the first call only; a cursor
+  over a statement that rules turn into another opened. `tcp_*` settings now show and set the socket's own values.
+- Differences left on purpose: `pg_ndistinct`, `pg_dependencies` and `pg_mcv_list` keep a layout of our own, which a cast
+  to bytea shows.

@@ -16,3 +16,11 @@ others let it.
   for that).
 - Code that must know whether others ran compares `lockBackend(pid).sleeps` before and after.
 - What upstream keeps in variables of the backend process is kept per backend here, by `MyProc().pid`.
+- Messages for the client wait in the statement's `OutBuffer` (`tcop/simple_query.loup`) and are sent when there are
+  8 kB of them, when one of them is a report, and at the end. Until the client takes them, the other sessions run. In
+  the extended protocol replies are kept in the connection (`libpq/pqcomm.loup`) until Sync, Flush, a report or 8 kB.
+- A client that is gone is noticed when a send fails or, with `client_connection_check_interval`, by asking the socket.
+  The statement then ends with "connection to client lost" (08006), as upstream's ProcessInterrupts does.
+- What functions without a session read (`quote_all_identifiers`, `array_nulls`, `debug_print_*`,
+  `extra_float_digits`) are globals of the running statement: `tcop/statement_state.loup` saves and restores them
+  around waits.
