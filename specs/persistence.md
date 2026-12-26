@@ -139,7 +139,8 @@ archiver. `archive_timeout` switches segments when something was written since t
 `pg_backup_start` switches the segment, runs a checkpoint and remembers its LSN for the session; `pg_backup_stop`
 writes a BACKUP_END record, switches the segment, writes the history file and returns the `backup_label` text. While a
 backup runs, checkpoints keep all `pg_catalog` files, because the copy may contain any of them and its recovery starts
-at the label's checkpoint, not at the one in the copied `pg_control`.
+at the label's checkpoint, not at the one in the copied `pg_control`. The backup's own start checkpoint still removes
+the older ones, which it never needs.
 
 ## Archive recovery
 
