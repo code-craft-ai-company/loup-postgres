@@ -7,7 +7,36 @@
 # The kernels may change rax, rcx, rdx, rsi, rdi, r8-r11 and every vector register; those are all the caller's to save.
 .intel_syntax noprefix
 
-#@ asmCpuFeatures() Which instructions the processor has: 1 SSE4.2 with crc32, 2 AVX2 the system saves, 4 SHA with SSSE3.
+# Sixteen words at \at with a byte in each, as sixteen bytes; uses xmm11 to xmm13.
+.macro  pack16 to, base, at
+        movdqu  \to, xmmword ptr [\base + \at]
+        movdqu  xmm11, xmmword ptr [\base + \at + 16]
+        packusdw \to, xmm11
+        movdqu  xmm11, xmmword ptr [\base + \at + 32]
+        movdqu  xmm12, xmmword ptr [\base + \at + 48]
+        packusdw xmm11, xmm12
+        packusdw \to, xmm11
+        movdqu  xmm11, xmmword ptr [\base + \at + 64]
+        movdqu  xmm12, xmmword ptr [\base + \at + 80]
+        packusdw xmm11, xmm12
+        movdqu  xmm12, xmmword ptr [\base + \at + 96]
+        movdqu  xmm13, xmmword ptr [\base + \at + 112]
+        packusdw xmm12, xmm13
+        packusdw xmm11, xmm12
+        packuswb \to, xmm11
+.endm
+# The other way: the bytes of \from, a word for each. Changes \from and xmm11.
+.macro  unpack16 from, base, at
+.irp    k, 0, 16, 32, 48, 64, 80, 96
+        pmovzxbq xmm11, \from
+        movdqu  xmmword ptr [\base + \at + \k], xmm11
+        psrldq  \from, 2
+.endr
+        pmovzxbq xmm11, \from
+        movdqu  xmmword ptr [\base + \at + 112], xmm11
+.endm
+
+#@ asmCpuFeatures() Which instructions the processor has: 1 SSE4.2 with crc32, 2 AVX2 the system saves, 4 SHA with SSSE3, 8 AES with PCLMULQDQ.
         mov     r8, rbx
         mov     eax, 1
         xor     ecx, ecx
@@ -39,7 +68,11 @@
         bt      r9d, 19
         jnc     3f
         or      r10d, 4
-3:      mov     rbx, r8
+3:      and     r9d, 0x2080202
+        cmp     r9d, 0x2080202
+        jne     4f
+        or      r10d, 8
+4:      mov     rbx, r8
         mov     eax, r10d
 
 #@ asmCrc32cWords(rdi rsi rdx) CRC-32C of rsi words at rdi, continued from rdx (not yet inverted).
@@ -138,24 +171,6 @@
         pinsrd  xmm2, dword ptr [rdi + 16], 3
 1:      movdqa  xmm9, xmm1
         movdqa  xmm10, xmm2
-.macro  pack16 to, at
-        movdqu  \to, xmmword ptr [rsi + \at]
-        movdqu  xmm11, xmmword ptr [rsi + \at + 16]
-        packusdw \to, xmm11
-        movdqu  xmm11, xmmword ptr [rsi + \at + 32]
-        movdqu  xmm12, xmmword ptr [rsi + \at + 48]
-        packusdw xmm11, xmm12
-        packusdw \to, xmm11
-        movdqu  xmm11, xmmword ptr [rsi + \at + 64]
-        movdqu  xmm12, xmmword ptr [rsi + \at + 80]
-        packusdw xmm11, xmm12
-        movdqu  xmm12, xmmword ptr [rsi + \at + 96]
-        movdqu  xmm13, xmmword ptr [rsi + \at + 112]
-        packusdw xmm12, xmm13
-        packusdw xmm11, xmm12
-        packuswb \to, xmm11
-        pshufb  \to, xmm8
-.endm
 .macro  rounds msg, at
         movdqu  xmm0, xmmword ptr [rcx + \at]
         paddd   xmm0, \msg
@@ -170,10 +185,14 @@
         paddd   \a, xmm11
         sha256msg2 \a, \d
 .endm
-        pack16  xmm3, 0
-        pack16  xmm4, 128
-        pack16  xmm5, 256
-        pack16  xmm6, 384
+        pack16  xmm3, rsi, 0
+        pshufb  xmm3, xmm8
+        pack16  xmm4, rsi, 128
+        pshufb  xmm4, xmm8
+        pack16  xmm5, rsi, 256
+        pshufb  xmm5, xmm8
+        pack16  xmm6, rsi, 384
+        pshufb  xmm6, xmm8
         rounds  xmm3, 0
         rounds  xmm4, 16
         rounds  xmm5, 32
@@ -209,3 +228,148 @@
         mov     [rdi + 48], rax
         movd    eax, xmm2
         mov     [rdi + 56], rax
+
+#@ asmAesCtr(rdi rsi rdx rcx) AES in counter mode: rdx blocks at rdi, a byte in each word, to rsi. rcx: the counter block as a number (2 words; it is left counted up), the number of rounds, a word unused, the round keys.
+        mov     rax, 0x08090a0b0c0d0e0f
+        movq    xmm14, rax
+        mov     rax, 0x0001020304050607
+        pinsrq  xmm14, rax, 1
+        mov     eax, 1
+        movd    xmm15, eax
+        movdqu  xmm10, xmmword ptr [rcx]
+        mov     r8, [rcx + 16]
+        shl     r8, 4
+        lea     r8, [rcx + r8 + 32]
+        # r8: the last round key; xmm5: the first
+        movdqu  xmm5, xmmword ptr [rcx + 32]
+        sub     rdx, 4
+        jb      3f
+1:
+.irp    r, xmm0, xmm1, xmm2, xmm3
+        movdqa  \r, xmm10
+        pshufb  \r, xmm14
+        paddd   xmm10, xmm15
+        pxor    \r, xmm5
+.endr
+        lea     r9, [rcx + 48]
+2:      movdqu  xmm4, xmmword ptr [r9]
+.irp    r, xmm0, xmm1, xmm2, xmm3
+        aesenc  \r, xmm4
+.endr
+        add     r9, 16
+        cmp     r9, r8
+        jb      2b
+        movdqu  xmm4, xmmword ptr [r8]
+        aesenclast xmm0, xmm4
+        aesenclast xmm1, xmm4
+        aesenclast xmm2, xmm4
+        aesenclast xmm3, xmm4
+        pack16  xmm4, rdi, 0
+        pxor    xmm0, xmm4
+        unpack16 xmm0, rsi, 0
+        pack16  xmm4, rdi, 128
+        pxor    xmm1, xmm4
+        unpack16 xmm1, rsi, 128
+        pack16  xmm4, rdi, 256
+        pxor    xmm2, xmm4
+        unpack16 xmm2, rsi, 256
+        pack16  xmm4, rdi, 384
+        pxor    xmm3, xmm4
+        unpack16 xmm3, rsi, 384
+        add     rdi, 512
+        add     rsi, 512
+        sub     rdx, 4
+        jae     1b
+3:      add     rdx, 4
+        jz      6f
+4:      movdqa  xmm0, xmm10
+        pshufb  xmm0, xmm14
+        paddd   xmm10, xmm15
+        pxor    xmm0, xmm5
+        lea     r9, [rcx + 48]
+5:      movdqu  xmm4, xmmword ptr [r9]
+        aesenc  xmm0, xmm4
+        add     r9, 16
+        cmp     r9, r8
+        jb      5b
+        movdqu  xmm4, xmmword ptr [r8]
+        aesenclast xmm0, xmm4
+        pack16  xmm4, rdi, 0
+        pxor    xmm0, xmm4
+        unpack16 xmm0, rsi, 0
+        add     rdi, 128
+        add     rsi, 128
+        dec     rdx
+        jnz     4b
+6:      movdqu  xmmword ptr [rcx], xmm10
+
+#@ asmGhash(rdi rsi rdx) GCM's hash of rsi blocks at rdi, a byte in each word. rdx: the hash key and the hash so far, each as a number of two words; the hash is left there.
+        mov     rax, 0x08090a0b0c0d0e0f
+        movq    xmm14, rax
+        mov     rax, 0x0001020304050607
+        pinsrq  xmm14, rax, 1
+        movdqu  xmm15, xmmword ptr [rdx]
+        movdqu  xmm0, xmmword ptr [rdx + 16]
+        test    rsi, rsi
+        jz      2f
+1:      pack16  xmm1, rdi, 0
+        pshufb  xmm1, xmm14
+        pxor    xmm0, xmm1
+        # the product, 256 bits in xmm4:xmm1
+        movdqa  xmm1, xmm0
+        pclmulqdq xmm1, xmm15, 0
+        movdqa  xmm2, xmm0
+        pclmulqdq xmm2, xmm15, 16
+        movdqa  xmm3, xmm0
+        pclmulqdq xmm3, xmm15, 1
+        movdqa  xmm4, xmm0
+        pclmulqdq xmm4, xmm15, 17
+        pxor    xmm2, xmm3
+        movdqa  xmm3, xmm2
+        pslldq  xmm3, 8
+        psrldq  xmm2, 8
+        pxor    xmm1, xmm3
+        pxor    xmm4, xmm2
+        # one bit to the left, as the bits of GCM's numbers run the other way
+        movdqa  xmm5, xmm1
+        psrld   xmm5, 31
+        movdqa  xmm6, xmm4
+        psrld   xmm6, 31
+        pslld   xmm1, 1
+        pslld   xmm4, 1
+        movdqa  xmm7, xmm5
+        psrldq  xmm7, 12
+        pslldq  xmm6, 4
+        pslldq  xmm5, 4
+        por     xmm1, xmm5
+        por     xmm4, xmm6
+        por     xmm4, xmm7
+        # modulo x^128 + x^7 + x^2 + x + 1
+        movdqa  xmm5, xmm1
+        pslld   xmm5, 31
+        movdqa  xmm6, xmm1
+        pslld   xmm6, 30
+        movdqa  xmm7, xmm1
+        pslld   xmm7, 25
+        pxor    xmm5, xmm6
+        pxor    xmm5, xmm7
+        movdqa  xmm6, xmm5
+        psrldq  xmm6, 4
+        pslldq  xmm5, 12
+        pxor    xmm1, xmm5
+        movdqa  xmm2, xmm1
+        psrld   xmm2, 1
+        movdqa  xmm3, xmm1
+        psrld   xmm3, 2
+        movdqa  xmm5, xmm1
+        psrld   xmm5, 7
+        pxor    xmm2, xmm3
+        pxor    xmm2, xmm5
+        pxor    xmm2, xmm6
+        pxor    xmm1, xmm2
+        movdqa  xmm0, xmm4
+        pxor    xmm0, xmm1
+        add     rdi, 128
+        dec     rsi
+        jnz     1b
+2:      movdqu  xmmword ptr [rdx + 16], xmm0

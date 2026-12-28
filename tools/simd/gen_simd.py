@@ -59,7 +59,7 @@ def render():
                 line = "##"
             line += " " + w
         out.append(line + "\n")
-        out.append('@unsafe("reads memory at the addresses it is given")\n')
+        out.append('@unsafe("reads and writes memory at the addresses it is given")\n')
         params = ", ".join(f"{names[i]}: uint64" for i in range(len(regs)))
         out.append(f"pub func {name}({params}): int {{\n    var ret: int = 0;\n    asm {{\n")
         for at, bs, text in assemble(prefix, body):
