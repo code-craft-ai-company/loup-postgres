@@ -368,6 +368,7 @@ running server.
 | `dict_loans.py` | an object used after its dictionary entry went away |
 | `struct_loop_push.py` | the loop variable of a loop over stored structs pushed onto a list |
 | `default_arg_names.py` | a function with default arguments that shares its name with one of another module |
+| `finalizers.py` | a method named `finalize`: the class's finalizer, which makes the compiler copy lists program-wide |
 
 `tools/leakcheck/dupfuncs.py` lists all top-level functions of the same name.
 

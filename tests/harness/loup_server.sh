@@ -24,6 +24,7 @@ case "$cmd" in
     if [ -w "$(dirname "$bin")" ] && { [ ! -f "$fp" ] || { grep -q '^harness-sha256:' "$fp" && [ "$bin" -nt "$fp" ]; }; }; then
         echo "harness-sha256:$(sha256sum "$bin" | cut -d' ' -f1)" > "$fp"
     fi
+    rm -f "$log"  # an earlier server's "ready to accept connections" is not this one's
     "$bin" -p "$port" -c TimeZone=America/Los_Angeles "$@" > "$log" 2>&1 &
     echo $! > "$pidfile"
     # Without the initdb cache next to the binary the first start bootstraps the catalog: ~25 s idle, 50+ s under load.

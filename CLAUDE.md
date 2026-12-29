@@ -139,6 +139,9 @@ The server runs for a long time, and these patterns make native code grow on eve
   good. Use a closure-free sort (catcache's sortPositionsByKeys).
 - Do not replace a list element in place (`xs[i] = v` on a list of objects leaks the old element). Build a
   new list.
+- Never name a method `finalize`: that is Loup's finalizer. It runs when the object dies, and the compiler then
+  assumes that every release in the whole program may do what it does: every `o.xs!` of an optional list field
+  copied the list and leaked the copy (`tools/lint/finalizers.py`).
 - No two top-level functions with the same name in different modules; callers can stop freeing what they
   pass or get back. Give them distinct names (`tools/leakcheck/dupfuncs.py` lists the existing ones).
 - No Loup class may take a Loup built-in type name (`Result`, `Option`, `String`, `List`, ...): it shadows the
