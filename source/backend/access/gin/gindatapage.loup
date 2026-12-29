@@ -1,0 +1,786 @@
+@mode(host.dual)
+
+# The posting trees of a GIN index: B+-trees of TIDs, for the keys whose posting list does not fit in an entry tuple.
+# Upstream: src/backend/access/gin/gindatapage.c, the parts of ginbtree.c that it uses (ginFindLeafPage,
+# ginInsertValue, ginPlaceToPage, ginFinishSplit) and ginvacuum.c (ginVacuumPostingTree, ginDeletePostingPage).
+#
+# A data page starts with its right bound (a TID, 8 bytes). A leaf page then holds compressed posting lists, the
+# segments, of at most 384 bytes each; an internal page an array of PostingItems (child block, the child's right
+# bound). The rightmost page of a level and its downlink have no bound, (0,0), which stands for infinity.
+
+from backend.access.gin.gin_private import (GinEncoded, GinInitPage, GinNewBuffer, GinPageGetFlags, GinPageSetFlags,
+    GinPageGetMaxoff, GinPageSetMaxoff, GinPageGetRightlink, GinPageSetRightlink, GinPageIsIncompleteSplit,
+    GinPageIsLeaf, GIN_DATA, GIN_DELETED, GIN_INCOMPLETE_SPLIT, InvalidBlockNumber, ginCompressPostingList, ginError,
+    ginMergeTids, ginPostingListDecode, ginPostingListDecodeInto, ginSegmentSize, ginSetIncompleteSplit);
+from backend.access.index.bulkdelete_tids import (noteIndexTid, notingIndexTids);
+from backend.access.index.predlock import (ssiCombinePage, ssiSplitPage);
+from backend.access.transam.transam import (ReadNextTransactionId);
+from backend.storage.buffer.bufmgr import (BufferGetBlockNumber, BufferGetPage, MarkBufferDirty, ReadBuffer,
+    ReleaseBuffer);
+from backend.storage.page.bufpage import (BLCKSZ, PageData, copyBytes, getU16, newPageData, pageCopyInto, setU16,
+    setU32);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.misc.injection_point import (INJECTION_POINT);
+
+const GinPostingListSegmentMaxSize: int = 384;
+const GinPostingListSegmentTargetSize: int = 256;
+const GinPostingListSegmentMinSize: int = 128;
+## (GinPostingListSegmentMaxSize - 2) / 6
+const MinTuplesPerSegment: int = 63;
+## The right bound: PageGetContents
+const RIGHT_BOUND: int = 24;
+## GinDataPageGetData
+const DATA_START: int = 32;
+const GinDataPageMaxDataSize: int = 8152;
+## sizeof(PostingItem)
+const POSTING_ITEM_SIZE: int = 10;
+const PD_LOWER: int = 12;
+const PD_PRUNE_XID: int = 20;
+const DATA_LEAF: int = 131;
+
+# ---------------------------------------------------------------- pages
+
+func getTid(p: PageData, at: int): int {
+    return (((getU16(p, at) << 16) | getU16(p, at + 2)) << 16) | getU16(p, at + 4);
+}
+
+func setTid(edits p: PageData, at: int, tid: int): void {
+    setU16(edits: p, at, (tid >> 32) & 65535);
+    setU16(edits: p, at + 2, (tid >> 16) & 65535);
+    setU16(edits: p, at + 4, tid & 65535);
+}
+
+## GinDataPageGetRightBound
+pub func ginDataRightBound(p: PageData): int { return getTid(p, RIGHT_BOUND); }
+
+func setDataSize(edits p: PageData, size: int): void { setU16(edits: p, PD_LOWER, size + DATA_START); }
+
+func postingItemPos(off: int): int { return DATA_START + (off - 1) * POSTING_ITEM_SIZE; }
+
+## The child and the key of PostingItem `off` of an internal page.
+pub func ginPostingItemBlock(p: PageData, off: int): int {
+    let at = postingItemPos(off);
+    return (getU16(p, at) << 16) | getU16(p, at + 2);
+}
+pub func ginPostingItemKey(p: PageData, off: int): int { return getTid(p, postingItemPos(off) + 4); }
+
+func setItemBlock(edits p: PageData, off: int, blkno: int): void {
+    let at = postingItemPos(off);
+    setU16(edits: p, at, blkno >> 16);
+    setU16(edits: p, at + 2, blkno & 65535);
+}
+
+## GinDataPageAddPostingItem
+func addPostingItem(edits p: PageData, off: int, blkno: int, key: int): void {
+    let maxoff = GinPageGetMaxoff(p);
+    for (var i = maxoff; i >= off; i = i - 1) {
+        setItemBlock(edits: p, i + 1, ginPostingItemBlock(p, i));
+        setTid(edits: p, postingItemPos(i + 1) + 4, ginPostingItemKey(p, i));
+    }
+    setItemBlock(edits: p, off, blkno);
+    setTid(edits: p, postingItemPos(off) + 4, key);
+    GinPageSetMaxoff(edits: p, maxoff + 1);
+    setDataSize(edits: p, (maxoff + 1) * POSTING_ITEM_SIZE);
+}
+
+## GinPageDeletePostingItem
+func deletePostingItem(edits p: PageData, off: int): void {
+    let maxoff = GinPageGetMaxoff(p);
+    for (var i = off; i < maxoff; i = i + 1) {
+        setItemBlock(edits: p, i, ginPostingItemBlock(p, i + 1));
+        setTid(edits: p, postingItemPos(i) + 4, ginPostingItemKey(p, i + 1));
+    }
+    GinPageSetMaxoff(edits: p, maxoff - 1);
+    setDataSize(edits: p, (maxoff - 1) * POSTING_ITEM_SIZE);
+}
+
+## The TIDs of leaf page `p` (GinDataLeafPageGetItems).
+pub safe func ginDataPageTids(p: PageData): list[int] {
+    var out: list[int] = [];
+    dataPageTidsInto(p, edits: out);
+    return out;
+}
+
+safe func dataPageTidsInto(p: PageData, edits out: list[int]): void {
+    let end = getU16(p, PD_LOWER);
+    var at = DATA_START;
+    while (at < end) {
+        ginPostingListDecodeInto(p, at, edits: out);
+        at = at + ginSegmentSize(p, at);
+    }
+}
+
+# ---------------------------------------------------------------- disassembled leaf pages
+
+## leafSegmentInfo. The compressed form is in the page (`at` >= 0) or in `bytes`; `size` 0: there is none yet.
+class LeafSegment {
+    pub var at: int = -1;
+    pub var size: int = 0;
+    pub var bytes: list[int] = [];
+    ## The items, when `decoded`
+    pub var items: list[int] = [];
+    pub var decoded: bool = false;
+    pub var first: int = 0;
+    ## The last item of a segment compressed here, 0: not known
+    pub var last: int = 0;
+
+    pub func constructor() { }
+}
+
+## disassembledLeaf after leafRepackItems: segments [0, nleft) go to the left page, the others to the right one.
+class RepackedLeaf {
+    pub var segs: list[LeafSegment] = [];
+    pub var needsplit: bool = false;
+    pub var nleft: int = 0;
+    pub var lsize: int = 0;
+    pub var rsize: int = 0;
+    ## The first item that did not fit, 0: all did
+    pub var remaining: int = 0;
+
+    pub func constructor() { }
+
+    ## Takes a compressed segment; false when both pages are full.
+    pub safe modifier func place(seg: LeafSegment): bool {
+        var used = self.lsize;
+        if (self.needsplit) { used = self.rsize; }
+        if (used + seg.size > GinDataPageMaxDataSize) {
+            if (self.needsplit) {
+                self.remaining = seg.first;
+                return false;
+            }
+            self.needsplit = true;
+            self.nleft = self.segs.length();
+            used = 0;
+        }
+        self.segs.push(seg);
+        if (self.needsplit) { self.rsize = used + seg.size; } else { self.lsize = used + seg.size; }
+        return true;
+    }
+}
+
+safe func disassembleLeaf(p: PageData): list[LeafSegment] {
+    var out: list[LeafSegment] = [];
+    let end = getU16(p, PD_LOWER);
+    var at = DATA_START;
+    while (at < end) {
+        var seg = LeafSegment();
+        seg.at = at;
+        seg.size = ginSegmentSize(p, at);
+        seg.first = getTid(p, at);
+        out.push(seg);
+        at = at + seg.size;
+    }
+    return out;
+}
+
+safe func decodeSegment(p: PageData, s: LeafSegment): void {
+    if (s.decoded) { return; }
+    var seg = s;
+    seg.items = ginPostingListDecode(p, seg.at);
+    seg.decoded = true;
+}
+
+## A new segment for the items; it will be compressed.
+safe func newSegment(items: list[int]): LeafSegment {
+    var seg = LeafSegment();
+    seg.items = items;
+    seg.decoded = true;
+    seg.first = items[0];
+    return seg;
+}
+
+## A compressed segment of `items` from `start` on, as many as fit in `maxsize` bytes.
+safe func compressedSegment(items: list[int], start: int, maxsize: int, edits count: list[int]): LeafSegment {
+    let enc: GinEncoded = ginCompressPostingList(items, start, maxsize);
+    var seg = LeafSegment();
+    seg.bytes = enc.bytes;
+    seg.size = enc.bytes.length();
+    seg.first = items[start];
+    seg.last = items[start + enc.nwritten - 1];
+    count[0] = enc.nwritten;
+    return seg;
+}
+
+## addItemsToLeaf: distributes items [start, to) of `tids`, which all belong to the page, to the segments. False when
+## all of them were there.
+safe func addItemsToLeaf(p: PageData, edits segs: list[LeafSegment], tids: list[int], start: int, to: int): bool {
+    if (segs.length() == 0) {
+        segs.push(newSegment(tids.slice(start, to)));
+        return true;
+    }
+    var modified = false;
+    var at = start;
+    let nsegs = segs.length();
+    for (var k = 0; k < nsegs and at < to; k = k + 1) {
+        let isLast = k == nsegs - 1;
+        var upto = to;
+        if (not isLast) {
+            let nextSeg: LeafSegment = segs[k + 1];
+            let bound = nextSeg.first;
+            upto = at;
+            while (upto < to and tids[upto] < bound) { upto = upto + 1; }
+        }
+        if (upto == at) { continue; }
+        var cur: LeafSegment = segs[k];
+        decodeSegment(p, cur);
+        let n = cur.items.length();
+        let added = tids.slice(at, upto);
+        # Appending to the page: the last segment does not grow past the target size
+        if (isLast and cur.items[n - 1] < added[0] and cur.size >= GinPostingListSegmentTargetSize) {
+            segs.push(newSegment(added));
+            return true;
+        }
+        let merged = ginMergeTids(cur.items, added);
+        if (merged.length() != n) {
+            cur.first = merged[0];
+            cur.items = merged;
+            cur.size = 0;
+            cur.at = -1;
+            modified = true;
+        }
+        at = upto;
+    }
+    return modified;
+}
+
+## leafRepackItems: compresses the changed segments, splits those that are too large, joins those that are too small
+## with the next one, and divides them between two pages when one is not enough.
+safe func leafRepackItems(p: PageData, segs: list[LeafSegment]): RepackedLeaf {
+    var leaf = RepackedLeaf();
+    let n = segs.length();
+    var count = [0];
+    for (var k = 0; k < n; k = k + 1) {
+        var seg: LeafSegment = segs[k];
+        if (seg.size == 0) {
+            let items = seg.items;
+            let total = items.length();
+            var start = 0;
+            var done = seg;
+            while (true) {
+                var packed = 0;
+                if (total - start <= GinPostingListSegmentMaxSize) {
+                    done = compressedSegment(items, start, GinPostingListSegmentMaxSize, edits: count);
+                    packed = count[0];
+                }
+                if (packed == total - start) { break; }
+                # Too large: one of the target size, and the rest in new ones
+                let full = compressedSegment(items, start, GinPostingListSegmentTargetSize, edits: count);
+                start = start + count[0];
+                if (not leaf.place(full)) { return leaf; }
+            }
+            if (done.size < GinPostingListSegmentMinSize and k < n - 1) {
+                var small = items;
+                if (start > 0) { small = items.slice(start, total); }
+                joinWithNext(p, small, segs[k + 1]);
+                continue;
+            }
+            if (not leaf.place(done)) { return leaf; }
+            continue;
+        }
+        if (seg.size < GinPostingListSegmentMinSize and k < n - 1) {
+            decodeSegment(p, seg);
+            joinWithNext(p, seg.items, segs[k + 1]);
+            continue;
+        }
+        if (not leaf.place(seg)) { return leaf; }
+    }
+    if (not leaf.needsplit) { leaf.nleft = leaf.segs.length(); }
+    return leaf;
+}
+
+safe func joinWithNext(p: PageData, items: list[int], next0: LeafSegment): void {
+    decodeSegment(p, next0);
+    var next = next0;
+    let joined = ginMergeTids(items, next.items);
+    next.items = joined;
+    next.first = joined[0];
+    next.size = 0;
+    next.at = -1;
+}
+
+## The last item of a compressed segment.
+safe func segmentLastTid(p: PageData, seg: LeafSegment): int {
+    if (seg.last != 0) { return seg.last; }
+    decodeSegment(p, seg);
+    return seg.items[seg.items.length() - 1];
+}
+
+## Writes a compressed segment, which may still be in `old`, to `p`.
+safe func putPostingSegment(edits p: PageData, at: int, old: PageData, seg: LeafSegment): void {
+    if (seg.at >= 0) {
+        copyBytes(edits: p, at, old, seg.at, seg.size);
+        return;
+    }
+    let b = seg.bytes;
+    for (var i = 0; i < seg.size; i = i + 2) { setU16(edits: p, at + i, b[i] | (b[i + 1] << 8)); }
+}
+
+## dataPlaceToPageLeafRecompress: the segments go back to their page.
+safe func rewriteLeaf(edits p: PageData, segs: list[LeafSegment]): void {
+    # those before the first change stay where they are
+    var at = DATA_START;
+    var k = 0;
+    let n = segs.length();
+    while (k < n) {
+        let seg: LeafSegment = segs[k];
+        if (seg.at != at) { break; }
+        at = at + seg.size;
+        k = k + 1;
+    }
+    if (k < n) {
+        var old = newPageData();
+        pageCopyInto(edits: old, p);
+        while (k < n) {
+            let seg: LeafSegment = segs[k];
+            putPostingSegment(edits: p, at, old, seg);
+            at = at + seg.size;
+            k = k + 1;
+        }
+    }
+    setU16(edits: p, PD_LOWER, at);
+}
+
+## A new leaf page with segments [start, to) of `leaf`, whose unchanged ones are in `old`.
+safe func splitLeafPage(old: PageData, leaf: RepackedLeaf, start: int, to: int, bound: int): PageData {
+    var p = newPageData();
+    GinInitPage(edits: p, DATA_LEAF);
+    var at = DATA_START;
+    for (var k = start; k < to; k = k + 1) {
+        let seg: LeafSegment = leaf.segs[k];
+        putPostingSegment(edits: p, at, old, seg);
+        at = at + seg.size;
+    }
+    setU16(edits: p, PD_LOWER, at);
+    setTid(edits: p, RIGHT_BOUND, bound);
+    return p;
+}
+
+# ---------------------------------------------------------------- the tree
+
+## dataLocateItem: the offset of the downlink that leads to `tid` (the last one stands for infinity).
+func locateItem(p: PageData, tid: int): int {
+    var lo = 1;
+    var hi = GinPageGetMaxoff(p);
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (tid > ginPostingItemKey(p, mid)) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+## ginFindLeafPage for an insertion of `tid`: the blocks from the root to the leaf. Interrupted splits on the way are
+## finished first.
+safe func findLeafForInsert(index: Relation, root: int, tid: int, isBuild: bool): list[int] {
+    var path = [root];
+    while (true) {
+        let level = path.length() - 1;
+        let buf = ReadBuffer(index.br, path[level]);
+        let p = BufferGetPage(buf);
+        let incomplete = GinPageIsIncompleteSplit(p);
+        let leaf = GinPageIsLeaf(p);
+        var child = 0;
+        if (not leaf) { child = ginPostingItemBlock(p, locateItem(p, tid)); }
+        ReleaseBuffer(buf);
+        if (incomplete) {
+            # ginFinishOldSplit; then look again, as pages of the path may have been split
+            INJECTION_POINT("gin-finish-incomplete-split");
+            finishDataSplit(index, path, level, isBuild);
+            path = [root];
+            continue;
+        }
+        if (leaf) { return path; }
+        path.push(child);
+    }
+    return path;
+}
+
+## ginPlaceToPage for a split: page path[level] becomes `left0` and `right0`, a new page. The new page's downlink, one
+## level up, completes the split. `child`: the page whose split is complete with this one.
+safe func splitDataPage(index: Relation, path: list[int], level: int, left0: PageData, right0: PageData, child: int,
+        isBuild: bool): void {
+    let blkno = path[level];
+    var left = left0;
+    var right = right0;
+    let leaf = GinPageIsLeaf(left);
+    let buf = ReadBuffer(index.br, blkno);
+    var p = BufferGetPage(buf);
+    let rbuf = GinNewBuffer(index);
+    let rblk = BufferGetBlockNumber(rbuf);
+    var rp = BufferGetPage(rbuf);
+    if (level == 0) {
+        let lbuf = GinNewBuffer(index);
+        let lblk = BufferGetBlockNumber(lbuf);
+        var lp = BufferGetPage(lbuf);
+        GinPageSetRightlink(edits: left, rblk);
+        pageCopyInto(edits: lp, left);
+        pageCopyInto(edits: rp, right);
+        # ginDataFillRoot
+        GinInitPage(edits: p, GIN_DATA);
+        setTid(edits: p, RIGHT_BOUND, 0);
+        addPostingItem(edits: p, 1, lblk, ginDataRightBound(left));
+        addPostingItem(edits: p, 2, rblk, ginDataRightBound(right));
+        MarkBufferDirty(lbuf);
+        MarkBufferDirty(rbuf);
+        MarkBufferDirty(buf);
+        ReleaseBuffer(lbuf);
+        ReleaseBuffer(rbuf);
+        ReleaseBuffer(buf);
+        if (leaf) {
+            ssiSplitPage(index, blkno, lblk);
+            ssiSplitPage(index, blkno, rblk);
+        }
+        if (child != InvalidBlockNumber) { ginSetIncompleteSplit(index, child, false); }
+        return;
+    }
+    GinPageSetRightlink(edits: right, GinPageGetRightlink(p));
+    GinPageSetRightlink(edits: left, rblk);
+    GinPageSetFlags(edits: left, GinPageGetFlags(left) | GIN_INCOMPLETE_SPLIT);
+    pageCopyInto(edits: rp, right);
+    pageCopyInto(edits: p, left);
+    MarkBufferDirty(rbuf);
+    MarkBufferDirty(buf);
+    ReleaseBuffer(rbuf);
+    ReleaseBuffer(buf);
+    if (leaf) { ssiSplitPage(index, blkno, rblk); }
+    if (child != InvalidBlockNumber) { ginSetIncompleteSplit(index, child, false); }
+    finishDataSplit(index, path, level, isBuild);
+}
+
+## ginFinishSplit: puts the downlink for the page on the right of path[level] into the parent.
+safe func finishDataSplit(index: Relation, path: list[int], level: int, isBuild: bool): void {
+    let blkno = path[level];
+    let buf = ReadBuffer(index.br, blkno);
+    let p = BufferGetPage(buf);
+    let bound = ginDataRightBound(p);
+    let rblk = GinPageGetRightlink(p);
+    let leaf = GinPageIsLeaf(p);
+    ReleaseBuffer(buf);
+    if (leaf) {
+        INJECTION_POINT("gin-leave-leaf-split-incomplete");
+    } else {
+        INJECTION_POINT("gin-leave-internal-split-incomplete");
+    }
+    let pbuf = ReadBuffer(index.br, path[level - 1]);
+    var pp = BufferGetPage(pbuf);
+    let nitems = GinPageGetMaxoff(pp);
+    var off = 1;
+    while (off <= nitems and ginPostingItemBlock(pp, off) != blkno) { off = off + 1; }
+    if (off > nitems) {
+        ReleaseBuffer(pbuf);
+        throw ginError("Lost path", "ginbtree.c", 256, "ginFindParents");
+    }
+    if (GinDataPageMaxDataSize - nitems * POSTING_ITEM_SIZE >= POSTING_ITEM_SIZE) {
+        # dataExecPlaceToPageInternal
+        setItemBlock(edits: pp, off, rblk);
+        addPostingItem(edits: pp, off, blkno, bound);
+        MarkBufferDirty(pbuf);
+        ReleaseBuffer(pbuf);
+        ginSetIncompleteSplit(index, blkno, false);
+        return;
+    }
+    # dataSplitPageInternal
+    let total = nitems + 1;
+    var separator = total / 2;
+    if (isBuild and GinPageGetRightlink(pp) == InvalidBlockNumber) {
+        separator = GinDataPageMaxDataSize / POSTING_ITEM_SIZE;
+    }
+    var left = newPageData();
+    var right = newPageData();
+    GinInitPage(edits: left, GIN_DATA);
+    GinInitPage(edits: right, GIN_DATA);
+    for (var i = 1; i <= total; i = i + 1) {
+        var block = blkno;
+        var key = bound;
+        if (i < off) {
+            block = ginPostingItemBlock(pp, i);
+            key = ginPostingItemKey(pp, i);
+        } else if (i > off) {
+            block = ginPostingItemBlock(pp, i - 1);
+            if (i == off + 1) { block = rblk; }
+            key = ginPostingItemKey(pp, i - 1);
+        }
+        if (i <= separator) {
+            addPostingItem(edits: left, i, block, key);
+        } else {
+            addPostingItem(edits: right, i - separator, block, key);
+        }
+    }
+    setTid(edits: left, RIGHT_BOUND, ginPostingItemKey(left, separator));
+    setTid(edits: right, RIGHT_BOUND, ginDataRightBound(pp));
+    ReleaseBuffer(pbuf);
+    splitDataPage(index, path, level - 1, left, right, blkno, isBuild);
+}
+
+## dataBeginPlaceToPageLeaf and dataExecPlaceToPageLeaf: puts tids[cur..] on the leaf at the end of `path`, as many as
+## belong there and fit after a split. Returns how many are done.
+safe func placeToLeaf(index: Relation, path: list[int], tids: list[int], cur: int, isBuild: bool): int {
+    let blkno = path[path.length() - 1];
+    let buf = ReadBuffer(index.br, blkno);
+    var p = BufferGetPage(buf);
+    let rbound = ginDataRightBound(p);
+    var maxitems = tids.length() - cur;
+    if (GinPageGetRightlink(p) != InvalidBlockNumber) {
+        var i = 0;
+        while (i < maxitems and tids[cur + i] <= rbound) { i = i + 1; }
+        maxitems = i;
+    }
+    var segs = disassembleLeaf(p);
+    var append = true;
+    var maxOldItem = 0;
+    if (segs.length() > 0) {
+        maxOldItem = segmentLastTid(p, segs[segs.length() - 1]);
+        append = tids[cur] >= maxOldItem;
+    }
+    let freespace = BLCKSZ - 8 - getU16(p, PD_LOWER);
+    var room = freespace + GinDataPageMaxDataSize;
+    if (not append) {
+        room = (freespace / GinPostingListSegmentMaxSize + GinDataPageMaxDataSize / GinPostingListSegmentMaxSize) *
+            MinTuplesPerSegment;
+    }
+    if (maxitems > room) { maxitems = room; }
+    if (not addItemsToLeaf(p, edits: segs, tids, cur, cur + maxitems)) {
+        ReleaseBuffer(buf);
+        return maxitems;
+    }
+    var leaf = leafRepackItems(p, segs);
+    if (leaf.remaining != 0) {
+        if (not append or maxOldItem >= leaf.remaining) {
+            ReleaseBuffer(buf);
+            throw ginError("could not split GIN page; all old items didn't fit", "gindatapage.c", 580,
+                "dataBeginPlaceToPageLeaf");
+        }
+        var i = 0;
+        while (i < maxitems and tids[cur + i] < leaf.remaining) { i = i + 1; }
+        if (i == 0) {
+            ReleaseBuffer(buf);
+            throw ginError("could not split GIN page; no new items fit", "gindatapage.c", 589,
+                "dataBeginPlaceToPageLeaf");
+        }
+        maxitems = i;
+    }
+    if (not leaf.needsplit) {
+        rewriteLeaf(edits: p, leaf.segs);
+        MarkBufferDirty(buf);
+        ReleaseBuffer(buf);
+        return maxitems;
+    }
+    # The left page is full now, which is right for a build. Otherwise the pages share the segments, or the left one
+    # gets 3/4 when the TIDs come in order.
+    if (not isBuild) {
+        while (leaf.nleft > 1) {
+            let seg: LeafSegment = leaf.segs[leaf.nleft - 1];
+            let size = seg.size;
+            if (leaf.lsize - size < leaf.rsize + size) { break; }
+            if (append and leaf.lsize - size < BLCKSZ * 3 / 4) { break; }
+            leaf.lsize = leaf.lsize - size;
+            leaf.rsize = leaf.rsize + size;
+            leaf.nleft = leaf.nleft - 1;
+        }
+    }
+    let lbound = segmentLastTid(p, leaf.segs[leaf.nleft - 1]);
+    let left = splitLeafPage(p, leaf, 0, leaf.nleft, lbound);
+    let right = splitLeafPage(p, leaf, leaf.nleft, leaf.segs.length(), rbound);
+    ReleaseBuffer(buf);
+    splitDataPage(index, path, path.length() - 1, left, right, InvalidBlockNumber, isBuild);
+    return maxitems;
+}
+
+## ginInsertItemPointers: adds tids[start..] (ascending) to the posting tree at `root`.
+pub safe func ginInsertItemPointers(index: Relation, root: int, tids: list[int], start: int, isBuild: bool): void {
+    var cur = start;
+    let n = tids.length();
+    while (cur < n) {
+        let path = findLeafForInsert(index, root, tids[cur], isBuild);
+        cur = cur + placeToLeaf(index, path, tids, cur, isBuild);
+    }
+}
+
+## createPostingTree: a new posting tree of `tids` (ascending); its root block.
+pub safe func createPostingTree(index: Relation, tids: list[int], isBuild: bool): int {
+    let buf = GinNewBuffer(index);
+    let blkno = BufferGetBlockNumber(buf);
+    var p = BufferGetPage(buf);
+    GinInitPage(edits: p, DATA_LEAF);
+    setTid(edits: p, RIGHT_BOUND, 0);
+    let n = tids.length();
+    var count = [0];
+    var done = 0;
+    var at = DATA_START;
+    let none = PageData(0);
+    while (done < n) {
+        let seg = compressedSegment(tids, done, GinPostingListSegmentMaxSize, edits: count);
+        if (at - DATA_START + seg.size > GinDataPageMaxDataSize) { break; }
+        putPostingSegment(edits: p, at, none, seg);
+        at = at + seg.size;
+        done = done + count[0];
+    }
+    setU16(edits: p, PD_LOWER, at);
+    MarkBufferDirty(buf);
+    ReleaseBuffer(buf);
+    if (done < n) { ginInsertItemPointers(index, blkno, tids, done, isBuild); }
+    return blkno;
+}
+
+# ---------------------------------------------------------------- reading
+
+## The leftmost leaf page of the posting tree at `root` (ginScanBeginPostingTree).
+pub safe func ginPostingTreeLeftmost(index: Relation, root: int): int {
+    var blkno = root;
+    while (true) {
+        let buf = ReadBuffer(index.br, blkno);
+        let p = BufferGetPage(buf);
+        var child = InvalidBlockNumber;
+        if (not GinPageIsLeaf(p)) { child = ginPostingItemBlock(p, 1); }
+        ReleaseBuffer(buf);
+        if (child == InvalidBlockNumber) { return blkno; }
+        blkno = child;
+    }
+    return blkno;
+}
+
+## The TIDs of the posting tree at `root`.
+pub safe func ginReadPostingTree(index: Relation, root: int): list[int] {
+    var out: list[int] = [];
+    var blkno = ginPostingTreeLeftmost(index, root);
+    while (blkno != InvalidBlockNumber) {
+        let buf = ReadBuffer(index.br, blkno);
+        let p = BufferGetPage(buf);
+        dataPageTidsInto(p, edits: out);
+        blkno = GinPageGetRightlink(p);
+        ReleaseBuffer(buf);
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------- vacuum
+
+## The TIDs of `a` not in `dead` (both ascending).
+pub safe func ginTidsMinus(a: list[int], dead: list[int]): list[int] {
+    var out: list[int] = [];
+    var j = 0;
+    let nd = dead.length();
+    let noting = notingIndexTids();
+    for (t in a) {
+        if (noting) { noteIndexTid(t); }
+        while (j < nd and dead[j] < t) { j = j + 1; }
+        if (j < nd and dead[j] == t) { continue; }
+        out.push(t);
+    }
+    return out;
+}
+
+## What VACUUM of a posting tree did, and where it is.
+pub class PostingTreeVacuum {
+    pub let index: Relation;
+    pub var removed: int = 0;
+    pub var pagesDeleted: int = 0;
+    ## Per level, the page on the left of the one being visited (DataPageDeleteStack.leftBuffer)
+    pub var leftOf: list[int] = [];
+
+    pub func constructor(index: Relation) { self.index = index; }
+
+    ## ginVacuumPostingTreeLeaf: whether the page is empty now.
+    safe modifier func vacuumLeaf(edits p: PageData, dead: list[int]): bool {
+        let segs = disassembleLeaf(p);
+        var kept: list[LeafSegment] = [];
+        var removed = 0;
+        var count = [0];
+        for (seg in segs) {
+            decodeSegment(p, seg);
+            let left = ginTidsMinus(seg.items, dead);
+            let gone = seg.items.length() - left.length();
+            if (gone == 0) {
+                kept.push(seg);
+                continue;
+            }
+            removed = removed + gone;
+            if (left.length() == 0) { continue; }
+            let packed = compressedSegment(left, 0, seg.size, edits: count);
+            if (count[0] != left.length()) {
+                throw ginError("could not fit vacuumed posting list", "gindatapage.c", 782, "ginVacuumPostingTreeLeaf");
+            }
+            kept.push(packed);
+        }
+        if (removed > 0) {
+            rewriteLeaf(edits: p, kept);
+            self.removed = self.removed + removed;
+        }
+        return kept.length() == 0;
+    }
+
+    ## ginDeletePostingPage: page `blkno`, whose downlink is item `off` of `parent`.
+    safe modifier func deletePage(blkno: int, left: int, parent: int, off: int): void {
+        let dbuf = ReadBuffer(self.index.br, blkno);
+        let lbuf = ReadBuffer(self.index.br, left);
+        let pbuf = ReadBuffer(self.index.br, parent);
+        var dp = BufferGetPage(dbuf);
+        var lp = BufferGetPage(lbuf);
+        var pp = BufferGetPage(pbuf);
+        let right = GinPageGetRightlink(dp);
+        ssiCombinePage(self.index, blkno, right);
+        GinPageSetRightlink(edits: lp, right);
+        deletePostingItem(edits: pp, off);
+        GinPageSetFlags(edits: dp, GinPageGetFlags(dp) | GIN_DELETED);
+        setU32(edits: dp, PD_PRUNE_XID, ReadNextTransactionId());
+        MarkBufferDirty(pbuf);
+        MarkBufferDirty(lbuf);
+        MarkBufferDirty(dbuf);
+        ReleaseBuffer(pbuf);
+        ReleaseBuffer(lbuf);
+        ReleaseBuffer(dbuf);
+        self.pagesDeleted = self.pagesDeleted + 1;
+    }
+
+    ## ginScanPostingTreeToDelete: whether the page was deleted. `parent`: InvalidBlockNumber for the root.
+    safe modifier func deleteEmpty(blkno: int, level: int, parent: int, off: int): bool {
+        while (self.leftOf.length() <= level + 1) { self.leftOf.push(InvalidBlockNumber); }
+        let buf = ReadBuffer(self.index.br, blkno);
+        let p = BufferGetPage(buf);
+        let rightmost = GinPageGetRightlink(p) == InvalidBlockNumber;
+        let incomplete = GinPageIsIncompleteSplit(p);
+        var empty = false;
+        if (GinPageIsLeaf(p)) {
+            empty = getU16(p, PD_LOWER) == DATA_START;
+        } else {
+            var i = 1;
+            while (i <= GinPageGetMaxoff(p)) {
+                let child = ginPostingItemBlock(p, i);
+                if (not self.deleteEmpty(child, level + 1, blkno, i)) { i = i + 1; }
+            }
+            if (rightmost) { self.leftOf[level + 1] = InvalidBlockNumber; }
+            empty = GinPageGetMaxoff(p) == 0;
+        }
+        ReleaseBuffer(buf);
+        let left = self.leftOf[level];
+        if (empty and left != InvalidBlockNumber and not rightmost and not incomplete) {
+            let lbuf = ReadBuffer(self.index.br, left);
+            let leftIncomplete = GinPageIsIncompleteSplit(BufferGetPage(lbuf));
+            ReleaseBuffer(lbuf);
+            if (not leftIncomplete) {
+                self.deletePage(blkno, left, parent, off);
+                return true;
+            }
+        }
+        self.leftOf[level] = blkno;
+        return false;
+    }
+
+    ## ginVacuumPostingTree: the TIDs in `dead` (ascending) leave the tree at `root`, and so do its empty pages.
+    pub safe modifier func run(root: int, dead: list[int]): void {
+        var anyEmpty = false;
+        var blkno = ginPostingTreeLeftmost(self.index, root);
+        while (blkno != InvalidBlockNumber) {
+            let buf = ReadBuffer(self.index.br, blkno);
+            var p = BufferGetPage(buf);
+            let before = self.removed;
+            if (self.vacuumLeaf(edits: p, dead)) { anyEmpty = true; }
+            if (self.removed != before) { MarkBufferDirty(buf); }
+            blkno = GinPageGetRightlink(p);
+            ReleaseBuffer(buf);
+        }
+        if (anyEmpty) {
+            self.leftOf = [];
+            self.deleteEmpty(root, 0, InvalidBlockNumber, 0);
+        }
+    }
+}
