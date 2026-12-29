@@ -66,6 +66,16 @@ its own.
 Block loops (`for (b in data by 64) { } tail (r) { }`) copy each block first and are 1.3 to 1.9 times slower than a loop
 with an index (status/loup-asks/block-loop-copies-each-block.md). Not on hot paths until that changes.
 
+## Growth with size
+
+`tools/scale/scale.py run HOST PORT OUT` times about 75 statements at n and 4n on a server, `compare REFERENCE OURS`
+shows which grow faster here than upstream. Of what it found on 2026-12-29 these remain: an array or a string built
+one element at a time in PL/pgSQL (`a := a || x`; upstream appends to an expanded array in place, here each step copies
+the value), and `xmlagg`, which parses the text so far again for each value (as upstream does).
+
+Usual causes: `dict.remove` (costs the size of the dict), a list rebuilt to drop one element, `let xs = o.p.list;` in
+a function called per element (index `o.p.list[i]` through a `let` of the object instead), insertion sorts.
+
 ## Pitfall: a list given to a function value
 
 In the whole server a call through a function value (`let f = HOOK[0]; f(p.w, ...)`) copies its list arguments, 0.5 us

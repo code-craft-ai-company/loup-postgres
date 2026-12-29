@@ -32,11 +32,13 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   pg_stash_advice, pg_visibility 001, commit_ts, test_custom_rmgrs, test_extensions, test_shmem, test_escape,
   test_int128, test_json_parser, libpq 001-003 and 006, amcheck 001-004, pg_amcheck 001, 002, 004, 005,
   pg_combinebackup but 002 and 013, pg_dump 001, 004, 006, 010, 011, test_misc 001-004, 007-009, 013, recovery 002, 003,
-  005, 008-010, 012, 014-016, 018, 021, 026, 032-034, 036, 037, 044, 045, 052-054, 056, 060.
+  005, 008-010, 012, 014-016, 018, 021, 026, 032-034, 036, 037, 044, 045, 052-054, 056, 060, pg_basebackup 011, 012, 020
+  and 030, pg_rewind but 007 and 008, authentication but 005 and 007, postmaster, icu, amcheck 006.
 - **Wait for wave 14q** (pg_stat_*, psql's info functions): recovery 001, 004, 006, 007, 017, 019, 020, 023-025, 028-031,
   035, 038, 040-042, 046-051, 055, 057, 059; the subscription suite; pg_dump 002, 003, 005; pg_upgrade 002-004, 006, 007,
   009; psql 001, 020; pg_walsummary 002, 003; worker_spi; test_decoding 001; test_misc 005, 006, 010, 011, 015;
-  test_slru 001; postgres_fdw 010; libpq_pipeline's "cancel".
+  test_slru 001; postgres_fdw 010; libpq_pipeline's "cancel"; pg_basebackup 010 (4 of 165 subtests) and 040; pg_rewind
+  007, 008; authentication 007.
 - **Wait for wave 14p** (COPY): recovery 027.
 - **Cannot pass by design:** what writes or reads upstream's WAL and visibility map files (pg_waldump 001, recovery 039
   and 043, amcheck 005, pg_visibility 002), what kills one backend process with SIGKILL (recovery 013, 022: the sessions
