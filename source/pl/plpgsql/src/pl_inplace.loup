@@ -1,0 +1,214 @@
+@mode(host.dual)
+
+# Arrays that grow in place in a PL/pgSQL variable.
+#
+# Upstream keeps an array variable as an expanded array and hands `v := v || x` and `v[i] := x` a read/write pointer to
+# it, so that a loop that builds an array takes time in proportion to its length. Here an ArrayType is shared by whoever
+# refers to it and must not change. But an array that such an assignment built is referred to by its variable alone
+# until an expression reads the variable as a whole, and until then the next assignment may change it: it carries the
+# variable's number as its owner (ArrayType.owner), and every reader of the variable that may keep the value takes the
+# owner off first (PLExecState.disown). Reading one element or the length keeps nothing.
+
+from backend.nodes.nodes import (Node, NodeList, nodeTag);
+from backend.nodes.list import (listCells);
+from backend.nodes.nodeFuncs import (TreeWalker, expression_tree_walker, exprType);
+from backend.nodes.generated.nodetags import (T_Param, T_FuncExpr, T_OpExpr, T_SubscriptingRef, T_CaseTestExpr);
+from backend.nodes.generated.primnodes import (Param, FuncExpr, OpExpr, SubscriptingRef);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.optimizer.util.clauses import (contain_mutable_functions);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.lsyscache import (get_element_type, get_typlen, get_typbyval);
+from backend.utils.fmgr.datum import (Datum, ArrayType, emptyArrayType);
+from backend.utils.adt.array_userfuncs import (arrayWithAppended);
+from backend.utils.adt.arrayfuncs import (array_set_element, array_set_in_place);
+from backend.executor.execnodes import (ParamListInfo);
+from pl.plpgsql.src.plpgsql import (PLPlan, PLGrow);
+
+const F_ARRAY_APPEND: int = 378;
+const F_ARRAY_NDIMS: int = 748;
+const F_ARRAY_LOWER: int = 2091;
+const F_ARRAY_UPPER: int = 2092;
+const F_ARRAY_LENGTH: int = 2176;
+const F_CARDINALITY: int = 3179;
+
+func readsArrayOnly(funcid: int): bool {
+    return funcid == F_ARRAY_LENGTH or funcid == F_CARDINALITY or funcid == F_ARRAY_UPPER or
+        funcid == F_ARRAY_LOWER or funcid == F_ARRAY_NDIMS;
+}
+
+func paramDno(n: Node?): int {
+    if (nodeTag(n) != T_Param) { return -1; }
+    let p: Param = n! as Param;
+    return p.paramid - 1;
+}
+
+func isElementFetch(s: SubscriptingRef): bool {
+    return s.refassgnexpr == None and listCells(s.reflowerindexpr).length() == 0 and s.refrestype == s.refelemtype;
+}
+
+class EscapeWalker : TreeWalker {
+    pub var dnos: list[int] = [];
+    pub var nested: bool = false;
+    pub func constructor() { super(); }
+
+    modifier func rest(cells: list[Node?], from1: int): void {
+        for (var i = from1; i < cells.length(); i = i + 1) {
+            let c = cells[i];
+            let stop = self.visit(c);
+        }
+    }
+
+    override pub modifier func visit(n: Node?): bool {
+        if (n == None) { return false; }
+        let t = nodeTag(n);
+        if (t == T_Param) {
+            self.dnos.push(paramDno(n));
+            return false;
+        }
+        if (t == T_CaseTestExpr) { self.nested = true; }
+        if (t == T_SubscriptingRef) {
+            let s: SubscriptingRef = n! as SubscriptingRef;
+            if (isElementFetch(s) and paramDno(s.refexpr) >= 0) {
+                self.rest(listCells(s.refupperindexpr), 0);
+                return false;
+            }
+        }
+        if (t == T_FuncExpr) {
+            let f: FuncExpr = n! as FuncExpr;
+            let args = listCells(f.args);
+            if (readsArrayOnly(f.funcid) and args.length() > 0 and paramDno(args[0]) >= 0) {
+                self.rest(args, 1);
+                return false;
+            }
+        }
+        var me = self;
+        safe { return expression_tree_walker(n, edits: me); }
+    }
+}
+
+## The variables whose whole value `expr` may hand on.
+pub safe func wholeParams(expr: Node?): list[int] {
+    var w = EscapeWalker();
+    let stop = w.visit(expr);
+    return w.dnos;
+}
+
+safe func partPlan(cache: SysCache, penv: PlannerEnv, expr: Node?): PLPlan {
+    var p = PLPlan();
+    p.isSimple = true;
+    p.simpleExpr = expr;
+    p.simpleType = exprType(expr);
+    p.simpleByVal = get_typbyval(cache, p.simpleType);
+    p.simpleNeedsSnapshot = contain_mutable_functions(penv, expr);
+    p.escapes = wholeParams(expr);
+    return p;
+}
+
+safe func growOf(cache: SysCache, penv: PlannerEnv, dno: int, append: bool, arrayType: int, subscript: Node?,
+        element: Node?): PLGrow? {
+    let elemtype = get_element_type(cache, arrayType);
+    if (dno < 0 or elemtype == 0 or get_typlen(cache, arrayType) != -1) { return None; }
+    if (get_element_type(cache, elemtype) != 0) { return None; }
+    # the new element must not hold the array itself, nor be a change of the old element (v[i].f := x)
+    var w = EscapeWalker();
+    let stop = w.visit(element);
+    if (w.nested or w.dnos.contains(dno)) { return None; }
+    let elem = partPlan(cache, penv, element);
+    var sub = elem;
+    if (not append) { sub = partPlan(cache, penv, subscript); }
+    return Some(PLGrow(dno, append, elemtype, sub, elem));
+}
+
+safe func growAppend(cache: SysCache, penv: PlannerEnv, funcid: int, args: list[Node?], restype: int): PLGrow? {
+    if (funcid != F_ARRAY_APPEND or args.length() != 2) { return None; }
+    return growOf(cache, penv, paramDno(args[0]), true, restype, args[1], args[1]);
+}
+
+## The simple expression `expr` as one element set in an array variable; None for any other.
+pub safe func growPlan(cache: SysCache, penv: PlannerEnv, expr: Node?): PLGrow? {
+    let t = nodeTag(expr);
+    if (t == T_OpExpr) {
+        let o: OpExpr = expr! as OpExpr;
+        let args = listCells(o.args);
+        return growAppend(cache, penv, o.opfuncid, args, o.opresulttype);
+    }
+    if (t == T_FuncExpr) {
+        let f: FuncExpr = expr! as FuncExpr;
+        let args = listCells(f.args);
+        return growAppend(cache, penv, f.funcid, args, f.funcresulttype);
+    }
+    if (t != T_SubscriptingRef) { return None; }
+    let s: SubscriptingRef = expr! as SubscriptingRef;
+    let upper = listCells(s.refupperindexpr);
+    if (s.refassgnexpr == None or upper.length() != 1 or listCells(s.reflowerindexpr).length() != 0) { return None; }
+    # one snapshot serves the whole expression: with functions that read the database it stays in one piece
+    if (contain_mutable_functions(penv, expr)) { return None; }
+    return growOf(cache, penv, paramDno(s.refexpr), false, s.refcontainertype, upper[0], s.refassgnexpr);
+}
+
+# ---------------------------------------------------------------- the variable's side
+
+var ownerBases: int = 0;
+
+## The owner number of datum 0 of one more execution of a function (never used twice).
+pub safe func nextOwnerBase(): int {
+    ownerBases = ownerBases + 1;
+    return ownerBases * 1048576;
+}
+
+## The array in slot `dno` of `p` may be referred to by others from now on.
+pub safe func disownValue(p: ParamListInfo, dno: int): void {
+    match p.refs[dno] {
+        Datum.Array(a0) => {
+            if (a0.owner != 0) {
+                var a = a0;
+                a.setOwner(0);
+            }
+        }
+        _ => {}
+    }
+}
+
+safe func grownInPlace(p: ParamListInfo, dno: int, g: PLGrow, subscript: int, word: int, ref: Datum,
+        owner: int): bool {
+    match p.refs[dno] {
+        Datum.Array(a) => {
+            if (a.owner != owner) { return false; }
+            var at = subscript;
+            if (g.append) {
+                if (a.ndim != 1) { return false; }
+                at = a.lbound[0] + a.dims[0];
+                if (at > 2147483647) { return false; }
+            }
+            return array_set_in_place(a, at, word, ref);
+        }
+        _ => { return false; }
+    }
+}
+
+func paramArray(p: ParamListInfo, dno: int, elemtype: int, elembyval: bool): ArrayType {
+    if (p.isnull[dno]) { return emptyArrayType(elemtype, elembyval); }
+    match p.refs[dno] {
+        Datum.Array(a) => { return a; }
+        _ => { return emptyArrayType(elemtype, elembyval); }
+    }
+}
+
+## Slot `dno` of `p` gets the element (word / ref / isnull): in its array when that has the owner number `owner`, else
+## in a new array, which gets it.
+pub safe func growParam(edits p: ParamListInfo, dno: int, g: PLGrow, subscript: int, word: int, ref: Datum,
+        isnull: bool, owner: int): void {
+    if (not isnull and not p.isnull[dno] and grownInPlace(p, dno, g, subscript, word, ref, owner)) { return; }
+    let old = paramArray(p, dno, g.elemtype, g.element.simpleByVal);
+    var made = old;
+    if (g.append) {
+        made = arrayWithAppended(old, word, ref, isnull);
+    } else {
+        let at = [subscript];
+        made = array_set_element(old, at, word, ref, isnull, false);
+    }
+    made.setOwner(owner);
+    let value = Datum.Array(made);
+    p.refs[dno] = value;
+    p.isnull[dno] = false;
+}
