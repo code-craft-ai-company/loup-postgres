@@ -47,6 +47,14 @@ live for one row. A `bytes` value takes 8 bytes of memory per byte.
   `tools/simd/gen_simd.py` turns it into `port/simd_sys.loup`, and `tools/simd/check.sh` compares every loop with
   its portable version.
 - Pages are read and written in place (`port/list_memory.loup`), and a new page is a copy of an empty one.
+- Texts are cut out of pages, compared and put into the other case by vector instructions, and moves within pages use
+  them from 32 bytes on. These loops take the `PageData`, not its list (below).
+- A heap page's rows can be worked on together (`access/heap/page_batch.loup`): a sequential scan puts a page through
+  the conditions of its qual that compare or calculate with integer columns, and count, sum, avg, min and max of such
+  expressions over a whole table take a page at a time (`AggState.advanceByPage`). A page with a NULL among the columns,
+  or a result out of range, goes row by row as before, so errors come in upstream's order. EXPLAIN ANALYZE goes row by
+  row.
+- By-value columns before the first one of variable length are read from fixed places (`HeapDesc.addFast`).
 
 ## Pitfall: making and copying lists (Loup's main of 2026-12-28)
 
@@ -57,6 +65,12 @@ its own.
 
 Block loops (`for (b in data by 64) { } tail (r) { }`) copy each block first and are 1.3 to 1.9 times slower than a loop
 with an index (status/loup-asks/block-loop-copies-each-block.md). Not on hot paths until that changes.
+
+## Pitfall: a list given to a function value
+
+In the whole server a call through a function value (`let f = HOOK[0]; f(p.w, ...)`) copies its list arguments, 0.5 us
+for a page, and what the function writes goes into the copy. A small program built from the same source may pass the
+list itself. Hooks take the object that holds the list.
 
 ## Pitfall: buffers under the interpreter
 
