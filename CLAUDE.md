@@ -17,7 +17,9 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
   match upstream byte for byte. An error's `file`/`line` (LOCATION under VERBOSITY=verbose) is the line where
   `ereport(` / `elog(` starts in `third_party/postgresql-19.0`, not the line of its `errmsg(`. Improvements follow the classes in `specs/postgresql-improvements.md`.
-- Toolchain: Loup Lite 1.36.1 in `~/.loup` (a symlink to `~/.loup-1.36.1/…`; 1.36.0 kept in `~/.loup-1.36.0`; user switched 2026-12-06: better perf and memory); run `. tools/env.sh` first in every shell.
+- Toolchain: Loup's `main` at the commit in `tools/toolchain-commit` (user decision 2026-12-28; `loup --version` says
+  1.36.2), built from a loup checkout with `tools/build_toolchain.sh CHECKOUT PREFIX` (about an hour) and found through
+  `LOUP_HOME` (default `~/.loup`); run `. tools/env.sh` first in every shell.
   `loup-bootstrap init <name>` shows the `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
   (skips the large reference-derived files, ~30 s).
 - Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.x route that lowers both net.tcp and
@@ -30,7 +32,7 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
   hoist `let b = v.buf` out of per-element loops. Natively a local assigned only inside an `if` whose guard is an
   `and` (`if (res and (a or b)) { res = f(); }`, `if (x == 0 and y != 0) { x = f(); }`) can come out wrong when the
   guard is false (two cases: garbage operator OIDs, wrong `IS JSON` answers; status/loup-asks/native-and-guard-*.md).
-  The cause is loup-llbe's join threading, which `tools/env.sh` turns off (`LOUP_LLBE_NO_JOIN_THREAD=1`): build with it.
+  The cause was loup-llbe's join threading in 1.36.x, fixed on Loup's main: older toolchains need `LOUP_LLBE_NO_JOIN_THREAD=1`.
   If a value is right under `loup test` but wrong natively, suspect this first; return the decision from a helper.
   `int` arithmetic is checked (overflow throws): decide SQL overflow first (`source/common/int.loup`). `bnot INT64_MIN`
   throws under `loup run` (write `-1 - x`); calling a fn-typed struct field on a value bound from `opt!` does not lower
@@ -72,7 +74,8 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 ## Native leaks (libOS lane, found on Loup 1.36.0)
 
 The server runs for a long time, and these patterns make native code grow on every call. Check with
-`tools/leakcheck.sh` (tests/README.md); the repros are in `status/loup-asks/`.
+`tools/leakcheck.sh` (tests/README.md); the repros are in `status/loup-asks/`. Several are fixed in the toolchain we use now:
+`status/loup-asks/RECHECK-2026-12-29.md` lists which.
 - Never pass a class's struct field straight to a method: `s.f(self.tok)` leaks every struct stored in that
   field. Write `let t = self.tok; s.f(t)`.
 - Bind a call's result before using it: `let x = f()! as T`, `(f()! as T).x` and `for (t in f().items)` all

@@ -1,6 +1,6 @@
 # Performance notes (E17.9)
 
-How the per-row paths are written, and what things cost natively on Loup 1.36.1. Read this before changing an
+How the per-row paths are written, and what things cost natively (the table: Loup 1.36.1). Read this before changing an
 executor loop. Upstream's behaviour comes first: none of this changes what a client sees.
 
 ## What costs time
@@ -19,9 +19,8 @@ Per-row work is dominated by allocating and freeing small objects and lists, not
 | writing one byte into an `io.buffer.Buffer` with the host primitive | 2 ns |
 
 Every class object that is freed goes through the program's one finalizer, which finds the class among some 3000 with a
-`switch`. Loup 1.36.1's backend lowers that to one comparison per class, one after the other: 14% of an `UPDATE`'s time.
-Loup's main has a binary search there (c8e3e39345, after 1.36.1); nothing to do here but wait for the release, and to
-free fewer objects.
+`switch`. Loup 1.36.1's backend lowered that to one comparison per class, one after the other: 14% of an `UPDATE`'s time.
+The toolchain we use now has a binary search there; freeing fewer objects still pays.
 
 So on hot paths: pass the slot and read `slot.values[i]` in place, keep one work object per node, and avoid lists that
 live for one row. A `bytes` value takes 8 bytes of memory per byte.
@@ -40,6 +39,24 @@ live for one row. A `bytes` value takes 8 bytes of memory per byte.
   page as a whole (`allPass`).
 - Merge joins compare integer keys without a call; a trimmed tuplestore drops its rows 128 at a time.
 - The pins of a backend are kept in eight slots, not in a dictionary.
+
+- Loops over a list's own memory use the processor's vector and hash instructions where it has them, chosen when the
+  program starts (`port/simd.loup`, `port/simd_native.loup`): page checksums (5.0 to 0.3 us a page), CRC-32C of WAL
+  records (210 to 33 ns for a small one), SHA-256 (3.2 to 0.1 us a block; a SCRAM password 60 to 2.3 ms), TLS's
+  AES-GCM (18 to 213 MB/s), and packing the bytes of files. The assembler source is `tools/simd/kernels.s`;
+  `tools/simd/gen_simd.py` turns it into `port/simd_sys.loup`, and `tools/simd/check.sh` compares every loop with
+  its portable version.
+- Pages are read and written in place (`port/list_memory.loup`), and a new page is a copy of an empty one.
+
+## Pitfall: making and copying lists (Loup's main of 2026-12-28)
+
+For 1024 elements: `xs + none` 0.5 us, filling with push 1.4 us, `xs.slice(0, n)` 3.5 us. `let t = GLOBAL_LIST;` copies
+the list (1.5 us for 2048 elements): index the global itself, or pass it to a function as an argument (2 ns). A function
+that returns a `var` list in one place and part of it in another copies the list on the way out: cut in a function of
+its own.
+
+Block loops (`for (b in data by 64) { } tail (r) { }`) copy each block first and are 1.3 to 1.9 times slower than a loop
+with an index (status/loup-asks/block-loop-copies-each-block.md). Not on hot paths until that changes.
 
 ## Pitfall: buffers under the interpreter
 

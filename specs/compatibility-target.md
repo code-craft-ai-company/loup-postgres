@@ -3,7 +3,8 @@
 ## Decisions (maintainer, 2026-12-05)
 
 1. **Target release: PostgreSQL 19.0.** Its source tree, tests and expected outputs are the spec.
-2. **Toolchain: Loup Lite 1.36.1** (from 1.36.0 on 2026-12-06), installed from `code-craft-ai-company/loup-releases`.
+2. **Toolchain: Loup's `main` at `tools/toolchain-commit`** (user decision 2026-12-28; it calls itself 1.36.2), built by
+   `tools/build_toolchain.sh`. Before: 1.36.1 from 2026-12-06 on, 1.36.0.
 3. **Test driver: the upstream `pg_regress` + `psql`** (and `isolationtester`), built from the
    PostgreSQL 19.0 source, run unchanged against the Loup server over the wire protocol.
    Loup versions of the client tools come later and must pass the same suites.
@@ -59,7 +60,7 @@ transaction IDs internally) are allowed when no client-visible behaviour changes
 ## Decided: version() (wave 14a, 2026-12-13)
 
 `version()` (pgsql_version) returns `PG_VERSION_STR` from `source/common/pg_version.loup`:
-"PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by Loup Lite 1.36.1, 64-bit". Upstream builds the string
+"PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by Loup Lite 1.36.2, 64-bit". Upstream builds the string
 from configure's host triple and `CC --version`; here the host triple is the one platform the native build
 targets and the "compiler" is the Loup toolchain that built the server (update it with the toolchain). The
 upstream suites only match it against patterns (`-linux[-,]` in collate.linux.utf8, `p(ower)?pc64[^,]*-linux`
