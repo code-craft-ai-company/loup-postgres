@@ -3,7 +3,8 @@
 ## Decisions (maintainer, 2026-12-05)
 
 1. **Target release: PostgreSQL 19.0.** Its source tree, tests and expected outputs are the spec.
-2. **Toolchain: Loup's `main` at `tools/toolchain-commit`** (user decision 2026-12-28; it calls itself 1.36.2), built by
+2. **Toolchain: Loup's `main`, with three commits of ours on top, at `tools/toolchain-commit`** (on the loup
+   repository's branch `claude/upbeat-fermat-kkbd4s`; user decision 2026-12-28; it calls itself 1.36.2), built by
    `tools/build_toolchain.sh`. Before: 1.36.1 from 2026-12-06 on, 1.36.0.
 3. **Test driver: the upstream `pg_regress` + `psql`** (and `isolationtester`), built from the
    PostgreSQL 19.0 source, run unchanged against the Loup server over the wire protocol.

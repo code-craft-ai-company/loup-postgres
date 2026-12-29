@@ -17,11 +17,13 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
   match upstream byte for byte. An error's `file`/`line` (LOCATION under VERBOSITY=verbose) is the line where
   `ereport(` / `elog(` starts in `third_party/postgresql-19.0`, not the line of its `errmsg(`. Improvements follow the classes in `specs/postgresql-improvements.md`.
-- Toolchain: Loup's `main` at the commit in `tools/toolchain-commit` (user decision 2026-12-28; `loup --version` says
-  1.36.2), built from a loup checkout with `tools/build_toolchain.sh CHECKOUT PREFIX` (about an hour) and found through
+- Toolchain: Loup's `main` (user decision 2026-12-28; `loup --version` says 1.36.2) with three commits of ours on top:
+  the commit in `tools/toolchain-commit`, on the loup repository's branch `claude/upbeat-fermat-kkbd4s`, built from a loup checkout with `tools/build_toolchain.sh CHECKOUT PREFIX` (about an hour) and found through
   `LOUP_HOME` (default `~/.loup`); run `. tools/env.sh` first in every shell.
   `loup-bootstrap init <name>` shows the `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
   (skips the large reference-derived files, ~30 s).
+- `tools/build.sh --separate` builds in units and compiles only changed ones again: for a quick look, the server is half
+  as fast (status/loup-asks/separate-builds-half-as-fast.md). The normal build compiles the program as a whole.
 - Build: `tools/build.sh` → `build/postgres` (`loup build --runtime libos`: the only 1.36.x route that lowers both net.tcp and
   runtime.entropy()). Run it: `build/postgres -p 54333`; it listens where `listen_addresses` and `unix_socket_directories` say (raw system calls, `source/port/listen_sys.loup`; Loup's std has neither Unix sockets nor IPv6). Modules import by path under `source/` (`from common.pg_version import (...)`);
   `tools/env.sh` sets `LOUPPATH=source`. Loup 1.36.x facts learned the hard way (found on 1.36.0; recheck when an ask is answered): `for (x in xs)` needs parentheses; lists use

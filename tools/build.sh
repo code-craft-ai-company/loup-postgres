@@ -3,6 +3,8 @@
 # Route: the self-hosted `loup build --runtime libos` (loup-llvm + the Loup libOS + loup-llbe, a static
 # executable, no clang or libc). Stage0's `loup-bootstrap build` cannot lower net.tcp, and the C-companion
 # route of `loup build` cannot lower runtime.entropy() (Loup 1.36.0).
+# `tools/build.sh --separate` builds in units and compiles only the changed ones again: for a quick look at a change.
+# That server is half as fast (status/loup-asks/separate-builds-half-as-fast.md): never measure speed with it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
