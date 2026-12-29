@@ -145,6 +145,9 @@ A persistent implementation is one new `SMgrImpl`. Nothing above smgr changes, e
     stored tuple (EEOP_STORED_ATTR); after a sort or a join they describe the plain value.
   - The heap reaches the TOAST tables through an opener (`access/common/detoast.loup`), since a TOAST table is a heap.
   - During a table rewrite the old rows' values are read from the TOAST table's old storage (startToastRewrite).
+- **jsonb and jsonpath** are stored as upstream's bytes (since 2026-12-29; before that as their text, which every read
+  parsed again), so `pg_column_size`, page counts and compression match upstream. A data directory made before then with
+  such columns cannot be read: dump it with the older build.
 
 ## Indexes
 

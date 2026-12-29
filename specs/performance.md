@@ -72,14 +72,26 @@ with an index (status/loup-asks/block-loop-copies-each-block.md). Not on hot pat
 ## Growth with size
 
 `tools/scale/scale.py run HOST PORT OUT` times about 75 statements at n and 4n on a server, `compare REFERENCE OURS`
-shows which grow faster here than upstream. Of what it found on 2026-12-29 these remain: an array or a string built
-one element at a time in PL/pgSQL (`a := a || x`; upstream appends to an expanded array in place, here each step copies
-the value), and `xmlagg`, which parses the text so far again for each value (as upstream does).
+shows which grow faster here than upstream. Of what it found on 2026-12-29 one remains: `xmlagg`, which parses the text
+so far again for each value (as upstream does). Arrays built one element at a time in PL/pgSQL (`a := a || x`,
+`a[i] := x`) grow in place since then: 8000 steps take 9 ms, upstream 1.3 to 4.9 ms.
 
 Usual causes: `dict.remove` (costs the size of the dict), a list rebuilt to drop one element, `let xs = o.p.list;` in
 a function called per element (index `o.p.list[i]` through a `let` of the object instead), insertion sorts.
 
 ## Values that are never freed
+
+Small shapes that leave a value behind on every call (repros: status/loup-asks/struct-in-some-or-returned-call-leaks.md,
+option-of-struct-set-in-loop-leaks.md). A sweep over all functions of pg_proc on 2026-12-29 found 96 of them:
+- `Ok(v) => { fc.setResult(Datum.Bytes(v)); }`: use `fc.setBytes(v)`.
+- `Result[Option[T], E]`: return `Option[T]` and throw the error.
+- `return f(a)` where `f` answers a heap value and `a` is a local that owns one: `let r = f(a); return r;`.
+- `let r = S(..); return Some(r);` of a struct with a list: `return Some(S(..));`.
+- `Some(r) => { return Some(r); }` of an `Option[list]`: return the variable that was matched.
+- an `Option` of a struct with a list, set in a loop: make the struct a class.
+- a list of a module's variable whose objects are replaced (`STATES[i] = s`): a list of slots whose field is replaced.
+- a function value that takes or gives a list: a method of a class.
+- a function that calls itself and answers a list: split it in two or use a loop.
 
 The compiler releases what `o.xs[i] = v` replaces only when it can prove that the field `xs` is the element's one owner,
 and it decides that once for the whole program. One use of a field that it cannot follow keeps every value ever replaced
