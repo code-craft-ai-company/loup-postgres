@@ -1,7 +1,8 @@
 # Current work — 2026-12-08
 
 ## Wave 15d (2026-12-28, cloud session, same branch)
-- status/wave15d-notes.md: the toolchain is Loup's main, SIMD, incremental builds.
+- status/wave15d-notes.md: the toolchain is Loup's main, SIMD, incremental builds, faster scans, sorts and index
+  builds; scoreboard tests/compat/regress-each-2026-12-29.txt (184 of 232 files identical).
 
 ## Wave 15c (2026-12-24, cloud session, same branch)
 - status/wave15c-notes.md: replication and recovery against upstream's TAP suites, test by test.
