@@ -373,3 +373,25 @@
         dec     rsi
         jnz     1b
 2:      movdqu  xmmword ptr [rdx + 16], xmm0
+
+#@ asmPackBytes(rdi rsi rdx) The bytes of 16 * rdx words at rdi, one in each, side by side at rsi.
+        test    rdx, rdx
+        jz      2f
+1:      pack16  xmm0, rdi, 0
+        movdqu  xmmword ptr [rsi], xmm0
+        add     rdi, 128
+        add     rsi, 16
+        dec     rdx
+        jnz     1b
+2:
+
+#@ asmUnpackBytes(rdi rsi rdx) The 16 * rdx bytes at rdi, each in a word of its own at rsi.
+        test    rdx, rdx
+        jz      2f
+1:      movdqu  xmm0, xmmword ptr [rdi]
+        unpack16 xmm0, rsi, 0
+        add     rdi, 16
+        add     rsi, 128
+        dec     rdx
+        jnz     1b
+2:

@@ -1,12 +1,12 @@
 # Source this file: `. tools/env.sh`
-# Puts the project's pinned Loup toolchain (Loup Lite 1.36.1, installed in ~/.loup with
-# --no-modify-path so it never shadows another `loup` on this machine) first on PATH.
-LOUP_PG_LOUP_VERSION="1.36.1"
+# Puts the project's pinned Loup toolchain (Loup's main at tools/toolchain-commit, after 1.36.2: block loops,
+# incremental native builds; tools/build_toolchain.sh makes it) first on PATH. It is looked for in $LOUP_HOME, ~/.loup.
+LOUP_PG_LOUP_VERSION="1.36.2"
 LOUP_HOME="${LOUP_HOME:-$HOME/.loup}"
 export PATH="$LOUP_HOME/bin:$PATH"
 if ! loup --version 2>/dev/null | grep -q "^loup ${LOUP_PG_LOUP_VERSION} "; then
-    echo "tools/env.sh: expected Loup ${LOUP_PG_LOUP_VERSION} in ${LOUP_HOME}; install with:" >&2
-    echo "  sh loup-install.sh --version ${LOUP_PG_LOUP_VERSION} --no-modify-path   (from code-craft-ai-company/loup-releases)" >&2
+    echo "tools/env.sh: expected Loup ${LOUP_PG_LOUP_VERSION} in ${LOUP_HOME}; build it with:" >&2
+    echo "  tools/build_toolchain.sh LOUP_CHECKOUT PREFIX   (and set LOUP_HOME=PREFIX)" >&2
 fi
 # Modules import each other by their path under source/ (e.g. `from common.pg_version import (...)`).
 _LOUP_PG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
@@ -20,6 +20,3 @@ export TMPDIR="$LOUP_PG_SCRATCH/tmp"
 # runs `loup build` in one of two flock slots under $LOUP_PG_SCRATCH. Scripts that call the real binary directly
 # must go through tools/bin/loup instead.
 export PATH="${_LOUP_PG_ROOT}/tools/bin:$PATH"
-# loup-llbe's join threading loses a value that a later phi reads (status/loup-asks/native-and-guard-clobbers-var.md):
-# `if (res and x) { res = f(); }` leaves `res` true. Off until a Loup release has the fix.
-export LOUP_LLBE_NO_JOIN_THREAD=1
