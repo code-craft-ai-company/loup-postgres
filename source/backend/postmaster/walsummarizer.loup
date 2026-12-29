@@ -2,22 +2,23 @@
 
 # The WAL summarizer: reads the WAL as it is written and keeps, for every stretch from one checkpoint to the next, a
 # file that says which blocks changed (summarize_wal). Upstream: src/backend/postmaster/walsummarizer.c. No process
-# of its own: the postmaster's loop calls tick().
-#
-# Where no summary says how far the WAL is summarized, upstream starts at the oldest segment; this starts at the last
-# checkpoint, the first place where a record is known to begin.
+# of its own: the postmaster's loop calls tick(). A standby summarizes what it receives, and goes on to the next
+# timeline where that one was left. WAL written under wal_level = minimal gets no summary: it does not say everything.
 
+from backend.access.transam.recovery_state import (recoveryState);
+from backend.access.transam.timeline import (TimeLineHistoryEntry, readTimeLineHistory, tliSwitchPoint);
+from backend.access.transam.xlogarchive import (ArchiveSource);
 from backend.access.transam.xlogshared import (xlogShared);
-from backend.access.transam.xlogstream import (XLogReader, XLogRecord, segmentStartOf, XLR_PAGES,
-    XLR_SMGR, XLR_XACT, XLR_CHECKPOINT);
+from backend.access.transam.xlogstream import (XLogFileNameOf, XLogReader, XLogRecord, segmentStartOf, walSegmentBytes,
+    SBK_PARAMETERS, XLR_PAGES, XLR_SMGR, XLR_STANDBY, XLR_XACT, XLR_CHECKPOINT);
 from backend.backup.walsummary import (GetWalSummaries, SUMMARY_DIR, WalSummaryFile, walSummarizerState,
     walSummaryPath);
 from backend.utils.adt.pg_lsn import (pg_lsn_out);
-from backend.utils.error.elog import (ErrorData);
+from backend.utils.error.elog import (ErrorData, PgError);
 from backend.utils.error.server_log import (logReport);
 from backend.utils.misc.guc import (GucSession);
 from common.blkreftable import (BlockRefTable);
-from port.filestore import (errnoText);
+from port.filestore import (FileStore, errnoText);
 
 const WS_LOW32: int = 4294967295;
 ## BLCKSZ less the page header, times the heap blocks whose bits fit in a byte (HEAPBLOCKS_PER_PAGE).
@@ -110,6 +111,34 @@ func summarizerLog(message: string): void {
     logReport("walsummarizer", ErrorData(severity = "ERROR", sqlstate = "58030", message = message));
 }
 
+## The `wal_level` that holds from record `r` on; -1 for a record that does not say it.
+func walLevelFrom(r: XLogRecord): int {
+    let b = r.body;
+    if (r.rtype == XLR_CHECKPOINT and b.length() > 0) { return b[b.length() - 1]; }
+    if (r.rtype == XLR_STANDBY and b.length() > 1) { if (b[0] == SBK_PARAMETERS) { return b[1]; } }
+    return -1;
+}
+
+## Reads the WAL of the timelines of `history`, each segment from the newest that has it.
+class SummaryReader : XLogReader {
+    let history: list[TimeLineHistoryEntry];
+
+    pub func constructor(store: FileStore, history: list[TimeLineHistoryEntry], at: int) {
+        super(store, 0, at, 0 - 1);
+        self.history = history;
+    }
+
+    override pub safe modifier func openSegmentAt(start: int): int {
+        var st = self.store;
+        for (e in self.history) {
+            if (e.begin != 0 and start < e.begin - e.begin % walSegmentBytes()) { continue; }
+            let h = st.open("pg_wal/" + XLogFileNameOf(e.tli, start), false);
+            if (h >= 0) { return h; }
+        }
+        return 0 - 2;
+    }
+}
+
 pub class WalSummarizer {
     let gucs: GucSession;
     let pid: int;
@@ -117,6 +146,14 @@ pub class WalSummarizer {
     var readers: list[XLogReader] = [];
     var table: BlockRefTable;
     var startLsn: int = 0;
+    ## `startLsn` is no record's start: the first record after it is to be found.
+    var inexact: bool = false;
+    ## Nothing says yet that the WAL here was written under a `wal_level` above minimal.
+    var fastForward: bool = true;
+    ## The newest timeline when `readers` was made; where it left `s.tli`, and for which one (0: it is `s.tli`).
+    var latestTli: int = 0;
+    var switchLsn: int = 0;
+    var nextTli: int = 0;
     var nextTry: int = 0;
     var redoAtRemoval: int = 0;
 
@@ -126,35 +163,95 @@ pub class WalSummarizer {
         self.table = BlockRefTable();
     }
 
-    ## GetOldestUnsummarizedLSN: go on after the newest summary of this timeline whose WAL is still there.
-    safe modifier func begin(): void {
-        let x = xlogShared();
-        let store = x.store;
-        var st = store;
-        let tli = x.stream.timeline;
-        var oldest = -1;
-        let names = st.list_("pg_wal");
-        for (n in names) {
-            let s = segmentStartOf(n);
-            if (s >= 0 and (oldest < 0 or s < oldest)) { oldest = s; }
+    ## GetLatestLSN: how far the WAL can be summarized, and on which timeline that is.
+    func latest(): list[int] {
+        let rs = recoveryState();
+        if (rs.active) {
+            let r = rs.receiver;
+            if (r.flushed > rs.replayed) { return [r.flushed, r.receivedTimeline]; }
+            return [rs.replayed, rs.replayTimeline];
         }
-        var begin = x.control.checkPoint;
-        var newest = 0;
-        let files = GetWalSummaries(store);
-        for (f in files) { if (f.tli == tli and f.endLsn > newest) { newest = f.endLsn; } }
-        if (newest >= oldest and newest > 0) { begin = newest; }
-        self.startAt(tli, begin);
+        let s = xlogShared().stream;
+        return [s.flushedLsn, s.timeline];
     }
 
-    safe modifier func startAt(tli: int, from_: int): void {
+    func historyOf(tli: int): list[TimeLineHistoryEntry] {
+        let store = xlogShared().store;
+        let archive = ArchiveSource(store, "");
+        return readTimeLineHistory(store, archive, tli);
+    }
+
+    ## GetOldestUnsummarizedLSN: the oldest segment there is, or the end of the newest summary of its timeline.
+    safe modifier func begin(latestTli: int): void {
+        let store = xlogShared().store;
+        var st = store;
+        let history = self.historyOf(latestTli);
+        let names = st.list_("pg_wal");
+        var tli = 0;
+        var at = 0;
+        for (var i = history.length() - 1; i >= 0 and tli == 0; i = i - 1) {
+            let prefix = XLogFileNameOf(history[i].tli, 0).substring(0, 8);
+            for (n in names) {
+                if (not n.startsWith(prefix)) { continue; }
+                let start = segmentStartOf(n);
+                if (start >= 0 and (tli == 0 or start < at)) {
+                    at = start;
+                    tli = history[i].tli;
+                }
+            }
+        }
+        if (tli == 0) {
+            tli = latestTli;
+            at = xlogShared().control.checkPoint;
+        }
+        self.inexact = true;
+        let files = GetWalSummaries(store);
+        for (f in files) {
+            if (f.tli == tli and f.endLsn > at) {
+                at = f.endLsn;
+                self.inexact = false;
+            }
+        }
+        self.latestTli = 0;
+        self.startAt(tli, at, history);
+        self.lookForSwitch(latestTli, history);
+    }
+
+    safe modifier func startAt(tli: int, from_: int, history: list[TimeLineHistoryEntry]): void {
+        let old = self.readers;
+        for (r in old) {
+            var g = r;
+            g.close();
+        }
         self.startLsn = from_;
         self.table = BlockRefTable();
-        let r = XLogReader(xlogShared().store, tli, from_, -1);
+        self.fastForward = true;
+        let r = SummaryReader(xlogShared().store, history, from_);
         self.readers = [r];
         var s = walSummarizerState();
         s.tli = tli;
         s.summarizedLsn = from_;
         s.pendingLsn = from_;
+    }
+
+    ## WalSummarizerSwitchPoint: whether, and where, the server left the timeline that is summarized.
+    safe modifier func lookForSwitch(latestTli: int, history: list[TimeLineHistoryEntry]): void {
+        let s = walSummarizerState();
+        self.latestTli = latestTli;
+        self.switchLsn = 0;
+        self.nextTli = 0;
+        if (s.tli == latestTli) { return; }
+        let sw = tliSwitchPoint(s.tli, history);
+        self.switchLsn = sw[0];
+        self.nextTli = sw[1];
+    }
+
+    ## The server is on another timeline than when the reader was made: read on from its files.
+    safe modifier func newTimeline(latestTli: int): void {
+        let history = self.historyOf(latestTli);
+        let s = walSummarizerState();
+        self.startAt(s.tli, self.startLsn, history);
+        self.lookForSwitch(latestTli, history);
     }
 
     ## The summarizer ends or begins anew (after an error).
@@ -174,6 +271,10 @@ pub class WalSummarizer {
         var s = walSummarizerState();
         let ws = WalSummaryFile(tli = s.tli, startLsn = self.startLsn, endLsn = end);
         let tmp = SUMMARY_DIR + "/temp.summary";
+        if (self.fastForward or end <= self.startLsn) {
+            self.passed(end);
+            return true;
+        }
         let bytes = self.table.fileBytes();
         st.unlink(tmp);
         var r = st.writeBytes(tmp, bytes);
@@ -188,10 +289,36 @@ pub class WalSummarizer {
             return false;
         }
         st.fsyncDir(SUMMARY_DIR);
+        self.passed(end);
+        return true;
+    }
+
+    ## The WAL up to `end` is done with; the next file starts there.
+    safe modifier func passed(end: int): void {
+        var s = walSummarizerState();
         self.startLsn = end;
         self.table = BlockRefTable();
+        self.fastForward = true;
         s.summarizedLsn = end;
         s.pendingLsn = end;
+    }
+
+    ## Whether the record at `r.at` is there in full below `end`. Only a primary's flushed WAL ends with a record.
+    safe modifier func wholeRecord(r0: XLogReader, end: int): bool {
+        var r = r0;
+        let w = r.readWords(r.at, 1);
+        if (w.length() == 0) { return false; }
+        let words = w[0] & WS_LOW32;
+        return words != 0 and r.at + words * 8 <= end;
+    }
+
+    ## The timeline ends at `switchLsn`: the last file of it, and on to the next one.
+    safe modifier func switchTimeline(): bool {
+        if (not self.finishFile(self.switchLsn)) { return false; }
+        let history = self.historyOf(self.latestTli);
+        self.inexact = false;
+        self.startAt(self.nextTli, self.switchLsn, history);
+        self.lookForSwitch(self.latestTli, history);
         return true;
     }
 
@@ -207,32 +334,66 @@ pub class WalSummarizer {
         }
         s.pid = self.pid;
         if (now < self.nextTry) { return; }
-        if (self.readers.length() == 0) { self.begin(); }
         self.removeOld(now);
         var ok = true;
-        var r = self.readers[0];
-        # (from where the next record is: a segment switch may have left more than this behind)
-        let limit = r.at + TICK_BYTES;
-        while (ok and r.at < stream.flushedLsn and r.at < limit) {
-            match r.next() {
-                Some(rec) => {
-                    # upstream's files end where a checkpoint begins
-                    if (rec.rtype == XLR_CHECKPOINT and rec.lsn > self.startLsn) { ok = self.finishFile(rec.lsn); }
-                    summarizeRecord(self.table, rec);
-                    s.pendingLsn = rec.endLsn;
-                }
-                None => {
-                    summarizerLog("could not read WAL from timeline " + s.tli.to_string() + " at " + pg_lsn_out(r.at) +
-                        ": " + r.why);
-                    ok = false;
-                }
-            }
+        try {
+            ok = self.summarize();
+        } catch (PgError as e) {
+            logReport("walsummarizer", e.edata);
+            ok = false;
         }
         if (not ok) {
             self.stop();
             self.nextTry = now + 10;
         }
         stream.unsummarizedLsn = self.startLsn;
+    }
+
+    ## Reads on, a bounded part of the WAL; false after an error.
+    safe modifier func summarize(): bool {
+        var s = walSummarizerState();
+        let at = self.latest();
+        if (at[0] == 0 or at[1] == 0) { return true; }
+        if (self.readers.length() == 0) { self.begin(at[1]); }
+        if (at[1] != self.latestTli) { self.newTimeline(at[1]); }
+        var end = at[0];
+        if (self.switchLsn != 0) { end = self.switchLsn; }
+        let careful = recoveryState().active or self.switchLsn != 0;
+        var r = self.readers[0];
+        if (self.inexact and end > self.startLsn) {
+            let first = r.findFrom(self.startLsn);
+            if (first == 0 or first >= end) {
+                r.at = self.startLsn;
+                if (self.switchLsn == 0) { return true; }
+                return self.switchTimeline();
+            }
+            self.inexact = false;
+            self.startLsn = first;
+        }
+        # (from where the next record is: a segment switch may have left more than this behind)
+        let limit = r.at + TICK_BYTES;
+        while (r.at < end and r.at < limit) {
+            if (careful) { if (not self.wholeRecord(r, end)) { break; } }
+            match (r.next()) {
+                Some(rec) => {
+                    let level = walLevelFrom(rec);
+                    if (level >= 0) {
+                        # upstream's files end where a checkpoint begins, or where wal_level may change
+                        if (rec.lsn > self.startLsn) { if (not self.finishFile(rec.lsn)) { return false; } }
+                        self.fastForward = level == 0;
+                    }
+                    if (not self.fastForward) { summarizeRecord(self.table, rec); }
+                    s.pendingLsn = rec.endLsn;
+                }
+                None => {
+                    summarizerLog("could not read WAL from timeline " + s.tli.to_string() + " at " + pg_lsn_out(r.at) +
+                        ": " + r.why);
+                    return false;
+                }
+            }
+        }
+        if (self.switchLsn != 0 and r.at < limit) { return self.switchTimeline(); }
+        return true;
     }
 
     ## MaybeRemoveOldWalSummaries: once per checkpoint, the files older than wal_summary_keep_time whose WAL is gone.
