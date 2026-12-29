@@ -209,3 +209,15 @@ The tests compare these rows with the reference (`tests/unit/tcop/tables_test.lp
 
 - VACUUM: eager scanning, cost delays, GiST page deletion, the VERBOSE report for system catalogs. Autovacuum.
 - What persistence still lacks: specs/persistence.md.
+
+## GIN
+
+`access/gin/ginbtree.loup` (entry tree), `gindatapage.loup` (posting trees), `gininsert.loup` (build, insertion, bulk
+delete, statistics). Pages split as upstream's, so `pageinspect` shows the same blocks for the same insertions, and
+`gin_index_check` walks both trees:
+
+- Inner entry tuples hold their child's highest key; the rightmost child has no upper bound.
+- A posting tree's leaf page holds compressed segments of at most 384 bytes behind its right bound; inner pages hold
+  PostingItems of 10 bytes. VACUUM rewrites the segments and unlinks leaf pages that became empty; a page is used again
+  when no snapshot can still reach it (the deleting XID is in `pd_prune_xid`).
+- With `fastupdate` insertions go to pending list pages as upstream's (ginfast.c), and into the trees at a cleanup.

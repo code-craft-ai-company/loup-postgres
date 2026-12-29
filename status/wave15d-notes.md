@@ -24,3 +24,21 @@
   waves 14o, 14p and 14q (eager and partial aggregation, COPY, pgstat, psql's info functions).
 - rowtypes_alter differs in two places: a SQL function's plan is made anew after ALTER TYPE (upstream reuses it and
   raises), and expanded_record_identity gives a composite value, not an expanded record.
+
+## Upstream's TAP suites against the server (2026-12-29)
+Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::Cluster.
+- **Pass:** initdb, pg_archivecleanup, pg_checksums, pg_config, pg_controldata, pg_ctl, pg_resetwal, pg_test_fsync,
+  pg_test_timing, pg_verifybackup, scripts, oid2name, vacuumlo, dblink, bloom, auto_explain, pg_prewarm, pg_plan_advice,
+  pg_stash_advice, pg_visibility 001, commit_ts, test_custom_rmgrs, test_extensions, test_shmem, test_escape,
+  test_int128, test_json_parser, libpq 001-003 and 006, amcheck 001-004, pg_amcheck 001, 002, 004, 005,
+  pg_combinebackup but 002 and 013, pg_dump 001, 004, 006, 010, 011, test_misc 001-004, 007-009, 013, recovery 002, 003,
+  005, 008-010, 012, 014-016, 018, 021, 026, 032-034, 036, 037, 044, 045, 052-054, 056, 060.
+- **Wait for wave 14q** (pg_stat_*, psql's info functions): recovery 001, 004, 006, 007, 017, 019, 020, 023-025, 028-031,
+  035, 038, 040-042, 046-051, 055, 057, 059; the subscription suite; pg_dump 002, 003, 005; pg_upgrade 002-004, 006, 007,
+  009; psql 001, 020; pg_walsummary 002, 003; worker_spi; test_decoding 001; test_misc 005, 006, 010, 011, 015;
+  test_slru 001; postgres_fdw 010; libpq_pipeline's "cancel".
+- **Wait for wave 14p** (COPY): recovery 027.
+- **Cannot pass by design:** what writes or reads upstream's WAL and visibility map files (pg_waldump 001, recovery 039
+  and 043, amcheck 005, pg_visibility 002), what kills one backend process with SIGKILL (recovery 013, 022: the sessions
+  are threads of one process).
+- ecpg is not on the roadmap; its preprocessor tests ran with upstream's binary only.

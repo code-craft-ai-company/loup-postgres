@@ -17,7 +17,7 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 - Behaviour that clients can see (errors, notices, output formats, EXPLAIN, catalogs, GUCs) must
   match upstream byte for byte. An error's `file`/`line` (LOCATION under VERBOSITY=verbose) is the line where
   `ereport(` / `elog(` starts in `third_party/postgresql-19.0`, not the line of its `errmsg(`. Improvements follow the classes in `specs/postgresql-improvements.md`.
-- Toolchain: Loup's `main` (user decision 2026-12-28; `loup --version` says 1.36.2) with three commits of ours on top:
+- Toolchain: Loup's `main` (user decision 2026-12-28; `loup --version` says 1.36.2) with our fixes on top:
   the commit in `tools/toolchain-commit`, on the loup repository's branch `claude/upbeat-fermat-kkbd4s`, built from a loup checkout with `tools/build_toolchain.sh CHECKOUT PREFIX` (about an hour) and found through
   `LOUP_HOME` (default `~/.loup`); run `. tools/env.sh` first in every shell.
   `loup-bootstrap init <name>` shows the `.lppkg` format; `loup-bootstrap build` builds native via clang. Unit tests: `*_test.lpscr` under `tests/unit/`; `tools/test.sh` (all, 4 parallel, ~2 min) or `tools/test.sh --quick`
@@ -77,7 +77,8 @@ mapping) and `specs/postgresql-improvements.md` (what we may change and what we 
 
 The server runs for a long time, and these patterns make native code grow on every call. Check with
 `tools/leakcheck.sh` (tests/README.md); the repros are in `status/loup-asks/`. Several are fixed in the toolchain we use now:
-`status/loup-asks/RECHECK-2026-12-29.md` lists which.
+`status/loup-asks/RECHECK-2026-12-29.md` lists which
+(fixed there means: no need to write around it in new code).
 - Never pass a class's struct field straight to a method: `s.f(self.tok)` leaks every struct stored in that
   field. Write `let t = self.tok; s.f(t)`.
 - Bind a call's result before using it: `let x = f()! as T`, `(f()! as T).x` and `for (t in f().items)` all
