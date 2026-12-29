@@ -395,3 +395,84 @@
         dec     rdx
         jnz     1b
 2:
+
+#@ asmFirstDifference(rdi rsi rdx) Where the rdx bytes at rdi and those at rsi differ first, rdx where they do not.
+        xor     eax, eax
+        cmp     rdx, 16
+        jb      3f
+1:      lea     rcx, [rax + 16]
+        cmp     rcx, rdx
+        ja      2f
+        movdqu  xmm0, xmmword ptr [rdi + rax]
+        movdqu  xmm1, xmmword ptr [rsi + rax]
+        pcmpeqb xmm0, xmm1
+        pmovmskb ecx, xmm0
+        xor     ecx, 0xffff
+        jnz     4f
+        add     rax, 16
+        jmp     1b
+2:      cmp     rax, rdx
+        je      9f
+        lea     rax, [rdx - 16]
+        movdqu  xmm0, xmmword ptr [rdi + rax]
+        movdqu  xmm1, xmmword ptr [rsi + rax]
+        pcmpeqb xmm0, xmm1
+        pmovmskb ecx, xmm0
+        xor     ecx, 0xffff
+        jnz     4f
+        mov     rax, rdx
+        jmp     9f
+4:      bsf     ecx, ecx
+        add     rax, rcx
+        jmp     9f
+3:      cmp     rdx, 8
+        jb      5f
+        mov     r8, qword ptr [rdi]
+        xor     r8, qword ptr [rsi]
+        jnz     6f
+        lea     rax, [rdx - 8]
+        mov     r8, qword ptr [rdi + rax]
+        xor     r8, qword ptr [rsi + rax]
+        jnz     6f
+        mov     rax, rdx
+        jmp     9f
+6:      bsf     r8, r8
+        shr     r8, 3
+        add     rax, r8
+        jmp     9f
+5:      cmp     rax, rdx
+        jae     9f
+        movzx   ecx, byte ptr [rdi + rax]
+        cmp     cl, byte ptr [rsi + rax]
+        jne     9f
+        inc     rax
+        jmp     5b
+9:
+
+#@ asmFlipCase(rdi rsi rdx) Change the case of the 26 ASCII letters from rdx on in the 16 * rsi bytes at rdi.
+        test    rsi, rsi
+        jz      2f
+        mov     eax, 0x80
+        sub     eax, edx
+        movd    xmm3, eax
+        punpcklbw xmm3, xmm3
+        punpcklwd xmm3, xmm3
+        pshufd  xmm3, xmm3, 0
+        mov     eax, 0x9a9a9a9a
+        movd    xmm4, eax
+        pshufd  xmm4, xmm4, 0
+        mov     eax, 0x20202020
+        movd    xmm5, eax
+        pshufd  xmm5, xmm5, 0
+1:      movdqu  xmm0, xmmword ptr [rdi]
+        movdqa  xmm1, xmm0
+        paddb   xmm1, xmm3
+        movdqa  xmm2, xmm4
+        pcmpgtb xmm2, xmm1
+        pand    xmm2, xmm5
+        pxor    xmm0, xmm2
+        movdqu  xmmword ptr [rdi], xmm0
+        add     rdi, 16
+        dec     rsi
+        jnz     1b
+2:
