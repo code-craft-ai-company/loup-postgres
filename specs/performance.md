@@ -63,6 +63,9 @@ the list (1.5 us for 2048 elements): index the global itself, or pass it to a fu
 that returns a `var` list in one place and part of it in another copies the list on the way out: cut in a function of
 its own.
 
+Passing, returning or binding a struct copies the lists in it; the same as a class costs 3 to 6 ns. So `ArrayType` and
+`CompositeType` are classes. A push through another object's field (`p.x.push(v)`) copies the list: use a method of `p`.
+
 Block loops (`for (b in data by 64) { } tail (r) { }`) copy each block first and are 1.3 to 1.9 times slower than a loop
 with an index (status/loup-asks/block-loop-copies-each-block.md). Not on hot paths until that changes.
 
@@ -75,6 +78,25 @@ the value), and `xmlagg`, which parses the text so far again for each value (as 
 
 Usual causes: `dict.remove` (costs the size of the dict), a list rebuilt to drop one element, `let xs = o.p.list;` in
 a function called per element (index `o.p.list[i]` through a `let` of the object instead), insertion sorts.
+
+## Values that are never freed
+
+The compiler releases what `o.xs[i] = v` replaces only when it can prove that the field `xs` is the element's one owner,
+and it decides that once for the whole program. One use of a field that it cannot follow keeps every value ever replaced
+in that field, in all sessions, for good. The same goes for a class's field of an enum type (`FmgrResult.value`).
+
+For lists of values (`list[Datum]`) every use in the program must be one of `o.xs[i]`, `o.xs[i] = v`, `o.xs.push(v)`,
+`.pop()` and `.length()`, and what is stored into the field as a whole a fresh list literal. Not allowed: `let xs = o.xs`,
+`f(o.xs)`, `o.xs.slice(..)`, `o.xs = other`. So row slots have `refLane(n)` and `setRefs(refs)`, call frames
+`argRefLane(fc)`, and a value's image comes from `refDatumImage(d, ..)`, not from a `match` on the field.
+
+All of this is lost when a release may "write anything". The compiler's summary of what a function may write goes by
+names: a field or global named like a method that the standard library calls in an operator or a finalizer (`minus`,
+`plus`, `compareTo`, ...) counts as a function value that this method call may run. A field `minus` in format()'s parser
+did that to the whole server. `tools/lint/finalizers.py` finds such names.
+
+To see what the compiler decided: `LOUP_LLVM_P2_DEBUG=@ tools/build.sh` prints `elem_fields=` (lists that release) and
+`fin_enum_fields`, and for a rejected field the first function that got it rejected.
 
 ## Pitfall: a list given to a function value
 

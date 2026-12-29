@@ -25,6 +25,13 @@
 - rowtypes_alter differs in two places: a SQL function's plan is made anew after ALTER TYPE (upstream reuses it and
   raises), and expanded_record_identity gives a composite value, not an expanded record.
 
+## Memory of replaced values (2026-12-29)
+- Values replaced in rows, call frames and PL/pgSQL variables were never freed: a field named `minus` made the compiler
+  give up on all lists of values. What the rule is and how to look: specs/performance.md, "Values that are never freed".
+- Executor nodes share placeholder slots and states; a result relation's index, check and partition parts are set up
+  when first used.
+- `tools/scale/scale.py` compares how statements grow with size here and on a reference server.
+
 ## Upstream's TAP suites against the server (2026-12-29)
 Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::Cluster.
 - **Pass:** initdb, pg_archivecleanup, pg_checksums, pg_config, pg_controldata, pg_ctl, pg_resetwal, pg_test_fsync,

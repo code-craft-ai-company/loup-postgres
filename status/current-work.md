@@ -2,7 +2,13 @@
 
 ## Wave 15d (2026-12-28, cloud session, same branch)
 - status/wave15d-notes.md: the toolchain is Loup's main, SIMD, incremental builds, faster scans, sorts and index
-  builds; scoreboard tests/compat/regress-each-2026-12-29.txt (184 of 232 files identical).
+  builds; upstream's TAP suites, suite by suite; scoreboard tests/compat/regress-each-2026-12-29.txt (184 of 232 files
+  identical).
+- What still differs waits for waves 14o, 14p and 14q, which have not been pushed: nearly every remaining regress
+  difference and every TAP failure that is not by design (list in wave15d-notes.md).
+- Finished on this branch: roadmap items E01.2, E01.10, E01.11, E01.14-E01.16, E06.1-E06.6, E08.6, E09.17, E09.19-E09.21,
+  E10.9, E12.4, E13.1-E13.6, E14.1-E14.9, E15.1-E15.5, E15.7. Open: E17.3 (TAP), E17.4 (module tests that need 14p or
+  14q), E17.9 (speed, specs/performance.md).
 
 ## Wave 15c (2026-12-24, cloud session, same branch)
 - status/wave15c-notes.md: replication and recovery against upstream's TAP suites, test by test.
