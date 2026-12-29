@@ -476,3 +476,56 @@
         dec     rsi
         jnz     1b
 2:
+
+#@ asmMoveBytes(rdi rsi rdx) memmove of the rdx bytes at rsi to rdi, whichever way they overlap.
+        cmp     rdx, 16
+        jb      5f
+        cmp     rdi, rsi
+        ja      3f
+# the last 16 bytes are read before anything is written over them
+        movdqu  xmm2, xmmword ptr [rsi + rdx - 16]
+        lea     r8, [rdi + rdx - 16]
+        sub     rdx, 16
+        jz      2f
+        xor     ecx, ecx
+1:      movdqu  xmm0, xmmword ptr [rsi + rcx]
+        movdqu  xmmword ptr [rdi + rcx], xmm0
+        add     rcx, 16
+        cmp     rcx, rdx
+        jb      1b
+2:      movdqu  xmmword ptr [r8], xmm2
+        jmp     9f
+# from the end, the first 16 bytes read beforehand
+3:      movdqu  xmm2, xmmword ptr [rsi]
+4:      movdqu  xmm0, xmmword ptr [rsi + rdx - 16]
+        movdqu  xmmword ptr [rdi + rdx - 16], xmm0
+        sub     rdx, 16
+        cmp     rdx, 16
+        ja      4b
+        movdqu  xmmword ptr [rdi], xmm2
+        jmp     9f
+5:      cmp     rdx, 8
+        jb      6f
+        mov     r8, qword ptr [rsi]
+        mov     r9, qword ptr [rsi + rdx - 8]
+        mov     qword ptr [rdi], r8
+        mov     qword ptr [rdi + rdx - 8], r9
+        jmp     9f
+6:      cmp     rdx, 4
+        jb      7f
+        mov     r8d, dword ptr [rsi]
+        mov     r9d, dword ptr [rsi + rdx - 4]
+        mov     dword ptr [rdi], r8d
+        mov     dword ptr [rdi + rdx - 4], r9d
+        jmp     9f
+7:      test    rdx, rdx
+        jz      9f
+        movzx   r8d, byte ptr [rsi]
+        movzx   r9d, byte ptr [rsi + rdx - 1]
+        mov     rcx, rdx
+        shr     rcx, 1
+        movzx   r10d, byte ptr [rsi + rcx]
+        mov     byte ptr [rdi], r8b
+        mov     byte ptr [rdi + rcx], r10b
+        mov     byte ptr [rdi + rdx - 1], r9b
+9:
