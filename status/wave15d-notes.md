@@ -91,3 +91,8 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   partitioned tables): 900 scripts of the first two showed two bugs, both fixed: MERGE and ON CONFLICT DO UPDATE did not
   fire `UPDATE OF` statement triggers and gave row triggers only their own action's columns, and a PL/pgSQL expression
   that failed once in a transaction must report its later errors as SPI does. Partition key expressions are folded now.
+- Builds b60 and b61, seeds 5, 7, 77 and 101 of every kind (about 25,000 scripts): SQL functions now plan for their
+  arguments' values first, a row's NOT NULL columns are checked before its CHECK constraints are folded, a virtual
+  column's expression is not folded for a table without rows, make_timestamp with the smallest year. What is left are the
+  ordered-set aggregates (14o), plans that differ because the fuzz tables are bloated, and one NOTICE: upstream analyses a
+  SQL function's body once per session, ours at every new call site, so a parse-time NOTICE comes again.

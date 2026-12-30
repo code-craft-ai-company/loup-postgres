@@ -69,6 +69,17 @@ Passing, returning or binding a struct copies the lists in it; the same as a cla
 Block loops (`for (b in data by 64) { } tail (r) { }`) copy each block first and are 1.3 to 1.9 times slower than a loop
 with an index (status/loup-asks/block-loop-copies-each-block.md). Not on hot paths until that changes.
 
+### Binding a list that something owns (`let t = o.items;`)
+
+Until 1.36.3 the native compilers copied the list at `let t = o.items;` and `let t = TABLE;`: 0.3-3 us for 3000 numbers,
+1.3-1.9 us for 100 strings, at every call. Our branch of Loup reads it where it is (12-16 ns) when nothing that the
+function runs can write the variable, a field on the path or the global it starts at. It still copies where
+
+- the function, or anything it calls, writes a field of that name or that global. A lazily filled table is the usual case:
+  the function that fills it writes the global. Index the global in place there (`TABLE[i]`, 14-20 ns);
+- the value is a struct (about 60 ns), the variable is a `var`, or the path goes through a call (`f().items`);
+- the list is returned: `func table(): list[int] { return TABLE; }` copies for every caller.
+
 ## Growth with size
 
 `tools/scale/scale.py run HOST PORT OUT` times about 75 statements at n and 4n on a server, `compare REFERENCE OURS`
