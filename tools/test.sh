@@ -15,6 +15,7 @@ if [ $# -eq 0 ] || [ "${1:-}" = "--quick" ]; then
     python3 -I tools/lint/multiline_strings.py || { echo "string literal over several lines (see above)" >&2; exit 1; }
     python3 -I tools/lint/uninitialised_vars.py || { echo "variable without a value: leaks natively (see above)" >&2; exit 1; }
     python3 -I tools/lint/slice_enumerate.py || { echo "enumerate() of an untyped slice: no native build (see above)" >&2; exit 1; }
+    python3 -I tools/lint/loaned_vars.py || { echo "a node variable that keeps what it was given (see above)" >&2; exit 1; }
     python3 -I tools/lint/default_arg_names.py || { echo "default arguments of a function whose name is taken twice: no native build (see above)" >&2; exit 1; }
     python3 -I tools/lint/finalizers.py || { echo "a method named finalize is the class's finalizer (see above)" >&2; exit 1; }
     python3 -I tools/lint/slot_lanes.py || { echo "a row lane used as a whole: replaced values are never freed (see above)" >&2; exit 1; }

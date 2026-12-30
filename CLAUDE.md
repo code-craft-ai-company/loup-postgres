@@ -136,6 +136,10 @@ The server runs for a long time, and these patterns make native code grow on eve
 - Never store or return `optional ?? []` when the list holds strings or objects: natively its elements are freed while the
   list lives on (corrupted `synchronized_standby_slots` and the heap; status/loup-asks/native-option-default-list-elements-freed.md).
   Use `match`; `tools/lint/option_default_lists.py` finds them.
+- Never index a call that returns a list of objects (`listCells(l)[0]`: use `nthCell(l, 0)`), and never start a `var` that is
+  assigned later from a loop's `Node?` cell or from a cast (`var e = c;`, `var s: T = x! as T;`): put a typed `let` in
+  between (`let e0: Node? = c; var e = e0;`). Nor store a list or object field straight off a call (`q.push(f(x).fld)`).
+  Each leaks natively every time (status/loup-asks/indexed-call-result-leaks.md); `tools/lint/loaned_vars.py` finds the first two.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
   good. Use a closure-free sort (catcache's sortPositionsByKeys).
 - Do not replace a list element in place (`xs[i] = v` on a list of objects leaks the old element). Build a

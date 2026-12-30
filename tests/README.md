@@ -365,6 +365,7 @@ running server.
 | `uninitialised_vars.py` | an object, list or Option local without a value: it leaks |
 | `option_default_lists.py` | `opt ?? []` stored or returned: its elements are freed |
 | `slice_enumerate.py` | `enumerate()` of an untyped slice: no native lowering |
+| `loaned_vars.py` | `listCells(l)[i]`, and node variables that start as a loan and are assigned later: they leak |
 | `dict_loans.py` | an object used after its dictionary entry went away |
 | `struct_loop_push.py` | the loop variable of a loop over stored structs pushed onto a list |
 | `default_arg_names.py` | a function with default arguments that shares its name with one of another module |
