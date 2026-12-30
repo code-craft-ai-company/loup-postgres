@@ -17,7 +17,8 @@ Kinds: expr (functions, operators, casts on literals), query (joins, grouping, w
 the tables), input (type input functions on damaged literals), dml (INSERT, UPDATE, DELETE, MERGE with RETURNING, each
 rolled back), srf (set-returning functions, ROWS FROM, ordinality), json (SQL/JSON functions and JSON_TABLE), poly
 (functions of polymorphic arguments, arrays, rows, ordered-set aggregates), ddl (a table with random columns, defaults,
-constraints and indexes, changed by ALTER TABLE, with \\d of the result), pl (PL/pgSQL blocks).
+constraints and indexes, changed by ALTER TABLE, with \\d of the result), pl (PL/pgSQL blocks), fn (SQL functions and
+prepared statements), trig (triggers, updatable views, row security), part (partitioned tables).
 """
 import argparse
 import os
@@ -616,6 +617,192 @@ class Gen:
         body = "\n".join(stmt(2) for _ in range(r.randrange(1, 5)))
         return "do $pl$\ndeclare\n%s  r record;\nbegin\n%s\nraise notice '%% %% %%', v0, v1, v2;\nend $pl$" % (d, body)
 
+    # ------------------------------------------------------------------ SQL functions and prepared statements
+    SMALL = ["int4", "text", "numeric", "date", "bool", "int8", "float8", "interval", "jsonb", "_int4"]
+
+    def fn_query(self):
+        r = self.r
+        nargs = r.randrange(0, 4)
+        tys = [r.choice(self.SMALL) for _ in range(nargs)]
+        args = [("a%d" % i, t) for i, t in enumerate(tys)]
+        ret = r.choice(self.SMALL)
+        if r.random() < 0.35:
+            params = [("$%d" % (i + 1), t) for i, t in enumerate(tys)]
+            cols = params + self.cols_of("fz_a", "x")
+            body = r.choice([
+                lambda: "select x.id, %s from fz_a x where %s order by x.id" % (self.expr(ret, 2, cols),
+                                                                               self.expr("bool", 2, cols)),
+                lambda: "select %s" % self.expr(ret, 2, params),
+                lambda: "update fz_a x set t = %s where %s returning id, t" % (self.expr("text", 1, cols),
+                                                                              self.expr("bool", 1, cols)),
+            ])()
+            call = "execute fz_p%s" % ("(%s)" % ", ".join("%s" % self.expr(t, 1) for t in tys) if tys else "")
+            return "\n".join([
+                "\\set ON_ERROR_ROLLBACK on", "begin;",
+                "set local plan_cache_mode = %s;" % r.choice(["auto", "force_generic_plan", "force_custom_plan"]),
+                "prepare fz_p%s as %s;" % ("(%s)" % ", ".join(self.c.sqlname[t] for t in tys) if tys else "", body),
+                "%s;" % call, "%s;" % call, "explain (costs off) %s;" % call, "rollback;", "deallocate all;",
+                "\\unset ON_ERROR_ROLLBACK", "select 1"])
+        sig = ", ".join("%s %s%s" % (a, self.c.sqlname[t], " default " + self.expr(t, 1)
+                                    if i >= nargs - 1 and r.random() < 0.4 else "") for i, (a, t) in enumerate(args))
+        opts = " ".join(o for o in [r.choice(["", "immutable", "stable", "volatile"]), r.choice(["", "strict"]),
+                                    r.choice(["", "", "security definer"]), r.choice(["", "", "set datestyle = 'SQL, DMY'"]),
+                                    r.choice(["", "cost 10"])] if o)
+        cols = args + self.cols_of("fz_b", "x")
+        k = r.randrange(5)
+        rt = self.c.sqlname[ret]
+        if k == 0:
+            body = "select %s" % self.expr(ret, 2, args)
+        elif k == 1:
+            rt, body = "setof " + rt, "select %s from fz_b x where %s order by x.id" % (
+                self.expr(ret, 1, cols), self.expr("bool", 1, cols))
+        elif k == 2:
+            u = r.choice(self.SMALL)
+            rt = "table (o1 %s, o2 %s)" % (rt, self.c.sqlname[u])
+            body = "select %s, %s from fz_b x where %s order by x.id limit 5" % (
+                self.expr(ret, 1, cols), self.expr(u, 1, cols), self.expr("bool", 1, cols))
+        elif k == 3:
+            body = "insert into fz_c (id, i, v) values (1000, 1, %s); select %s from fz_c x where x.id > 58 order by x.id" % (
+                self.expr("varchar", 1, args), self.expr(ret, 1, args + self.cols_of("fz_c", "x")))
+        else:
+            body = "select %s from fz_b x" % self.agg_of(ret, cols)
+        if r.random() < 0.3:
+            text = "begin atomic %s; end" % body
+        else:
+            text = "as $fz$ %s $fz$" % body
+        call = lambda extra: "fz_f(%s)" % ", ".join(self.expr(t, 1, extra) for t in tys)
+        a = self.cols_of("fz_a", "y")
+        return "\n".join([
+            "\\set ON_ERROR_ROLLBACK on", "begin;",
+            "create function fz_f(%s) returns %s language sql %s %s;" % (sig, rt, opts, text),
+            "select %s;" % call(()), "select * from %s;" % call(()),
+            "select y.id, %s from fz_a y where y.id < 12 order by y.id;" % call(a),
+            "select y.id, z.* from fz_a y, %s z where y.id < 5 order by y.id;" % call(a),
+            "select fz_f();", "explain (verbose, costs off) select %s;" % call(()),
+            "rollback;", "\\unset ON_ERROR_ROLLBACK", "select 1"])
+
+    def agg_of(self, ty, cols):
+        fs = [f for f in self.c.aggs.get(ty, []) if f[0] not in ("array_agg", "string_agg", "json_agg", "jsonb_agg")]
+        if not fs:
+            return "(array_agg(%s order by x.id))[1]" % self.expr(ty, 1, cols)
+        name, args = self.r.choice(fs)
+        return "%s(%s order by x.id)" % (self.call(name), ", ".join(self.expr(t, 1, cols) for t in args)) if args else "count(*)"
+
+    # ------------------------------------------------------------------ triggers, views, row security, partitions
+    def change(self, t, cols):
+        """One INSERT, UPDATE, DELETE or MERGE of table `t`, whose first column is the key."""
+        r = self.r
+        tc = [("%s.%s" % ("t", n), ty) for n, ty in cols]
+        c, d = r.choice(cols), r.choice(cols)
+        pre = lambda n: [(n + "." + x, ty) for x, ty in cols]
+        ret = r.choice(["", " returning *", " returning old, new", " returning %s" % self.expr("text", 1, tc)])
+        return r.choice([
+            lambda: "insert into %s as t (%s) values (%s), (%s)%s" % (
+                t, ", ".join(n for n, _ in cols), ", ".join(self.expr(ty, 1) for _, ty in cols),
+                ", ".join(self.expr(ty, 0) for _, ty in cols), ret),
+            lambda: "update %s t set %s = %s where %s%s" % (t, c[0], self.expr(c[1], 1, tc), self.expr("bool", 2, tc), ret),
+            lambda: "update %s t set %s = %s, %s = %s%s" % (t, cols[0][0], self.expr(cols[0][1], 1, tc), cols[1][0],
+                                                          self.expr(cols[1][1], 1, tc), ret),
+            lambda: "delete from %s t where %s%s" % (t, self.expr("bool", 2, tc), ret),
+            lambda: "merge into %s t using fz_a s on t.%s = s.%s when matched then update set %s = %s when not matched and"
+                    " s.id < 4 then insert (%s) values (%s)%s" % (
+                        t, cols[0][0], "i" if cols[0][1] == "int4" else "id", c[0], self.expr(c[1], 1, tc + self.cols_of("fz_a", "s")),
+                        d[0], self.expr(d[1], 1, self.cols_of("fz_a", "s")),
+                        r.choice(["", " returning merge_action(), t.*"])),
+        ])()
+
+    def rel_script(self, setup, t, cols, after):
+        out = ["\\set ON_ERROR_ROLLBACK on", "begin"] + setup
+        out += [self.change(t, cols) for _ in range(self.r.randrange(2, 5))] + after
+        return ";\n".join(out[1:]).join([out[0] + "\n", ";\nrollback;\n\\unset ON_ERROR_ROLLBACK\nselect 1"])
+
+    def trig_query(self):
+        r = self.r
+        cols = [("k", "int4")] + [("c%d" % i, r.choice(self.SMALL)) for i in range(r.randrange(1, 4))]
+        defs = ", ".join("%s %s" % (n, self.c.sqlname[t]) for n, t in cols)
+        setup = ["create table fz_g (%s)" % defs,
+                 "insert into fz_g select %s from fz_a x where x.id < 6" % ", ".join(
+                     ["x.id"] + [self.expr(t, 1, self.cols_of("fz_a", "x")) for _, t in cols[1:]])]
+        old, new = [("old." + n, t) for n, t in cols], [("new." + n, t) for n, t in cols]
+        for i in range(r.randrange(1, 4)):
+            level, when = r.choice(["row", "row", "statement"]), r.choice(["before", "after"])
+            ev = r.choice(["insert", "update", "delete", "insert or update", "insert or update or delete", "update of k"])
+            c = r.choice(cols)
+            seen = (old if "insert" not in ev else []) + (new if "delete" not in ev else [])
+            act = ""
+            if level == "row" and when == "before" and "delete" not in ev:
+                act = "new.%s := %s;" % (c[0], self.expr(c[1], 1, seen))
+            tail = "return %s;" % ("coalesce(new, old)" if level == "row" and "delete" in ev else
+                                   "new" if level == "row" and r.random() < 0.9 else "null")
+            trans, tn = "", ""
+            if when == "after" and " or " not in ev and " of " not in ev:
+                tn = "o" if ev == "delete" else "n"
+                trans = "referencing %s table as tt" % ("old" if ev == "delete" else "new")
+            say = "raise notice '% % % % %', tg_name, tg_op, tg_when, old, new;"
+            if tn:
+                say = "raise notice '% %', tg_name, (select string_agg(x::text, ';' order by x::text) from tt x);"
+            setup.append("create function fz_t%d() returns trigger language plpgsql as $t$ begin %s %s %s end $t$" % (
+                i, say, act, tail))
+            cond = "when (%s)" % self.expr("bool", 1, seen) if level == "row" and seen and r.random() < 0.4 else ""
+            setup.append("create trigger fz_t%d %s %s on fz_g %s for each %s %s execute function fz_t%d()" % (
+                i, when, ev, trans, level, cond, i))
+        t = "fz_g"
+        x = r.random()
+        if x < 0.3:
+            v = [(n, t_) for n, t_ in cols]
+            setup.append("create view fz_gv as select %s from fz_g where %s%s" % (
+                ", ".join(n for n, _ in v), self.expr("bool", 1, cols), r.choice(["", " with check option"])))
+            t = "fz_gv"
+        elif x < 0.5:
+            setup += ["alter table fz_g enable row level security, force row level security",
+                      "create policy p1 on fz_g using (%s)%s" % (self.expr("bool", 1, cols), r.choice(
+                          ["", " with check (%s)" % self.expr("bool", 1, cols)])),
+                      "create policy p2 on fz_g as restrictive for %s using (%s)" % (
+                          r.choice(["select", "update", "delete"]), self.expr("bool", 1, cols)),
+                      "create role fz_role", "grant all on fz_g, fz_a to fz_role", "set local role fz_role"]
+        return self.rel_script(setup, t, cols, ["select * from fz_g order by k, fz_g::text",
+                                               "select pg_get_triggerdef(oid) from pg_trigger where tgrelid = 'fz_g'::regclass"
+                                               " order by tgname", "\\d+ %s\nselect 2" % t])
+
+    def part_query(self):
+        r = self.r
+        kt = r.choice(["int4", "text", "date", "numeric"])
+        cols = [("k", kt)] + [("c%d" % i, r.choice(self.SMALL)) for i in range(r.randrange(1, 4))]
+        defs = ", ".join("%s %s" % (n, self.c.sqlname[t]) for n, t in cols)
+        how = r.choice(["range", "list", "hash"])
+        key = r.choice(["k", "k", "(%s)" % self.expr(kt, 1, cols[:1])]) if how != "hash" else "k"
+        bounds = {"int4": ["0", "3", "7", "100"], "text": ["a", "b", "x", "日"], "numeric": ["0", "1.5", "10", "99999"],
+                  "date": ["1999-01-01", "2000-06-01", "2024-01-01", "2030-01-01"]}[kt]
+        setup = ["create table fz_p (%s) partition by %s (%s)" % (defs, how, key)]
+        for i in range(3):
+            if how == "range":
+                fv = "from (%s) to (%s)" % (quote(bounds[i]) if i or r.random() < 0.5 else "minvalue", quote(bounds[i + 1]))
+            elif how == "list":
+                fv = "in (%s%s)" % (quote(bounds[i]), ", null" if i == 1 else "")
+            else:
+                fv = "with (modulus 3, remainder %d)" % i
+            setup.append("create table fz_p%d partition of fz_p for values %s" % (i, fv))
+        if how != "hash" and r.random() < 0.6:
+            setup.append("create table fz_pd partition of fz_p default")
+        if r.random() < 0.4:
+            setup.append("create index on fz_p (%s)" % r.choice(cols)[0])
+        if key == "k" and r.random() < 0.3:
+            setup.append("alter table fz_p add %s (k)" % r.choice(["unique", "primary key"]))
+        pc = [("p." + n, t) for n, t in cols]
+        after = ["select tableoid::regclass, * from fz_p p order by 1, p::text",
+                 "select * from fz_p p where %s order by p::text" % self.expr("bool", 1, pc),
+                 "explain (costs off) select * from fz_p where k %s %s" % (r.choice(["=", "<", ">=", "is distinct from"]),
+                                                                          self.literal(kt)),
+                 "explain (costs off) select * from fz_p where k in (%s, %s) or k is null" % (self.literal(kt), self.literal(kt)),
+                 r.choice(["alter table fz_p detach partition fz_p1", "drop table fz_p1", "truncate fz_p0",
+                           "alter table fz_p alter column k type text", "alter table fz_p add column z int default 5",
+                           "alter table fz_p add check (%s)" % self.expr("bool", 1, cols)]),
+                 "select tableoid::regclass, * from fz_p p order by 1, p::text",
+                 "select c.relname, pg_get_expr(c.relpartbound, c.oid), regexp_replace(pg_get_partition_constraintdef(c.oid),"
+                 " '''\\d+''::oid', 'OID') from pg_class c"
+                 " where c.relname like 'fz\\_p%' order by 1", "\\d+ fz_p\nselect 2"]
+        return self.rel_script(setup, "fz_p", cols, after)
+
     def cols_of(self, t, alias):
         return [("%s.%s" % (alias, c.split()[0]), c.split()[1]) for c in TABLES[t]]
 
@@ -708,8 +895,12 @@ def sections(out):
     return {int(parts[i]): parts[i + 1] for i in range(1, len(parts) - 1, 2)}
 
 
+OIDS = re.compile(r"satisfies_hash_partition\('\d+'")
+
+
 def clean(s):
     s = re.sub(r"^psql:FILE:\d+: ", "", s, flags=re.M)
+    s = OIDS.sub("satisfies_hash_partition('OID'", s)
     return s
 
 
@@ -720,7 +911,7 @@ def main():
     p.add_argument("--queries", type=int, default=1000)
     p.add_argument("--batch", type=int, default=100)
     p.add_argument("--db", default="postgres")
-    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly,ddl,pl")
+    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly,ddl,pl,fn,trig,part")
     p.add_argument("--out")
     p.add_argument("--no-ordered-sets", action="store_true", help="no ordered-set aggregates")
     p.add_argument("--print", action="store_true", dest="show")
@@ -728,7 +919,7 @@ def main():
     ref, our = Run(a.refhost, a.refport, a.db), Run(a.host, a.port, a.db)
     cat = Catalog(ref)
     kinds = a.kind.split(",")
-    if set(kinds) & {"query", "dml", "srf", "json", "poly", "pl"}:
+    if set(kinds) & {"query", "dml", "srf", "json", "poly", "pl", "fn", "trig", "part"}:
         for s in (ref, our):
             t = s.out(table_script())
             if "ERROR" in t:
@@ -739,7 +930,7 @@ def main():
         k = kinds[n % len(kinds)]
         qs.append({"expr": g.expr_query, "query": g.query, "input": g.input_query, "dml": g.dml_query,
                    "srf": g.srf_query, "json": g.json_query, "poly": g.poly_query, "ddl": g.ddl_query,
-                   "pl": g.pl_query}[k]())
+                   "pl": g.pl_query, "fn": g.fn_query, "trig": g.trig_query, "part": g.part_query}[k]())
     if a.show:
         for n, q in enumerate(qs):
             print("%d: %s;" % (n, q))

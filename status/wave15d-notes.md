@@ -87,3 +87,7 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   - bit(int) and bit output of large values built several copies at 8 bytes a digit.
   - Selectivity of a boolean function call (function_selectivity), LOCATION lines of the regexp collation errors.
 - A module that imports itself gives thousands of type-identity errors; `tools/lint/import_cycles.py` reports it now.
+- The kinds `fn`, `trig` and `part` (SQL functions and prepared statements; triggers, updatable views and row security;
+  partitioned tables): 900 scripts of the first two showed two bugs, both fixed: MERGE and ON CONFLICT DO UPDATE did not
+  fire `UPDATE OF` statement triggers and gave row triggers only their own action's columns, and a PL/pgSQL expression
+  that failed once in a transaction must report its later errors as SPI does. Partition key expressions are folded now.
