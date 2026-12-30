@@ -57,3 +57,10 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   waves 14o, 14p and 14q but for a few lines.
 - numeric adds in digit columns, texts and bytes are handled 16 at a time, a PL/pgSQL call site keeps its execution,
   CREATE TABLE AS in a function sees the function's variables, merge join selectivities are cached per clause.
+- d41cc47 (b58): regress unchanged, isolation 135 of 139 (the same four), all wire case files. PL/pgSQL calls 6.5 to
+  1.9 us. Memory: most statements of the leak list leave nothing behind now; texts had not been freed from 754bd02 to
+  bed2bba (specs/performance.md, "Values that are never freed").
+- 2 MB pages for the program's code and heap were tried and made no difference.
+- One row by primary key takes 0.62 ms when the statement is parsed and planned each time and 0.13 ms when prepared (the
+  reference: 0.06 and 0.04). 46% of it is the runtime (making, counting and freeing objects), 9% system calls, the rest
+  is spread over thousands of functions, none above 2%.
