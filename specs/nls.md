@@ -44,4 +44,12 @@ leaves it: to the client (`errorMessageToClient`, `serverErrorMessage` before th
   there ("n?mero de puerto no v?lido"), because the server's `LC_CTYPE` is C.
 - The operating system's error texts (`%m`) stay English; upstream's come from the C library's catalogs.
 - `lc_monetary`, `lc_numeric` and `lc_time` still accept C only.
-- The client programs (psql, pg_dump, ...) print English.
+- Client programs translate only where `LC_CTYPE` is a UTF-8 locale; upstream converts to any encoding.
+
+## Client programs
+
+`common/program_text.loup` is what `_()` and `ngettext()` are upstream. A program names its catalog when it starts
+(`setProgramDomain`; `ToolLog` does it) and the language comes from `LC_ALL`, `LC_MESSAGES`, `LANG`. `programText` takes a
+finished message, `helpText` what several `printf(_())` print one after the other, `programWord` a msgid as it stands (a
+heading, a value of `translate_columns`), `libpqText` what libpq made. The syntax texts of `\h` have the words to translate
+between backquotes (`tools/psql/gen_help.py`).

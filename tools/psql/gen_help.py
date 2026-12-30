@@ -58,11 +58,12 @@ def element(name, text):
 
 
 def plain(synopsis):
-    """The synopsis without its markup, as create_help.pl's %s and their arguments would give it."""
+    """The synopsis without its markup, as create_help.pl's %s and their arguments would give it; an argument, which is
+    translated by itself, stands between backquotes."""
     kept = []
 
     def keep(m):
-        kept.append(re.sub(r"<[^>]+>", "", m.group(2)))
+        kept.append("`" + re.sub(r"<[^>]+>", "", m.group(2)) + "`")
         return f"\0{len(kept) - 1}\0"
     while True:
         synopsis, n = re.subn(r"<(\w+)[^>]*>(.+?)</\1[^>]*>", keep, synopsis, count=1)
@@ -92,7 +93,7 @@ def sql_help():
         out.append(f"        SqlHelp(name = {quoted(name)}, page = {quoted(ident)},")
         out.append(f"            description = {quoted(purpose)}),")
     out[-1] = out[-1][:-1]
-    out += ["    ];", "}", "", "## The syntax of the command with that number in the list.",
+    out += ["    ];", "}", "", "## The syntax of the command with that number in the list; what is to be translated stands between backquotes.",
             "pub func sqlHelpSyntax(n: int): string {", "    match (n) {"]
     for i, name in enumerate(sorted(entries)):
         out.append(f"        {i} => {{ return syntaxOf{name.title().replace(' ', '')}(); }}")
@@ -102,7 +103,7 @@ def sql_help():
         parts = []
         lines = entries[name][2].split("\n")
         for i, line in enumerate(lines):
-            got = pieces(line, 108)
+            got = pieces(line, 106)
             if i < len(lines) - 1:
                 got[-1] = got[-1][:-1] + '\\n"'
             parts += got
