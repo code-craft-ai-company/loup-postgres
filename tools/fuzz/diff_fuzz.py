@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""Differential fuzzing (roadmap E17.7): random typed queries, run on a reference server and on ours, compared.
+
+    diff_fuzz.py REFHOST REFPORT HOST PORT [--seed N] [--queries N] [--batch N] [--db NAME] [--kind KIND,...] [--out FILE]
+                 [--print]
+
+The functions, operators, casts, aggregates and window functions come from the reference server's catalog, so an
+expression is type correct by construction; its leaves are interesting literals and columns of the fuzz tables, which
+the program creates on both servers. The two psql outputs (rows, column headings, errors with SQLSTATE and LOCATION)
+have to be equal. A query is reported by its number and seed: the same arguments make the same queries.
+
+Left out because the difference is known: xml (the reference server is built without libxml), cube roots and polygons of
+circles (glibc's last digit, source/port/libm.loup), "char" to bpchar (a byte that is not UTF-8).
+
+Kinds: expr (functions, operators, casts on literals), query (joins, grouping, windows, set operations, subqueries on
+the tables), input (type input functions on damaged literals), dml (INSERT, UPDATE, DELETE, MERGE with RETURNING, each
+rolled back), srf (set-returning functions, ROWS FROM, ordinality), json (SQL/JSON functions and JSON_TABLE), poly
+(functions of polymorphic arguments, arrays, rows, ordered-set aggregates).
+"""
+import argparse
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+PSQL = os.environ.get("PSQL", "psql")
+
+LITERALS = {
+    "bool": ["true", "false", "NULL"],
+    "int2": ["0", "1", "-1", "7", "32767", "-32768", "NULL"],
+    "int4": ["0", "1", "-1", "2", "3", "7", "10", "100", "2147483647", "-2147483648", "65", "NULL"],
+    "int8": ["0", "1", "-1", "5", "4294967296", "9223372036854775807", "-9223372036854775808", "NULL"],
+    "float4": ["0", "1.5", "-2.25", "1e10", "1e-10", "NaN", "Infinity", "-Infinity", "3.4e38", "NULL"],
+    "float8": ["0", "-0", "1.5", "-2.25", "0.1", "1e100", "1e-100", "NaN", "Infinity", "-Infinity", "NULL"],
+    "numeric": ["0", "1.50", "-2.25", "0.001", "12345678901234567890.123456789", "1e-20", "NaN", "Infinity",
+                "-Infinity", "99999", "NULL"],
+    "text": ["", "a", "abc", "ABC def", " x ", "héllo", "日本語", "a,b,c", "100%", "x_y", "back\\slash", "2020-02-30",
+             "42", "{1,2}", "a.b.c", "NULL"],
+    "varchar": ["", "varchar", "Zz", "NULL"],
+    "bpchar": ["ab  ", "x", "NULL"],
+    "name": ["name", "pg_class", ""],
+    "char": ["a", "", "\\377"],
+    "bytea": ["\\x", "\\x00ff10", "\\x616263", "abc", "NULL"],
+    "date": ["2000-01-01", "2024-02-29", "1999-12-31", "0044-03-15 BC", "infinity", "-infinity", "5874897-12-31",
+             "NULL"],
+    "time": ["00:00:00", "23:59:59.999999", "24:00:00", "12:34:56.789", "NULL"],
+    "timetz": ["00:00:00+00", "23:59:59-08", "12:34:56.789+05:30", "NULL"],
+    "timestamp": ["2000-01-01 00:00:00", "2024-02-29 12:34:56.789", "1969-12-31 23:59:59.999999", "infinity",
+                  "4713-01-01 00:00:00 BC", "294276-12-31 23:59:59", "NULL"],
+    "timestamptz": ["2000-01-01 00:00:00+00", "2024-03-10 02:30:00 America/Los_Angeles", "-infinity",
+                    "2024-11-03 01:30:00-07", "NULL"],
+    "interval": ["0", "1 day", "-1 month 3 days", "1 year 2 mons 3 days 04:05:06.789", "infinity", "36:00:00",
+                 "178000000 years", "NULL"],
+    "uuid": ["00000000-0000-0000-0000-000000000000", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+             "019535d9-3df7-79fb-b466-fa907fa17f9e", "NULL"],
+    "inet": ["192.168.1.5/24", "10.0.0.1", "::1", "2001:db8::/32", "NULL"],
+    "cidr": ["192.168.1.0/24", "10.0.0.0/8", "::/0", "NULL"],
+    "macaddr": ["08:00:2b:01:02:03", "ff:ff:ff:ff:ff:ff"],
+    "macaddr8": ["08:00:2b:01:02:03:04:05", "08:00:2b:ff:fe:01:02:03"],
+    "json": ["{}", "[]", "null", "1", "\"a\"", "{\"a\":1,\"b\":[1,2,{\"c\":null}]}", "[1, 2.50, \"x\", true]", "NULL"],
+    "jsonb": ["{}", "[]", "null", "1.50", "\"a\"", "{\"a\":1,\"b\":[1,2,{\"c\":null}]}", "[1,2.50,\"x\",true]",
+              "{\"b\":2,\"a\":{\"x\":\"y\"}}", "NULL"],
+    "jsonpath": ["$", "$.a", "$.b[*]", "strict $.a.x", "$[*] ? (@ > 1)", "$.**", "$.b.size()"],
+    "point": ["(0,0)", "(1.5,-2)", "(NaN,1)", "(1e300,1)", "(Infinity,0)"],
+    "lseg": ["[(0,0),(1,1)]", "[(1,2),(1,2)]", "[(-1,5),(3,0)]"],
+    "line": ["{1,-1,0}", "{0,1,3}", "{1,0,-2}"],
+    "box": ["(1,1),(0,0)", "(5,3),(-2,-1)", "(0,0),(0,0)"],
+    "path": ["[(0,0),(1,1),(2,0)]", "((0,0),(4,0),(4,3))", "[(1,1)]"],
+    "polygon": ["((0,0),(4,0),(4,3))", "((0,0),(0,2),(2,2),(2,0))", "((1,1))"],
+    "circle": ["<(0,0),1>", "<(1.5,2),0>", "<(3,3),2.5>"],
+    "bit": ["1010", "0", "11111111"],
+    "varbit": ["", "101", "0000111100001111", "NULL"],
+    "money": ["0", "12.34", "-1000.50", "92233720368547758.07"],
+    "oid": ["0", "1", "25", "4294967295"],
+    "pg_lsn": ["0/0", "16/B374D848", "FFFFFFFF/FFFFFFFF"],
+    "xid8": ["0", "3", "18446744073709551615"],
+    "tsvector": ["", "'a':1 'b':2", "'cat':3A,5 'dog':1B", "'x' 'y' 'z'"],
+    "tsquery": ["", "'a'", "'a' & 'b'", "'cat' <-> 'dog'", "!'x' | 'y':*A"],
+    "int4range": ["empty", "[1,5)", "(,3]", "[7,)", "(,)", "NULL"],
+    "int8range": ["empty", "[1,5)", "(,3]"],
+    "numrange": ["empty", "[1.5,5.25]", "(,3.0)", "(1,1.5)"],
+    "daterange": ["empty", "[2020-01-01,2020-02-01)", "(,2000-01-01]"],
+    "tsrange": ["empty", "[2020-01-01 00:00,2020-02-01 12:00)", "(,)"],
+    "tstzrange": ["empty", "[2020-01-01 00:00+00,2020-02-01 12:00+00)"],
+    "int4multirange": ["{}", "{[1,5),[7,9)}", "{(,3)}"],
+    "nummultirange": ["{}", "{[1.5,2.5],[3,4)}"],
+    "datemultirange": ["{}", "{[2020-01-01,2020-02-01)}"],
+    "_int4": ["{}", "{1,2,3}", "{NULL,5}", "{{1,2},{3,4}}", "[0:2]={7,8,9}", "NULL"],
+    "_int8": ["{}", "{1,9223372036854775807}"],
+    "_float8": ["{}", "{1.5,NaN,-0}"],
+    "_numeric": ["{}", "{1.50,NaN,-3}"],
+    "_text": ["{}", "{a,b,NULL}", "{\"x y\",\"\",\"a,b\"}", "{{a,b},{c,d}}", "NULL"],
+    "_bool": ["{t,f,NULL}"],
+    "_date": ["{2020-01-01,infinity}"],
+}
+
+SKIP_FUNC = re.compile(
+    r"^(pg_|has_|row_security|current_|session_|inet_(client|server)|version$|txid_|lo_|lowrite|loread|set_config|"
+    r"query_to|table_to|schema_to|database_to|cursor_to|binary_upgrade|gin_|gist_|brin|spg_|bt|hash.*_extended$|ts_stat|"
+    r"nextval|currval|setval|lastval|random|gen_random|uuidv|now$|clock_|statement_|timeofday|transaction_|"
+    r"get_|col_description|obj_desc|shobj|to_reg|.*_support$|.*selfuncs|.*sel$|.*sel_|.*joinsel|.*recv$|"
+    r"amvalidate|array_unnest_support|convert|dsimple|enum_|fmgr_|heap_tableam|jsonb_populate|json_populate|"
+    r"makeaclitem|acl|plpgsql|ri_|suppress_|trigger|tsvector_update|unique_key|xmlvalidate|unicode_|icu_|"
+    r"array_sample|array_shuffle|getpgusername|getdatabase|mxid|age$|xmin|.*_transfn|.*_accum|.*_combine|.*_finalfn|"
+    r".*_serialize|.*_deserialize|repeat$|lpad|rpad|generate_series|error_on_null|shift_jis|.*_to_(utf8|win|iso|koi8|mic|"
+    r"alt|sjis|euc|big5|gb).*|utf8_to|mic_to|.*_typanalyze|.*_sortsupport|.*_skipsupport|system_user|is_normalized|"
+    r"d?cbrt$|erfc?$|l?gamma$|xml|aggregate_dummy|window_|.*_inv$|.*_stype_)")
+
+
+class Run:
+    def __init__(self, host, port, db):
+        self.args = [PSQL, "-X", "-h", host, "-p", str(port), "-U", "postgres", "-d", db]
+
+    def out(self, text, timeout=300):
+        with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False) as f:
+            f.write(text)
+        try:
+            r = subprocess.run(self.args + ["-f", f.name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=timeout)
+            return r.stdout.decode("utf-8", "replace").replace(f.name, "FILE")
+        except subprocess.TimeoutExpired as e:
+            return (e.stdout or b"").decode("utf-8", "replace") + "\nTIMEOUT\n"
+        finally:
+            os.unlink(f.name)
+
+    def rows(self, query):
+        r = subprocess.run(self.args + ["-At", "-F", "\t", "-c", query], capture_output=True, text=True, check=True)
+        return [l.split("\t") for l in r.stdout.splitlines()]
+
+
+def quote(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+class Catalog:
+    """What the reference server knows about the types of LITERALS."""
+
+    def __init__(self, ref):
+        self.types = {}
+        names = ",".join(quote(t) for t in LITERALS)
+        for oid, name in ref.rows("select oid, typname from pg_type where typname in (%s) and typnamespace = 11" % names):
+            self.types[oid] = name
+        self.sqlname = {t: ("pg_catalog.\"" + t + "\"" if t in ("char", "name", "bit") else t) for t in LITERALS}
+        self.sqlname.update({t: t[1:] + "[]" for t in LITERALS if t[0] == "_"})
+        self.funcs, self.aggs, self.wins = {}, {}, {}
+        q = """select p.oid, p.proname, p.prokind, p.prorettype, array_to_string(p.proargtypes, ' '), p.proretset
+               from pg_proc p where p.pronamespace = 11 and p.prokind in ('f','a','w') and p.provariadic = 0
+               and (p.prokind <> 'f' or p.provolatile <> 'v') order by p.proname, p.oid"""
+        ordered = {r[0] for r in ref.rows("select aggfnoid::oid from pg_aggregate where aggkind <> 'n'")}
+        for oid, name, kind, ret, args, retset in ref.rows(q):
+            al = args.split()
+            if ret not in self.types or any(a not in self.types for a in al) or SKIP_FUNC.match(name):
+                continue
+            if name in ("bpchar", "polygon") and self.types[al[0]] in ("char", "int4"):
+                continue
+            if oid in ordered or retset == "t" or not re.match(r"^[a-z_][a-z0-9_]*$", name):
+                continue
+            to = {"f": self.funcs, "a": self.aggs, "w": self.wins}[kind]
+            to.setdefault(self.types[ret], []).append((name, [self.types[a] for a in al]))
+        self.ops = {}
+        q = """select o.oprname, o.oprleft, o.oprright, o.oprresult from pg_operator o join pg_proc p on p.oid = o.oprcode
+               where o.oprnamespace = 11 and p.provolatile <> 'v' order by o.oprname, o.oid"""
+        for name, l, r, res in ref.rows(q):
+            if name == "||/":
+                continue
+            if res in self.types and r in self.types and (l == "0" or l in self.types):
+                self.ops.setdefault(self.types[res], []).append((name, self.types.get(l), self.types[r]))
+        self.casts = {}
+        for s, t in ref.rows("select castsource, casttarget from pg_cast where castmethod <> 'b' order by oid"):
+            if s in self.types and t in self.types and (self.types[s], self.types[t]) != ("char", "bpchar"):
+                self.casts.setdefault(self.types[t], []).append(self.types[s])
+
+
+# the columns of the fuzz tables; the rows are made from the literals, with a fixed seed
+TABLES = {
+    "fz_a": ["id int4", "i int4", "b int8", "n numeric", "t text", "d date", "f float8", "k bool"],
+    "fz_b": ["id int4", "i int4", "t text", "ts timestamp", "j jsonb", "a _int4", "iv interval"],
+    "fz_c": ["id int4", "i int4", "r int4range", "u uuid", "v varchar", "ta _text", "n numeric"],
+}
+
+
+def table_script():
+    rnd = random.Random(7)
+    out = ["set client_min_messages = error;"]
+    for t, cols in TABLES.items():
+        out.append("drop table if exists %s;" % t)
+        defs = []
+        for c in cols:
+            n, ty = c.split()
+            defs.append("%s %s" % (n, ty[1:] + "[]" if ty[0] == "_" else ty))
+        out.append("create table %s (%s) with (autovacuum_enabled = off);" % (t, ", ".join(defs)))
+        for i in range(60):
+            vals = [str(i)]
+            for c in cols[1:]:
+                ty = c.split()[1]
+                v = str(rnd.randrange(0, 12)) if ty == "int4" and rnd.random() < 0.9 else rnd.choice(LITERALS[ty])
+                vals.append("NULL" if v == "NULL" else quote(v))
+            out.append("insert into %s values (%s);" % (t, ", ".join(vals)))
+        out.append("create index on %s (i);" % t)
+        out.append("create unique index on %s (id);" % t)
+        out.append("analyze %s;" % t)
+    return "\n".join(out) + "\n"
+
+
+class Gen:
+    def __init__(self, cat, rnd, ordered=True):
+        self.c, self.r, self.ordered = cat, rnd, ordered
+
+    def literal(self, ty):
+        v = self.r.choice(LITERALS[ty])
+        if v == "NULL":
+            return "NULL::" + self.c.sqlname[ty]
+        return quote(v) + "::" + self.c.sqlname[ty]
+
+    def expr(self, ty, depth, cols=()):
+        """An expression of type `ty`; `cols` are (name, type) pairs it can use."""
+        r = self.r
+        mine = [n for n, t in cols if t == ty]
+        if depth <= 0 or r.random() < 0.15:
+            if mine and r.random() < 0.8:
+                return r.choice(mine)
+            return self.literal(ty)
+        x = r.random()
+        if ty == "bool" and x < 0.25:
+            k = r.randrange(7)
+            if k == 0:
+                return "(%s and %s)" % (self.expr("bool", depth - 1, cols), self.expr("bool", depth - 1, cols))
+            if k == 1:
+                return "(%s or %s)" % (self.expr("bool", depth - 1, cols), self.expr("bool", depth - 1, cols))
+            if k == 2:
+                return "(not %s)" % self.expr("bool", depth - 1, cols)
+            t = r.choice(list(LITERALS))
+            if k == 3:
+                return "(%s is %snull)" % (self.expr(t, depth - 1, cols), r.choice(["", "not "]))
+            t = r.choice(["int4", "text", "numeric", "date", "float8", "uuid", "interval"])
+            if k == 4:
+                return "(%s is %sdistinct from %s)" % (self.expr(t, depth - 1, cols), r.choice(["", "not "]),
+                                                       self.expr(t, depth - 1, cols))
+            if k == 5:
+                return "(%s in (%s))" % (self.expr(t, depth - 1, cols),
+                                         ", ".join(self.expr(t, 0, cols) for _ in range(r.randrange(1, 4))))
+            return "(%s between %s and %s)" % tuple(self.expr(t, depth - 1, cols) for _ in range(3))
+        if x < 0.32:
+            k = r.randrange(4)
+            if k == 0:
+                return "(case when %s then %s else %s end)" % (self.expr("bool", depth - 1, cols),
+                                                               self.expr(ty, depth - 1, cols),
+                                                               self.expr(ty, depth - 1, cols))
+            if k == 1:
+                return "coalesce(%s, %s)" % (self.expr(ty, depth - 1, cols), self.expr(ty, depth - 1, cols))
+            if k == 2 and ty in ("int4", "text", "numeric", "date", "timestamp", "float8", "interval", "uuid"):
+                return "%s(%s, %s)" % (r.choice(["greatest", "least", "nullif"]), self.expr(ty, depth - 1, cols),
+                                       self.expr(ty, depth - 1, cols))
+        ways = []
+        if ty in self.c.funcs:
+            ways += ["f", "f", "f"]
+        if ty in self.c.ops:
+            ways += ["o", "o"]
+        if ty in self.c.casts:
+            ways.append("c")
+        if ty == "text":
+            ways.append("t")
+        if not ways:
+            return self.literal(ty)
+        w = r.choice(ways)
+        if w == "f":
+            name, args = r.choice(self.c.funcs[ty])
+            return "%s(%s)" % (self.call(name), ", ".join(self.expr(a, depth - 1, cols) for a in args))
+        if w == "o":
+            name, l, rt = r.choice(self.c.ops[ty])
+            if l is None:
+                return "(%s %s)" % (name, self.expr(rt, depth - 1, cols))
+            return "(%s %s %s)" % (self.expr(l, depth - 1, cols), name, self.expr(rt, depth - 1, cols))
+        if w == "c":
+            return "%s::%s" % (self.expr(r.choice(self.c.casts[ty]), depth - 1, cols), self.c.sqlname[ty])
+        t = r.choice([t for t in LITERALS if t != "text"])
+        return "%s::text" % self.expr(t, depth - 1, cols)
+
+    def call(self, name):
+        return "pg_catalog.\"%s\"" % name
+
+    def expr_query(self):
+        n = self.r.randrange(1, 4)
+        return "select " + ", ".join(self.expr(self.r.choice(list(LITERALS)), self.r.randrange(1, 4)) for _ in range(n))
+
+    def input_query(self):
+        ty = self.r.choice(list(LITERALS))
+        v = self.r.choice([x for x in LITERALS[ty] if x != "NULL"] + ["x"])
+        s = list(v)
+        for _ in range(self.r.randrange(1, 4)):
+            k = self.r.randrange(4)
+            at = self.r.randrange(len(s) + 1)
+            if k == 0 and s:
+                del s[min(at, len(s) - 1)]
+            elif k == 1:
+                s.insert(at, self.r.choice("0123456789abcxyz{}[]()<>,.:;-+/\\\"' eEnNtT%$&|!*?@#~é"))
+            elif k == 2 and s:
+                s[min(at, len(s) - 1)] = self.r.choice("019aZ{}[](),.:-+/\" e")
+            elif s:
+                a = self.r.randrange(len(s))
+                s[at:at] = s[a:a + self.r.randrange(1, 6)]
+        return "select %s::%s" % (quote("".join(s)), self.c.sqlname[ty])
+
+    # ------------------------------------------------------------------ data changes
+    def dml_query(self):
+        r = self.r
+        t = r.choice(list(TABLES))
+        cols = [c.split() for c in TABLES[t]]
+        mine = self.cols_of(t, "t")
+        o = r.choice(list(TABLES))
+        ret = r.choice(["", " returning *", " returning old.*, new.*", " returning t.id, %s" % self.expr("text", 1, mine),
+                        " returning with (old as o, new as n) o.i, n.i, t.id"])
+        k = r.randrange(5)
+        if k == 0:
+            pick = [cols[0]] + r.sample(cols[1:], r.randrange(1, len(cols)))
+            src = self.cols_of(o, "s")
+            q = "insert into %s as t (%s) select %s from %s s where s.id < %d order by s.id" % (
+                t, ", ".join(c[0] for c in pick),
+                ", ".join(["s.id + %d" % r.choice([0, 55, 100])] + [self.expr(c[1], 1, src) for c in pick[1:]]), o,
+                r.randrange(1, 20))
+            x = r.random()
+            if x < 0.4:
+                c = r.choice(pick[1:])
+                q += " on conflict (id) do update set %s = %s%s" % (
+                    c[0], self.expr(c[1], 1, mine + self.cols_of(t, "excluded")),
+                    r.choice(["", " where t.i > 3"]))
+            elif x < 0.6:
+                q += " on conflict do nothing"
+            elif x < 0.8:
+                q += " on conflict (id) do select" + r.choice(["", " for update"])
+                ret = ret or " returning *"
+        elif k == 1:
+            c = r.sample(cols[1:], r.randrange(1, 3))
+            fr = self.cols_of(o, "s") if r.random() < 0.4 else []
+            q = "update %s t set %s%s where %s%s" % (
+                t, ", ".join("%s = %s" % (a[0], self.expr(a[1], 1, mine)) for a in c),
+                " from %s s" % o if fr else "", "s.id = t.id and " if fr else "", self.expr("bool", 2, mine + fr))
+        elif k == 2:
+            us = r.random() < 0.3
+            q = "delete from %s t%s where %s%s" % (t, " using %s s" % o if us else "", "s.id = t.i and " if us else "",
+                                                   self.expr("bool", 2, mine))
+        elif k == 3:
+            both = mine + self.cols_of(o, "s")
+            c, d = r.choice(cols[1:]), r.choice(cols[1:])
+            sc = self.cols_of(o, "s")
+            arms = [" when matched%s then update set %s = %s" % (
+                        r.choice(["", " and " + self.expr("bool", 1, both)]), c[0], self.expr(c[1], 1, both)),
+                    " when matched then " + r.choice(["delete", "do nothing"]),
+                    " when not matched then insert (id, %s) values (s.id, %s)" % (d[0], self.expr(d[1], 1, sc)),
+                    " when not matched by source%s then %s" % (
+                        r.choice(["", " and t.id < 10"]), r.choice(["delete", "update set i = 0"]))]
+            q = "merge into %s t using %s s on t.id = s.id + %d%s" % (
+                t, o, r.choice([0, 50]), "".join(a for a in arms if r.random() < 0.6) or arms[0])
+            if ret:
+                ret = r.choice([" returning merge_action(), t.id", " returning merge_action(), old.id, new.id, s.id"])
+        else:
+            q = "with d as (delete from %s t where %s returning *) insert into %s select * from d where id < 30" % (
+                t, self.expr("bool", 1, mine), t)
+            ret = " returning id"
+        q += ret
+        # the rows afterwards tell whether the change was the same one
+        return "begin;\n%s;\nselect count(*), md5(string_agg(x::text, ',' order by x.id, x::text)) from %s x;\nrollback" % (q, t)
+
+    # ------------------------------------------------------------------ set-returning functions
+    def srf_item(self):
+        r = self.r
+        e = lambda t: self.expr(t, r.randrange(0, 2))
+        k = r.randrange(14)
+        return ["generate_series(%d, %d, %d)" % (r.randrange(-3, 4), r.randrange(-3, 8), r.choice([1, 2, -1, 0, 3])),
+                "generate_series('2024-01-30'::timestamp, '2024-04-01', %s)" % r.choice(["'1 month'", "'17 days'", "'0'"]),
+                "generate_series(1.5, 3.0, %s)" % r.choice(["0.5", "-0.5", "'NaN'", "0"]),
+                "unnest(%s)" % e(r.choice(["_int4", "_text", "_numeric", "_float8"])),
+                "regexp_split_to_table(%s, %s)" % (e("text"), r.choice(["','", "''", "'\\s*'", "'[a-c]'"])),
+                "string_to_table(%s, %s)" % (e("text"), r.choice(["','", "''", "NULL", "'b'"])),
+                "jsonb_array_elements(%s)" % e("jsonb"), "json_array_elements_text(%s)" % e("json"),
+                "jsonb_object_keys(%s)" % e("jsonb"), "jsonb_each(%s)" % e("jsonb"), "json_each_text(%s)" % e("json"),
+                "generate_subscripts(%s, 1)" % e("_int4"), "regexp_matches(%s, '([a-c])(.)?', 'g')" % e("text"),
+                "jsonb_path_query(%s, %s)" % (e("jsonb"), self.literal("jsonpath"))][k]
+
+    def srf_query(self):
+        r = self.r
+        k = r.randrange(5)
+        if k == 0:
+            return "select " + ", ".join(self.srf_item() for _ in range(r.randrange(1, 4)))
+        if k == 1:
+            return "select * from %s with ordinality" % self.srf_item()
+        if k == 2:
+            return "select * from rows from (%s) %s" % (", ".join(self.srf_item() for _ in range(r.randrange(1, 4))),
+                                                       r.choice(["", "with ordinality"]))
+        if k == 3:
+            return "select x.id, g.* from fz_b x, lateral %s g where x.id < 6 order by 1" % r.choice(
+                ["unnest(x.a)", "jsonb_each(x.j)", "generate_series(1, x.i)", "string_to_table(x.t, ',')",
+                 "jsonb_path_query(x.j, '$.**')"])
+        return "select %s, count(*) from generate_series(1, 3) g group by 1 order by 1 limit 5" % r.choice(
+            ["generate_series(1, g)", "unnest(array[g, g + 1])", "g + generate_series(0, 1)"])
+
+    # ------------------------------------------------------------------ SQL/JSON
+    def json_query(self):
+        r = self.r
+        doc = self.expr(r.choice(["jsonb", "jsonb", "json"]), r.randrange(0, 2))
+        path = r.choice(LITERALS["jsonpath"] + ["lax $.b[1]", "$.b[last]", "$.b[0 to 1].type()", "$.keyvalue()",
+                                               "$.b ? (@.size() > $x)", "$.a.double()", "$.*.string()", "$[1].number()",
+                                               "strict $.nope", "$.b[*] ? (@ like_regex \"^x\")", "1 + $.a * 2", "-$.a"])
+        ps = r.choice(["", " passing %s as x" % self.expr(r.choice(["int4", "text", "numeric", "date"]), 0)])
+        ty = r.choice(["int4", "text", "numeric", "date", "jsonb", "bool", "varchar", "_int4", "float8", "bytea"])
+        on = r.choice(["", " null on empty", " error on empty", " default %s on empty" % self.literal(ty)]) + \
+            r.choice(["", " null on error", " error on error", " default %s on error" % self.literal(ty)])
+        k = r.randrange(9)
+        if k == 0:
+            return "select json_value(%s, %s%s returning %s%s)" % (doc, quote(path), ps, self.c.sqlname[ty], on)
+        if k == 1:
+            return "select json_query(%s, %s%s returning %s%s%s)" % (
+                doc, quote(path), ps, self.c.sqlname[ty],
+                r.choice(["", " with wrapper", " with conditional wrapper", " omit quotes", " keep quotes",
+                          " without wrapper"]),
+                r.choice(["", " empty array on empty", " error on error", " empty object on error"]))
+        if k == 2:
+            return "select json_exists(%s, %s%s%s)" % (doc, quote(path), ps,
+                                                      r.choice(["", " true on error", " error on error", " unknown on error"]))
+        if k == 3:
+            f = r.choice(["json", "jsonb"])
+            return "select json_object(%s%s%s returning %s)" % (
+                ", ".join("%s: %s" % (self.literal("text"), self.expr(r.choice(list(LITERALS)), 0))
+                          for _ in range(r.randrange(1, 4))),
+                r.choice(["", " null on null", " absent on null"]), r.choice(["", " with unique", " without unique keys"]), f)
+        if k == 4:
+            return "select json_array(%s%s returning %s)" % (
+                ", ".join(self.expr(r.choice(list(LITERALS)), 0) for _ in range(r.randrange(1, 4))),
+                r.choice(["", " null on null", " absent on null"]), r.choice(["json", "jsonb", "text"]))
+        if k == 5:
+            return "select %s is %sjson%s%s" % (self.expr(r.choice(["text", "jsonb", "json"]), 0), r.choice(["", "not "]),
+                                               r.choice(["", " object", " array", " scalar", " value"]),
+                                               r.choice(["", " with unique keys"]))
+        if k == 6:
+            return "select %s(%s%s) from fz_b x where x.id < 9" % (
+                "json_objectagg", "x.id: x.%s" % r.choice(["i", "t", "j", "ts"]),
+                r.choice(["", " absent on null", " null on null with unique keys"]))
+        if k == 7:
+            return "select %s(%s, %s)" % (r.choice(["jsonb_path_exists", "jsonb_path_match", "jsonb_path_query_array",
+                                                    "jsonb_path_query_first"]), self.expr("jsonb", 0), quote(path) + "::jsonpath")
+        return ("select * from json_table(%s, %s columns (n for ordinality, a %s path %s%s, e %s exists path '$.a', "
+                "nested path '$.b[*]' columns (c text path '$', d jsonb path '$.c')))") % (
+            doc, quote(r.choice(["$", "$[*]", "$.*", "strict $.b[*]"])), self.c.sqlname[ty], quote(path), on,
+            r.choice(["bool", "int4", "text"]))
+
+    # ------------------------------------------------------------------ polymorphic functions, arrays, rows
+    def poly_query(self):
+        r = self.r
+        t = r.choice(["int4", "text", "numeric", "float8"])
+        arr = lambda: self.expr("_" + t, r.randrange(0, 2))
+        el = lambda: self.expr(t, r.randrange(0, 2))
+        n = lambda: str(r.randrange(-1, 5))
+        forms = [
+            lambda: "array_append(%s, %s)" % (arr(), el()), lambda: "array_prepend(%s, %s)" % (el(), arr()),
+            lambda: "array_cat(%s, %s)" % (arr(), arr()), lambda: "%s || %s" % (arr(), arr()),
+            lambda: "array_position(%s, %s)" % (arr(), el()), lambda: "array_positions(%s, %s)" % (arr(), el()),
+            lambda: "array_remove(%s, %s)" % (arr(), el()), lambda: "array_replace(%s, %s, %s)" % (arr(), el(), el()),
+            lambda: "array_fill(%s, array[%s, %s], array[%s, 1])" % (el(), n(), n(), n()),
+            lambda: "array_to_string(%s, ',', %s)" % (arr(), self.literal("text")),
+            lambda: "trim_array(%s, %s)" % (arr(), n()), lambda: "array_dims(%s)" % arr(),
+            lambda: "array_length(%s, %s)" % (arr(), n()), lambda: "array_sort(%s)" % arr(),
+            lambda: "array_reverse(%s)" % arr(), lambda: "cardinality(%s)" % arr(),
+            lambda: "(%s)[%s]" % (arr(), n()), lambda: "(%s)[%s:%s]" % (arr(), n(), n()), lambda: "(%s)[:%s]" % (arr(), n()),
+            lambda: "%s %s %s(%s)" % (el(), r.choice(["=", "<", "<>", ">="]), r.choice(["any", "all"]), arr()),
+            lambda: "%s %s %s" % (arr(), r.choice(["@>", "<@", "&&", "=", "<"]), arr()),
+            lambda: "array[%s, %s] || %s" % (el(), el(), el()), lambda: "array[%s, %s]" % (arr(), arr()),
+            lambda: "row(%s, %s) %s row(%s, %s)" % (el(), self.literal("date"), r.choice(["=", "<", "<=", "is distinct from",
+                                                                                       "<>"]), el(), self.literal("date")),
+            lambda: "row(%s, %s)" % (el(), arr()), lambda: "to_json(row(%s, %s))" % (el(), arr()),
+            lambda: "width_bucket(%s, %s)" % (el(), arr()), lambda: "num_nulls(%s, %s, %s)" % (el(), arr(), self.literal("date")),
+            lambda: "concat(%s, %s, %s)" % (el(), arr(), self.expr(r.choice(list(LITERALS)), 0)),
+            lambda: "concat_ws(%s, %s, %s)" % (self.literal("text"), el(), self.expr(r.choice(list(LITERALS)), 0)),
+            lambda: "format(%s, %s, %s)" % (r.choice(["'%s|%10s'", "'%I %L'", "'%2$s %1$s'", "'%-8s|%%|%*s'", "'%x'"]),
+                                          self.literal("text"), self.literal("int4")),
+            lambda: "jsonb_build_object(%s, %s)" % (el(), arr()), lambda: "jsonb_build_array(%s, %s)" % (el(), arr()),
+            lambda: "lower(%s)" % self.expr(r.choice([x for x in LITERALS if x.endswith("range")]), 1),
+            lambda: "multirange(%s)" % self.expr("int4range", 1), lambda: "unnest(%s)" % self.expr("int4multirange", 1),
+            lambda: "hash_array(%s)" % arr(), lambda: "pg_typeof(%s)" % self.expr(r.choice(list(LITERALS)), 1),
+            lambda: "to_char(%s, %s)" % (self.expr(r.choice(["numeric", "int4", "float8", "timestamp", "interval"]), 0),
+                                       r.choice(["'999.99'", "'FM0999.9MI'", "'9.99EEEE'", "'RN'", "'S9,999PR'", "'L99D9'",
+                                                 "'YYYY-MM-DD HH24:MI:SS.US'", "'Day, DDth Mon YYYY'", "'IYYY-IW-ID Q J'",
+                                                 "'HH12 AM TZ OF'", "'FMDDD CC SSSS'", "'\"x\"YY'"])),
+        ]
+        if self.ordered and r.random() < 0.25:
+            c = {"int4": "x.i", "text": "x.t", "numeric": "x.n", "float8": "x.f"}[t]
+            fr = r.choice(["0.5", "0", "1", "array[0.1, 0.5, 0.9]", "NULL", "1.5"])
+            return "select %s from fz_a x%s" % (r.choice([
+                "percentile_cont(%s) within group (order by x.f)" % fr, "percentile_disc(%s) within group (order by %s)" % (fr, c),
+                "mode() within group (order by %s)" % c, "rank(%s) within group (order by %s)" % (el(), c),
+                "dense_rank(%s) within group (order by %s desc)" % (el(), c),
+                "percent_rank(%s) within group (order by %s nulls first)" % (el(), c),
+                "cume_dist(%s) within group (order by %s)" % (el(), c), "array_agg(%s order by %s, x.id)" % (c, c),
+                "array_agg(distinct %s)" % c, "string_agg(distinct x.t, ',' order by x.t)", "any_value(1)"]),
+                r.choice(["", " where x.i > 3", " group by x.i order by x.i"]))
+        return "select " + ", ".join(r.choice(forms)() for _ in range(r.randrange(1, 4)))
+
+    def cols_of(self, t, alias):
+        return [("%s.%s" % (alias, c.split()[0]), c.split()[1]) for c in TABLES[t]]
+
+    def query(self, depth=1):
+        r = self.r
+        a, b = r.choice(list(TABLES)), r.choice(list(TABLES))
+        cols = self.cols_of(a, "x")
+        frm = "%s x" % a
+        k = r.random()
+        if k < 0.6:
+            jt = r.choice(["join", "left join", "right join", "full join", "join"])
+            cols += self.cols_of(b, "y")
+            on = "x.%s = y.%s" % (r.choice(["i", "id"]), r.choice(["i", "id"]))
+            if r.random() < 0.3 and jt != "full join":
+                on += " and " + self.expr("bool", 1, cols)
+            frm += " %s %s y on %s" % (jt, b, on)
+        elif k < 0.7:
+            cols += self.cols_of(b, "y")
+            frm += " cross join lateral (select * from %s z where z.i = x.i order by z.id limit 2) y" % b
+        where = ""
+        if r.random() < 0.6:
+            where = " where " + self.expr("bool", 2, cols)
+        if depth > 0 and r.random() < 0.2:
+            where += (" and " if where else " where ") + "%s %s (select i from %s z where %s)" % (
+                "x.i", r.choice(["in", "not in"]), b, self.expr("bool", 1, self.cols_of(b, "z")))
+        if depth > 0 and r.random() < 0.15:
+            where += (" and " if where else " where ") + "%s (select 1 from %s z where z.i = x.i)" % (
+                r.choice(["exists", "not exists"]), b)
+        form = r.random()
+        types = ["int4", "text", "numeric", "date", "bool", "float8", "int8", "interval", "timestamp"]
+        if form < 0.3:
+            keys = [self.expr(r.choice(types), r.randrange(0, 2), cols) for _ in range(r.randrange(1, 3))]
+            outs = list(keys)
+            for _ in range(r.randrange(1, 4)):
+                outs.append(self.agg(cols))
+            g = ", ".join(str(i + 1) for i in range(len(keys)))
+            how = r.random()
+            if how < 0.15:
+                g = "rollup(%s)" % g
+            elif how < 0.25:
+                g = "cube(%s)" % g
+            having = " having %s" % r.choice(["count(*) > 1", "min(x.i) < 5", "count(distinct x.i) = 1"]) \
+                if r.random() < 0.3 else ""
+            q = "select %s from %s%s group by %s%s" % (", ".join(outs), frm, where, g, having)
+        elif form < 0.45:
+            w = r.choice(["order by x.id", "partition by x.i order by x.id", "partition by x.i",
+                          "order by x.i, x.id rows between 1 preceding and 1 following",
+                          "order by x.i range between 2 preceding and current row",
+                          "order by x.i groups between 1 preceding and unbounded following exclude ties"])
+            fs = [r.choice(["row_number()", "rank()", "dense_rank()", "percent_rank()", "cume_dist()", "ntile(3)",
+                            "lag(x.i)", "lead(x.id, 2)", "first_value(x.i)", "last_value(x.id)", "nth_value(x.i, 2)",
+                            "sum(x.i)", "count(*)", "avg(x.i)", "max(x.i)"]) for _ in range(2)]
+            q = "select x.id, %s from %s%s" % (", ".join("%s over (%s)" % (f, w) for f in fs), frm, where)
+        else:
+            outs = [self.expr(r.choice(types), r.randrange(0, 3), cols) for _ in range(r.randrange(1, 4))]
+            q = "select %s%s from %s%s" % (r.choice(["", "", "", "distinct "]), ", ".join(outs), frm, where)
+        if depth > 0 and r.random() < 0.12:
+            q = "select %s from %s x%s %s select %s from %s y" % (
+                "x.i, x.id", a, "", r.choice(["union", "union all", "intersect", "except", "except all"]), "y.id, y.i", b)
+        if r.random() < 0.25:
+            q = "with w as %s(%s) select * from w" % (r.choice(["", "materialized "]), q)
+        elif r.random() < 0.3:
+            q += " order by 1"
+        if r.random() < 0.2:
+            q = "select count(*) from (%s) s" % self.named(q)
+        return q
+
+    def named(self, q):
+        return q
+
+    def agg(self, cols):
+        r = self.r
+        if r.random() < 0.2:
+            return "count(%s)" % r.choice(["*", "distinct x.i"])
+        ty = r.choice(list(self.c.aggs))
+        name, args = r.choice(self.c.aggs[ty])
+        if not args:
+            return "count(*)"
+        a = ", ".join(self.expr(t, r.randrange(0, 2), cols) for t in args)
+        order = " order by x.id" if name in ("array_agg", "string_agg", "json_agg", "jsonb_agg") or r.random() < 0.1 else ""
+        flt = " filter (where %s)" % self.expr("bool", 1, cols) if r.random() < 0.15 else ""
+        return "%s(%s%s)%s" % (self.call(name), a, order, flt)
+
+
+HEAD = "\\set VERBOSITY verbose\nset statement_timeout = '20s';\nset timezone = 'America/Los_Angeles';\n"
+
+
+def sections(out):
+    parts = re.split(r"^#q (\d+)\n", out, flags=re.M)
+    return {int(parts[i]): parts[i + 1] for i in range(1, len(parts) - 1, 2)}
+
+
+def clean(s):
+    s = re.sub(r"^psql:FILE:\d+: ", "", s, flags=re.M)
+    return s
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("refhost"), p.add_argument("refport"), p.add_argument("host"), p.add_argument("port")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--queries", type=int, default=1000)
+    p.add_argument("--batch", type=int, default=100)
+    p.add_argument("--db", default="postgres")
+    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly")
+    p.add_argument("--out")
+    p.add_argument("--no-ordered-sets", action="store_true", help="no ordered-set aggregates")
+    p.add_argument("--print", action="store_true", dest="show")
+    a = p.parse_args()
+    ref, our = Run(a.refhost, a.refport, a.db), Run(a.host, a.port, a.db)
+    cat = Catalog(ref)
+    kinds = a.kind.split(",")
+    if set(kinds) & {"query", "dml", "srf", "json", "poly"}:
+        for s in (ref, our):
+            t = s.out(table_script())
+            if "ERROR" in t:
+                sys.exit("the fuzz tables cannot be made:\n" + t[-2000:])
+    qs = []
+    for n in range(a.queries):
+        g = Gen(cat, random.Random("%d/%d" % (a.seed, n)), not a.no_ordered_sets)
+        k = kinds[n % len(kinds)]
+        qs.append({"expr": g.expr_query, "query": g.query, "input": g.input_query, "dml": g.dml_query,
+                   "srf": g.srf_query, "json": g.json_query, "poly": g.poly_query}[k]())
+    if a.show:
+        for n, q in enumerate(qs):
+            print("%d: %s;" % (n, q))
+        return 0
+    f = open(a.out, "w") if a.out else sys.stdout
+    diffs = order = errors = 0
+    for lo in range(0, len(qs), a.batch):
+        text = HEAD + "".join("\\echo '#q %d'\n%s;\n" % (n, qs[n]) for n in range(lo, min(lo + a.batch, len(qs))))
+        x, y = sections(clean(ref.out(text))), sections(clean(our.out(text)))
+        for n in range(lo, min(lo + a.batch, len(qs))):
+            u, v = x.get(n, "(no answer)\n"), y.get(n, "(no answer)\n")
+            errors += "ERROR:" in u
+            if u == v:
+                continue
+            if sorted(u.splitlines()) == sorted(v.splitlines()):
+                order += 1
+                f.write("== %d/%d ORDER\n%s;\n" % (a.seed, n, qs[n]))
+                continue
+            diffs += 1
+            f.write("== %d/%d\n%s;\n-- reference\n%s-- ours\n%s" % (a.seed, n, qs[n], cut(u, v), cut(v, u)))
+        f.flush()
+    f.write("%d queries, %d with an error on the reference, %d differ, %d differ in row order only\n" % (
+        len(qs), errors, diffs, order))
+    return 1 if diffs else 0
+
+
+def cut(s, other):
+    """The lines of `s` that `other` does not have, at most 12."""
+    o = set(other.splitlines())
+    ls = [l for l in s.splitlines() if l not in o]
+    return "".join(l[:300] + "\n" for l in ls[:12])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

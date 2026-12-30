@@ -64,3 +64,13 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
 - One row by primary key takes 0.62 ms when the statement is parsed and planned each time and 0.13 ms when prepared (the
   reference: 0.06 and 0.04). 46% of it is the runtime (making, counting and freeing objects), 9% system calls, the rest
   is spread over thousands of functions, none above 2%.
+
+## Differential fuzzing (E17.7, 2026-12-30)
+- `tools/fuzz/diff_fuzz.py REFHOST REFPORT HOST PORT --kind K --seed N --queries N`: random typed queries on both servers,
+  compared with SQLSTATE and LOCATION. Kinds: expr, input, query, dml, srf, json, poly.
+- First campaign (about 45,000 queries against build b59): expressions, type input, set-returning functions, SQL/JSON
+  and arrays differ nowhere but in the last digit of cbrt, erf, gamma and sin (glibc's own code is not ported) and in
+  the ordered-set aggregates (wave 14o). Fixed: NULLs and dimensions of cstring[] typmods, text[] options and aclitem[];
+  the pruning of a page that a uniqueness check visits (tables grew 3 times as large under rolled-back inserts).
+- Every reference server table of the program has autovacuum off: ours has none yet (E05.8), and the plans follow the
+  tables' sizes.

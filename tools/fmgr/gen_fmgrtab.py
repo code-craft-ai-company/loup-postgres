@@ -508,6 +508,8 @@ def plan(proc, fn, types, family=None):
             sqltype = proc.argtypes[i] if i < len(proc.argtypes) else None
             if ptype == "list[int]" and sqltype in VECTOR_ELEMS:
                 args.append("datumVector(fc.argref[{}], {})".format(i, VECTOR_ELEMS[sqltype]))
+            elif ptype == "list[string]" and sqltype == "_cstring":
+                args.append("datumTypmodArray(fc.argref[{}])".format(i))
             else:
                 args.append(ARG[ptype].format(i=i))
         i += 1
@@ -584,7 +586,7 @@ def emit_family(family, modules, adapters, natives):
     w("# the result (backend.utils.fmgr.fmgrapi has the convention).")
     w("")
     w("from backend.utils.fmgr.datum import (Datum, BoolGetDatum, datumText, datumBytes, datumIntArray, "
-      "datumVector, datumTextArray, datumNumeric, intArrayDatum, textArrayDatum);")
+      "datumVector, datumTextArray, datumTypmodArray, datumNumeric, intArrayDatum, textArrayDatum);")
     w("from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FmgrAdapter, fmgrError, argOptText, "
       "argOptWord, argOptNumeric, variadicTexts);")
     w("from common.ryu_common import (double_to_bits, bits_to_double, float_to_bits, bits_to_float);")
