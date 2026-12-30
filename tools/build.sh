@@ -16,6 +16,12 @@ status=${PIPESTATUS[0]}
 set -o pipefail
 # the server's cache of initdb's catalog (source/bin/initdb/initdb_cache.loup) belongs to the previous binary
 [ "$status" = 0 ] && rm -f build/postgres.initdb-cache
+# the message catalogs belong to the share directory that the server of a checkout uses (specs/nls.md)
+for share in third_party/pg-ref/share ../../../third_party/pg-ref/share; do
+    [ -d "$share/timezone" ] || continue
+    [ -e "$share/locale/places-19.mo" ] || python3 -I tools/nls/build_mo.py
+    break
+done
 # initdb is part of the server binary; pg_ctl and scripts expect a program of that name beside it
 if [ "$status" = 0 ]; then
     printf '%s\n' '#!/bin/sh' 'exec "$(dirname "$(readlink -f "$0")")/postgres" --initdb "$@"' > build/initdb
