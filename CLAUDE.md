@@ -140,6 +140,10 @@ The server runs for a long time, and these patterns make native code grow on eve
   assigned later from a loop's `Node?` cell or from a cast (`var e = c;`, `var s: T = x! as T;`): put a typed `let` in
   between (`let e0: Node? = c; var e = e0;`). Nor store a list or object field straight off a call (`q.push(f(x).fld)`).
   Each leaks natively every time (status/loup-asks/indexed-call-result-leaks.md); `tools/lint/loaned_vars.py` finds the first two.
+- Never pass a string field of an exception's struct straight to a function or bind it by a `let`
+  (`f(e.edata, e.edata.context)`, `let m = e.edata.message`): one such place makes the whole program keep every thrown
+  PgError (900 B an error; status/loup-asks/native-exception-struct-field-argument-leaks.md). Write
+  `let d = e.edata; f(d, d.context)`. `tools/lint/edata_fields.py` finds them.
 - No closures that capture lists or objects: a `sort` comparator that captures them keeps them alive for
   good. Use a closure-free sort (catcache's sortPositionsByKeys).
 - Do not replace a list element in place (`xs[i] = v` on a list of objects leaks the old element). Build a

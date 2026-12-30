@@ -19,6 +19,7 @@ if [ $# -eq 0 ] || [ "${1:-}" = "--quick" ]; then
     python3 -I tools/lint/default_arg_names.py || { echo "default arguments of a function whose name is taken twice: no native build (see above)" >&2; exit 1; }
     python3 -I tools/lint/finalizers.py || { echo "a method named finalize is the class's finalizer (see above)" >&2; exit 1; }
     python3 -I tools/lint/slot_lanes.py || { echo "a row lane used as a whole: replaced values are never freed (see above)" >&2; exit 1; }
+    python3 -I tools/lint/edata_fields.py || { echo "an error's string field handed on through its struct: thrown errors are never freed (see above)" >&2; exit 1; }
     python3 -I tools/lint/double_imports.py || { echo "a name imported twice (see above; --fix takes them out)" >&2; exit 1; }
 fi
 if [ "${1:-}" = "--quick" ]; then
