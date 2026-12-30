@@ -55,6 +55,15 @@ live for one row. A `bytes` value takes 8 bytes of memory per byte.
   or a result out of range, goes row by row as before, so errors come in upstream's order. EXPLAIN ANALYZE goes row by
   row.
 - By-value columns before the first one of variable length are read from fixed places (`HeapDesc.addFast`).
+- A call site of a SQL function keeps its parsed, analysed and planned body for the session (`sqlfunc_session.loup`), as
+  one of a PL/pgSQL function does.
+- A one-row SELECT by primary key made 4600 heap objects (build b63), which is where about half of its 0.5 ms went. The
+  parser's values, the catalog lookups and the node copies make far fewer now. Count them with
+  `tools/leakcheck/alloc_by_function.py`: an object with ten empty list fields is eleven allocations, so an object of
+  that kind made for each node or token is worth keeping and clearing (`CopyWalker.reset`), and lists that only some
+  users of a class need belong into an object of their own (`GramTree`).
+- The statistics of a column are decoded once for each version of its pg_statistic row (`lookupAttStats`), and the
+  values of a slot once for that (`slotValues`); before, the cache of parsed values was never emptied.
 
 ## Pitfall: making and copying lists (Loup's main of 2026-12-28)
 
@@ -125,6 +134,11 @@ A text taken out of a `Datum` may be given only to functions that the compiler c
 to machine code (`asm`), or to a method that is overridden, stops the whole program from freeing the texts and numbers in
 any Datum: `rawBytes` did that from 754bd02 to bed2bba, 65 bytes a text and row. It now puts the text into a field first
 (`HeldText`). `tools/leakcheck/unfreed_types.sh BUILD_LOG` fails when it happens again; run it for every server build.
+
+A field of the struct inside an exception (`f(e.edata, e.edata.context)`, `let m = e.edata.message`) given to a function
+keeps every error that the program ever catches: 900 to 1400 bytes each. Bind the struct first (`let d = e.edata;`);
+`tools/lint/edata_fields.py` finds the others. A function that answers `bytes` did not release the objects made for its
+arguments (a session's object for each `to_tsvector` and `record_send`): fixed in the compiler after 1.36.3.
 
 ## Pitfall: a list given to a function value
 

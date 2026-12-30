@@ -95,4 +95,14 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   arguments' values first, a row's NOT NULL columns are checked before its CHECK constraints are folded, a virtual
   column's expression is not folded for a table without rows, make_timestamp with the smallest year. What is left are the
   ordered-set aggregates (14o), plans that differ because the fuzz tables are bloated, and one NOTICE: upstream analyses a
-  SQL function's body once per session, ours at every new call site, so a parse-time NOTICE comes again.
+  SQL function's body once per session, ours analysed it at every new call site, so a parse-time NOTICE came again (fixed
+  in dca467f).
+- Seeds 131 and 268 of kind `ddl` stay different: upstream's CREATE INDEX folds the expressions of the table's extended
+  statistics (plan_create_index_workers) and raises their error, ours does not look at them there.
+
+## After b63 (2026-12-30)
+- Notices, warnings and infos carry the CONTEXT of the SQL and PL/pgSQL functions they come from, also while a function is
+  inlined (`utils/error/error_context.loup`: one stack for all of them).
+- rowtypes_alter: 34 to 24 diff lines with the per-session SQL function bodies.
+- Isolation: 135 of 139, the same four as before (three need pg_stat_get_activity, wave 14q; deadlock-parallel reports
+  its steps in another order).
