@@ -74,3 +74,16 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   the pruning of a page that a uniqueness check visits (tables grew 3 times as large under rolled-back inserts).
 - Every reference server table of the program has autovacuum off: ours has none yet (E05.8), and the plans follow the
   tables' sizes.
+- The kinds `ddl` and `pl` (tables with CHECK constraints, generated columns, partitions; DO blocks) then found, all fixed:
+  - PL/pgSQL cut expression text at byte offsets while counting characters, so any non-ASCII text in one failed to parse;
+    COPY's error text made the same mistake.
+  - CHECK constraints, generated columns, partition keys, trigger WHEN conditions, domain checks and ALTER TABLE's
+    checks are folded before they are compiled (`executor/execPrepare.loup`, ExecPrepareExpr): a constant part that
+    raises an error does so before any row is read, and a hidden one never does.
+  - A PL/pgSQL query with variables is planned for their values in its first five runs, then with whichever kind of
+    plan costs less (choose_custom_plan); it always had the plan for any values.
+  - The NOTICE of a literal inside a PL/pgSQL query, a DO block or a SQL function's body points into that text
+    (LINE and QUERY).
+  - bit(int) and bit output of large values built several copies at 8 bytes a digit.
+  - Selectivity of a boolean function call (function_selectivity), LOCATION lines of the regexp collation errors.
+- A module that imports itself gives thousands of type-identity errors; `tools/lint/import_cycles.py` reports it now.

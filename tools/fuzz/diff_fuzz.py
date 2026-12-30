@@ -10,12 +10,14 @@ the program creates on both servers. The two psql outputs (rows, column headings
 have to be equal. A query is reported by its number and seed: the same arguments make the same queries.
 
 Left out because the difference is known: xml (the reference server is built without libxml), cube roots and polygons of
-circles (glibc's last digit, source/port/libm.loup), "char" to bpchar (a byte that is not UTF-8).
+circles (glibc's last digit, source/port/libm.loup), "char" to bpchar (a byte that is not UTF-8), integers to bit (80 MB
+answers), network_cmp (the size of glibc's memcmp answers depends on the processor).
 
 Kinds: expr (functions, operators, casts on literals), query (joins, grouping, windows, set operations, subqueries on
 the tables), input (type input functions on damaged literals), dml (INSERT, UPDATE, DELETE, MERGE with RETURNING, each
 rolled back), srf (set-returning functions, ROWS FROM, ordinality), json (SQL/JSON functions and JSON_TABLE), poly
-(functions of polymorphic arguments, arrays, rows, ordered-set aggregates).
+(functions of polymorphic arguments, arrays, rows, ordered-set aggregates), ddl (a table with random columns, defaults,
+constraints and indexes, changed by ALTER TABLE, with \\d of the result), pl (PL/pgSQL blocks).
 """
 import argparse
 import os
@@ -106,7 +108,7 @@ SKIP_FUNC = re.compile(
     r"array_sample|array_shuffle|getpgusername|getdatabase|mxid|age$|xmin|.*_transfn|.*_accum|.*_combine|.*_finalfn|"
     r".*_serialize|.*_deserialize|repeat$|lpad|rpad|generate_series|error_on_null|shift_jis|.*_to_(utf8|win|iso|koi8|mic|"
     r"alt|sjis|euc|big5|gb).*|utf8_to|mic_to|.*_typanalyze|.*_sortsupport|.*_skipsupport|system_user|is_normalized|"
-    r"d?cbrt$|erfc?$|l?gamma$|xml|aggregate_dummy|window_|.*_inv$|.*_stype_)")
+    r"d?cbrt$|asinh$|network_cmp$|erfc?$|l?gamma$|xml|aggregate_dummy|window_|.*_inv$|.*_stype_)")
 
 
 class Run:
@@ -153,7 +155,7 @@ class Catalog:
             al = args.split()
             if ret not in self.types or any(a not in self.types for a in al) or SKIP_FUNC.match(name):
                 continue
-            if name in ("bpchar", "polygon") and self.types[al[0]] in ("char", "int4"):
+            if name in ("bpchar", "polygon", "bit") and self.types[al[0]] in ("char", "int4", "int8"):
                 continue
             if oid in ordered or retset == "t" or not re.match(r"^[a-z_][a-z0-9_]*$", name):
                 continue
@@ -496,6 +498,124 @@ class Gen:
                 r.choice(["", " where x.i > 3", " group by x.i order by x.i"]))
         return "select " + ", ".join(r.choice(forms)() for _ in range(r.randrange(1, 4)))
 
+    # ------------------------------------------------------------------ definitions
+    DDL_TYPES = ["int4", "int8", "text", "varchar", "numeric", "date", "timestamp", "bool", "float8", "uuid", "jsonb",
+                 "interval", "int4range", "_int4", "_text", "point", "bytea", "inet"]
+
+    def coldef(self, name, ty, before):
+        r = self.r
+        d = "%s %s" % (name, self.c.sqlname[ty])
+        if ty == "varchar" and r.random() < 0.5:
+            d = "%s varchar(%d)" % (name, r.randrange(1, 9))
+        if ty == "numeric" and r.random() < 0.5:
+            d = "%s numeric(%d,%d)" % (name, r.randrange(1, 9), r.randrange(-1, 4))
+        if ty == "text" and r.random() < 0.2:
+            d += ' collate "C"'
+        x = r.random()
+        if x < 0.3:
+            d += " default " + self.expr(ty, r.randrange(0, 3))
+        elif x < 0.45 and before:
+            d += " generated always as (%s)%s" % (self.expr(ty, 2, before), r.choice([" stored", " virtual", ""]))
+        elif x < 0.5 and ty in ("int4", "int8"):
+            d += " generated %s as identity" % r.choice(["always", "by default"])
+        if r.random() < 0.2:
+            d += " not null"
+        if r.random() < 0.2:
+            d += " check (%s)" % self.expr("bool", 1, before + [(name, ty)])
+        if r.random() < 0.08:
+            d += r.choice([" unique", " primary key"])
+        return d
+
+    def ddl_query(self):
+        r = self.r
+        cols, defs = [], []
+        for k in range(r.randrange(2, 6)):
+            ty = r.choice(self.DDL_TYPES)
+            defs.append(self.coldef("c%d" % k, ty, list(cols)))
+            cols.append(("c%d" % k, ty))
+        if r.random() < 0.3:
+            defs.append("constraint k%d check (%s)%s" % (r.randrange(3), self.expr("bool", 2, cols),
+                                                        r.choice(["", " no inherit", " not enforced"])))
+        out = ["begin", "create table fz_t (%s)" % ", ".join(defs)]
+        rows = ["insert into fz_t (%s) values (%s)" % (c[0], self.expr(c[1], 1)) for c in r.sample(cols, min(2, len(cols)))]
+        out += rows
+        c = lambda: r.choice(cols)
+        for _ in range(r.randrange(1, 5)):
+            a, b = c(), c()
+            nt = r.choice(self.DDL_TYPES)
+            ex = lambda t: self.expr(t, 2, cols)
+            out.append(r.choice([
+                lambda: "alter table fz_t add column n%d %s" % (r.randrange(9), self.coldef("x", nt, cols)[2:]),
+                lambda: "alter table fz_t drop column %s%s" % (a[0], r.choice(["", " cascade"])),
+                lambda: "alter table fz_t alter column %s type %s using %s" % (a[0], self.c.sqlname[nt], ex(nt)),
+                lambda: "alter table fz_t alter column %s type %s" % (a[0], self.c.sqlname[nt]),
+                lambda: "alter table fz_t alter column %s set default %s" % (a[0], self.expr(a[1], 2)),
+                lambda: "alter table fz_t alter column %s %s" % (a[0], r.choice(["drop default", "set not null",
+                    "drop not null", "drop expression", "set statistics 50", "set storage external", "drop identity",
+                    "add generated always as identity", "set compression pglz"])),
+                lambda: "alter table fz_t alter column %s set expression as (%s)" % (a[0], ex(a[1])),
+                lambda: "alter table fz_t add constraint z%d check (%s)%s" % (r.randrange(3), ex("bool"),
+                                                                              r.choice(["", " not valid"])),
+                lambda: "alter table fz_t rename column %s to r%d" % (a[0], r.randrange(3)),
+                lambda: "create %sindex on fz_t %s(%s%s)%s" % (
+                    r.choice(["", "unique "]), r.choice(["", "", "using hash ", "using gist ", "using gin ", "using brin "]),
+                    r.choice([a[0], "(%s)" % ex(nt)]), r.choice(["", " desc", ", " + b[0], " nulls first"]),
+                    r.choice(["", " where " + ex("bool"), " include (%s)" % b[0]])),
+                lambda: "create view fz_v%d as select %s from fz_t where %s" % (
+                    r.randrange(9), ", ".join("%s as v%d" % (ex(r.choice(self.DDL_TYPES)), k) for k in range(2)), ex("bool")),
+                lambda: "create statistics fz_s%d on %s, (%s) from fz_t" % (r.randrange(9), a[0], ex(nt)),
+                lambda: "comment on column fz_t.%s is 'x'" % a[0],
+                lambda: rows[0],
+            ])())
+        # psql puts a savepoint before each statement, so that an error does not end the others
+        text = "\\set ON_ERROR_ROLLBACK on\n" + ";\n".join(out)
+        return (text + ";\n\\d+ fz_t\nselect viewname, definition from pg_views where viewname like 'fz_v%' order by 1;\n"
+                "select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = to_regclass('fz_t') order by 1;\n"
+                "select * from fz_t;\nrollback;\n\\unset ON_ERROR_ROLLBACK\nselect 1")
+
+    # ------------------------------------------------------------------ PL/pgSQL
+    def pl_query(self):
+        r = self.r
+        tys = [r.choice(["int4", "text", "numeric", "date", "bool", "_int4", "jsonb", "float8", "interval"]) for _ in range(3)]
+        vs = [("v%d" % i, t) for i, t in enumerate(tys)]
+        d = "".join("  %s %s%s := %s;\n" % (n, self.c.sqlname[t], r.choice(["", " not null", ""]),
+                                           self.expr(t, 1)) for n, t in vs)
+
+        def stmt(depth):
+            v = r.choice(vs)
+            k = r.randrange(13)
+            if k < 4:
+                return "%s := %s;" % (v[0], self.expr(v[1], 2, vs))
+            if k == 4:
+                return "raise notice '%% %%', %s, %s;" % (v[0], self.expr(r.choice(["text", "int4"]), 1, vs))
+            if depth <= 0 or k == 5:
+                return "raise notice '%%', %s;" % r.choice(vs)[0]
+            if k == 6:
+                return "if %s then\n%s\nelsif %s then\n%s\nelse\n%s\nend if;" % (
+                    self.expr("bool", 2, vs), stmt(depth - 1), self.expr("bool", 1, vs), stmt(depth - 1), stmt(depth - 1))
+            if k == 7:
+                return "for i in %s%d..%d loop\n%s\n%s\nend loop;" % (
+                    r.choice(["", "reverse "]), r.randrange(4), r.randrange(4), stmt(depth - 1),
+                    r.choice(["", "exit when i > 1;", "continue;"]))
+            if k == 8:
+                return "for r in select x.i, x.t from fz_b x where %s order by x.id limit 3 loop\n raise notice '%%', r;\n%s\nend loop;" % (
+                    self.expr("bool", 1, vs + [("x.i", "int4"), ("x.t", "text")]), stmt(depth - 1))
+            if k == 9:
+                return "begin\n%s\n%s\nexception when %s then\n raise notice 'caught %% %%', sqlstate, sqlerrm;\n%s\nend;" % (
+                    stmt(depth - 1), stmt(depth - 1), r.choice(["others", "division_by_zero", "data_exception",
+                                                               "numeric_value_out_of_range or null_value_not_allowed"]),
+                    stmt(depth - 1))
+            if k == 10:
+                return "case %s\nwhen %s then %s\nwhen %s then %s\n%send case;" % (
+                    self.expr("int4", 1, vs), self.expr("int4", 0), stmt(depth - 1), self.expr("int4", 0), stmt(depth - 1),
+                    r.choice(["", "else null;\n", "else %s\n" % stmt(depth - 1)]))
+            if k == 11:
+                return "execute 'select $1' into %s%s using %s;" % (r.choice(["", "strict "]), v[0], self.expr(v[1], 1, vs))
+            return "select %s into %s%s from fz_a x where x.id %s %d;" % (
+                self.expr(v[1], 1, vs), r.choice(["", "strict "]), v[0], r.choice(["=", "<", ">"]), r.choice([1, 2, 59, 99]))
+        body = "\n".join(stmt(2) for _ in range(r.randrange(1, 5)))
+        return "do $pl$\ndeclare\n%s  r record;\nbegin\n%s\nraise notice '%% %% %%', v0, v1, v2;\nend $pl$" % (d, body)
+
     def cols_of(self, t, alias):
         return [("%s.%s" % (alias, c.split()[0]), c.split()[1]) for c in TABLES[t]]
 
@@ -600,7 +720,7 @@ def main():
     p.add_argument("--queries", type=int, default=1000)
     p.add_argument("--batch", type=int, default=100)
     p.add_argument("--db", default="postgres")
-    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly")
+    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly,ddl,pl")
     p.add_argument("--out")
     p.add_argument("--no-ordered-sets", action="store_true", help="no ordered-set aggregates")
     p.add_argument("--print", action="store_true", dest="show")
@@ -608,7 +728,7 @@ def main():
     ref, our = Run(a.refhost, a.refport, a.db), Run(a.host, a.port, a.db)
     cat = Catalog(ref)
     kinds = a.kind.split(",")
-    if set(kinds) & {"query", "dml", "srf", "json", "poly"}:
+    if set(kinds) & {"query", "dml", "srf", "json", "poly", "pl"}:
         for s in (ref, our):
             t = s.out(table_script())
             if "ERROR" in t:
@@ -618,7 +738,8 @@ def main():
         g = Gen(cat, random.Random("%d/%d" % (a.seed, n)), not a.no_ordered_sets)
         k = kinds[n % len(kinds)]
         qs.append({"expr": g.expr_query, "query": g.query, "input": g.input_query, "dml": g.dml_query,
-                   "srf": g.srf_query, "json": g.json_query, "poly": g.poly_query}[k]())
+                   "srf": g.srf_query, "json": g.json_query, "poly": g.poly_query, "ddl": g.ddl_query,
+                   "pl": g.pl_query}[k]())
     if a.show:
         for n, q in enumerate(qs):
             print("%d: %s;" % (n, q))
@@ -628,6 +749,11 @@ def main():
     for lo in range(0, len(qs), a.batch):
         text = HEAD + "".join("\\echo '#q %d'\n%s;\n" % (n, qs[n]) for n in range(lo, min(lo + a.batch, len(qs))))
         x, y = sections(clean(ref.out(text))), sections(clean(our.out(text)))
+        gone = [n for n in y if "server closed the connection" in y[n] or "connection to server was lost" in y[n]]
+        if gone or not y:
+            n = max(gone) if gone else lo
+            f.write("== %d/%d THE SERVER WENT AWAY\n%s;\n%s" % (a.seed, n, qs[n], y.get(n, "")))
+            return 2
         for n in range(lo, min(lo + a.batch, len(qs))):
             u, v = x.get(n, "(no answer)\n"), y.get(n, "(no answer)\n")
             errors += "ERROR:" in u

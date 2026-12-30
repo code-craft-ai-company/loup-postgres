@@ -30,7 +30,7 @@ def module_graph(root):
 
 
 def components(graph):
-    """Tarjan's strongly connected components with more than one module, iteratively."""
+    """Tarjan's strongly connected components with more than one module or a module that imports itself."""
     index, low, on, stack, out = {}, {}, set(), [], []
     counter = 0
     for root in graph:
@@ -70,7 +70,7 @@ def components(graph):
                     comp.append(w)
                     if w == v:
                         break
-                if len(comp) > 1:
+                if len(comp) > 1 or v in graph[v]:
                     out.append(sorted(comp))
     return out
 
