@@ -525,11 +525,17 @@ def plan(proc, fn, types, family=None):
     elem = rt.elem if rt is not None else 0
     lb = 0 if proc.rettype in ("int2vector", "oidvector") else 1
 
+    def statements(v):
+        # (bytes opened from a Result or an Option go through setBytes: wrapped in the match they would keep it)
+        if base == "bytes" and v in ("r", "v"):
+            return ["safe {{ fc.setBytes({}); }}".format(v), "return 0;"]
+        return [s.format(v=v, elem=elem, lb=lb) for s in RET[base]]
+
     def emit_value(v, indent):
         if opt is not None:
             lines = ["match {} {{".format(v),
                      "    Some(r) => {"]
-            lines += ["        " + s.format(v="r", elem=elem, lb=lb) for s in RET[base]]
+            lines += ["        " + s for s in statements("r")]
             lines += ["    }",
                       "    None => {",
                       "        safe { fc.setNull(); }",
@@ -537,7 +543,7 @@ def plan(proc, fn, types, family=None):
                       "    }",
                       "}"]
         else:
-            lines = [s.format(v=v, elem=elem, lb=lb) for s in RET[base]]
+            lines = statements(v)
         return [indent + l for l in lines]
 
     if inner is not None:
