@@ -51,3 +51,9 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   and 043, amcheck 005, pg_visibility 002), what kills one backend process with SIGKILL (recovery 013, 022: the sessions
   are threads of one process).
 - ecpg is not on the roadmap; its preprocessor tests ran with upstream's binary only.
+
+## After bed2bba (2026-12-30)
+- Scoreboard: tests/compat/regress-each-2026-12-30.txt, 232 files, 190 identical, 9300 diff lines; what is left is in
+  waves 14o, 14p and 14q but for a few lines.
+- numeric adds in digit columns, texts and bytes are handled 16 at a time, a PL/pgSQL call site keeps its execution,
+  CREATE TABLE AS in a function sees the function's variables, merge join selectivities are cached per clause.

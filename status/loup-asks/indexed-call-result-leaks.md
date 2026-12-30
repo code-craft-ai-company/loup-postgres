@@ -32,5 +32,8 @@ code runs. The planner used all four, so every planned statement kept 1-25 KB. `
 
 `tools/lint/loaned_vars.py` finds 1 to 3.
 
+Fixed in the pinned toolchain (loup 6aa55c2f): a cast of a loop's element that a function returns
+(`for (t in cells(l)) { let x: T = t! as T; if (..) { return x; } }`) leaked a count, and with it the element.
+
 What we ask for: type a for-in variable of a `list[Option[C]]` as the lowering types a declared `Option[C]` local (every
 store into the variable must then count as well), and give the temporaries of 1 and 4 an owner.

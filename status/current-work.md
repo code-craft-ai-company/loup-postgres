@@ -2,7 +2,7 @@
 
 ## Wave 15d (2026-12-28, cloud session, same branch)
 - status/wave15d-notes.md: the toolchain is Loup's main, SIMD, incremental builds, faster scans, sorts and index
-  builds; upstream's TAP suites, suite by suite; scoreboard tests/compat/regress-each-2026-12-29.txt (184 of 232 files
+  builds; upstream's TAP suites, suite by suite; scoreboard tests/compat/regress-each-2026-12-30.txt (190 of 232 files
   identical).
 - What still differs waits for waves 14o, 14p and 14q, which have not been pushed: nearly every remaining regress
   difference and every TAP failure that is not by design (list in wave15d-notes.md).
