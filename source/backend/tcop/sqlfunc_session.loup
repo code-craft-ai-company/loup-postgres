@@ -10,7 +10,7 @@
 #
 # Not yet: utility statements in a body, a final statement whose result columns need a coercion that cannot be
 # made in place (a set operation, a coerced sort column: upstream wraps it in another query), the function's own
-# search_path (proconfig is refused by fmgr_info anyway), the cached plans of fcache, lazy evaluation (value per
+# search_path (proconfig is refused by fmgr_info anyway), lazy evaluation (value per
 # call) of set-returning functions, the CONTEXT line of errors raised inside the body.
 
 from backend.parser.parse_query import (pg_parse_query);
@@ -38,6 +38,7 @@ from backend.catalog.temp_namespace import (myTempNamespace);
 from backend.catalog.namespaces import (recomputeNamespacePath);
 from backend.storage.freespace.fork_pages import (forkSizeInBytes);
 from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.ipc.proc_exit import (on_every_proc_exit);
 from backend.optimizer.util.datumimage import (datumImageOf, imageDatum);
 from backend.catalog.objectaddress_sql import (pgGetObjectAddress);
 from backend.commands.portalcmds import (RunCursorUtility);
@@ -932,30 +933,12 @@ func sqlExecErrorContext(e: PgError, proname: string, prosrc: string, index: int
     return PgError(errorDataCopy(d, d.severity, 0, ctx));
 }
 
-## The plans of a SQL function whose body is one SELECT (the plan cache upstream keeps per function and call
-## site, functions.c's CachedPlanSource): parsing, rewriting and planning the body again on every call made each
-## call of a function in a query over many rows (information_schema's _pg_truetypid and friends) cost about
-## 100 KB that the native server never got back. An entry is good while the pg_proc row, the result and
-## argument types, the user and the search path are the ones it was planned for and nothing its plan depends on changed
-## (catinval.loup).
-class SqlFunctionPlan {
-    pub var funcOid: int = 0;
-    pub var key: string = "";
-    pub var generation: int = 0;
-    pub var dependsOn: list[int] = [];
-    pub var stmts: list[PlannedStmt] = [];
-    pub var tlistTypes: list[int] = [];
-    pub var info: SqlRetval;
-    pub var rettype: int = 0;
-    pub func constructor(info: SqlRetval) { self.info = info; }
-}
-
-var SQL_FUNCTION_PLANS: list[SqlFunctionPlan] = [];
-const SQL_FUNCTION_PLANS_MAX: int = 256;
-
+## Names the body of function row `t` as it is analysed for a call: the result and argument types, the collation, the
+## user, the search path and row security. A new version of the row has another place or another xmin.
 safe func sqlFunctionPlanKey(t: CatTuple, rettype: int, argtypes: list[int], collation: int, env: ParseEnv,
         allRows: bool): string {
-    var k = MyProc().databaseId.to_string() + "/" + t.tid.to_string() + "/" + rettype.to_string() + "/" +
+    var k = MyProc().databaseId.to_string() + "/" + t.tid.to_string() + "." + t.xmin.to_string() + "." +
+        t.cid.to_string() + "/" + rettype.to_string() + "/" +
         env.userid.to_string() + "/" + collation.to_string() + "/";
     for (a in argtypes) { k = k + a.to_string() + ","; }
     k = k + "/";
@@ -965,80 +948,206 @@ safe func sqlFunctionPlanKey(t: CatTuple, rettype: int, argtypes: list[int], col
     return k;
 }
 
-safe func sqlFunctionPlanLookup(funcOid: int, key: string): Option[SqlFunctionPlan] {
-    for (e in SQL_FUNCTION_PLANS) {
-        if (e.funcOid != funcOid or e.key != key) { continue; }
-        if (catalogChangedSince(e.dependsOn, e.generation)) { return None; }
-        var good = e;
-        good.generation = catalogGeneration();
-        return Some(e);
-    }
-    return None;
-}
-
-## Keeps `e`, dropping an older entry of the same function and key, and the oldest when the cache is full (a new
-## list: no element replaced in place).
-safe func sqlFunctionPlanStore(e: SqlFunctionPlan): void {
-    var kept: list[SqlFunctionPlan] = [];
-    var good: list[SqlFunctionPlan] = [];
-    for (o in SQL_FUNCTION_PLANS) {
-        if (o.funcOid == e.funcOid and o.key == e.key) { continue; }
-        if (catalogChangedSince(o.dependsOn, o.generation)) { continue; }
-        good.push(o);
-    }
-    var skip = good.length() - (SQL_FUNCTION_PLANS_MAX - 1);
-    for (o in good) {
-        if (skip > 0) {
-            skip = skip - 1;
-            continue;
-        }
-        kept.push(o);
-    }
-    kept.push(e);
-    SQL_FUNCTION_PLANS = kept;
-}
-
-## What the plans of one statement of a function's body have cost in this session (the plan cache's counts in the
-## CachedPlanSource that functions.c keeps in its SQLFunctionHashEntry).
-class SqlPlanCounts {
+## One statement of a function's body in this session, as functions.c's SQLFunctionHashEntry keeps it (a
+## CachedPlanSource): its analysed and rewritten queries and its generic plans, each good while nothing it depends on
+## changed (catinval.loup), and what its plans have cost. The queries are planned from copies.
+class SqlBodyStatement {
     pub var numCustom: int = 0;
     pub var totalCustom: float = 0.0;
-    pub var generic: float = -1.0;
-    ## Whether the last plan made was one for the arguments' values.
-    pub var custom: bool = false;
+    pub var genericCost: float = -1.0;
+    ## The statements of the body (the first one's entry).
+    pub var nstmts: int = -1;
+    pub var analysed: bool = false;
+    pub var generation: int = 0;
+    ## The queries depend on `dependsOn`, or on every catalog.
+    pub var dependsOn: list[int] = [];
+    pub var dependsOnAll: bool = false;
+    pub var queries: list[Query] = [];
+    ## The final statement: how its columns make the function's result.
+    pub var info: Option[SqlRetval] = None;
+    pub var tlistTypes: list[int] = [];
+    pub var hasGeneric: bool = false;
+    pub var planGeneration: int = 0;
+    pub var planDependsOn: list[int] = [];
+    pub var generic: list[PlannedStmt] = [];
+    pub func constructor() {}
+
+    ## Whether the analysed queries are still good.
+    pub safe modifier func current(): bool {
+        if (not self.analysed) { return false; }
+        let now = catalogGeneration();
+        if (self.generation == now) { return true; }
+        if (self.dependsOnAll or catalogChangedSince(self.dependsOn, self.generation)) {
+            self.analysed = false;
+            self.hasGeneric = false;
+            return false;
+        }
+        self.generation = now;
+        return true;
+    }
+
+    ## Whether the generic plans are still good (the queries are).
+    pub safe modifier func genericCurrent(): bool {
+        if (not self.hasGeneric) { return false; }
+        let now = catalogGeneration();
+        if (self.planGeneration == now) { return true; }
+        if (self.dependsOnAll or catalogChangedSince(self.planDependsOn, self.planGeneration)) {
+            self.hasGeneric = false;
+            return false;
+        }
+        self.planGeneration = now;
+        return true;
+    }
+}
+
+## The bodies one session (by its process number) has analysed.
+class SqlSessionBodies {
+    pub var statements: dict[string, SqlBodyStatement] = {};
+    pub var kept: int = 0;
     pub func constructor() {}
 }
 
-var SQL_PLAN_COUNTS: dict[string, SqlPlanCounts] = {};
-var SQL_PLAN_COUNTS_KEPT: int = 0;
-const SQL_PLAN_COUNTS_MAX: int = 2000;
+var SQL_SESSION_BODIES: dict[int, SqlSessionBodies] = {};
+var SQL_BODIES_WATCHED: bool = false;
+const SQL_BODY_STATEMENTS_MAX: int = 2000;
 
-## The counts of statement `k` of the function that `key` names (sqlFunctionPlanKey).
-safe func sqlPlanCounts(key: string, k: int): SqlPlanCounts {
-    let full = MyProc().pid.to_string() + "/" + key + "/" + k.to_string();
-    if (SQL_PLAN_COUNTS.contains_key(full)) {
-        let c = SQL_PLAN_COUNTS[full];
+safe func sqlFunctionSessionEnds(pid: int): void { SQL_SESSION_BODIES.remove(pid); }
+
+## The entry of statement `k` of the function that `key` names (sqlFunctionPlanKey) in this session.
+safe func sqlBodyStatement(key: string, k: int): SqlBodyStatement {
+    let pid = MyProc().pid;
+    if (not SQL_SESSION_BODIES.contains_key(pid)) {
+        if (not SQL_BODIES_WATCHED) {
+            SQL_BODIES_WATCHED = true;
+            on_every_proc_exit(sqlFunctionSessionEnds);
+        }
+        let fresh = SqlSessionBodies();
+        SQL_SESSION_BODIES[pid] = fresh;
+    }
+    let of = SQL_SESSION_BODIES[pid];
+    var own = of;
+    let full = key + "/" + k.to_string();
+    if (own.statements.contains_key(full)) {
+        let c = own.statements[full];
         return c;
     }
-    if (SQL_PLAN_COUNTS_KEPT >= SQL_PLAN_COUNTS_MAX) {
-        SQL_PLAN_COUNTS = {};
-        SQL_PLAN_COUNTS_KEPT = 0;
+    if (own.kept >= SQL_BODY_STATEMENTS_MAX) {
+        own.statements = {};
+        own.kept = 0;
     }
-    let made = SqlPlanCounts();
-    SQL_PLAN_COUNTS[full] = made;
-    SQL_PLAN_COUNTS_KEPT = SQL_PLAN_COUNTS_KEPT + 1;
+    let made = SqlBodyStatement();
+    own.statements[full] = made;
+    own.kept = own.kept + 1;
     return made;
 }
 
-## GetCachedPlan for one statement of a function's body (its rewritten `queries`), called with `params`: a plan for
-## their values, or one that is good for any (counts.custom tells).
-safe func planBodyQueries(penv: PlannerEnv, queries: list[Query], params: ParamListInfo, counts0: SqlPlanCounts,
-        uctx: Option[UtilityContext]): list[PlannedStmt] {
-    var counts = counts0;
-    counts.custom = false;
+## The body of one call, read when a statement of it has to be analysed.
+class SqlBodySource {
+    let funcOid: int;
+    let tuple: CatTuple;
+    let prosrc: string;
+    let aenv: ParseEnv;
+    var body: SqlFunctionBody;
+    var parsed: bool = false;
+
+    pub func constructor(funcOid: int, t: CatTuple, prosrc: string, aenv: ParseEnv) {
+        self.funcOid = funcOid;
+        self.tuple = t;
+        self.prosrc = prosrc;
+        self.aenv = aenv;
+        self.body = SqlFunctionBody();
+    }
+
+    pub safe modifier func parse(): void {
+        if (self.parsed) { return; }
+        self.body = sqlFunctionBody(self.funcOid, self.tuple, self.prosrc);
+        self.parsed = true;
+    }
+
+    pub safe modifier func count(): int {
+        self.parse();
+        return self.body.count();
+    }
+
+    pub safe modifier func statement(k: int): Query {
+        self.parse();
+        return sqlFunctionStatement(self.body, k, self.prosrc, self.aenv);
+    }
+
+    pub func env(): ParseEnv { return self.aenv; }
+}
+
+## The number of statements of the body that `key` names.
+safe func sqlBodyCount(key: string, edits source: SqlBodySource): int {
+    let first0 = sqlBodyStatement(key, 0);
+    var first = first0;
+    if (first.nstmts < 0) { first.nstmts = source.count(); }
+    return first.nstmts;
+}
+
+## prepare_next_query for statement `k`: its queries, analysed and rewritten now unless `st` still has them. The final
+## one (`isFinal`) returns the function's result. A utility statement is answered: it is analysed for every call.
+safe func analyseBodyStatement(st0: SqlBodyStatement, edits source: SqlBodySource, k: int, isFinal: bool, rettype: int,
+        rettupdesc: FuncTupleDesc?, prokind: string): Option[Query] {
+    var st = st0;
+    if (st.current()) { return None; }
+    let generation = catalogGeneration();
+    let aenv = source.env();
+    let q0 = source.statement(k);
+    check_sql_fn_statement(q0);
+    var q = q0;
+    var types: list[int] = [];
+    if (isFinal) {
+        var parse: Option[Query] = None;
+        if (q0.canSetTag) { parse = Some(q0); }
+        let info = check_sql_stmt_retval(aenv, parse, rettype, rettupdesc, prokind);
+        st.info = Some(info);
+        q = finalQuery(q0, info);
+        var tlist: NodeList? = q.targetList;
+        if (q.commandType != CMD_SELECT) { tlist = q.returningList; }
+        for (c in listCells(tlist)) {
+            let tle: TargetEntry = c! as TargetEntry;
+            if (not tle.resjunk) { types.push(exprType(tle.expr)); }
+        }
+    }
+    st.tlistTypes = types;
+    if (q.commandType == CMD_UTILITY) { return Some(q); }
+    let rewritten = pg_rewrite_query(aenv, q);
+    var deps: list[int] = [];
+    var all = false;
+    for (rq in rewritten) { if (not addQueryDependencies(rq, edits: deps)) { all = true; } }
+    if (isFinal) {
+        let resultRel = typeOrDomainTypeRelidC(aenv.cache, rettype);
+        if (resultRel != 0) { deps.push(resultRel); }
+    }
+    st.queries = rewritten;
+    st.dependsOn = deps;
+    st.dependsOnAll = all;
+    st.generation = generation;
+    st.hasGeneric = false;
+    st.analysed = true;
+    return None;
+}
+
+## The plans of the statement's queries, good for the values of `bound` or (None) for any.
+safe func planBodyCopies(penv: PlannerEnv, st: SqlBodyStatement, bound: ParamListInfo?): list[PlannedStmt] {
     var out: list[PlannedStmt] = [];
-    var wanted = false;
+    let queries = st.queries;
+    for (q in queries) {
+        # the planner scribbles on its query
+        let qc: Query = copyObject(Some(q))! as Query;
+        out.push(planWithParams(penv, qc, CURSOR_OPT_PARALLEL_OK, bound));
+    }
+    return out;
+}
+
+## GetCachedPlan for statement `st0` of a function's body, called with `params`: its plans go to `out`; whether they
+## are good for these values only.
+safe func planBodyStatement(penv: PlannerEnv, st0: SqlBodyStatement, params: ParamListInfo, uctx: Option[UtilityContext],
+        edits out: list[PlannedStmt]): bool {
+    var st = st0;
     var mode = 0;
+    var wanted = false;
     if (params.numParams > 0) {
         match (uctx) {
             Some(u) => {
@@ -1047,31 +1156,37 @@ safe func planBodyQueries(penv: PlannerEnv, queries: list[Query], params: ParamL
             }
             None => {}
         }
-        wanted = customPlanWanted(mode, CURSOR_OPT_PARALLEL_OK, counts.numCustom, counts.totalCustom, counts.generic);
+        wanted = customPlanWanted(mode, CURSOR_OPT_PARALLEL_OK, st.numCustom, st.totalCustom, st.genericCost);
     }
     let opCost = penv.settings.cpu_operator_cost;
     if (not wanted) {
-        let first = params.numParams > 0 and counts.generic < 0.0;
-        for (q in queries) {
-            if (first) {
-                let qc: Query = copyObject(Some(q))! as Query;
-                out.push(planWithParams(penv, qc, CURSOR_OPT_PARALLEL_OK, None));
-            } else {
-                out.push(planWithParams(penv, q, CURSOR_OPT_PARALLEL_OK, None));
+        if (not st.genericCurrent()) {
+            let generation = catalogGeneration();
+            let made = planBodyCopies(penv, st, None);
+            var deps: list[int] = [];
+            for (d in st.dependsOn) { deps.push(d); }
+            for (p in made) { addPlanDependencies(p, edits: deps); }
+            st.genericCost = plannedStmtsCost(made, false, opCost);
+            st.generic = made;
+            st.planDependsOn = deps;
+            st.planGeneration = generation;
+            st.hasGeneric = true;
+            if (params.numParams > 0) {
+                wanted = customPlanWanted(mode, CURSOR_OPT_PARALLEL_OK, st.numCustom, st.totalCustom, st.genericCost);
             }
         }
-        if (not first) { return out; }
-        counts.generic = plannedStmtsCost(out, false, opCost);
-        wanted = customPlanWanted(mode, CURSOR_OPT_PARALLEL_OK, counts.numCustom, counts.totalCustom, counts.generic);
-        if (not wanted) { return out; }
+        if (not wanted) {
+            let kept = st.generic;
+            for (p in kept) { out.push(p); }
+            return false;
+        }
     }
     let bound: ParamListInfo? = Some(params);
-    var own: list[PlannedStmt] = [];
-    for (q in queries) { own.push(planWithParams(penv, q, CURSOR_OPT_PARALLEL_OK, bound)); }
-    counts.totalCustom = counts.totalCustom + plannedStmtsCost(own, true, opCost);
-    counts.numCustom = counts.numCustom + 1;
-    counts.custom = true;
-    return own;
+    let own = planBodyCopies(penv, st, bound);
+    st.totalCustom = st.totalCustom + plannedStmtsCost(own, true, opCost);
+    st.numCustom = st.numCustom + 1;
+    for (p in own) { out.push(p); }
+    return true;
 }
 
 ## init_execution_state's check of a planned statement of a STABLE or IMMUTABLE function.
@@ -1258,7 +1373,7 @@ safe func runScriptStatement(env: ParseEnv, penv: PlannerEnv, aenv: ParseEnv, q:
 ## Runs one statement of the body; the rows of the last one go to `dest`.
 safe func runSqlStatement(env: ParseEnv, penv: PlannerEnv, aenv: ParseEnv, q: Query, params: ParamListInfo,
         edits dest: DestReceiver, count: int, uctx: Option[UtilityContext], src: string, readonly: bool,
-        script: bool = false, counts: Option[SqlPlanCounts] = None): void {
+        script: bool = false): void {
     if (q.commandType == CMD_UTILITY) {
         showUtilityQuery(q);
         if (not script) { checkSqlFunctionUtility(readonly, q.utilityStmt); }
@@ -1273,10 +1388,12 @@ safe func runSqlStatement(env: ParseEnv, penv: PlannerEnv, aenv: ParseEnv, q: Qu
     }
     let rewritten = pg_rewrite_query(aenv, q);
     var stmts: list[PlannedStmt] = [];
-    match (counts) {
-        Some(c) => { stmts = planBodyQueries(penv, rewritten, params, c, uctx); }
-        None => { for (rq in rewritten) { stmts.push(planWithParams(penv, rq, CURSOR_OPT_PARALLEL_OK, None)); } }
-    }
+    for (rq in rewritten) { stmts.push(planWithParams(penv, rq, CURSOR_OPT_PARALLEL_OK, None)); }
+    runBodyPlans(env, stmts, params, edits: dest, count, readonly);
+}
+
+safe func runBodyPlans(env: ParseEnv, stmts: list[PlannedStmt], params: ParamListInfo, edits dest: DestReceiver,
+        count: int, readonly: bool): void {
     for (pstmt in stmts) {
         checkSqlFunctionReadOnly(readonly, pstmt);
         let pl: Option[ParamListInfo] = Some(params);
@@ -1445,93 +1562,51 @@ safe func runSqlFunctionBody(env: ParseEnv, penv: PlannerEnv, uctx: Option[Utili
     for (var i = 0; i < argtypes.length(); i = i + 1) {
         params.add(argtypes[i], args[i], argref[i], argnull[i]);
     }
-    # a body of one SELECT planned before for this function and call (not a RECORD result described by the call)
-    let rettupdesc0: FuncTupleDesc? = callResultDesc(call);
-    let cacheable = rettupdesc0 == None and rettype != VOIDOID;
-    let planKey = sqlFunctionPlanKey(t, rettype, argtypes, call.collation, env, allRows);
-    if (cacheable) {
-        match (sqlFunctionPlanLookup(funcOid, planKey)) {
-            Some(cp) => {
-                progress.index = 1;
-                let stmts = cp.stmts;
-                let ttypes = cp.tlistTypes;
-                let cinfo = cp.info;
-                return runSqlFunctionResult(env, cinfo, rettype, None, ttypes, stmts, params, allRows, call,
-                    progress.rowVersion);
-            }
-            None => {}
-        }
+    # check_sql_fn_retval with the function's result type and row descriptor (get_call_result_type: a RECORD
+    # function's is the caller's expected row)
+    let rettupdesc: FuncTupleDesc? = callResultDesc(call);
+    var planKey = sqlFunctionPlanKey(t, rettype, argtypes, call.collation, env, allRows);
+    if (call.hasDesc) {
+        for (x in call.descTypes) { planKey = planKey + "," + x.to_string(); }
+        for (x in call.descTypmods) { planKey = planKey + ":" + x.to_string(); }
     }
-    let body = sqlFunctionBody(funcOid, t, prosrc);
-    let nstmts = body.count();
+    var source = SqlBodySource(funcOid, t, prosrc, aenv);
+    let nstmts = sqlBodyCount(planKey, edits: source);
     if (nstmts == 0) {
         # an empty body: only a VOID function may have one (the validator checks), its result is NULL
         return SqlFunctionRows([rettype], false, 0);
     }
-    # every statement but the last runs to completion, each seeing what the ones before it did
-    for (var k = 0; k < nstmts - 1; k = k + 1) {
+    # every statement runs to completion but the last one, each seeing what the ones before it did
+    for (var k = 0; k < nstmts; k = k + 1) {
         progress.index = k + 1;
-        let sq = sqlFunctionStatement(body, k, prosrc, aenv);
-        check_sql_fn_statement(sq);
-        var none: DestReceiver = DestReceiver();
-        let counts = sqlPlanCounts(planKey, k);
-        runSqlStatement(env, penv, aenv, sq, params, edits: none, 0, uctx, prosrc, progress.readonly, false,
-            Some(counts));
-        if (not progress.readonly) { CommandCounterIncrement(); }
+        let isFinal = k == nstmts - 1;
+        let st = sqlBodyStatement(planKey, k);
+        let utility = analyseBodyStatement(st, edits: source, k, isFinal, rettype, rettupdesc, prokind);
+        match (utility) {
+            Some(uq) => {
+                if (isFinal and rettype != VOIDOID) {
+                    throw sqlFunctionNotSupported("a utility statement in a SQL function");
+                }
+                var none: DestReceiver = DestReceiver();
+                runSqlStatement(env, penv, aenv, uq, params, edits: none, 0, uctx, prosrc, progress.readonly);
+            }
+            None => {
+                var stmts: list[PlannedStmt] = [];
+                planBodyStatement(penv, st, params, uctx, edits: stmts);
+                if (isFinal and rettype != VOIDOID) {
+                    for (pstmt in stmts) { checkSqlFunctionReadOnly(progress.readonly, pstmt); }
+                    let info: SqlRetval = st.info!;
+                    let ttypes = st.tlistTypes;
+                    return runSqlFunctionResult(env, info, rettype, rettupdesc, ttypes, stmts, params, allRows, call,
+                        progress.rowVersion);
+                }
+                var none: DestReceiver = DestReceiver();
+                runBodyPlans(env, stmts, params, edits: none, 0, progress.readonly);
+            }
+        }
+        if (not isFinal and not progress.readonly) { CommandCounterIncrement(); }
     }
-    progress.index = nstmts;
-    let q0 = sqlFunctionStatement(body, nstmts - 1, prosrc, aenv);
-    check_sql_fn_statement(q0);
-    # check_sql_fn_retval with the function's result type and row descriptor (get_call_result_type: a RECORD
-    # function's is the caller's expected row)
-    let rettupdesc: FuncTupleDesc? = callResultDesc(call);
-    var parse: Option[Query] = None;
-    if (q0.canSetTag) { parse = Some(q0); }
-    let info = check_sql_stmt_retval(aenv, parse, rettype, rettupdesc, prokind);
-    let q: Query = finalQuery(q0, info);
-    if (rettype == VOIDOID) {
-        var none: DestReceiver = DestReceiver();
-        let counts = sqlPlanCounts(planKey, nstmts - 1);
-        runSqlStatement(env, penv, aenv, q, params, edits: none, 0, uctx, prosrc, progress.readonly, false,
-            Some(counts));
-        return SqlFunctionRows([rettype], false, 0);
-    }
-    var tlistTypes: list[int] = [];
-    var tlist: NodeList? = q.targetList;
-    if (q.commandType != CMD_SELECT) { tlist = q.returningList; }
-    for (c in listCells(tlist)) {
-        let tle: TargetEntry = c! as TargetEntry;
-        if (not tle.resjunk) { tlistTypes.push(exprType(tle.expr)); }
-    }
-    if (q.commandType == CMD_UTILITY) {
-        throw sqlFunctionNotSupported("a utility statement in a SQL function");
-    }
-    var deps: list[int] = [];
-    var known = true;
-    let rewritten = pg_rewrite_query(aenv, q);
-    for (rq in rewritten) { if (not addQueryDependencies(rq, edits: deps)) { known = false; } }
-    let counts = sqlPlanCounts(planKey, nstmts - 1);
-    let stmts = planBodyQueries(penv, rewritten, params, counts, uctx);
-    if (counts.custom) { known = false; }
-    for (pstmt in stmts) {
-        addPlanDependencies(pstmt, edits: deps);
-        checkSqlFunctionReadOnly(progress.readonly, pstmt);
-    }
-    if (known and cacheable and nstmts == 1 and q.commandType == CMD_SELECT) {
-        var cp = SqlFunctionPlan(info);
-        cp.funcOid = funcOid;
-        cp.key = planKey;
-        cp.generation = catalogGeneration();
-        let resultRel = typeOrDomainTypeRelidC(env.cache, rettype);
-        if (resultRel != 0) { deps.push(resultRel); }
-        cp.dependsOn = deps;
-        cp.stmts = stmts;
-        cp.tlistTypes = tlistTypes;
-        cp.rettype = rettype;
-        sqlFunctionPlanStore(cp);
-    }
-    return runSqlFunctionResult(env, info, rettype, rettupdesc, tlistTypes, stmts, params, allRows, call,
-        progress.rowVersion);
+    return SqlFunctionRows([rettype], false, 0);
 }
 
 ## init_execution_state's lazyEval: only a plain SELECT may stop at the first row; a statement that changes data
@@ -1911,29 +1986,26 @@ safe func prepareAndRunSite(env: ParseEnv, penv: PlannerEnv, edits site: SqlFunc
     aenv.paramCollation = site.collation;
     site.isVoid = rettype == VOIDOID;
     let uctx = site.uctx;
-    let body = sqlFunctionBody(funcOid, t, prosrc);
-    let nstmts = body.count();
-    site.nstmts = nstmts;
     let reuse = ActiveSnapshotSerial() != 0;
     let planKey = sqlFunctionPlanKey(t, rettype, argtypes, site.collation, env, false);
+    var source = SqlBodySource(funcOid, t, prosrc, aenv);
+    let nstmts = sqlBodyCount(planKey, edits: source);
+    site.nstmts = nstmts;
     var anyCustom = false;
     for (var k = 0; k < nstmts; k = k + 1) {
         site.index = k + 1;
         let isFinal = k == nstmts - 1;
-        let q0 = sqlFunctionStatement(body, k, prosrc, aenv);
-        check_sql_fn_statement(q0);
-        var q = q0;
+        let kept = sqlBodyStatement(planKey, k);
+        let utility = analyseBodyStatement(kept, edits: source, k, isFinal, rettype, None, prokind);
         if (isFinal) {
-            var parse: Option[Query] = None;
-            if (q0.canSetTag) { parse = Some(q0); }
-            let info = check_sql_stmt_retval(aenv, parse, rettype, None, prokind);
+            let info: SqlRetval = kept.info!;
             if (info.isTuple) {
                 throw sqlFunctionNotSupported("a row result of SQL function \"" + proname + "\" at this call site");
             }
-            q = finalQuery(q0, info);
         }
         var st = SiteStatement();
-        if (q.commandType == CMD_UTILITY) {
+        if (utility != None) {
+            let q: Query = utility!;
             showUtilityQuery(q);
             st.isUtility = true;
             st.utility = q.utilityStmt;
@@ -1947,10 +2019,8 @@ safe func prepareAndRunSite(env: ParseEnv, penv: PlannerEnv, edits site: SqlFunc
         }
         # a module that watches statements sees each call's executor
         var all = reuse and not statementsMonitored();
-        let rewritten = pg_rewrite_query(aenv, q);
-        let counts = sqlPlanCounts(planKey, k);
-        let planned = planBodyQueries(penv, rewritten, params, counts, uctx);
-        if (counts.custom) {
+        var planned: list[PlannedStmt] = [];
+        if (planBodyStatement(penv, kept, params, uctx, edits: planned)) {
             anyCustom = true;
             all = false;
         }
