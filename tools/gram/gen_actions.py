@@ -1660,7 +1660,14 @@ pub class NodeActions : GramActions {
         return g;
     }
 
-    override pub modifier func reduce(rule: int, values: list[GramNode], locations: list[int], location: int): GramNode {
+    override pub func passedValue(rule: int): int {
+        let kind = actionKind(rule);
+        if (kind == 0) { return 0; }
+        if (kind >= 4 and kind <= 12) { return kind - 4; }
+        return -1;
+    }
+
+    override pub safe modifier func reduce(rule: int, values: list[GramNode], locations: list[int], location: int): GramNode {
         let kind = actionKind(rule);
         if (kind == 0) {
             if (values.length() > 0) { return values[0]; }
@@ -1668,24 +1675,22 @@ pub class NodeActions : GramActions {
         }
         if (kind == 2) { return GramNode(); }
         if (kind == 3) {
-            var r = GramNode();
-            safe { r = gBool(true); }
-            return r;
+            return gBool(true);
         }
         if (kind >= 4 and kind <= 12) { return values[kind - 4]; }
-        var out = GramNode();
-        safe {
-            if (kind == 13) {
-                out = gNode(list_make1(values[0].node));
-            } else if (kind == 14) {
-                out = gNode(gram_lappend(asList(values[0].node), values[1].node));
-            } else if (kind == 15) {
-                out = gNode(gram_lappend(asList(values[0].node), values[2].node));
-            } else {
-                out = self.generated(rule, values, locations, location);
-            }
+        if (kind == 13) {
+            let one = list_make1(values[0].node);
+            return gNode(one);
         }
-        return out;
+        if (kind == 14) {
+            let l = gram_lappend(asList(values[0].node), values[1].node);
+            return gNode(l);
+        }
+        if (kind == 15) {
+            let l = gram_lappend(asList(values[0].node), values[2].node);
+            return gNode(l);
+        }
+        return self.generated(rule, values, locations, location);
     }
 
     safe func generated(rule: int, rhs: list[GramNode], at: list[int], lloc: int): GramNode {
