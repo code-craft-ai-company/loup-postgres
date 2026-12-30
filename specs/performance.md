@@ -110,6 +110,11 @@ did that to the whole server. `tools/lint/finalizers.py` finds such names.
 To see what the compiler decided: `LOUP_LLVM_P2_DEBUG=@ tools/build.sh` prints `elem_fields=` (lists that release) and
 `fin_enum_fields`, and for a rejected field the first function that got it rejected.
 
+A text taken out of a `Datum` may be given only to functions that the compiler can follow. One that hands its parameter
+to machine code (`asm`), or to a method that is overridden, stops the whole program from freeing the texts and numbers in
+any Datum: `rawBytes` did that from 754bd02 to bed2bba, 65 bytes a text and row. It now puts the text into a field first
+(`HeldText`). `tools/leakcheck/unfreed_types.sh BUILD_LOG` fails when it happens again; run it for every server build.
+
 ## Pitfall: a list given to a function value
 
 In the whole server a call through a function value (`let f = HOOK[0]; f(p.w, ...)`) copies its list arguments, 0.5 us
