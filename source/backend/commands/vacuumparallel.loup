@@ -1,0 +1,437 @@
+@mode(host.dual)
+
+# Parallel index vacuuming: the indexes of one table are shared out between the leader and its workers.
+# Upstream: src/backend/commands/vacuumparallel.c.
+#
+# The server is one process with one thread, so a VACUUM command gains nothing from workers: it counts them against
+# max_parallel_workers and reports them, and works through all indexes itself. An autovacuum worker starts real ones, as
+# background workers (bgworker.loup): they show in pg_stat_activity, follow the leader's cost parameters and end with it.
+# Every pass over an index runs without a break, whoever does it.
+
+from backend.commands.progress import (PROGRESS_VACUUM_INDEXES_PROCESSED);
+from backend.commands.vacuum_delay import (PVSharedCostParams, beginParallelVacuumCost, endVacuumCost, myVacuumCost,
+    vacuum_delay_point);
+from backend.executor.execParallel import (launchWorkers, releaseWorkers);
+from backend.executor.instrument import (pgWalUsage);
+from backend.postmaster.bgworker import (BGWH_STOPPED, BGWORKER_BACKEND_DATABASE_CONNECTION,
+    BGWORKER_BYPASS_ALLOWCONN, BGWORKER_BYPASS_ROLELOGINCHECK, BGWORKER_SHMEM_ACCESS, BGW_NEVER_RESTART,
+    BackgroundWorker, BackgroundWorkerHandle, GetBackgroundWorkerPid, RegisterDynamicBackgroundWorker,
+    TerminateBackgroundWorker);
+from backend.postmaster.worker_session import (WorkerHost, workerExit);
+from backend.storage.buffer.bufmgr import (bufferPool);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (waitForLatch);
+from backend.utils.activity.backend_status import (pgstat_progress_incr_param, statusOf);
+from backend.utils.cache.relcache import (Relation, RelationIdGetRelation);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_SUCCESSFUL_COMPLETION);
+from backend.utils.error.elog import (ErrorData, PgError, withErrorContext);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
+from backend.utils.misc.injection_point import (INJECTION_POINT);
+from backend.utils.time.snapmgr import (MyProc);
+
+## VACUUM_OPTION_PARALLEL_* (amparallelvacuumoptions).
+const PARALLEL_BULKDEL: int = 1;
+const PARALLEL_COND_CLEANUP: int = 2;
+const PARALLEL_CLEANUP: int = 4;
+
+## What is to be done with each of a table's indexes: a bulk delete or a cleanup (vacuumlazy.loup).
+pub class IndexPass {
+    pub func constructor() { }
+
+    ## The work on index `i`, in the session of `cache`.
+    pub safe modifier func run(cache: SysCache, heap: Relation, i: int): void { }
+
+    ## The error context of that work.
+    pub safe func context(cache: SysCache, i: int): string { return ""; }
+}
+
+## PVWorkerUsage.
+pub class PVWorkerUsage {
+    pub var vacuumPlanned: int = 0;
+    pub var vacuumLaunched: int = 0;
+    pub var cleanupPlanned: int = 0;
+    pub var cleanupLaunched: int = 0;
+
+    pub func constructor() { }
+}
+
+pub class ParallelVacuumState {
+    pub let id: int;
+    ## The leader's session.
+    pub let leader: int;
+    ## The table.
+    pub let relid: int;
+    ## The most workers.
+    pub let nworkers: int;
+    ## Of each index: its access method's options, 0 for one that only the leader works on.
+    pub let options: list[int];
+    pub let autovacuum: bool;
+    pub let verbose: bool;
+    pub let costs: PVSharedCostParams = PVSharedCostParams();
+    ## Of the pass that runs: the work, the indexes that workers may take, the next one to look at, how many are done.
+    pub var work: list[IndexPass] = [];
+    pub var shareable: list[bool] = [];
+    pub var next: int = 0;
+    pub var ndone: int = 0;
+    ## The workers of the pass, how many of them began, and what ended them.
+    pub var handles: list[BackgroundWorkerHandle] = [];
+    pub var nbegun: int = 0;
+    pub var nlaunched: int = 0;
+    pub var failures: list[ErrorData] = [];
+    ## Buffers hit, read and dirtied, WAL records and bytes of the workers.
+    pub var used: list[int] = [0, 0, 0, 0, 0];
+
+    pub func constructor(id: int, leader: int, relid: int, nworkers: int, options: list[int], autovacuum: bool,
+            verbose: bool) {
+        self.id = id;
+        self.leader = leader;
+        self.relid = relid;
+        self.nworkers = nworkers;
+        self.options = options;
+        self.autovacuum = autovacuum;
+        self.verbose = verbose;
+    }
+
+    func countOf(mask: int): int {
+        var n = 0;
+        for (o in self.options) { if ((o & mask) != 0) { n = n + 1; } }
+        return n;
+    }
+
+    ## parallel_vacuum_index_is_parallel_safe.
+    func isShareable(i: int, scans: int, bulk: bool): bool {
+        let o = self.options[i];
+        if (bulk) { return (o & PARALLEL_BULKDEL) != 0; }
+        if ((o & PARALLEL_CLEANUP) != 0) { return true; }
+        return (o & PARALLEL_COND_CLEANUP) != 0 and scans == 0;
+    }
+
+    modifier func beginPass(work: IndexPass, scans: int, bulk: bool): void {
+        self.work = [work];
+        var ok: list[bool] = [];
+        for (var i = 0; i < self.options.length(); i = i + 1) { ok.push(self.isShareable(i, scans, bulk)); }
+        self.shareable = ok;
+        self.next = 0;
+        self.ndone = 0;
+        self.nbegun = 0;
+        self.handles = [];
+        self.used = [0, 0, 0, 0, 0];
+    }
+
+    ## The next index that a worker may take, -1 when there is none.
+    modifier func take(): int {
+        while (self.next < self.shareable.length()) {
+            let i = self.next;
+            self.next = i + 1;
+            if (self.shareable[i]) { return i; }
+        }
+        return -1;
+    }
+
+    modifier func setHandles(h: list[BackgroundWorkerHandle]): void {
+        self.handles = h;
+        self.nlaunched = h.length();
+    }
+    modifier func begun(): void { self.nbegun = self.nbegun + 1; }
+    modifier func done(): void { self.ndone = self.ndone + 1; }
+    modifier func failed(e: ErrorData): void { self.failures.push(e); }
+
+    ## The pass is over: nobody takes another index.
+    modifier func close(): void {
+        self.next = self.shareable.length();
+        self.work = [];
+        self.nlaunched = 0;
+    }
+
+    modifier func addUse(before: list[int], now: list[int]): void {
+        var sum: list[int] = [];
+        for (var k = 0; k < 5; k = k + 1) { sum.push(self.used[k] + now[k] - before[k]); }
+        self.used = sum;
+    }
+}
+
+## The vacuums that share their indexes out now.
+var ACTIVE: list[ParallelVacuumState] = [];
+var LAST_ID: int = 0;
+
+## amparallelvacuumoptions of the access method `am` (`bloom`: it is that module's).
+pub func parallelVacuumOptions(am: int, bloom: bool): int {
+    if (am == 403 or am == 783 or am == 4000) { return PARALLEL_BULKDEL | PARALLEL_COND_CLEANUP; }
+    if (am == 405) { return PARALLEL_BULKDEL; }
+    if (am == 2742 or bloom) { return PARALLEL_BULKDEL | PARALLEL_CLEANUP; }
+    if (am == 3580) { return PARALLEL_CLEANUP; }
+    return 0;
+}
+
+## parallel_vacuum_init: [] when workers would have nothing to do. `options`: the access methods', `pages`: the sizes of
+## the table's indexes; `requested`: the workers asked for (0: as many as there is work for), `maxWorkers`: the limit
+## (autovacuum_max_parallel_workers, max_parallel_maintenance_workers).
+pub safe func parallel_vacuum_init(relid: int, options: list[int], pages: list[int], requested: int, maxWorkers: int,
+        minPages: int, autovacuum: bool, verbose: bool): list[ParallelVacuumState] {
+    if (maxWorkers == 0) { return []; }
+    var own: list[int] = [];
+    var nbulk = 0;
+    var nclean = 0;
+    for (var i = 0; i < options.length(); i = i + 1) {
+        var o = options[i];
+        if (pages[i] < minPages) { o = 0; }
+        own.push(o);
+        if ((o & PARALLEL_BULKDEL) != 0) { nbulk = nbulk + 1; }
+        if ((o & (PARALLEL_CLEANUP | PARALLEL_COND_CLEANUP)) != 0) { nclean = nclean + 1; }
+    }
+    var n = nbulk;
+    if (nclean > n) { n = nclean; }
+    # the leader takes part
+    n = n - 1;
+    if (n <= 0) { return []; }
+    if (requested > 0 and requested < n) { n = requested; }
+    if (n > maxWorkers) { n = maxWorkers; }
+    LAST_ID = LAST_ID + 1;
+    let pvs = ParallelVacuumState(LAST_ID, MyProc().pid, relid, n, own, autovacuum, verbose);
+    if (autovacuum) {
+        for (c0 in myVacuumCost()) {
+            var c = c0;
+            c.offer(pvs.costs);
+        }
+        ACTIVE.push(pvs);
+    }
+    return [pvs];
+}
+
+## parallel_vacuum_end.
+pub safe func parallel_vacuum_end(p: ParallelVacuumState): void {
+    var pvs = p;
+    pvs.close();
+    for (h in pvs.handles) { if (GetBackgroundWorkerPid(h) != BGWH_STOPPED) { TerminateBackgroundWorker(h); } }
+    var kept: list[ParallelVacuumState] = [];
+    for (o in ACTIVE) { if (o.id != p.id) { kept.push(o); } }
+    ACTIVE = kept;
+}
+
+## An autovacuum worker gives a table up: so do its parallel workers.
+pub safe func dropParallelVacuums(): void {
+    let pid = MyProc().pid;
+    let all = ACTIVE;
+    for (p in all) {
+        if (p.leader != pid) { continue; }
+        let n = p.nlaunched;
+        parallel_vacuum_end(p);
+        releaseWorkers(n);
+    }
+}
+
+func usageNow(): list[int] {
+    let p = bufferPool();
+    let w = pgWalUsage();
+    return [p.hits, p.nreads, p.dirtied, w.records, w.bytes];
+}
+
+func usageOf(pvs: ParallelVacuumState): list[int] { return pvs.used; }
+
+## parallel_vacuum_process_one_index.
+safe func processOneIndex(p: ParallelVacuumState, w: IndexPass, cache: SysCache, heap: Relation, i: int): void {
+    var pvs = p;
+    var work = w;
+    try {
+        work.run(cache, heap, i);
+    } catch (PgError as e) {
+        throw withErrorContext(e, work.context(cache, i));
+    }
+    pvs.done();
+}
+
+func launchedMessage(n: int, planned: int, bulk: bool): string {
+    var s = "launched " + n.to_string() + " parallel vacuum worker";
+    if (n != 1) { s = s + "s"; }
+    if (bulk) { s = s + " for index vacuuming"; } else { s = s + " for index cleanup"; }
+    return s + " (planned: " + planned.to_string() + ")";
+}
+
+## The workers of an autovacuum worker's parallel vacuum.
+safe func startWorkers(id: int, n: int): list[BackgroundWorkerHandle] {
+    var out: list[BackgroundWorkerHandle] = [];
+    let me = MyProc();
+    for (var k = 0; k < n; k = k + 1) {
+        var w = BackgroundWorker();
+        w.bgw_name = "parallel worker for PID " + me.pid.to_string();
+        w.bgw_type = "parallel worker";
+        w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+        w.bgw_restart_time = BGW_NEVER_RESTART;
+        w.bgw_library_name = "postgres";
+        w.bgw_function_name = "parallel_vacuum_main";
+        w.bgw_main_arg = id;
+        w.bgw_notify_pid = me.pid;
+        w.dboid = me.databaseId;
+        w.connectFlags = BGWORKER_BYPASS_ALLOWCONN | BGWORKER_BYPASS_ROLELOGINCHECK;
+        match (RegisterDynamicBackgroundWorker(w)) {
+            Some(h) => { out.push(h); }
+            None => { return out; }
+        }
+    }
+    return out;
+}
+
+## An error of a worker is the leader's.
+safe func raiseFailure(pvs: ParallelVacuumState): void {
+    for (e in pvs.failures) { throw withErrorContext(PgError(e), "parallel worker"); }
+}
+
+## WaitForParallelWorkersToFinish: what the workers use counts as the leader's, what others do meanwhile does not.
+safe func waitForWorkers(p: ParallelVacuumState): void {
+    var pvs = p;
+    let me = lockBackend(MyProc().pid);
+    var shown = 0;
+    while (true) {
+        CHECK_FOR_INTERRUPTS();
+        raiseFailure(pvs);
+        for (c0 in myVacuumCost()) {
+            var c = c0;
+            c.refresh();
+        }
+        if (pvs.ndone > shown) { shown = pvs.ndone; }
+        var alive = false;
+        for (h in pvs.handles) { if (GetBackgroundWorkerPid(h) != BGWH_STOPPED) { alive = true; } }
+        if (not alive) { break; }
+        for (c0 in myVacuumCost()) {
+            var c = c0;
+            c.beginWait();
+        }
+        waitForLatch(me, 100, "IPC", "ParallelFinish");
+        for (c0 in myVacuumCost()) {
+            var c = c0;
+            c.endWait();
+        }
+    }
+    if (pvs.nbegun < pvs.handles.length()) {
+        throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message = "parallel worker failed to initialize",
+            hint = "More details may be available in the server log.", file = "parallel.c", line = 889,
+            routine = "WaitForParallelWorkersToFinish"));
+    }
+    for (c0 in myVacuumCost()) {
+        var c = c0;
+        c.countIn(usageOf(pvs));
+    }
+}
+
+## parallel_vacuum_process_all_indexes: `scans`: the passes over the indexes so far.
+pub safe func parallel_vacuum_process_all_indexes(p: ParallelVacuumState, w: IndexPass, cache: SysCache, heap: Relation,
+        scans: int, bulk: bool, u: PVWorkerUsage, notices: NoticeSink): void {
+    var pvs = p;
+    var usage = u;
+    pvs.beginPass(w, scans, bulk);
+    var n = 0;
+    if (bulk) {
+        n = pvs.countOf(PARALLEL_BULKDEL);
+    } else {
+        n = pvs.countOf(PARALLEL_CLEANUP);
+        if (scans == 0) { n = n + pvs.countOf(PARALLEL_COND_CLEANUP); }
+    }
+    n = n - 1;
+    if (n > pvs.nworkers) { n = pvs.nworkers; }
+    var launched = 0;
+    if (n > 0) {
+        launched = launchWorkers(n);
+        if (pvs.autovacuum and launched > 0) {
+            for (c0 in myVacuumCost()) {
+                var c = c0;
+                c.refresh();
+            }
+            let handles = startWorkers(pvs.id, launched);
+            releaseWorkers(launched - handles.length());
+            launched = handles.length();
+            pvs.setHandles(handles);
+        }
+        if (bulk) {
+            usage.vacuumPlanned = usage.vacuumPlanned + n;
+            usage.vacuumLaunched = usage.vacuumLaunched + launched;
+        } else {
+            usage.cleanupPlanned = usage.cleanupPlanned + n;
+            usage.cleanupLaunched = usage.cleanupLaunched + launched;
+        }
+        var severity = "DEBUG2";
+        if (pvs.verbose) { severity = "INFO"; }
+        var line = 967;
+        if (bulk) { line = 961; }
+        var ns = notices;
+        ns.emit(ErrorData(severity = severity, sqlstate = ERRCODE_SUCCESSFUL_COMPLETION,
+            message = launchedMessage(launched, n, bulk), file = "vacuumparallel.c", line = line,
+            routine = "parallel_vacuum_process_all_indexes"));
+    }
+    for (var i = 0; i < pvs.options.length(); i = i + 1) {
+        if (pvs.shareable[i]) { continue; }
+        processOneIndex(pvs, w, cache, heap, i);
+        pgstat_progress_incr_param(PROGRESS_VACUUM_INDEXES_PROCESSED, 1);
+    }
+    while (true) {
+        let i = pvs.take();
+        if (i < 0) { break; }
+        processOneIndex(pvs, w, cache, heap, i);
+        pgstat_progress_incr_param(PROGRESS_VACUUM_INDEXES_PROCESSED, 1);
+    }
+    if (pvs.handles.length() > 0) { waitForWorkers(pvs); }
+    releaseWorkers(launched);
+    pvs.close();
+}
+
+safe func debugLine(h0: WorkerHost, severity: string, message: string, line: int, routine: string): void {
+    var h = h0;
+    h.log(ErrorData(severity = severity, sqlstate = ERRCODE_SUCCESSFUL_COMPLETION, message = message,
+        file = "vacuumparallel.c", line = line, routine = routine));
+}
+
+## A worker's share of the pass that vacuum `id` runs.
+safe func workerPass(h0: WorkerHost, p: ParallelVacuumState): void {
+    var h = h0;
+    var pvs = p;
+    let cache = h.begin();
+    let heap = RelationIdGetRelation(cache, pvs.relid);
+    while (true) {
+        vacuum_delay_point(false);
+        # (the leader may have given up while this one slept)
+        if (pvs.work.length() == 0) { break; }
+        let w = pvs.work[0];
+        let i = pvs.take();
+        if (i < 0) { break; }
+        let before = usageNow();
+        processOneIndex(pvs, w, cache, heap, i);
+        pvs.addUse(before, usageNow());
+    }
+    h.commit();
+}
+
+## parallel_vacuum_main: a worker's body.
+pub safe func parallel_vacuum_main(h0: WorkerHost, id: int, leader: int): void {
+    var h = h0;
+    let pid = MyProc().pid;
+    for (b in statusOf(pid)) {
+        var s = b;
+        s.leaderPid = leader;
+    }
+    debugLine(h, "DEBUG1", "starting parallel vacuum worker", 1271, "parallel_vacuum_main");
+    for (p in ACTIVE) {
+        if (p.id != id) { continue; }
+        var pvs = p;
+        pvs.begun();
+        try {
+            INJECTION_POINT("parallel-vacuum-worker-start");
+            beginParallelVacuumCost(h, pvs.costs);
+            workerPass(h, pvs);
+        } catch (PgError as e) {
+            endVacuumCost();
+            if (e.edata.severity == "FATAL") {
+                let text = e.edata.message;
+                pvs.failed(ErrorData(severity = "ERROR", sqlstate = e.edata.sqlstate, message = text));
+                throw e;
+            }
+            let d = e.edata;
+            pvs.failed(d);
+            h.abort();
+        }
+        endVacuumCost();
+        throw workerExit();
+    }
+    throw workerExit();
+}

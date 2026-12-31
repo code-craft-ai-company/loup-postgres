@@ -31,7 +31,7 @@ from backend.access.index.amkind import (BLOOM_AM_KIND, DUMMY_AM_KIND);
 from contrib.bloom.bloom import (blvacuumcleanup);
 from backend.access.transam.multixact import (GetOldestMultiXactId, MultiXactIdPrecedes, ReadNextMultiXactId,
     multiXactPlus);
-from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.lsyscache import (get_namespace_name, get_rel_name);
 from backend.utils.error.elog import (ErrorData);
 from port.snprintf import (pg_snprintf_fixed);
 from backend.utils.errcodes import (ERRCODE_SUCCESSFUL_COMPLETION, ERRCODE_WARNING);
@@ -51,6 +51,7 @@ from backend.access.heap.pruneheap import (heap_page_all_visible_bits, heap_page
 from backend.access.transam.transam import (ReadNextTransactionId, TransactionIdIsNormal, TransactionIdPrecedes,
     TransactionIdPrecedesOrEquals, FirstNormalTransactionId);
 from backend.utils.time.snapmgr import (OldestNonRemovableXid, MyProc);
+from backend.utils.misc.injection_point import (INJECTION_POINT);
 from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
 from backend.storage.lmgr.proc import (canWait, waitForLatch);
 from backend.storage.lmgr.lock_table import (lockBackend);
@@ -60,6 +61,8 @@ from backend.utils.cache.syscache import (SysCache);
 from backend.catalog.heap import (classTuple);
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_relminmxid, Anum_pg_class_relname, Anum_pg_class_relpages, Anum_pg_class_reltuples,
     Anum_pg_class_relfrozenxid);
+from backend.commands.vacuumparallel import (IndexPass, PVWorkerUsage, ParallelVacuumState, parallelVacuumOptions,
+    parallel_vacuum_end, parallel_vacuum_init, parallel_vacuum_process_all_indexes);
 from backend.commands.vacuum_estimate import (vac_estimate_reltuples);
 from backend.commands.vacuum_relstats import (vac_update_relstats);
 from backend.utils.cache.relcache_index import (RelationGetIndexInfo, RelationGetIndexList);
@@ -101,8 +104,11 @@ pub class LazyVacuumParams {
     pub var truncate: int = VACOPTVALUE_UNSPECIFIED;
     ## The vacuum_truncate GUC.
     pub var truncateGuc: bool = true;
-    ## The PARALLEL option (-1: disabled); there are no parallel workers.
+    ## The PARALLEL option (-1: disabled, 0: not given); the most parallel workers
+    ## (max_parallel_maintenance_workers, autovacuum_max_parallel_workers), and min_parallel_index_scan_size.
     pub var nworkers: int = 0;
+    pub var maxParallelWorkers: int = 0;
+    pub var minParallelIndexPages: int = 64;
     ## VacOptValue of INDEX_CLEANUP.
     pub var indexCleanup: int = VACOPTVALUE_UNSPECIFIED;
     pub var verbose: bool = false;
@@ -158,6 +164,7 @@ class LVRelState {
     pub var statPages: list[string] = [];
     ## The pages that the bulk delete of index statOids[i] deleted
     pub var statDeleted: list[int] = [];
+    pub var workers: PVWorkerUsage = PVWorkerUsage();
 
     pub func constructor() { }
 }
@@ -378,6 +385,8 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
     }
     v.doIndexVacuuming = params.indexCleanup != VACOPTVALUE_DISABLED;
     checkFailsafe(cache, rel, relfrozenxid, relminmxid, params, edits: v, notices);
+    let pvs = parallelInit(cache, rel, indexoids, params, v);
+    if (params.isAutovacuum and pvs.length() > 0) { INJECTION_POINT("autovacuum-start-parallel-vacuum"); }
     var mode = PROGRESS_VACUUM_MODE_NORMAL;
     if (v.aggressive) { mode = PROGRESS_VACUUM_MODE_AGGRESSIVE; }
     pgstat_progress_update_param(PROGRESS_VACUUM_MODE, mode);
@@ -432,7 +441,6 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
     }
     pgstat_progress_update_param(PROGRESS_VACUUM_HEAP_BLKS_SCANNED, v.relPages);
     # lazy_vacuum: the index entries that point at the dead line pointers, then the line pointers themselves
-    var bulkDeleted = false;
     checkFailsafe(cache, rel, relfrozenxid, relminmxid, params, edits: v, notices);
     let doIndexCleanup = params.indexCleanup != VACOPTVALUE_DISABLED and not v.failsafe;
     if (hasindex and doIndexCleanup and v.deadItems.length() > 0) {
@@ -441,81 +449,22 @@ pub safe func heap_vacuum_rel(cache: SysCache, rel: Relation, params: LazyVacuum
         if (params.indexCleanup == VACOPTVALUE_ENABLED) { threshold = 0; }
         if (v.lpdeadItemPages >= threshold) {
             let liveNow = newLiveTuplesOf(oldRelPages, oldRelTuples, v);
-            vacuumIndexes(cache, rel, indexoids, edits: v, liveNow);
+            vacuumIndexes(cache, rel, indexoids, edits: v, liveNow, pvs, notices);
             pgstat_progress_update_param(PROGRESS_VACUUM_PHASE, PROGRESS_VACUUM_PHASE_VACUUM_HEAP);
             vacuumHeapRel(rel, edits: v);
-            bulkDeleted = true;
             v.numIndexScans = 1;
         } else {
             v.doIndexVacuuming = false;
         }
     }
     pgstat_progress_update_param(PROGRESS_VACUUM_HEAP_BLKS_VACUUMED, v.relPages);
-    # lazy_cleanup_all_indexes. GIN: ginvacuumcleanup moves the pending list into the index and counts the
-    # metapage statistics; the index's tuple count is the heap's. GiST and SP-GiST: without a bulk delete the
-    # cleanup scans the index for its statistics
     if (hasindex and doIndexCleanup) {
         let heapTuples = newLiveTuplesOf(oldRelPages, oldRelTuples, v);
         pgstat_progress_update_param(PROGRESS_VACUUM_PHASE, PROGRESS_VACUUM_PHASE_INDEX_CLEANUP);
         pgstat_progress_update_param(PROGRESS_VACUUM_INDEXES_TOTAL, indexoids.length());
-        for (oid in indexoids) {
-            let info = RelationGetIndexInfo(cache, oid);
-            if (info.relam == 3580) {
-                # brinvacuumcleanup summarizes the complete ranges not summarized yet
-                let bindex = RelationIdGetRelation(cache, oid);
-                let bstats = brinvacuumcleanup(cache, info, bindex, rel);
-                vac_update_relstats(cache, oid, bstats.numPages, bstats.numIndexTuples, 0, 0, false, 0, 0, false);
-                v.statOids.push(oid);
-                v.statPages.push(indexPagesLine(bstats));
-                continue;
-            }
-            if (not bulkDeleted and info.relam == 403) {
-                # btvacuumcleanup: only pages deleted earlier are worth a scan; its counts are estimates
-                let tindex = RelationIdGetRelation(cache, oid);
-                let tdesc = indexEntryDesc(cache, info);
-                if (btNeedsCleanup(info, tdesc, rel, tindex)) {
-                    let nodead: list[int] = [];
-                    let tstats = btbulkdelete(info, tdesc, rel, tindex, nodead);
-                    v.statOids.push(oid);
-                    v.statPages.push(indexPagesLine(tstats));
-                }
-                continue;
-            }
-            if (not bulkDeleted and (info.relam == 783 or info.relam == 4000 or info.relam == BLOOM_AM_KIND)) {
-                let sindex = RelationIdGetRelation(cache, oid);
-                let nothing: list[int] = [];
-                var sstats = IndexBulkDeleteResult();
-                if (info.relam == BLOOM_AM_KIND) {
-                    sstats = blvacuumcleanup(sindex, 0.0);
-                } else if (info.relam == 783) {
-                    sstats = gistbulkdelete(sindex, nothing);
-                } else {
-                    sstats = spgbulkdelete(cache, info, sindex, nothing);
-                }
-                var stuples = sstats.numIndexTuples;
-                if (stuples > heapTuples and v.scannedPages >= v.relPages) { stuples = heapTuples; }
-                vac_update_relstats(cache, oid, sstats.numPages, stuples, 0, 0, false, 0, 0, false);
-                v.statOids.push(oid);
-                v.statPages.push(indexPagesLine(sstats));
-                continue;
-            }
-            if (info.relam != 2742) { continue; }
-            let index = RelationIdGetRelation(cache, oid);
-            var gstats = ginvacuumcleanup(cache, info, index, bulkDeleted);
-            # (the count is the heap's: an estimate does not go into pg_class)
-            if (v.scannedPages >= v.relPages) {
-                vac_update_relstats(cache, oid, gstats.numPages, heapTuples, 0, 0, false, 0, 0, false);
-            }
-            for (var i = 0; i < v.statDeleted.length(); i = i + 1) {
-                if (v.statOids[i] == oid) {
-                    gstats.pagesNewlyDeleted = v.statDeleted[i];
-                    gstats.pagesDeleted = v.statDeleted[i];
-                }
-            }
-            v.statOids.push(oid);
-            v.statPages.push(indexPagesLine(gstats));
-        }
+        cleanupIndexes(cache, rel, indexoids, edits: v, heapTuples, pvs, notices);
     }
+    for (p in pvs) { parallel_vacuum_end(p); }
     let newLiveTuples = vac_estimate_reltuples(oldRelPages, oldRelTuples, v.relPages, v.scannedPages,
         v.scannedNewPages, v.liveTuples);
     if (v.relPages > 0) { FreeSpaceMapVacuum(rel.br); }
@@ -674,6 +623,15 @@ safe func vacuumReport(cache: SysCache, title: string, v: LVRelState, origRelPag
     }
     s = s + v.lpdeadItemPages.to_string() + " pages from table (" + reportPercent(v.lpdeadItemPages, origRelPages) +
         "% of total)" + verb + v.lpdeadItems.to_string() + tail;
+    let w = v.workers;
+    if (w.vacuumPlanned > 0) {
+        s = s + "parallel workers: index vacuum: " + w.vacuumPlanned.to_string() + " planned, " +
+            w.vacuumLaunched.to_string() + " launched in total\n";
+    }
+    if (w.cleanupPlanned > 0) {
+        s = s + "parallel workers: index cleanup: " + w.cleanupPlanned.to_string() + " planned, " +
+            w.cleanupLaunched.to_string() + " launched\n";
+    }
     for (oid in indexoids) {
         var pages = "";
         for (var i = 0; i < v.statOids.length(); i = i + 1) {
@@ -718,22 +676,122 @@ safe func newLiveTuplesOf(oldRelPages: int, oldRelTuples: float, v: LVRelState):
         v.liveTuples);
 }
 
-## lazy_vacuum_all_indexes: every index loses the entries pointing at `dead`, and its pg_class statistics are
-## updated with what the pass counted (btvacuumcleanup's num_pages / num_index_tuples).
+## What a pass over the indexes does with each, and what the access methods answered. Workers run it too, so it leaves
+## the catalogs alone.
+class LazyIndexPass : IndexPass {
+    let relname: string;
+    let nspname: string;
+    pub let oids: list[int];
+    ## The heap TIDs to delete; `bulk`: a bulk delete, else a cleanup (`deleted`: after a bulk delete).
+    let dead: list[int];
+    pub let bulk: bool;
+    let deleted: bool;
+    ## The indexes (as positions in `oids`) that have statistics now.
+    pub var having: list[int] = [];
+    pub var results: list[IndexBulkDeleteResult] = [];
+
+    pub func constructor(relname: string, nspname: string, oids: list[int], dead: list[int], bulk: bool,
+            deleted: bool) {
+        super();
+        self.relname = relname;
+        self.nspname = nspname;
+        self.oids = oids;
+        self.dead = dead;
+        self.bulk = bulk;
+        self.deleted = deleted;
+    }
+
+    override pub safe modifier func run(cache: SysCache, heap: Relation, i: int): void {
+        let info = RelationGetIndexInfo(cache, self.oids[i]);
+        if (self.bulk) {
+            # brinbulkdelete removes nothing; the statistics come from brinvacuumcleanup
+            if (info.relam == 3580 or info.relam == DUMMY_AM_KIND) { return; }
+            let index = RelationIdGetRelation(cache, self.oids[i]);
+            let r = index_bulk_delete(cache, info, heap, index, self.dead);
+            self.results.push(r);
+            self.having.push(i);
+            return;
+        }
+        if (info.relam == 3580) {
+            # brinvacuumcleanup summarizes the complete ranges not summarized yet
+            let bindex = RelationIdGetRelation(cache, self.oids[i]);
+            let bstats = brinvacuumcleanup(cache, info, bindex, heap);
+            self.results.push(bstats);
+            self.having.push(i);
+            return;
+        }
+        if (info.relam == 2742) {
+            # ginvacuumcleanup moves the pending list into the index and counts the metapage statistics
+            let gindex = RelationIdGetRelation(cache, self.oids[i]);
+            let gstats = ginvacuumcleanup(cache, info, gindex, self.deleted);
+            self.results.push(gstats);
+            self.having.push(i);
+            return;
+        }
+        if (self.deleted) { return; }
+        let nothing: list[int] = [];
+        if (info.relam == 403) {
+            # btvacuumcleanup: only pages deleted earlier are worth a scan; its counts are estimates
+            let tindex = RelationIdGetRelation(cache, self.oids[i]);
+            let tdesc = indexEntryDesc(cache, info);
+            if (btNeedsCleanup(info, tdesc, heap, tindex)) {
+                let tstats = btbulkdelete(info, tdesc, heap, tindex, nothing);
+                self.results.push(tstats);
+                self.having.push(i);
+            }
+            return;
+        }
+        # GiST, SP-GiST and bloom: without a bulk delete the cleanup scans the index for its statistics
+        if (info.relam != 783 and info.relam != 4000 and info.relam != BLOOM_AM_KIND) { return; }
+        let sindex = RelationIdGetRelation(cache, self.oids[i]);
+        var sstats = IndexBulkDeleteResult();
+        if (info.relam == BLOOM_AM_KIND) {
+            sstats = blvacuumcleanup(sindex, 0.0);
+        } else if (info.relam == 783) {
+            sstats = gistbulkdelete(sindex, nothing);
+        } else {
+            sstats = spgbulkdelete(cache, info, sindex, nothing);
+        }
+        self.results.push(sstats);
+        self.having.push(i);
+    }
+
+    override pub safe func context(cache: SysCache, i: int): string {
+        var what = "while cleaning up index \"";
+        if (self.bulk) { what = "while vacuuming index \""; }
+        return what + (get_rel_name(cache, self.oids[i]) ?? "") + "\" of relation \"" + self.nspname + "." +
+            self.relname + "\"";
+    }
+}
+
+func resultAt(rs: list[IndexBulkDeleteResult], k: int): IndexBulkDeleteResult { return rs[k]; }
+
+## One pass over all indexes, with workers when there are some.
+safe func runIndexPass(cache: SysCache, rel: Relation, p: LazyIndexPass, v: LVRelState,
+        pvs: list[ParallelVacuumState], notices: NoticeSink): void {
+    for (s in pvs) {
+        parallel_vacuum_process_all_indexes(s, p, cache, rel, v.numIndexScans, p.bulk, v.workers, notices);
+        return;
+    }
+    var pass = p;
+    for (var i = 0; i < p.oids.length(); i = i + 1) {
+        pass.run(cache, rel, i);
+        pgstat_progress_incr_param(PROGRESS_VACUUM_INDEXES_PROCESSED, 1);
+    }
+}
+
+## lazy_vacuum_all_indexes: every index loses the entries pointing at the dead line pointers, and its pg_class
+## statistics are updated with what the pass counted (btvacuumcleanup's num_pages / num_index_tuples).
 safe func vacuumIndexes(cache: SysCache, rel: Relation, indexoids: list[int], edits v: LVRelState,
-        heapTuples: float): void {
-    let dead = v.deadItems;
+        heapTuples: float, pvs: list[ParallelVacuumState], notices: NoticeSink): void {
     pgstat_progress_update_param(PROGRESS_VACUUM_PHASE, PROGRESS_VACUUM_PHASE_VACUUM_INDEX);
     pgstat_progress_update_param(PROGRESS_VACUUM_INDEXES_TOTAL, indexoids.length());
-    for (oid in indexoids) {
-        pgstat_progress_incr_param(PROGRESS_VACUUM_INDEXES_PROCESSED, 1);
+    let pass = LazyIndexPass(rel.relname, nspNameOf(cache, rel.relnamespace), indexoids, v.deadItems, true, false);
+    runIndexPass(cache, rel, pass, v, pvs, notices);
+    for (var k = 0; k < pass.having.length(); k = k + 1) {
+        let oid = indexoids[pass.having[k]];
         let info = RelationGetIndexInfo(cache, oid);
-        # brinbulkdelete removes nothing; the statistics come from brinvacuumcleanup
-        if (info.relam == 3580 or info.relam == DUMMY_AM_KIND) {
-            continue;
-        }
-        let index = RelationIdGetRelation(cache, oid);
-        let stats = index_bulk_delete(cache, info, rel, index, dead);
+        let stats = resultAt(pass.results, k);
         var tuples = stats.numIndexTuples;
         # (the heap's count is an estimate when pages were skipped; hash indexes keep their own)
         if (tuples > heapTuples and v.scannedPages >= v.relPages and info.relam != 405) { tuples = heapTuples; }
@@ -745,6 +803,56 @@ safe func vacuumIndexes(cache: SysCache, rel: Relation, indexoids: list[int], ed
     pgstat_progress_update_param(PROGRESS_VACUUM_INDEXES_TOTAL, 0);
     pgstat_progress_update_param(PROGRESS_VACUUM_INDEXES_PROCESSED, 0);
     pgstat_progress_update_param(PROGRESS_VACUUM_NUM_INDEX_VACUUMS, 1);
+}
+
+## lazy_cleanup_all_indexes.
+safe func cleanupIndexes(cache: SysCache, rel: Relation, indexoids: list[int], edits v: LVRelState,
+        heapTuples: float, pvs: list[ParallelVacuumState], notices: NoticeSink): void {
+    let nodead: list[int] = [];
+    let pass = LazyIndexPass(rel.relname, nspNameOf(cache, rel.relnamespace), indexoids, nodead, false,
+        v.numIndexScans > 0);
+    runIndexPass(cache, rel, pass, v, pvs, notices);
+    let complete = v.scannedPages >= v.relPages;
+    for (var k = 0; k < pass.having.length(); k = k + 1) {
+        let oid = indexoids[pass.having[k]];
+        let info = RelationGetIndexInfo(cache, oid);
+        var stats = resultAt(pass.results, k);
+        if (info.relam == 2742) {
+            # (the count is the heap's: an estimate does not go into pg_class)
+            if (complete) { vac_update_relstats(cache, oid, stats.numPages, heapTuples, 0, 0, false, 0, 0, false); }
+            for (var i = 0; i < v.statDeleted.length(); i = i + 1) {
+                if (v.statOids[i] == oid) {
+                    stats.pagesNewlyDeleted = v.statDeleted[i];
+                    stats.pagesDeleted = v.statDeleted[i];
+                }
+            }
+        } else if (info.relam != 403) {
+            var tuples = stats.numIndexTuples;
+            if (info.relam != 3580 and tuples > heapTuples and complete) { tuples = heapTuples; }
+            vac_update_relstats(cache, oid, stats.numPages, tuples, 0, 0, false, 0, 0, false);
+        }
+        v.statOids.push(oid);
+        v.statPages.push(indexPagesLine(stats));
+    }
+}
+
+## The workers' side of dead_items_alloc. (The warning about a temporary table is vacuum_rel's.)
+safe func parallelInit(cache: SysCache, rel: Relation, indexoids: list[int], params: LazyVacuumParams,
+        v: LVRelState): list[ParallelVacuumState] {
+    if (params.nworkers < 0 or indexoids.length() < 2 or not v.doIndexVacuuming or v.failsafe or rel.isTemp()) {
+        return [];
+    }
+    if (params.maxParallelWorkers == 0) { return []; }
+    var options: list[int] = [];
+    var pages: list[int] = [];
+    for (oid in indexoids) {
+        let info = RelationGetIndexInfo(cache, oid);
+        let index = RelationIdGetRelation(cache, oid);
+        options.push(parallelVacuumOptions(info.relam, info.relam == BLOOM_AM_KIND));
+        pages.push(openBlocks(index.br));
+    }
+    return parallel_vacuum_init(rel.relid, options, pages, params.nworkers, params.maxParallelWorkers,
+        params.minParallelIndexPages, params.isAutovacuum, params.verbose);
 }
 
 ## lazy_vacuum_heap_rel: the dead line pointers of each page become unused.
