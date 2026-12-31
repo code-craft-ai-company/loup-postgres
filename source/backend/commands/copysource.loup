@@ -1,0 +1,446 @@
+@mode(host.dual)
+
+# Where COPY reads its data from and writes it to: a server file, a program, the client, a function.
+# Upstream: src/backend/commands/copyfromparse.c (CopyGetData), copyfrom.c (the opening and closing in BeginCopyFrom,
+# EndCopyFrom and ClosePipeFromProgram), copyto.c (CopySendEndOfRow, ClosePipeToProgram and the opening in BeginCopyTo).
+#
+# All sessions run in one thread, so whoever waits for a FIFO or a program lets the others go on.
+
+from backend.libpq.copy_message import (MSG_COPY_DATA, MSG_COPY_DONE, MSG_COPY_FAIL, MSG_FLUSH, MSG_SYNC,
+    readCopyMessage);
+from backend.storage.file.fd import (serverFiles);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (canWait, waitForLatch);
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_EXTERNAL_ROUTINE_EXCEPTION,
+    ERRCODE_INVALID_NAME, ERRCODE_PROTOCOL_VIOLATION, ERRCODE_QUERY_CANCELED, ERRCODE_WRONG_OBJECT_TYPE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.error.file_access import (errcodeForFileAccess);
+from backend.utils.mb.client_encoding import (clientToServer);
+from backend.utils.time.snapmgr import (MyProc);
+from common.wait_error import (WIFSIGNALED, WTERMSIG, wait_result_to_str);
+from port.filestore import (errnoText);
+from port.shell import (shellRunner);
+
+const EPIPE: int = -32;
+const EAGAIN: int = -11;
+const ENXIO: int = -6;
+const ENOENT: int = -2;
+const EACCES: int = -13;
+const SIGPIPE: int = 13;
+
+## Give the other sessions a turn while the other end of a pipe is not ready.
+safe func copyNap(event: string): void {
+    if (canWait()) { waitForLatch(lockBackend(MyProc().pid), 2, "IO", event); }
+}
+
+func accessError(err: int, message: string, file: string, line: int, routine: string): PgError {
+    return PgError(makeError(errcodeForFileAccess(err), message + ": " + errnoText(err), file, line, routine));
+}
+
+func programFailed(command: string, st: int, file: string, line: int, routine: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_EXTERNAL_ROUTINE_EXCEPTION,
+        message = "program \"" + command + "\" failed", detail = wait_result_to_str(st), file = file, line = line,
+        routine = routine));
+}
+
+## pclose: the wait status of a program whose pipe was closed.
+safe func waitForProgram(h: int): int {
+    var r = shellRunner();
+    if (not canWait()) { return r.poll(h, true); }
+    while (true) {
+        let st = r.poll(h, false);
+        if (st != -1) { return st; }
+        copyNap("CopyFromRead");
+    }
+    return 0;
+}
+
+# ---------------------------------------------------------------- COPY FROM
+
+pub class CopySource {
+    ## No more data comes.
+    pub var ended: bool = false;
+
+    pub func constructor() { }
+
+    ## CopyGetData: the next bytes; none at the end of the data.
+    pub safe modifier func read(): list[int] {
+        self.ended = true;
+        return [];
+    }
+
+    ## The data comes from the client, which goes on sending after an end-of-copy marker.
+    pub func fromFrontend(): bool { return false; }
+
+    ## EndCopyFrom; `sawEof`: everything was read.
+    pub safe modifier func close(sawEof: bool): void { }
+
+    ## Release what an error left open.
+    pub safe modifier func abandon(): void { }
+}
+
+## Data that is there already.
+pub class CopyBytesSource : CopySource {
+    var data: list[int];
+
+    pub func constructor(data: list[int]) {
+        super();
+        self.data = data;
+    }
+
+    override pub safe modifier func read(): list[int] {
+        let out = self.data;
+        self.data = [];
+        self.ended = true;
+        return out;
+    }
+}
+
+## COPY FROM STDIN.
+pub class CopyFrontendSource : CopySource {
+    pub func constructor() { super(); }
+
+    override pub func fromFrontend(): bool { return true; }
+
+    override pub safe modifier func read(): list[int] {
+        if (self.ended) { return []; }
+        self.ended = true;
+        let lines: list[int] = [282, 298, 307, 321];
+        let out = clientCopyData("copyfromparse.c", "CopyGetData", lines);
+        self.ended = out.length() == 0;
+        return out;
+    }
+}
+
+## The client's next CopyData that is not empty; nothing after CopyDone. `lines`: where the reports are for the
+## end of the connection, an unexpected message, the end of the connection within a message, and CopyFail.
+pub safe func clientCopyData(file: string, routine: string, lines: list[int]): list[int] {
+    while (true) {
+        let m = readCopyMessage();
+        let kind = m.kind;
+        let known = kind == MSG_COPY_DATA or kind == MSG_COPY_DONE or kind == MSG_COPY_FAIL or kind == MSG_FLUSH or
+            kind == MSG_SYNC;
+        if (kind != 0 and not known) {
+            let digits = "0123456789ABCDEF";
+            throw PgError(makeError(ERRCODE_PROTOCOL_VIOLATION, "unexpected message type 0x" +
+                digits.substring(kind / 16, kind / 16 + 1) + digits.substring(kind % 16, kind % 16 + 1) +
+                " during COPY from stdin", file, lines[1], routine));
+        }
+        if (kind == 0 or not m.whole) {
+            var line = lines[2];
+            if (kind == 0) { line = lines[0]; }
+            throw PgError(makeError(ERRCODE_CONNECTION_FAILURE,
+                "unexpected EOF on client connection with an open transaction", file, line, routine));
+        }
+        let body = m.body;
+        if (kind == MSG_COPY_DATA and body.length() > 0) { return body; }
+        if (kind == MSG_COPY_DONE) { return []; }
+        if (kind == MSG_COPY_FAIL) {
+            var n = 0;
+            while (n < body.length() and body[n] != 0) { n = n + 1; }
+            let text = body.slice(0, n);
+            throw PgError(makeError(ERRCODE_QUERY_CANCELED, "COPY from stdin failed: " + clientToServer(text), file,
+                lines[3], routine));
+        }
+        # Flush and Sync are for clients that did not notice that their command was COPY
+    }
+    return [];
+}
+
+const READ_BYTES: int = 65536;
+
+## COPY FROM 'file'.
+pub class CopyFileSource : CopySource {
+    var fd: int = -1;
+    let path: string;
+
+    pub safe func constructor(path: string) {
+        super();
+        self.path = path;
+        var f = serverFiles();
+        let h = f.openStream(path, false);
+        if (h < 0) {
+            var hint = "";
+            if (h == ENOENT or h == EACCES) {
+                hint = "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side " +
+                    "facility such as psql's \\copy.";
+            }
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = errcodeForFileAccess(h),
+                message = "could not open file \"" + path + "\" for reading: " + errnoText(h), hint = hint,
+                file = "copyfrom.c", line = 1904, routine = "BeginCopyFrom"));
+        }
+        if (f.streamIsDirectory(h)) {
+            f.closeStream(h);
+            throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + path + "\" is a directory", "copyfrom.c", 1920,
+                "BeginCopyFrom"));
+        }
+        self.fd = h;
+    }
+
+    override pub safe modifier func read(): list[int] {
+        if (self.ended) { return []; }
+        let out = readWaiting(self.fd);
+        self.ended = out.length() == 0;
+        return out;
+    }
+
+    override pub safe modifier func close(sawEof: bool): void { self.abandon(); }
+
+    override pub safe modifier func abandon(): void {
+        if (self.fd >= 0) {
+            var f = serverFiles();
+            f.closeStream(self.fd);
+            self.fd = -1;
+        }
+    }
+}
+
+## The next bytes of a file or a pipe, once there are any.
+safe func readWaiting(fd: int): list[int] {
+    var f = serverFiles();
+    while (true) {
+        while (not f.streamReady(fd, false)) { copyNap("CopyFromRead"); }
+        let got = f.readStream(fd, READ_BYTES);
+        let err = f.streamError();
+        if (err == EAGAIN) { continue; }
+        if (err < 0) { throw accessError(err, "could not read from COPY file", "copyfromparse.c", 260, "CopyGetData"); }
+        return got;
+    }
+    return [];
+}
+
+## COPY FROM PROGRAM.
+pub class CopyProgramSource : CopySource {
+    var fd: int = -1;
+    var child: int = 0;
+    let command: string;
+
+    pub safe func constructor(command: string) {
+        super();
+        self.command = command;
+        var r = shellRunner();
+        let got = r.startReader(command);
+        if (got[0] < 0) {
+            throw accessError(got[0], "could not execute command \"" + command + "\"", "copyfrom.c", 1888,
+                "BeginCopyFrom");
+        }
+        self.child = got[0];
+        self.fd = got[1];
+    }
+
+    override pub safe modifier func read(): list[int] {
+        if (self.ended) { return []; }
+        let out = readWaiting(self.fd);
+        self.ended = out.length() == 0;
+        return out;
+    }
+
+    ## ClosePipeFromProgram. A program that was stopped by the end of our reading did not fail.
+    override pub safe modifier func close(sawEof: bool): void {
+        var r = shellRunner();
+        r.closePipe(self.fd);
+        self.fd = -1;
+        let st = waitForProgram(self.child);
+        if (st == 0) { return; }
+        if (not sawEof and WIFSIGNALED(st) and WTERMSIG(st) == SIGPIPE) { return; }
+        throw programFailed(self.command, st, "copyfrom.c", 1993, "ClosePipeFromProgram");
+    }
+
+    override pub safe modifier func abandon(): void {
+        if (self.fd < 0) { return; }
+        var r = shellRunner();
+        r.closePipe(self.fd);
+        self.fd = -1;
+        try {
+            waitForProgram(self.child);
+        } catch (PgError as e) {
+            # a cancel request while waiting: the first error is the one to report
+        }
+    }
+}
+
+# ---------------------------------------------------------------- COPY TO
+
+pub class CopySink {
+    pub func constructor() { }
+
+    ## CopySendEndOfRow: `row` goes out.
+    pub safe modifier func send(row: list[int]): void { }
+
+    ## The room to leave in front of a row's bytes.
+    pub func reserve(): int { return 0; }
+
+    ## Whether rows of text end with a newline.
+    pub func textual(): bool { return true; }
+
+    ## EndCopy.
+    pub safe modifier func close(): void { }
+
+    ## Release what an error left open.
+    pub safe modifier func abandon(): void { }
+}
+
+## A function that gets the rows (BeginCopyTo's data_dest_cb).
+pub type CopyRowFn = fn(bytes): void;
+
+pub class CopyCallbackSink : CopySink {
+    let f: CopyRowFn;
+
+    pub func constructor(f: CopyRowFn) {
+        super();
+        self.f = f;
+    }
+
+    override pub func textual(): bool { return false; }
+
+    override pub safe modifier func send(row: list[int]): void {
+        let g = self.f;
+        g(bytesFromInts(row));
+    }
+}
+
+# Rows gather until there are this many bytes (stdio's buffer).
+const WRITE_BYTES: int = 65536;
+# What a pipe that is ready takes at once (PIPE_BUF).
+const PIPE_BYTES: int = 4096;
+
+## COPY TO 'file'.
+pub class CopyFileSink : CopySink {
+    var fd: int = -1;
+    var buf: list[int] = [];
+    let path: string;
+
+    pub safe func constructor(path: string) {
+        super();
+        self.path = path;
+        # Prevent write to relative path ... too easy to shoot oneself in the foot by overwriting a database file ...
+        if (not path.startsWith("/")) {
+            throw PgError(makeError(ERRCODE_INVALID_NAME, "relative path not allowed for COPY to file", "copyto.c",
+                1220,
+                "BeginCopyTo"));
+        }
+        var f = serverFiles();
+        var h = f.openStream(path, true);
+        while (h == ENXIO and canWait()) {
+            copyNap("CopyToWrite");
+            h = f.openStream(path, true);
+        }
+        if (h < 0) {
+            var hint = "";
+            if (h == ENOENT or h == EACCES) {
+                hint = "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side " +
+                    "facility such as psql's \\copy.";
+            }
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = errcodeForFileAccess(h),
+                message = "could not open file \"" + path + "\" for writing: " + errnoText(h), hint = hint,
+                file = "copyto.c", line = 1239, routine = "BeginCopyTo"));
+        }
+        if (f.streamIsDirectory(h)) {
+            f.closeStream(h);
+            throw PgError(makeError(ERRCODE_WRONG_OBJECT_TYPE, "\"" + path + "\" is a directory", "copyto.c", 1255,
+                "BeginCopyTo"));
+        }
+        self.fd = h;
+    }
+
+    override pub safe modifier func send(row: list[int]): void {
+        for (x in row) { self.buf.push(x); }
+        if (self.buf.length() >= WRITE_BYTES) { self.flush(); }
+    }
+
+    safe modifier func flush(): void {
+        let b = self.buf;
+        let err = writeWaiting(self.fd, b, WRITE_BYTES);
+        self.buf = [];
+        if (err < 0) { throw accessError(err, "could not write to COPY file", "copyto.c", 656, "CopySendEndOfRow"); }
+    }
+
+    override pub safe modifier func close(): void {
+        if (self.buf.length() > 0) { self.flush(); }
+        self.abandon();
+    }
+
+    override pub safe modifier func abandon(): void {
+        if (self.fd >= 0) {
+            var f = serverFiles();
+            f.closeStream(self.fd);
+            self.fd = -1;
+        }
+    }
+}
+
+## Write all of `b`, `most` bytes at a time; a negative errno when that failed.
+safe func writeWaiting(fd: int, b: list[int], most: int): int {
+    var f = serverFiles();
+    let n = b.length();
+    var at = 0;
+    while (at < n) {
+        while (not f.streamReady(fd, true)) { copyNap("CopyToWrite"); }
+        var k = n - at;
+        if (k > most) { k = most; }
+        let r = f.writeStream(fd, b, at, k);
+        if (r == EAGAIN) { continue; }
+        if (r < 0) { return r; }
+        at = at + r;
+    }
+    return 0;
+}
+
+## COPY TO PROGRAM.
+pub class CopyProgramSink : CopySink {
+    var fd: int = -1;
+    var child: int = 0;
+    var buf: list[int] = [];
+    let command: string;
+
+    pub safe func constructor(command: string) {
+        super();
+        self.command = command;
+        var r = shellRunner();
+        let got = r.startPipe(command);
+        if (got[0] < 0) {
+            throw accessError(got[0], "could not execute command \"" + command + "\"", "copyto.c", 1203, "BeginCopyTo");
+        }
+        self.child = got[0];
+        self.fd = got[1];
+    }
+
+    override pub safe modifier func send(row: list[int]): void {
+        for (x in row) { self.buf.push(x); }
+        if (self.buf.length() >= WRITE_BYTES) { self.flush(); }
+    }
+
+    safe modifier func flush(): void {
+        let b = self.buf;
+        self.buf = [];
+        let err = writeWaiting(self.fd, b, PIPE_BYTES);
+        if (err == 0) { return; }
+        # the program's exit code may say more than "Broken pipe"
+        if (err == EPIPE) { self.finish(); }
+        throw accessError(err, "could not write to COPY program", "copyto.c", 651, "CopySendEndOfRow");
+    }
+
+    ## ClosePipeToProgram.
+    safe modifier func finish(): void {
+        if (self.fd < 0) { return; }
+        var r = shellRunner();
+        r.closePipe(self.fd);
+        self.fd = -1;
+        let st = waitForProgram(self.child);
+        if (st != 0) { throw programFailed(self.command, st, "copyto.c", 752, "ClosePipeToProgram"); }
+    }
+
+    override pub safe modifier func close(): void {
+        if (self.buf.length() > 0) { self.flush(); }
+        self.finish();
+    }
+
+    override pub safe modifier func abandon(): void {
+        if (self.fd < 0) { return; }
+        try {
+            self.finish();
+        } catch (PgError as e) {
+            # the first error is the one to report
+        }
+    }
+}

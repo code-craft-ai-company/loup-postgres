@@ -1,0 +1,616 @@
+@mode(host.dual)
+
+# COPY FROM: the rows of the input go into the table.
+# Upstream: src/backend/commands/copyfrom.c (CopyFrom, CopyMultiInsertInfo and its buffers). What BeginCopyFrom
+# prepares for the parser is in copyfromparse.loup, the opening of files and programs in copysource.loup.
+
+from backend.access.common.heaptuple import (HeapTuple, heap_form_inserted_tuple);
+from backend.access.heap.heapam import (heap_insert, heap_multi_insert);
+from backend.access.heap.hio import (BulkInsertState, FreeBulkInsertState, HEAP_INSERT_FROZEN,
+    ReleaseBulkInsertStatePin);
+from backend.access.table.catalog_dml import (CatalogTarget);
+from backend.access.table.tableam import (heapTupleDesc, isCatalogStoreRelation);
+from backend.access.transam.xact import (GetCurrentCommandId, GetCurrentTransactionNestLevel);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relispartition);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.storage import (RelationStorageCreatedAt);
+from backend.commands.copy_options import (COPY_LOG_VERBOSITY_DEFAULT, COPY_ON_ERROR_IGNORE, COPY_ON_ERROR_STOP);
+from backend.commands.copyfromparse import (CopyFromState);
+from backend.commands.trigger_exec import (AfterTriggerBeginQuery, AfterTriggerEndQuery, MakeTransitionCaptureState,
+    ResultRelTriggers, TransitionCaptureState, relationTriggers);
+from backend.commands.trigger_types import (TRIGGER_EVENT_INSERT, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT,
+    TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW, TriggerDesc);
+from backend.executor.execExpr import (ExecInitQual, ExprBuildContext);
+from backend.executor.execExprInterp import (ExecQual);
+from backend.executor.execGenerated import (ExecComputeStoredGenerated);
+from backend.executor.execIndexing import (ExecInsertIndexTuples);
+from backend.executor.execPartition import (ExecInitPartitionCheck, convertRow);
+from backend.executor.execnodes import (EState, ExprState, TupleDesc, TupleTableSlot, noExprState);
+from backend.executor.nodeModifyTable import (ExecConstraintsIn, ExecPartitionCheck, LeafTarget, PartitionRouter,
+    RootRowView, beginForeignInsert, cannotCollect, setViewPerms);
+from backend.foreign.fdwapi import (GetFdwRoutineByRelId);
+from backend.foreign.foreign_target import (ForeignRow, ForeignTarget);
+from backend.nodes.generated.node_enums import (CMD_INSERT);
+from backend.nodes.nodes import (Node, NodeList);
+from backend.optimizer.util.clauses import (contain_volatile_functions);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_INVALID_TRANSACTION_STATE, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_SUCCESSFUL_COMPLETION,
+    ERRCODE_WRONG_OBJECT_TYPE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError, withErrorContext);
+from backend.utils.error.error_context import (popErrorContext, pushErrorContext);
+from backend.utils.error.notices import (NoticeSink, makeNotice);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
+from backend.utils.time.snapmgr import (MyProc);
+
+## No more than this many tuples per batch of the multi-insert buffers, or this many bytes of input.
+const MAX_BUFFERED_TUPLES: int = 1000;
+const MAX_BUFFERED_BYTES: int = 65535;
+
+## Trim the list of buffers back down to this number after flushing.
+const MAX_PARTITION_BUFFERS: int = 32;
+
+# CopyInsertMethod
+const CIM_SINGLE: int = 0;
+const CIM_MULTI: int = 1;
+const CIM_MULTI_CONDITIONAL: int = 2;
+
+## CopyMultiInsertBuffer: rows that wait to go into one table.
+class CopyBuffer {
+    pub let leaf: LeafTarget;
+    pub var bistate: BulkInsertState;
+    ## The rows for a heap; and, where indexes, triggers or a wrapper need their columns, those.
+    pub var tups: list[HeapTuple] = [];
+    pub var rows: list[ForeignRow] = [];
+    pub var linenos: list[int] = [];
+    pub let keepRows: bool;
+
+    pub func constructor(leaf: LeafTarget, keepRows: bool) {
+        self.leaf = leaf;
+        self.keepRows = keepRows;
+        self.bistate = BulkInsertState();
+    }
+
+    pub modifier func addTuple(t: HeapTuple, lineno: int): void {
+        self.tups.push(t);
+        self.linenos.push(lineno);
+    }
+
+    pub modifier func addRow(r: ForeignRow): void { self.rows.push(r); }
+
+    pub modifier func clear(): void {
+        self.tups = [];
+        self.rows = [];
+        self.linenos = [];
+    }
+}
+
+func hasRowTrigger(t: LeafTarget, timing: int): bool {
+    match (t.triggers) {
+        Some(tr) => { return tr.trigdesc.has(TRIGGER_TYPE_ROW, timing, TRIGGER_TYPE_INSERT); }
+        None => { return false; }
+    }
+}
+
+func foreignBatch(t: LeafTarget): int {
+    match (t.foreign) {
+        Some(f) => { return f.batchSize; }
+        None => { return 0; }
+    }
+}
+
+## One CopyFrom.
+class CopyFromRun {
+    pub var cs: CopyFromState;
+    pub let cache: SysCache;
+    pub let rel: Relation;
+    pub let tdesc: TupleDesc;
+    pub var estate: EState;
+    pub let cid: int;
+    pub var options: int = 0;
+    pub var processed: int = 0;
+    pub var tcs: Option[TransitionCaptureState] = None;
+    ## For rows that go in one at a time.
+    pub var bistate: BulkInsertState;
+
+    ## CopyMultiInsertInfo.
+    pub var buffers: list[CopyBuffer] = [];
+    pub var bufferedTuples: int = 0;
+    pub var bufferedBytes: int = 0;
+
+    pub func constructor(cs: CopyFromState, cache: SysCache, estate: EState) {
+        self.cs = cs;
+        self.cache = cache;
+        self.rel = cs.rel;
+        self.tdesc = cs.tdesc;
+        self.estate = estate;
+        self.cid = GetCurrentCommandId(true);
+        self.bistate = BulkInsertState();
+    }
+
+    ## CopyMultiInsertInfoStore.
+    pub safe modifier func store(leaf: LeafTarget, values: list[int], refs: list[Datum], nulls: list[bool]): void {
+        var at = -1;
+        for (var i = 0; i < self.buffers.length(); i = i + 1) {
+            if (self.buffers[i].leaf.relid == leaf.relid) { at = i; }
+        }
+        if (at < 0) {
+            var keep = leaf.foreign != None or leaf.indexTargets.any() or self.tcs != None;
+            match (leaf.triggers) {
+                Some(t) => { if (t.hasAfterRow) { keep = true; } }
+                None => {}
+            }
+            at = self.buffers.length();
+            self.buffers.push(CopyBuffer(leaf, keep));
+        }
+        var b = self.buffers[at];
+        if (leaf.foreign == None) {
+            let tup = heap_form_inserted_tuple(leaf.rel.desc, values, refs, nulls);
+            b.addTuple(tup, self.cs.lineno);
+        }
+        if (b.keepRows) { b.addRow(ForeignRow(values, refs, nulls)); }
+        self.bufferedTuples = self.bufferedTuples + 1;
+        self.bufferedBytes = self.bufferedBytes + self.cs.lineLength();
+    }
+
+    pub func full(): bool {
+        return self.bufferedTuples >= MAX_BUFFERED_TUPLES or self.bufferedBytes >= MAX_BUFFERED_BYTES;
+    }
+
+    ## CopyMultiInsertInfoFlush: the rows of all buffers go into their tables. The buffer of table `current` is kept.
+    pub safe modifier func flush(current: int): void {
+        for (var i = 0; i < self.buffers.length(); i = i + 1) {
+            let b = self.buffers[i];
+            if (b.leaf.foreign == None) { self.flushHeap(b); } else { self.flushForeign(b); }
+        }
+        self.bufferedTuples = 0;
+        self.bufferedBytes = 0;
+        var extra = self.buffers.length() - MAX_PARTITION_BUFFERS;
+        if (extra <= 0) { return; }
+        # the earliest go first
+        var kept: list[CopyBuffer] = [];
+        var last: list[CopyBuffer] = [];
+        for (b in self.buffers) {
+            if (extra > 0 and b.leaf.relid == current) {
+                last.push(b);
+            } else if (extra > 0) {
+                FreeBulkInsertState(b.bistate);
+                extra = extra - 1;
+            } else {
+                kept.push(b);
+            }
+        }
+        for (b in last) { kept.push(b); }
+        self.buffers = kept;
+    }
+
+    ## CopyMultiInsertBufferFlush of a foreign table's rows, in the wrapper's batches.
+    pub safe modifier func flushForeign(b0: CopyBuffer): void {
+        var b = b0;
+        let leaf = b.leaf;
+        let target: ForeignTarget = leaf.foreign!;
+        let f = GetFdwRoutineByRelId(self.cache, leaf.relid);
+        let all = b.rows;
+        let n = all.length();
+        # a failure's context names the table alone
+        var cs = self.cs;
+        cs.relnameOnly = true;
+        var sent = 0;
+        while (sent < n) {
+            var size = target.batchSize;
+            if (size > n - sent) { size = n - sent; }
+            let part = all.slice(sent, sent + size);
+            var inserted = f.ExecForeignBatchInsert(target, part);
+            if (inserted > size) { inserted = size; }
+            sent = sent + size;
+            for (var i = 0; i < inserted; i = i + 1) {
+                let r = part[i];
+                self.afterRow(leaf, r.values, r.refs, r.nulls, -1, 0);
+            }
+            if (inserted > 0) { self.processed = self.processed + inserted; }
+        }
+        b.clear();
+        cs.relnameOnly = false;
+    }
+
+    ## CopyMultiInsertBufferFlush of a table's rows.
+    pub safe modifier func flushHeap(b0: CopyBuffer): void {
+        var b = b0;
+        let tups = b.tups;
+        let n = tups.length();
+        if (n == 0) { return; }
+        let leaf = b.leaf;
+        var cs = self.cs;
+        let wasValid = cs.lineValid;
+        let wasAt = cs.lineno;
+        # a failure's context has no line: that is not the current one
+        cs.lineValid = false;
+        let rel = leaf.rel;
+        let bis = b.bistate;
+        heap_multi_insert(rel, tups, self.cid, self.options, Some(bis));
+        if (b.keepRows) {
+            let rows = b.rows;
+            let lines = b.linenos;
+            let ix = leaf.indexTargets;
+            let hasIndexes = ix.any();
+            for (var i = 0; i < n; i = i + 1) {
+                cs.lineno = lines[i];
+                let r = rows[i];
+                let t = tups[i];
+                if (hasIndexes) {
+                    ExecInsertIndexTuples(self.cache, ix, r.values, r.refs, r.nulls, t.blk * 65536 + t.posid, false);
+                }
+                self.afterRow(leaf, r.values, r.refs, r.nulls, t.blk, t.posid);
+            }
+        }
+        ReleaseBulkInsertStatePin(bis);
+        self.processed = self.processed + n;
+        b.clear();
+        cs.lineValid = wasValid;
+        cs.lineno = wasAt;
+    }
+
+    ## ExecARInsertTriggers: the AFTER ROW events of a stored row. A row for a transition table that was routed is
+    ## captured in the root's layout by the caller.
+    pub safe modifier func afterRow(leaf: LeafTarget, values: list[int], refs: list[Datum], nulls: list[bool], blk: int,
+            posid: int): void {
+        match (leaf.triggers) {
+            Some(t) => {
+                if (t.hasAfterRow) {
+                    var tt = t;
+                    let none: list[int] = [];
+                    let recheck = leaf.indexTargets.recheck;
+                    let old = tt.emptySlot();
+                    let now = tt.newRowSlot(values, refs, nulls);
+                    tt.AfterTriggerSaveEvent(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT, old, -1, 0, 0, now, blk, posid,
+                        none, self.tcs, false, recheck);
+                }
+            }
+            None => {}
+        }
+        match (self.tcs) {
+            Some(c) => {
+                if (c.capturesNew(TRIGGER_EVENT_INSERT)) {
+                    if (leaf.foreign != None) { throw cannotCollect(2569, "ExecARInsertTriggers"); }
+                    if (leaf.relid == self.rel.relid) { c.captureNew(TRIGGER_EVENT_INSERT, values, refs, nulls); }
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## A row, in its table's layout, goes in now; false when the wrapper did nothing.
+    pub safe modifier func insertOne(leaf: LeafTarget, values: list[int], refs: list[Datum], nulls: list[bool]): bool {
+        match (leaf.foreign) {
+            Some(target) => {
+                let f = GetFdwRoutineByRelId(self.cache, leaf.relid);
+                let row = ForeignRow(values, refs, nulls);
+                if (not f.ExecForeignInsert(target, row)) { return false; }
+                let v = row.values;
+                let r = row.refs;
+                let u = row.nulls;
+                self.afterRow(leaf, v, r, u, -1, 0);
+                return true;
+            }
+            None => {}
+        }
+        let tup = heap_form_inserted_tuple(leaf.rel.desc, values, refs, nulls);
+        let bis = self.bistate;
+        heap_insert(leaf.rel, tup, self.cid, self.options, Some(bis));
+        let ix = leaf.indexTargets;
+        if (ix.any()) {
+            ExecInsertIndexTuples(self.cache, ix, values, refs, nulls, tup.blk * 65536 + tup.posid, false);
+        }
+        self.afterRow(leaf, values, refs, nulls, tup.blk, tup.posid);
+        return true;
+    }
+
+    ## The checks of a row that is ready to be stored.
+    pub safe modifier func checkRow(leaf: LeafTarget, values: list[int], refs: list[Datum], nulls: list[bool]): void {
+        let view = leaf.view;
+        let rel = leaf.rel;
+        let desc = leaf.desc;
+        if (leaf.foreign == None) {
+            var checks = leaf.checks;
+            ExecConstraintsIn(self.cache, rel, desc, values, refs, nulls, edits: checks, view);
+        }
+        if (leaf.checkPartition) {
+            var pc = leaf.partCheck;
+            ExecPartitionCheck(self.cache, rel, desc, values, refs, nulls, edits: pc, view);
+        }
+    }
+
+    pub safe modifier func release(): void {
+        for (b in self.buffers) { FreeBulkInsertState(b.bistate); }
+        self.buffers = [];
+        FreeBulkInsertState(self.bistate);
+    }
+
+    ## CopyFrom's loop. `direct`: the table itself, unless its rows are routed.
+    pub safe modifier func copyRows(whereQual: NodeList?, direct: LeafTarget?, router: PartitionRouter?,
+    method: int): void {
+        var cs = self.cs;
+        let natts = self.tdesc.natts;
+        let hasWhere = whereQual != None;
+        var whereState = noExprState();
+        var whereSlot = TupleTableSlot(self.tdesc);
+        if (hasWhere) { whereState = ExecInitQual(whereQual, ExprBuildContext(self.estate, false)); }
+        var econtext = cs.context();
+        let ignore = cs.opts.onError == COPY_ON_ERROR_IGNORE;
+        let limit = cs.opts.rejectLimit;
+        var prevRelid = 0;
+        var instead = false;
+        var catalog: Option[CatalogTarget] = None;
+        match (direct) {
+            Some(d) => {
+                instead = hasRowTrigger(d, TRIGGER_TYPE_INSTEAD);
+                if (isCatalogStoreRelation(self.cache, d.relid)) { catalog = Some(CatalogTarget(self.cache, d.relid)); }
+            }
+            None => {}
+        }
+        while (true) {
+            CHECK_FOR_INTERRUPTS();
+            var values: list[int] = [];
+            var refs: list[Datum] = [];
+            var nulls: list[bool] = [];
+            if (not cs.nextRow(edits: values, edits: refs, edits: nulls)) { break; }
+            if (ignore and cs.skipRow) {
+                if (limit > 0 and cs.numErrors > limit) {
+                    throw PgError(makeError(ERRCODE_INVALID_TEXT_REPRESENTATION, "skipped more than REJECT_LIMIT (" +
+                        limit.to_string() + ") rows due to data type incompatibility", "copyfrom.c", 1174, "CopyFrom"));
+                }
+                continue;
+            }
+            if (hasWhere) {
+                whereSlot.clear();
+                for (var i = 0; i < natts; i = i + 1) {
+                    whereSlot.values[i] = values[i];
+                    whereSlot.refs[i] = refs[i];
+                    whereSlot.isnull[i] = nulls[i];
+                }
+                whereSlot.storeVirtual();
+                econtext.ecxt_scantuple = whereSlot;
+                if (not ExecQual(edits: whereState, edits: econtext)) { continue; }
+            }
+            match (router) {
+                Some(r0) => {
+                    var r = r0;
+                    let leaf = r.routeToLeaf(values, refs, nulls);
+                    let before = hasRowTrigger(leaf, TRIGGER_TYPE_BEFORE);
+                    let multi = method == CIM_MULTI_CONDITIONAL and not before and
+                        not hasRowTrigger(leaf, TRIGGER_TYPE_INSTEAD) and foreignBatch(leaf) != 1;
+                    if (prevRelid != leaf.relid) {
+                        # the rows in the buffers must be seen by the triggers of a table that takes rows one at a time
+                        if (not multi and self.bufferedTuples > 0) { self.flush(leaf.relid); }
+                        ReleaseBulkInsertStatePin(self.bistate);
+                        prevRelid = leaf.relid;
+                    }
+                    if (not r.prepareLeafRow(leaf, values, refs, nulls)) { continue; }
+                    let lv = r.routedValues;
+                    let lr = r.routedRefs;
+                    let ln = r.routedNulls;
+                    self.checkRow(leaf, lv, lr, ln);
+                    if (multi) {
+                        self.store(leaf, lv, lr, ln);
+                        if (self.full()) { self.flush(leaf.relid); }
+                        continue;
+                    }
+                    if (not self.insertOne(leaf, lv, lr, ln)) { continue; }
+                    match (self.tcs) {
+                        Some(c) => {
+                            # the row as it was given, unless a trigger may have changed it
+                            if (before) {
+                                let root = convertRow(leaf.view.toRoot, lv, lr, ln);
+                                c.captureNew(TRIGGER_EVENT_INSERT, root.values, root.refs, root.nulls);
+                            } else {
+                                c.captureNew(TRIGGER_EVENT_INSERT, values, refs, nulls);
+                            }
+                        }
+                        None => {}
+                    }
+                    self.processed = self.processed + 1;
+                    continue;
+                }
+                None => {}
+            }
+            let leaf: LeafTarget = direct!;
+            match (catalog) {
+                Some(c0) => {
+                    self.checkRow(leaf, values, refs, nulls);
+                    var c = c0;
+                    c.insert(values, refs, nulls);
+                    self.processed = self.processed + 1;
+                    continue;
+                }
+                None => {}
+            }
+            match (leaf.triggers) {
+                Some(t) => {
+                    var tt = t;
+                    if (t.hasBeforeRow) {
+                        if (not tt.ExecBRInsertTriggers(edits: values, edits: refs, edits: nulls)) { continue; }
+                    }
+                    if (instead) {
+                        tt.ExecIRInsertTriggers(edits: values, edits: refs, edits: nulls);
+                        self.processed = self.processed + 1;
+                        continue;
+                    }
+                }
+                None => {}
+            }
+            match (leaf.leafGen) {
+                Some(g) => {
+                    var gs = g;
+                    ExecComputeStoredGenerated(edits: gs, leaf.relid, edits: values, edits: refs, edits: nulls);
+                }
+                None => {}
+            }
+            self.checkRow(leaf, values, refs, nulls);
+            if (method == CIM_MULTI) {
+                self.store(leaf, values, refs, nulls);
+                if (self.full()) { self.flush(leaf.relid); }
+                continue;
+            }
+            if (self.insertOne(leaf, values, refs, nulls)) { self.processed = self.processed + 1; }
+        }
+        if (self.bufferedTuples > 0) { self.flush(0); }
+    }
+}
+
+## CopyFrom's checks of what `rel` is.
+func checkCopyTarget(rel: Relation, trigdesc: TriggerDesc): void {
+    let k = rel.relkind;
+    if (k == "r" or k == "f" or k == "p" or trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT)) {
+        return;
+    }
+    var what = "non-table relation";
+    var line = 842;
+    var hint = "";
+    if (k == "v") {
+        what = "view";
+        line = 826;
+        hint = "To enable copying to a view, provide an INSTEAD OF INSERT trigger.";
+    } else if (k == "m") {
+        what = "materialized view";
+        line = 832;
+    } else if (k == "S") {
+        what = "sequence";
+        line = 837;
+    }
+    throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_WRONG_OBJECT_TYPE, message = "cannot copy to " +
+        what + " \"" + rel.relname + "\"", hint = hint, file = "copyfrom.c", line = line, routine = "CopyFrom"));
+}
+
+func freezeError(sqlstate: string, message: string, line: int): PgError {
+    return PgError(makeError(sqlstate, "cannot perform COPY FREEZE " + message, "copyfrom.c", line, "CopyFrom"));
+}
+
+## The conditions of COPY FREEZE: nobody else, and nothing in this transaction, can look for the rows and must not see
+## them. `held`: an open cursor or another snapshot of the transaction.
+safe func checkFreeze(rel: Relation, held: bool): void {
+    if (rel.relkind == "p") {
+        throw freezeError(ERRCODE_FEATURE_NOT_SUPPORTED, "on a partitioned table", 882);
+    }
+    if (rel.relkind == "f") { throw freezeError(ERRCODE_FEATURE_NOT_SUPPORTED, "on a foreign table", 889); }
+    if (held) {
+        throw freezeError(ERRCODE_INVALID_TRANSACTION_STATE, "because of prior transaction activity", 903);
+    }
+    if (not RelationStorageCreatedAt(MyProc().pid, GetCurrentTransactionNestLevel(), rel.loc)) {
+        throw freezeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "because the table was not created or truncated in the current subtransaction", 909);
+    }
+}
+
+## CopyFrom: the rows of `cs` go into its table; returns their number. `whereQual` is planned and implicitly ANDed.
+## `heldSnapshots` is for FREEZE.
+pub safe func CopyFrom(cs: CopyFromState, cache: SysCache, estate: EState, whereQual: NodeList?, notices: NoticeSink,
+        heldSnapshots: bool): int {
+    let rel = cs.rel;
+    let tdesc = cs.tdesc;
+    let trigdesc = relationTriggers(cache, rel.relid);
+    checkCopyTarget(rel, trigdesc);
+    var run = CopyFromRun(cs, cache, estate);
+    if (cs.opts.freeze) {
+        checkFreeze(rel, heldSnapshots);
+        run.options = HEAP_INSERT_FROZEN;
+    }
+    # failing-row descriptions show the copied columns and those that the user may select
+    var copyCols: list[int] = [];
+    for (c in cs.cols) { copyCols.push(c + 1); }
+    let routed = rel.relkind == "p";
+    var direct: LeafTarget? = None;
+    var router: PartitionRouter? = None;
+    if (not routed) {
+        let t = LeafTarget(cache, rel.relid, rel.relid, tdesc, estate);
+        let view = RootRowView(tdesc);
+        setViewPerms(view, rel.relid, copyCols);
+        t.view = view;
+        if (classTuple(cache, rel.relid).getBool(Anum_pg_class_relispartition)) {
+            t.checkPartition = true;
+            t.partCheck = ExecInitPartitionCheck(cache, rel.relid, tdesc, estate);
+        } else {
+            t.checkPartition = false;
+        }
+        if (rel.relkind == "f") { beginForeignInsert(cache, t, estate, None); }
+        direct = Some(t);
+    }
+    # AFTER triggers fire at the end of the command, as for a statement that the executor runs
+    let level = AfterTriggerBeginQuery();
+    run.tcs = MakeTransitionCaptureState(trigdesc, rel.relid, CMD_INSERT, tdesc);
+    if (routed) { router = Some(PartitionRouter(cache, estate, rel, run.cid, copyCols)); }
+    let method = insertMethod(cs, cache, trigdesc, direct, whereQual);
+    var statementTriggers = ResultRelTriggers(cache, rel, tdesc, trigdesc, estate);
+    statementTriggers.ExecBSTriggers(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT);
+    pushErrorContext(cs);
+    try {
+        run.copyRows(whereQual, direct, router, method);
+    } catch (PgError as e) {
+        popErrorContext();
+        run.release();
+        let line = cs.contextLine();
+        throw withErrorContext(e, line);
+    }
+    popErrorContext();
+    let bad = cs.numErrors;
+    if (cs.opts.onError != COPY_ON_ERROR_STOP and bad > 0 and cs.opts.logVerbosity >= COPY_LOG_VERBOSITY_DEFAULT) {
+        var ns = notices;
+        if (cs.opts.onError == COPY_ON_ERROR_IGNORE) {
+            var text = " rows were skipped";
+            if (bad == 1) { text = " row was skipped"; }
+            ns.emit(makeNotice(ERRCODE_SUCCESSFUL_COMPLETION, bad.to_string() + text +
+                " due to data type incompatibility", "copyfrom.c", 1475, "CopyFrom"));
+        } else {
+            var text = " rows";
+            if (bad == 1) { text = " row"; }
+            ns.emit(makeNotice(ERRCODE_SUCCESSFUL_COMPLETION, "in " + bad.to_string() + text +
+                ", columns were set to null due to data type incompatibility", "copyfrom.c", 1481, "CopyFrom"));
+        }
+    }
+    statementTriggers.ExecASTriggers(TRIGGER_EVENT_INSERT, TRIGGER_TYPE_INSERT, run.tcs);
+    AfterTriggerEndQuery(level);
+    match (direct) {
+        Some(d) => {
+            match (d.foreign) {
+                Some(t) => { GetFdwRoutineByRelId(cache, d.relid).EndForeignInsert(t); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    run.release();
+    match (router) {
+        Some(r) => {
+            var rr = r;
+            rr.finish();
+        }
+        None => {}
+    }
+    return run.processed;
+}
+
+## CopyFrom's choice of the insert method.
+safe func insertMethod(cs: CopyFromState, cache: SysCache, trigdesc: TriggerDesc, direct: LeafTarget?,
+        whereQual: NodeList?): int {
+    if (trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT) or
+            trigdesc.has(TRIGGER_TYPE_ROW, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT)) {
+        return CIM_SINGLE;
+    }
+    match (direct) {
+        Some(d) => { if (foreignBatch(d) == 1) { return CIM_SINGLE; } }
+        None => { if (trigdesc.usesTransitionTable(TRIGGER_TYPE_INSERT, true)) { return CIM_SINGLE; } }
+    }
+    if (cs.volatileDefexprs) { return CIM_SINGLE; }
+    match (whereQual) {
+        Some(w) => {
+            let wn: Node = w;
+            if (contain_volatile_functions(PlannerEnv(cache), Some(wn))) { return CIM_SINGLE; }
+        }
+        None => {}
+    }
+    if (direct == None) { return CIM_MULTI_CONDITIONAL; }
+    return CIM_MULTI;
+}

@@ -1,0 +1,732 @@
+@mode(host.dual)
+
+# COPY TO: the rows of a table or a query go out as text, CSV, binary or JSON.
+# Upstream: src/backend/commands/copyto.c.
+
+from backend.access.common.printtup import (DestReceiver, MessageSink, OutputFuncs);
+from backend.access.table.tableam import (RelationGetDescr, table_beginscan);
+from backend.access.transam.recovery_state import (RecoveryInProgress);
+from backend.access.transam.xact import (GetCurrentCommandId);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_relispopulated, Anum_pg_class_relpersistence);
+from backend.catalog.heap import (classTuple);
+from backend.catalog.pg_inherits import (find_all_inheritors);
+from backend.commands.copy_options import (COPY_FORMAT_BINARY, COPY_FORMAT_CSV, COPY_FORMAT_JSON, COPY_HEADER_TRUE,
+    CopyColumnOption, CopyGetAttnums, CopyOptions, copyAttnums);
+from backend.commands.copysource import (CopySink);
+from backend.executor.execMain import (ExecutorAbortTeardown, ExecutorEnd, ExecutorRun, ExecutorStart, QueryDesc);
+from backend.executor.execPartition import (convertRow, rowConversionMap);
+from backend.executor.execnodes import (TupleDesc, TupleTableSlot, slot_getallattrs);
+from backend.libpq.pqformat import (OutMsg);
+from backend.nodes.generated.node_enums import (CMD_SELECT, QSRC_NON_INSTEAD_RULE, QSRC_QUAL_INSTEAD_RULE);
+from backend.nodes.generated.nodetags import (T_CreateTableAsStmt);
+from backend.nodes.generated.parsenodes import (Query, RawStmt);
+from backend.nodes.list import (listInts);
+from backend.nodes.nodes import (NodeList, nodeTag);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.parser.analyze import (parse_analyze_fixedparams);
+from backend.parser.parse_node import (ParseEnv);
+from backend.rewrite.rewrite_query import (pg_rewrite_query);
+from backend.storage.lmgr.lock_table import (AccessShareLock);
+from backend.tcop.pg_queries import (pg_plan_query);
+from backend.utils.adt.datetime_settings import (DateTimeSettings, sessionDateTimeSettings);
+from backend.utils.adt.json import (datumToJson, json_categorize_type);
+from backend.utils.adt.jsonb import (escapeJsonText);
+from backend.utils.cache.lsyscache import (get_rel_name, get_rel_relkind);
+from backend.utils.cache.relcache import (Relation);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.errcodes import (ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_COLUMN_REFERENCE,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_UNDEFINED_FUNCTION, ERRCODE_WRONG_OBJECT_TYPE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.error.notices import (NoticeFlusher);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.fmgr.fmgr import (fmgr_info, getTypeBinaryOutputInfo);
+from backend.utils.fmgr.fmgrapi import (FmgrInfo);
+from backend.utils.fmgr.receive import (SendFunctionCall);
+from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
+from backend.utils.mb.conv import (runConversion);
+from backend.utils.mb.db_encoding import (GetDatabaseEncoding, dbTextInts);
+from backend.utils.mb.mbutils_sql import (FindDefaultConversionProc, conversionProcName, pg_do_encoding_conversion);
+from backend.utils.time.snapmgr import (CopySnapshot, GetActiveSnapshot, PopActiveSnapshot, PushActiveSnapshot);
+from common.encnames import (PG_SQL_ASCII, encodingNameOf);
+from common.rawtext import (rawBytes);
+from common.wchar_encodings import (PG_ENCODING_BE_LAST, PG_UTF8, pgEncodingMblen);
+
+## CURSOR_OPT_PARALLEL_OK (parsenodes.h).
+const COPY_PARALLEL_OK: int = 2048;
+
+const BACKSLASH: int = 92;
+
+## The client as the destination: a CopyData message per row.
+pub class CopyFrontendSink : CopySink {
+    let emit: MessageSink;
+    ## The reports that the rows' query raised go first.
+    let flusher: NoticeFlusher;
+
+    pub func constructor(emit: MessageSink, flusher: NoticeFlusher) {
+        super();
+        self.emit = emit;
+        self.flusher = flusher;
+    }
+
+    override pub func reserve(): int { return 5; }
+
+    ## The message's type and length go where the row left room for them.
+    override pub safe modifier func send(row: list[int]): void {
+        self.flusher.flush();
+        var m = row;
+        let n = m.length() - 1;
+        m[0] = 100;
+        m[1] = (n >> 24) & 255;
+        m[2] = (n >> 16) & 255;
+        m[3] = (n >> 8) & 255;
+        m[4] = n & 255;
+        let g = self.emit;
+        g(bytesFromInts(m));
+    }
+
+    ## SendCopyEnd.
+    override pub safe modifier func close(): void {
+        self.flusher.flush();
+        let done = OutMsg("c");
+        let g = self.emit;
+        g(done.finish());
+    }
+}
+
+## SendCopyBegin and ReceiveCopyBegin: CopyOutResponse ("H") or CopyInResponse ("G").
+pub func copyResponse(kind: string, format: int, natts: int): bytes {
+    let m = OutMsg(kind);
+    var overall = 0;
+    if (format == COPY_FORMAT_BINARY) { overall = 1; }
+    m.byte1(overall);
+    if (format == COPY_FORMAT_JSON) {
+        # JSON is always one text column
+        m.int16(1);
+        m.int16(0);
+        return m.finish();
+    }
+    m.int16(natts);
+    for (var i = 0; i < natts; i = i + 1) { m.int16(overall); }
+    return m.finish();
+}
+
+func wrongRelation(message: string, line: int, detail: string, hint: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_WRONG_OBJECT_TYPE, message = message,
+        detail = detail,
+        hint = hint, file = "copyto.c", line = line, routine = "BeginCopyTo"));
+}
+
+func copyUnsupported(message: string, line: int, detail: string = "", hint: string = ""): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED, message = message,
+        detail = detail, hint = hint, file = "copyto.c", line = line, routine = "BeginCopyTo"));
+}
+
+const TRY_QUERY: string = "Try the COPY (SELECT ...) TO variant.";
+const IN_RECOVERY: string = "cannot access temporary or unlogged relations during recovery";
+
+## BeginCopyTo's checks of `rel`; the partitions to read when it is partitioned.
+pub safe func checkCopySource(cache: SysCache, rel: Relation): list[int] {
+    var children: list[int] = [];
+    let k = rel.relkind;
+    let name = "\"" + rel.relname + "\"";
+    if (k == "v") { throw wrongRelation("cannot copy from view " + name, 832, "", TRY_QUERY); }
+    if (k == "f") { throw wrongRelation("cannot copy from foreign table " + name, 847, "", TRY_QUERY); }
+    if (k == "S") { throw wrongRelation("cannot copy from sequence " + name, 853, "", ""); }
+    if (k == "m") {
+        if (not classTuple(cache, rel.relid).getBool(Anum_pg_class_relispopulated)) {
+            throw copyUnsupported("cannot copy from unpopulated materialized view " + name, 840, "",
+                "Use the REFRESH MATERIALIZED VIEW command.");
+        }
+    } else if (k == "p") {
+        for (child in find_all_inheritors(cache, rel.relid, AccessShareLock)) {
+            let ck = get_rel_relkind(cache, child);
+            let cname = "\"" + (get_rel_name(cache, child) ?? "") + "\"";
+            if (ck == "f") {
+                throw wrongRelation("cannot copy from foreign table " + cname, 873, "Partition " + cname +
+                    " is a foreign table in partitioned table " + name + ".", TRY_QUERY);
+            }
+            if (RecoveryInProgress() and classTuple(cache, child).getText(Anum_pg_class_relpersistence) == "u") {
+                throw copyUnsupported(IN_RECOVERY, 887, "Partition " + cname +
+                    " is an unlogged table in partitioned table " +
+                    name + ".");
+            }
+            # tables with no data are left out
+            if (ck != "p") { children.push(child); }
+        }
+    } else if (k != "r") {
+        throw wrongRelation("cannot copy from non-table relation " + name, 900, "", "");
+    }
+    if (rel.relpersistence != "p" and RecoveryInProgress()) { throw copyUnsupported(IN_RECOVERY, 908); }
+    return children;
+}
+
+func fileCharLength(enc: int, b: list[int], i: int): int {
+    var next = 0;
+    if (i + 1 < b.length()) { next = b[i + 1]; }
+    return pgEncodingMblen(enc, b[i], next);
+}
+
+## One COPY TO (CopyToStateData).
+pub class CopyToState {
+    let cache: SysCache;
+    pub let opts: CopyOptions;
+    let searchPath: list[int];
+    var sink: CopySink;
+    let relname: string;
+    let tdesc: TupleDesc;
+    ## The columns to write, from 0.
+    pub var cols: list[int] = [];
+    pub var processed: int = 0;
+
+    # encodings
+    var fileEncoding: int;
+    let dbEncoding: int;
+    var transcode: bool;
+    var conversion: string = "";
+    var embedsAscii: bool;
+    let utf8: bool;
+
+    # the options' bytes; the NULL marker in the file's encoding
+    var delimc: int = 0;
+    var quotec: int = 0;
+    var escapec: int = 0;
+    var nullOut: list[int] = [];
+    ## By column.
+    var forceQuote: list[bool] = [];
+
+    var funcs: Option[OutputFuncs] = None;
+    ## The send functions, by position in `cols`.
+    var sendFns: list[FmgrInfo] = [];
+    var jsonCats: list[int] = [];
+    var jsonKeys: list[list[int]] = [];
+    var dts: DateTimeSettings;
+    var rowDone: bool = false;
+
+    ## The row that is being made.
+    var buf: list[int] = [];
+
+    pub safe func constructor(cache: SysCache, opts: CopyOptions, tdesc: TupleDesc, relname: string, attnums: list[int],
+            clientEncoding: int, searchPath: list[int]) {
+        self.cache = cache;
+        self.opts = opts;
+        self.searchPath = searchPath;
+        self.sink = CopySink();
+        self.relname = relname;
+        self.tdesc = tdesc;
+        for (a in attnums) { self.cols.push(a - 1); }
+        self.dbEncoding = GetDatabaseEncoding();
+        self.utf8 = self.dbEncoding == PG_UTF8;
+        self.fileEncoding = opts.fileEncoding;
+        if (opts.fileEncoding < 0) { self.fileEncoding = clientEncoding; }
+        self.transcode = self.fileEncoding != self.dbEncoding and self.fileEncoding != PG_SQL_ASCII;
+        self.embedsAscii = self.fileEncoding > PG_ENCODING_BE_LAST;
+        self.dts = sessionDateTimeSettings();
+    }
+
+    pub func natts(): int { return self.cols.length(); }
+
+    ## The columns whose values are always quoted: the numbers `forced` of FORCE_QUOTE's names.
+    pub safe modifier func setForceQuote(forced: list[int]): void {
+        for (var i = 0; i < self.tdesc.natts; i = i + 1) { self.forceQuote.push(self.opts.forceQuote.all); }
+        for (a in forced) {
+            if (not self.cols.contains(a - 1)) {
+                throw PgError(makeError(ERRCODE_INVALID_COLUMN_REFERENCE, "FORCE_QUOTE column \"" +
+                    self.tdesc.attname[a - 1] + "\" not referenced by COPY", "copyto.c", 1149, "BeginCopyTo"));
+            }
+            self.forceQuote[a - 1] = true;
+        }
+    }
+
+    # ------------------------------------------------------------ output
+
+    modifier func startRow(): void {
+        self.buf = [];
+        for (var i = self.sink.reserve(); i > 0; i = i - 1) { self.buf.push(0); }
+    }
+
+    modifier func putInt(v: int, n: int): void {
+        for (var i = n - 1; i >= 0; i = i - 1) { self.buf.push((v >> (i * 8)) & 255); }
+    }
+
+    ## CopySendTextLikeEndOfRow and CopySendEndOfRow.
+    safe modifier func endRow(text: bool): void {
+        var s = self.sink;
+        if (text and s.textual()) { self.buf.push(10); }
+        let row = self.buf;
+        self.buf = [];
+        s.send(row);
+    }
+
+    ## pg_server_to_any: text in the file's encoding.
+    safe modifier func toFile(s: string): list[int] {
+        if (not self.transcode) {
+            if (self.utf8) { return rawBytes(s, 0, s.byteLength()); }
+            return dbTextInts(s);
+        }
+        let b = dbTextInts(s);
+        return self.bytesToFile(b);
+    }
+
+    safe modifier func bytesToFile(b: list[int]): list[int] {
+        var plain = true;
+        for (x in b) {
+            if (x >= 128) {
+                plain = false;
+                break;
+            }
+        }
+        if (plain) { return b; }
+        if (self.dbEncoding == PG_SQL_ASCII) {
+            # verified only
+            pg_do_encoding_conversion(self.cache, self.searchPath, bytesFromInts(b), self.dbEncoding,
+            self.fileEncoding);
+            return b;
+        }
+        if (self.conversion == "") {
+            let proc = FindDefaultConversionProc(self.cache, self.searchPath, self.dbEncoding, self.fileEncoding);
+            if (proc == 0) {
+                throw PgError(makeError(ERRCODE_UNDEFINED_FUNCTION, "default conversion function for encoding \"" +
+                    encodingNameOf(self.dbEncoding) + "\" to \"" + encodingNameOf(self.fileEncoding) +
+                    "\" does not exist",
+                    "mbutils.c", 392, "pg_do_encoding_conversion"));
+            }
+            self.conversion = conversionProcName(self.cache, proc);
+        }
+        match (runConversion(self.conversion, self.dbEncoding, self.fileEncoding, bytesFromInts(b), false)) {
+            Some(r) => { return r.out; }
+            None => { return b; }
+        }
+    }
+
+    ## CopyAttributeOutText.
+    safe modifier func putText(s: string): void {
+        if (not self.transcode and self.utf8) {
+            self.putPlainText(s);
+            return;
+        }
+        let b = self.toFile(s);
+        let n = b.length();
+        var i = 0;
+        while (i < n) {
+            let c = b[i];
+            if (self.embedsAscii and c >= 128) {
+                # the bytes of a character that follow may look like ASCII
+                let len = fileCharLength(self.fileEncoding, b, i);
+                for (var k = 0; k < len and i < n; k = k + 1) {
+                    self.buf.push(b[i]);
+                    i = i + 1;
+                }
+                continue;
+            }
+            self.putEscaped(c);
+            i = i + 1;
+        }
+    }
+
+    ## The same when the text goes out as it is.
+    modifier func putPlainText(s: string): void {
+        let n = s.byteLength();
+        let delim = self.delimc;
+        for (var i = 0; i < n; i = i + 1) {
+            let c = s.byteAt(i);
+            if (c >= 32 and c != BACKSLASH and c != delim) { self.buf.push(c); } else { self.putEscaped(c); }
+        }
+    }
+
+    modifier func putEscaped(c: int): void {
+        var e = -1;
+        if (c < 32) {
+            if (c == 8) { e = 98; }
+            if (c == 12) { e = 102; }
+            if (c == 10) { e = 110; }
+            if (c == 13) { e = 114; }
+            if (c == 9) { e = 116; }
+            if (c == 11) { e = 118; }
+        }
+        if (e >= 0) {
+            self.buf.push(BACKSLASH);
+            self.buf.push(e);
+            return;
+        }
+        if (c == BACKSLASH or c == self.delimc) { self.buf.push(BACKSLASH); }
+        self.buf.push(c);
+    }
+
+    ## CopyAttributeOutCSV.
+    safe modifier func putCSV(s: string, quoted: bool): void {
+        var quote = quoted;
+        # force quoting if it matches the NULL marker (before conversion!)
+        if (not quote and s == self.opts.nullPrint) { quote = true; }
+        let b = self.toFile(s);
+        let n = b.length();
+        let delim = self.delimc;
+        let q = self.quotec;
+        let esc = self.escapec;
+        if (not quote) {
+            # Quote '\.' if it appears alone on a line, so that no older server takes it for the end of the data
+            if (self.cols.length() == 1 and n == 2 and b[0] == BACKSLASH and b[1] == 46) {
+                quote = true;
+            } else {
+                var i = 0;
+                while (i < n) {
+                    let c = b[i];
+                    if (c == delim or c == q or c == 10 or c == 13) {
+                        quote = true;
+                        break;
+                    }
+                    if (self.embedsAscii and c >= 128) {
+                        i = i + fileCharLength(self.fileEncoding, b, i);
+                    } else {
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+        if (not quote) {
+            for (c in b) { self.buf.push(c); }
+            return;
+        }
+        self.buf.push(q);
+        var i = 0;
+        while (i < n) {
+            let c = b[i];
+            if (self.embedsAscii and c >= 128) {
+                let len = fileCharLength(self.fileEncoding, b, i);
+                for (var k = 0; k < len and i < n; k = k + 1) {
+                    self.buf.push(b[i]);
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (c == q or c == esc) { self.buf.push(esc); }
+            self.buf.push(c);
+            i = i + 1;
+        }
+        self.buf.push(q);
+    }
+
+    # ------------------------------------------------------------ rows
+
+    ## The output functions, and what comes before the rows (CopyToTextLikeStart, CopyToBinaryStart).
+    pub safe modifier func start(sink: CopySink): void {
+        self.sink = sink;
+        let format = self.opts.format;
+        let desc = self.tdesc;
+        if (format == COPY_FORMAT_BINARY) {
+            for (c in self.cols) {
+                let io = getTypeBinaryOutputInfo(desc.atttypid[c]);
+                self.sendFns.push(fmgr_info(io.procOid));
+            }
+            # the header goes out with the first row
+            self.startRow();
+            let signature: list[int] = [80, 71, 67, 79, 80, 89, 10, 255, 13, 10, 0];
+            for (x in signature) { self.buf.push(x); }
+            self.putInt(0, 4);
+            self.putInt(0, 4);
+            self.rowDone = true;
+            return;
+        }
+        if (format == COPY_FORMAT_JSON) {
+            for (c in self.cols) {
+                self.jsonCats.push(json_categorize_type(desc.atttypid[c], false));
+                var key: list[int] = [];
+                escapeJsonText(edits: key, desc.attname[c]);
+                self.jsonKeys.push(key);
+            }
+            if (self.opts.forceArray) {
+                self.startRow();
+                self.buf.push(91);
+                self.endRow(true);
+            }
+            return;
+        }
+        self.funcs = Some(OutputFuncs(desc));
+        self.delimc = dbTextInts(self.opts.delim)[0];
+        self.nullOut = self.toFile(self.opts.nullPrint);
+        let csv = format == COPY_FORMAT_CSV;
+        if (csv) {
+            self.quotec = dbTextInts(self.opts.quote)[0];
+            self.escapec = dbTextInts(self.opts.escape)[0];
+        }
+        if (self.opts.headerLine == COPY_HEADER_TRUE) {
+            self.startRow();
+            var first = true;
+            for (c in self.cols) {
+                if (not first) { self.buf.push(self.delimc); }
+                first = false;
+                let name = desc.attname[c];
+                if (csv) { self.putCSV(name, false); } else { self.putText(name); }
+            }
+            self.endRow(true);
+        }
+    }
+
+    ## CopyOneRowTo.
+    pub safe modifier func row(edits slot: TupleTableSlot): void {
+        slot_getallattrs(edits: slot);
+        let format = self.opts.format;
+        if (format == COPY_FORMAT_BINARY) {
+            self.binaryRow(edits: slot);
+        } else if (format == COPY_FORMAT_JSON) {
+            self.jsonRow(edits: slot);
+        } else {
+            self.startRow();
+            let csv = format == COPY_FORMAT_CSV;
+            let f: OutputFuncs = self.funcs!;
+            var fs = f;
+            let delim = self.delimc;
+            var first = true;
+            for (c in self.cols) {
+                if (not first) { self.buf.push(delim); }
+                first = false;
+                if (slot.isnull[c]) {
+                    for (x in self.nullOut) { self.buf.push(x); }
+                    continue;
+                }
+                let s = fs.output(c, edits: slot);
+                if (csv) { self.putCSV(s, self.forceQuote[c]); } else { self.putText(s); }
+            }
+            self.endRow(true);
+        }
+        self.processed = self.processed + 1;
+    }
+
+    ## CopyToBinaryOneRow.
+    safe modifier func binaryRow(edits slot: TupleTableSlot): void {
+        # (the first row is in the same message as the header)
+        if (not self.rowDone) { self.startRow(); }
+        self.rowDone = false;
+        self.putInt(self.cols.length(), 2);
+        var k = 0;
+        for (c in self.cols) {
+            if (slot.isnull[c]) {
+                self.putInt(-1, 4);
+            } else {
+                let b = SendFunctionCall(self.sendFns[k], self.tdesc.atttypid[c], slot.values[c], slot.refs[c]);
+                self.putInt(b.length(), 4);
+                for (x in b) { self.buf.push(x as int); }
+            }
+            k = k + 1;
+        }
+        self.endRow(false);
+    }
+
+    ## CopyToJsonOneRow.
+    safe modifier func jsonRow(edits slot: TupleTableSlot): void {
+        var out: list[int] = [123];
+        var k = 0;
+        for (c in self.cols) {
+            if (k > 0) { out.push(44); }
+            for (x in self.jsonKeys[k]) { out.push(x); }
+            out.push(58);
+            let isnull = slot.isnull[c];
+            datumToJson(edits: out, self.jsonCats[k], self.tdesc.atttypid[c], isnull, slot.values[c], slot.refs[c],
+                false,
+                self.dts);
+            k = k + 1;
+        }
+        out.push(125);
+        self.startRow();
+        if (self.opts.forceArray) {
+            if (self.processed > 0) { self.buf.push(44); } else { self.buf.push(32); }
+        }
+        if (self.transcode or not self.utf8) {
+            let b = self.toFile(bytesFromInts(out).toString());
+            for (x in b) { self.buf.push(x); }
+        } else {
+            for (x in out) { self.buf.push(x); }
+        }
+        self.endRow(true);
+    }
+
+    ## CopyToTextLikeEnd, CopyToBinaryEnd.
+    pub safe modifier func finish(): void {
+        if (self.opts.format == COPY_FORMAT_BINARY) {
+            if (not self.rowDone) { self.startRow(); }
+            self.putInt(-1, 2);
+            self.endRow(false);
+        } else if (self.opts.format == COPY_FORMAT_JSON and self.opts.forceArray) {
+            self.startRow();
+            self.buf.push(93);
+            self.endRow(true);
+        }
+    }
+
+    ## CopyRelationTo: the rows of `relid`, a partition of `rootRelid` unless that is 0.
+    pub safe modifier func relation(relid: int, rootRelid: int): void {
+        let desc = RelationGetDescr(self.cache, relid);
+        var slot = TupleTableSlot(desc);
+        var scan = table_beginscan(self.cache, relid, edits: slot);
+        var map: list[int] = [];
+        if (rootRelid != 0) {
+            map = rowConversionMap(self.cache, relid, rootRelid);
+            var same = desc.natts == self.tdesc.natts and map.length() == desc.natts;
+            for (var i = 0; same and i < map.length(); i = i + 1) { if (map[i] != i + 1) { same = false; } }
+            if (same) { map = []; }
+        }
+        let n = self.tdesc.natts;
+        var rootSlot = TupleTableSlot(self.tdesc);
+        while (scan.getNextSlot(edits: slot)) {
+            CHECK_FOR_INTERRUPTS();
+            if (rootRelid == 0 or map.length() == 0) {
+                self.row(edits: slot);
+                continue;
+            }
+            slot_getallattrs(edits: slot);
+            let r = convertRow(map, slot.values, slot.refLane(slot.natts), slot.isnull);
+            rootSlot.clear();
+            for (var i = 0; i < n; i = i + 1) {
+                rootSlot.values[i] = r.values[i];
+                rootSlot.refs[i] = r.refs[i];
+                rootSlot.isnull[i] = r.nulls[i];
+            }
+            rootSlot.storeVirtual();
+            self.row(edits: rootSlot);
+        }
+        scan.end();
+    }
+}
+
+## copy_dest_receiver.
+class CopyReceiver : DestReceiver {
+    var cs: CopyToState;
+
+    pub func constructor(cs: CopyToState) {
+        super();
+        self.cs = cs;
+    }
+
+    override pub safe modifier func receiveSlot(edits slot: TupleTableSlot): bool {
+        var c = self.cs;
+        c.row(edits: slot);
+        return true;
+    }
+}
+
+## The numbers of FORCE_QUOTE's columns.
+safe func forceQuoteAttnums(o: CopyColumnOption, attname: list[string], kinds: list[int], relname: string): list[int] {
+    if (o.all or not o.given()) { return []; }
+    let names = o.names;
+    return copyAttnums(attname, kinds, relname, true, names);
+}
+
+## What opens the destination, once everything else is known to be in order (the end of BeginCopyTo), and then sends the
+## client its CopyOutResponse for a format and a number of columns.
+pub class CopyDestination {
+    pub func constructor() { }
+    pub safe func open(format: int, natts: int): CopySink { return CopySink(); }
+}
+
+## BeginCopyTo, DoCopyTo and EndCopyTo for the table `rel`, whose checks gave `partitions`; returns the number of rows.
+pub safe func CopyTableTo(cache: SysCache, rel: Relation, partitions: list[int], opts: CopyOptions, given: bool,
+        names: list[string], clientEncoding: int, searchPath: list[int], dest: CopyDestination): int {
+    let desc = RelationGetDescr(cache, rel.relid);
+    let attnums = CopyGetAttnums(rel.desc, rel.relname, given, names);
+    var cs = CopyToState(cache, opts, desc, rel.relname, attnums, clientEncoding, searchPath);
+    let fq = opts.forceQuote;
+    var forced: list[int] = [];
+    if (fq.given() and not fq.all) {
+        let fqNames = fq.names;
+        forced = CopyGetAttnums(rel.desc, rel.relname, true, fqNames);
+    }
+    cs.setForceQuote(forced);
+    let sink = dest.open(opts.format, cs.natts());
+    try {
+        cs.start(sink);
+        if (rel.relkind == "p") {
+            for (child in partitions) { cs.relation(child, rel.relid); }
+        } else {
+            cs.relation(rel.relid, 0);
+        }
+        cs.finish();
+    } catch (PgError as e) {
+        sink.abandon();
+        throw e;
+    }
+    sink.close();
+    return cs.processed;
+}
+
+## The same for a query. `queryRelid`: the table that `raw` was made for (row-level security), or 0.
+pub safe func CopyQueryTo(env: ParseEnv, penv: PlannerEnv, sourceText: string, raw: RawStmt, queryRelid: int,
+        opts: CopyOptions, given: bool, names: list[string], clientEncoding: int, dest: CopyDestination): int {
+    let query = analyzedCopyQuery(env, sourceText, raw);
+    let pstmt = pg_plan_query(penv, query, COPY_PARALLEL_OK);
+    if (queryRelid != 0 and not listInts(pstmt.relationOids).contains(queryRelid)) {
+        throw PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "relation referenced by COPY statement has changed", "copyto.c", 1047, "BeginCopyTo"));
+    }
+    # a snapshot with an updated command ID, to see what the statements before did
+    let snap = CopySnapshot(GetActiveSnapshot());
+    var s = snap;
+    s.curcid = GetCurrentCommandId(false);
+    PushActiveSnapshot(snap);
+    var processed = 0;
+    try {
+        var qd = ExecutorStart(pstmt, env.cache, None);
+        var sink: CopySink? = None;
+        try {
+            let desc = qd.tupDesc;
+            var kinds: list[int] = [];
+            for (var i = 0; i < desc.natts; i = i + 1) { kinds.push(0); }
+            let attname = desc.attname;
+            let attnums = copyAttnums(attname, kinds, "", given, names);
+            var cs = CopyToState(env.cache, opts, desc, "", attnums, clientEncoding, env.searchPath);
+            cs.setForceQuote(forceQuoteAttnums(opts.forceQuote, attname, kinds, ""));
+            let out = dest.open(opts.format, cs.natts());
+            sink = Some(out);
+            cs.start(out);
+            var receiver: DestReceiver = CopyReceiver(cs);
+            ExecutorRun(edits: qd, edits: receiver, 0, true);
+            cs.finish();
+            out.close();
+            processed = cs.processed;
+            ExecutorEnd(edits: qd, edits: receiver);
+        } catch (PgError as e) {
+            match (sink) {
+                Some(k) => {
+                    var o = k;
+                    o.abandon();
+                }
+                None => {}
+            }
+            ExecutorAbortTeardown(qd);
+            throw e;
+        }
+    } catch (PgError as e) {
+        PopActiveSnapshot();
+        throw e;
+    }
+    PopActiveSnapshot();
+    return processed;
+}
+
+## The analysed and rewritten query of COPY (query) TO.
+safe func analyzedCopyQuery(env: ParseEnv, sourceText: string, raw: RawStmt): Query {
+    let rewritten = pg_rewrite_query(env, parse_analyze_fixedparams(raw, sourceText, env));
+    if (rewritten.length() == 0) { throw copyUnsupported("DO INSTEAD NOTHING rules are not supported for COPY", 963); }
+    if (rewritten.length() > 1) {
+        for (q in rewritten) {
+            if (q.querySource == QSRC_QUAL_INSTEAD_RULE) {
+                throw copyUnsupported("conditional DO INSTEAD rules are not supported for COPY", 977);
+            }
+            if (q.querySource == QSRC_NON_INSTEAD_RULE) {
+                throw copyUnsupported("DO ALSO rules are not supported for COPY", 981);
+            }
+        }
+        throw copyUnsupported("multi-statement DO INSTEAD rules are not supported for COPY", 986);
+    }
+    let query = rewritten[0];
+    if (query.utilityStmt != None) {
+        # The grammar allows SELECT INTO, but we don't support that
+        if (nodeTag(query.utilityStmt) == T_CreateTableAsStmt) {
+            throw copyUnsupported("COPY (SELECT INTO) is not supported", 996);
+        }
+        # The only other utility command we could see is NOTIFY
+        throw copyUnsupported("COPY query must not be a utility command", 1002);
+    }
+    if (query.commandType != CMD_SELECT and query.returningList == None) {
+        throw copyUnsupported("COPY query must have a RETURNING clause", 1018);
+    }
+    return query;
+}

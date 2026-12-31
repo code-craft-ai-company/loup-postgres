@@ -3,10 +3,8 @@
 # The worker that copies one table of a subscription and then catches up with the apply worker. Upstream:
 # src/backend/replication/logical/tablesync.c; the state changes are in syncutils.loup.
 #
-# The copy is always in the text format, also for a subscription with binary = true, and the rows are inserted once they
-# have all arrived.
+# The rows are inserted as they arrive.
 
-from backend.access.table.tableam import (heapTupleDesc);
 from backend.access.transam.xact import (CommandCounterIncrement);
 from backend.catalog.aclchk_check import (ACLCHECK_OK, aclcheck_error, get_relkind_objtype, pg_class_aclcheck);
 from backend.catalog.generated.pg_class_d import (Anum_pg_class_relowner);
@@ -17,8 +15,12 @@ from backend.catalog.pg_subscription import (GetPublicationsStr, GetSubscription
     SUBREL_STATE_FINISHEDCOPY, SUBREL_STATE_READY, SUBREL_STATE_SYNCDONE, SUBREL_STATE_SYNCWAIT,
     SUBREL_STATE_UNKNOWN, UpdateSubscriptionRelState);
 from backend.catalog.rellock import (LockRelationOid, UnlockRelationOid);
-from backend.commands.copy import (CopyFromLines, CopyInBuffer, CopyOptions, CopyTarget);
+from backend.commands.copy_options import (COPY_FORMAT_BINARY, CopyOptions);
+from backend.commands.copyfrom import (CopyFrom);
+from backend.commands.copyfromparse import (CopyFromState);
+from backend.commands.copysource import (CopySource);
 from backend.commands.subscription_publisher import (ReplicationSlotDropAtPubNode);
+from backend.executor.execnodes import (EState);
 from backend.postmaster.worker_session import (WorkerBody, WorkerHost);
 from backend.replication.libpqwalreceiver.libpqwalreceiver import (PublisherConn, RECEIVED_END, RECEIVED_NOTHING,
     WALRCV_OK_COMMAND, WALRCV_OK_COPY_OUT, WALRCV_OK_TUPLES, walrcv_connect);
@@ -41,6 +43,7 @@ from backend.utils.cache.syscache import (SysCache);
 from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
     ERRCODE_UNDEFINED_OBJECT);
 from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.mb.db_encoding import (GetDatabaseEncoding);
 from backend.utils.init.miscinit import (GetUserId);
 from backend.utils.init.usercontext import (RestoreUserContext, RestrictedOperation, SwitchToUntrustedUser);
 from backend.utils.misc.rls import (RLS_ENABLED, check_enable_rls);
@@ -183,7 +186,10 @@ safe func fetch_remote_table_info(w: LogicalWorker, nspname: string, relname: st
 # ---------------------------------------------------------------- the copy
 
 ## The COPY that the publisher is to run.
-func copyCommand(t: RemoteTable, version: int): string {
+func copyCommand(t: RemoteTable, version: int, binary: bool): string {
+    # (the format cannot be given to a server before 16)
+    var format = "";
+    if (binary) { format = " WITH (FORMAT binary)"; }
     let rel = t.rel;
     var cols = "";
     for (c in rel.attnames) {
@@ -193,38 +199,48 @@ func copyCommand(t: RemoteTable, version: int): string {
     let table = quote_qualified_identifier(Some(rel.nspname), rel.relname);
     let plain = rel.relkind == "r" or (rel.relkind == "p" and version >= 190000);
     if (plain and t.quals.length() == 0 and not t.generated) {
-        if (cols == "") { return "COPY " + table + " TO STDOUT"; }
-        return "COPY " + table + " (" + cols + ") TO STDOUT";
+        if (cols == "") { return "COPY " + table + " TO STDOUT" + format; }
+        return "COPY " + table + " (" + cols + ") TO STDOUT" + format;
     }
     # COPY of a table takes neither a filter nor generated columns
     var cmd = "COPY (SELECT " + cols + " FROM ";
     if (rel.relkind == "r") { cmd = cmd + "ONLY "; }
     cmd = cmd + table;
     if (t.quals.length() > 0) { cmd = cmd + " WHERE " + t.quals.join(" OR "); }
-    return cmd + ") TO STDOUT";
+    return cmd + ") TO STDOUT" + format;
 }
 
-## The rows that the publisher sends.
-safe func receiveCopy(conn0: PublisherConn, into: CopyInBuffer): void {
-    var conn = conn0;
-    var buf = into;
-    let be = lockBackend(MyProc().pid);
-    var n = 0;
-    while (true) {
-        checkForInterrupts(be);
-        let got = conn.receive();
-        if (got == RECEIVED_END) { break; }
-        if (got == RECEIVED_NOTHING) {
-            waitForLatch(be, 2, "Extension", "LogicalSyncData");
-            continue;
-        }
-        let message = conn.message;
-        buf.feed(bytesFromInts(message));
-        n = n + 1;
-        # the other sessions get their turn
-        if (n % 1000 == 0) { waitForLatch(be, 1, "IPC", "LogicalSyncData"); }
+## The rows that the publisher sends (copy_read_data).
+class PublisherSource : CopySource {
+    var conn: PublisherConn;
+    var received: int = 0;
+
+    pub func constructor(conn: PublisherConn) {
+        super();
+        self.conn = conn;
     }
-    buf.finish();
+
+    override pub safe modifier func read(): list[int] {
+        let be = lockBackend(MyProc().pid);
+        while (not self.ended) {
+            checkForInterrupts(be);
+            let got = self.conn.receive();
+            if (got == RECEIVED_END) {
+                self.ended = true;
+                break;
+            }
+            if (got == RECEIVED_NOTHING) {
+                waitForLatch(be, 2, "Extension", "LogicalSyncData");
+                continue;
+            }
+            let message = self.conn.message;
+            self.received = self.received + 1;
+            # the other sessions get their turn
+            if (self.received % 1000 == 0) { waitForLatch(be, 1, "IPC", "LogicalSyncData"); }
+            if (message.length() > 0) { return message; }
+        }
+        return [];
+    }
 }
 
 ## copy_table.
@@ -234,24 +250,26 @@ safe func copy_table(w: LogicalWorker, cache: SysCache, rel: Relation): void {
     var rm = w.relmap;
     rm.update(t.rel);
     let entry = rm.open(cache, t.rel.remoteid, NoLock, w.sub.oid);
-    let res = conn.exec(copyCommand(t, conn.serverVersion()));
+    let binary = w.sub.binary and conn.serverVersion() >= 160000;
+    let res = conn.exec(copyCommand(t, conn.serverVersion(), binary));
     if (res.status != WALRCV_OK_COPY_OUT) {
         throw syncError(ERRCODE_CONNECTION_FAILURE, "could not start initial contents copy for table \"" +
             t.rel.nspname + "." + t.rel.relname + "\": " + res.err, 1201, "copy_table");
     }
-    let buf = CopyInBuffer();
-    receiveCopy(conn, buf);
     # the columns here of the remote ones, in the publisher's order
     var cols: list[int] = [];
     for (var r = 0; r < t.rel.attnames.length(); r = r + 1) {
-        for (var i = 0; i < entry.attrmap.length(); i = i + 1) { if (entry.attrmap[i] == r) { cols.push(i); } }
+        for (var i = 0; i < entry.attrmap.length(); i = i + 1) { if (entry.attrmap[i] == r) { cols.push(i + 1); } }
     }
-    let target = CopyTarget(rel, heapTupleDesc(rel), cols, cache);
-    var h = w.host;
-    var env = h.env();
-    env.userid = GetUserId();
-    let lines = buf.lines;
-    CopyFromLines(env, target, CopyOptions(), lines);
+    var opts = CopyOptions();
+    if (binary) { opts.format = COPY_FORMAT_BINARY; }
+    let estate = EState(cache);
+    let path: list[int] = [11];
+    # (the connection gave the publisher this database's encoding as its client's)
+    var cs = CopyFromState(cache, rel, cols, opts, GetDatabaseEncoding(), path, w.host.notices, estate);
+    cs.begin(PublisherSource(conn));
+    CopyFrom(cs, cache, estate, None, w.host.notices, false);
+    cs.close();
 }
 
 # ---------------------------------------------------------------- the worker

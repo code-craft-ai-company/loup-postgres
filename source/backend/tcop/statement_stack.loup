@@ -16,13 +16,14 @@ from backend.utils.mb.client_encoding import (swapClientConv);
 from backend.utils.errcodes import (ERRCODE_IDLE_SESSION_TIMEOUT, ERRCODE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
     ERRCODE_ADMIN_SHUTDOWN, ERRCODE_QUERY_CANCELED);
 from core.time import (Duration, sleep);
-from backend.libpq.pqcomm import (PqConn);
+from backend.libpq.pqcomm import (PqConn, int32At);
+from backend.libpq.copy_message import (CopyMessage, copyMessageLimit, setCopyMessageReader);
 from backend.postmaster.worker_session import (WorkerBody);
 from backend.replication.walsender_state import (activeWalSenders, isActiveWalSender);
-from backend.storage.lmgr.lock_table import (LockBackend, findLockBackend);
+from backend.storage.lmgr.lock_table import (LockBackend, findLockBackend, lockBackend);
 from backend.storage.lmgr.notify_state import (idleBackendsToNotify, takeNotifications);
 from backend.storage.lmgr.deadlock import (setActivityHook);
-from backend.storage.lmgr.proc import (stoppedByPostmaster);
+from backend.storage.lmgr.proc import (stoppedByPostmaster, sleepOnLatch, checkForInterrupts);
 from backend.storage.lmgr.proc import (GIVE_WAY, giveWay, setLockLogHook, transactionTimeoutError, setCanWaitHook,
     setWaitLatchHook, setTimeoutsHook, takeIdleToTerminate, terminationReport);
 from backend.utils.init.interrupts import (setInterruptsHook, startTimeSlice);
@@ -146,8 +147,6 @@ func coSwitch(to: uint64): uint64 {
 pub const WORK_SIMPLE_QUERY: int = 1;
 pub const WORK_EXTENDED: int = 2;
 pub const WORK_FUNCTION_CALL: int = 3;
-pub const WORK_COPY_DONE: int = 4;
-pub const WORK_COPY_FAIL: int = 5;
 pub const WORK_LOGIN: int = 6;
 pub const WORK_END: int = 7;
 pub const WORK_STREAM_END: int = 8;
@@ -160,6 +159,8 @@ class StatementWork {
     pub let msgKind: int;
     pub let text: string;
     pub let body: bytes;
+    ## The client's connection, when there is one.
+    pub var conns: list[PqConn] = [];
     ## WORK_WORKER's.
     pub var worker: list[WorkerBody] = [];
     pub var ok: bool = true;
@@ -433,10 +434,6 @@ safe func doWork(w: StatementWork): void {
         s.execExtendedMessage(w.msgKind, w.body);
     } else if (w.kind == WORK_FUNCTION_CALL) {
         s.execFunctionCall(w.body);
-    } else if (w.kind == WORK_COPY_DONE) {
-        s.copyDone();
-    } else if (w.kind == WORK_COPY_FAIL) {
-        s.copyFail(w.text);
     } else if (w.kind == WORK_LOGIN) {
         let ok = s.fireLoginEventTriggers();
         var ww = w;
@@ -492,6 +489,66 @@ func waitOnStack(be: LockBackend, ms: int): void {
     leaveStack();
 }
 
+## What a statement that waits for its client's next message asks for instead of a time.
+const WAIT_CLIENT: int = -4;
+## The message, for the statement that goes on.
+var RECEIVED: list[CopyMessage] = [];
+
+## The reader of libpq/copy_message.loup, called on the statement's stack. A message that is there already is taken
+## without leaving it.
+func clientMessageOnStack(): CopyMessage {
+    let w: StatementWork = RUNNING_WORK[0];
+    for (c in w.conns) {
+        let b = c.bufferedMessage();
+        if (b.length() == 0) { continue; }
+        let limit = copyMessageLimit(b[0]);
+        return CopyMessage(b[0], limit > 0 and b.length() - 1 <= limit, b.slice(1, b.length()));
+    }
+    let be = lockBackend(MyProc().pid);
+    safe {
+        sleepOnLatch(be, WAIT_CLIENT);
+        checkForInterrupts(be);
+    }
+    let m: CopyMessage = RECEIVED[0];
+    RECEIVED = [];
+    return m;
+}
+
+## Up to `n` bytes from the client of `be`'s session: fewer when the connection or the session ends.
+async func copyBytes(conn: PqConn, be: LockBackend, n: int): Task[list[int]] {
+    var out: list[int] = [];
+    while (out.length() < n) {
+        var turns = 0;
+        while (not conn.readable()) {
+            if (be.procDie) { return out; }
+            turns = turns + 1;
+            if (turns <= 100) { await sleep(Duration.ofNanos(1000)); }
+            else if (turns <= 1000) { await sleep(Duration.ofMillis(1)); }
+            else { await sleep(Duration.ofMillis(5)); }
+        }
+        let more = await conn.readUpTo(n - out.length());
+        if (more.length() == 0) { return out; }
+        if (out.length() == 0) { out = more; } else { for (x in more) { out.push(x); } }
+    }
+    return out;
+}
+
+## The next message from the client of a statement that reads it itself. A session that is to end gets none.
+async func receiveCopyMessage(conn: PqConn, be: LockBackend): Task[CopyMessage] {
+    let none: list[int] = [];
+    let t = await copyBytes(conn, be, 1);
+    if (t.length() < 1) { return CopyMessage(0, false, none); }
+    let kind = t[0];
+    let limit = copyMessageLimit(kind);
+    if (limit == 0) { return CopyMessage(kind, false, none); }
+    let lenb = await copyBytes(conn, be, 4);
+    if (lenb.length() < 4) { return CopyMessage(kind, false, none); }
+    let len = int32At(lenb, 0);
+    if (len < 4 or len > limit) { return CopyMessage(kind, false, none); }
+    let body = await copyBytes(conn, be, len - 4);
+    return CopyMessage(kind, body.length() == len - 4, body);
+}
+
 ## The running statement's deadlock_timeout, lock_timeout and end by statement_timeout.
 func statementTimeouts(): list[int] {
     if (RUNNING_WORK.length() == 0) { return [1000, 0, 0, 0]; }
@@ -517,6 +574,7 @@ func serveInterrupts(): void {
 pub func installStatementStacks(): void {
     setInterruptsHook(serveInterrupts);
     setWaitLatchHook(waitOnStack);
+    setCopyMessageReader(clientMessageOnStack);
     setCanWaitHook(onStack);
     setTimeoutsHook(statementTimeouts);
     setLockLogHook(logForBackend);
@@ -579,7 +637,9 @@ pub class WorkResult {
 pub async func runStatementWork(conn: PqConn, sess: BackendSession, kind: int, msgKind: int, text: string,
         body: bytes): Task[WorkResult] {
     let w = StatementWork(sess, kind, msgKind, text, body);
-    return await runWork([conn], w);
+    let conns = [conn];
+    safe { w.conns = conns; }
+    return await runWork(conns, w);
 }
 
 ## Run `body` in `sess`, which has no client: what it says goes to the server log only. False when it failed.
@@ -646,7 +706,7 @@ async func runWork(conns: list[PqConn], w: StatementWork): Task[WorkResult] {
         if (conns.length() == 0) {
             # (a worker has nobody to tell)
             if (w.kind == WORK_WORKER) { safe { said.take(); } }
-        } else if (said.due()) {
+        } else if (said.due() or ms == WAIT_CLIENT) {
             var parts: list[OutPart] = [];
             safe { parts = said.take(); }
             let conn = conns[0];
@@ -654,14 +714,21 @@ async func runWork(conns: list[PqConn], w: StatementWork): Task[WorkResult] {
             logConnReports(conn, sess);
         }
         await serveIdleBackends();
+        var received: list[CopyMessage] = [];
+        if (ms == WAIT_CLIENT) {
+            let conn = conns[0];
+            let m = await receiveCopyMessage(conn, be);
+            received = [m];
+            logConnReports(conn, sess);
+        }
         let checkEvery = sess.gucs.intValue("client_connection_check_interval") * 1000000;
-        checked = lookForClient(conns, be, checkEvery, checked);
+        if (ms != WAIT_CLIENT) { checked = lookForClient(conns, be, checkEvery, checked); }
         let end = system.time.monotonicNs() + ms * 1000000;
         var step = 1;
         var turns = 0;
         # (a sleep of 0 would return at once, without the others)
         if (ms == GIVE_WAY) { await sleep(Duration.ofNanos(1000)); }
-        while (ms != GIVE_WAY and not be.latch and not be.queryCancel and not be.procDie and
+        while (ms != GIVE_WAY and ms != WAIT_CLIENT and not be.latch and not be.queryCancel and not be.procDie and
                 not be.clientLost) {
             if (ms >= 0) { if (system.time.monotonicNs() >= end) { break; } }
             await sleep(Duration.ofMillis(step));
@@ -676,6 +743,7 @@ async func runWork(conns: list[PqConn], w: StatementWork): Task[WorkResult] {
         swapOutput(said);
         swapStore(stored);
         RUNNING_WORK = [w];
+        RECEIVED = received;
         startTimeSlice();
         sp = resumeStack(sp);
     }
