@@ -13,9 +13,10 @@
 # way upstream's heap places it:
 #
 # - heap (hio.c RelationGetBufferForTuple): the tuple's MAXALIGN'd length (heap_compute_data_size: alignment,
-#   short varlena headers, the null bitmap; a tuple past TOAST_TUPLE_THRESHOLD counts as compressed to it)
-#   goes to the relation's target block if it fits, else to the first page whose free-space-map category
+#   short varlena headers, the null bitmap; a tuple past TOAST_TUPLE_THRESHOLD has its long values compressed
+#   or moved out) goes to the relation's target block if it fits, else to the first page whose free-space-map category
 #   (free / 32) covers it, else to a new page;
+# - a value moved out of line: its chunks grow the catalog's TOAST table and the index of that;
 # - btree: every index of the catalog gets an entry (MAXALIGN(8 + key data) + a line pointer) unless the
 #   update is HOT (no key column changed). An OID-keyed index appends at its rightmost leaf, whose free space
 #   it uses; other indexes draw on half of their leaves' free space. When an entry does not fit, the leaf
@@ -34,12 +35,18 @@ from backend.catalog.catstore import (Datum, AclItem, CatalogVersion);
 from backend.catalog.catalog_defs import (CatalogDef, CatalogColumn, CatalogIndex);
 from backend.catalog.generated.catalog_schema import (catalogDefs);
 from backend.catalog.initdb_stats_rows import (initdbRelStatsRows);
+from backend.storage.page.bufpage import (PageData, pageFromBytes);
+from common.pg_lzcompress import (PGLZ_strategy_default, pglz_compress, pglzMaxOutput);
+from common.rawtext import (rawBytes);
 
 const BLCKSZ: int = 8192;
 ## SizeOfPageHeaderData
 const PAGE_HEADER: int = 24;
 ## TOAST_TUPLE_THRESHOLD for 8 kB pages
 const TOAST_THRESHOLD: int = 2032;
+const TOAST_POINTER_SIZE: int = 18;
+## TOAST_MAX_CHUNK_SIZE
+const TOAST_MAX_CHUNK: int = 1996;
 ## usable bytes of a btree page: BLCKSZ - page header - BTPageOpaqueData
 const BT_USABLE: int = 8152;
 
@@ -83,9 +90,15 @@ class PhysLayout {
     pub let relid: int;
     pub let columns: list[PhysColumn];
     pub let indexes: list[PhysIndex];
+    ## Its TOAST table and the index of that, 0 when it has none.
+    pub let toastOid: int;
+    pub let toastIndexOid: int;
 
-    pub func constructor(relid: int, columns: list[PhysColumn], indexes: list[PhysIndex]) {
+    pub func constructor(relid: int, columns: list[PhysColumn], indexes: list[PhysIndex], toastOid: int,
+            toastIndexOid: int) {
         self.relid = relid;
+        self.toastOid = toastOid;
+        self.toastIndexOid = toastIndexOid;
         self.columns = columns;
         self.indexes = indexes;
     }
@@ -152,7 +165,13 @@ func buildLayouts(): PhysLayouts {
             if (ix.keyColumns.length() > 0) { oidKeyed = ix.keyColumns[0] == "oid"; }
             ixs.push(PhysIndex(ix.oid, atts, cstr, oidKeyed));
         }
-        out.byRelid[def.relationOid] = PhysLayout(def.relationOid, cols, ixs);
+        var toastOid = 0;
+        var toastIndexOid = 0;
+        for (t in def.toasts) {
+            toastOid = t.toastOid;
+            toastIndexOid = t.toastIndexOid;
+        }
+        out.byRelid[def.relationOid] = PhysLayout(def.relationOid, cols, ixs, toastOid, toastIndexOid);
     }
     return out;
 }
@@ -210,16 +229,170 @@ func addColumn(off: int, c: PhysColumn, d: Datum): int {
     return alignTo(off, c.align) + size;
 }
 
-## heap_form_tuple's t_len for a row of the catalog.
-func heapTupleLen(lay: PhysLayout, values: list[Datum]): int {
-    let cols = lay.columns;
+## heap_toast_insert_or_update for a row of a catalog: which values are compressed and which are moved out of line.
+class ToastPlan {
+    ## The tuple's length.
+    pub var len: int = 0;
+    ## By column: the size of the compressed value with its header, 0 for one that is not compressed.
+    pub var compressed: list[int] = [];
+    ## By column: the bytes that go to the TOAST table, 0 for a value that stays.
+    pub var external: list[int] = [];
+
+    pub func constructor() { }
+
+    ## The tuple's length with the values as they are now.
+    pub modifier func measure(lay: PhysLayout, values: list[Datum], hoff: int): void {
+        var off = 0;
+        for (var i = 0; i < values.length() and i < lay.columns.length(); i = i + 1) {
+            if (values[i] is Datum.Null) { continue; }
+            if (self.external[i] > 0) {
+                off = off + TOAST_POINTER_SIZE;
+            } else if (self.compressed[i] > 0) {
+                off = alignTo(off, 4) + self.compressed[i];
+            } else {
+                off = addColumn(off, lay.columns[i], values[i]);
+            }
+        }
+        self.len = hoff + off;
+    }
+
+    ## The bytes of value `i`, header included.
+    pub func sizeOf(lay: PhysLayout, values: list[Datum], i: int): int {
+        if (self.compressed[i] > 0) { return self.compressed[i]; }
+        return varlenaSize(lay.columns[i], values[i]);
+    }
+
+    ## toast_tuple_find_biggest_attribute: the column, or -1.
+    pub func biggest(lay: PhysLayout, values: list[Datum], tried: list[bool], forCompression: bool): int {
+        var best = -1;
+        var bestSize = maxAlign(TOAST_POINTER_SIZE);
+        for (var i = 0; i < values.length() and i < lay.columns.length(); i = i + 1) {
+            let c = lay.columns[i];
+            if (c.typlen != -1 or not c.packable or values[i] is Datum.Null or self.external[i] > 0) { continue; }
+            if (forCompression and (tried[i] or self.compressed[i] > 0)) { continue; }
+            let n = self.sizeOf(lay, values, i);
+            if (n > bestSize) {
+                best = i;
+                bestSize = n;
+            }
+        }
+        return best;
+    }
+}
+
+## toast_compress_datum: the size of `d` compressed, header included, or 0 when it does not get smaller. (Only text
+## is tried: the arrays of a catalog are short.)
+func compressedSize(d: Datum): int {
+    match d {
+        Datum.Text(s) => { return compressedTextSize(s); }
+        _ => { return 0; }
+    }
+}
+
+func compressedTextSize(s: string): int {
+    let n = strBytes(s);
+    let b = rawBytes(s, 0, n);
+    let src = pageFromBytes(b);
+    var dst = PageData((pglzMaxOutput(n) + 15) / 8);
+    let strategy = PGLZ_strategy_default();
+    let len = pglz_compress(src, 0, n, edits: dst, 0, strategy);
+    if (len < 0 or len + 8 >= n - 2) { return 0; }
+    return len + 8;
+}
+
+func planToast(lay: PhysLayout, values: list[Datum], hoff: int): ToastPlan {
+    var p = ToastPlan();
+    var tried: list[bool] = [];
+    for (v in values) {
+        safe {
+            p.compressed.push(0);
+            p.external.push(0);
+        }
+        tried.push(false);
+    }
+    safe { p.measure(lay, values, hoff); }
+    # values compressed, and moved out at once when they are still too long
+    while (p.len > TOAST_THRESHOLD) {
+        let i = p.biggest(lay, values, tried, true);
+        if (i < 0) { break; }
+        let c = compressedSize(values[i]);
+        tried[i] = true;
+        safe {
+            p.compressed[i] = c;
+            if (lay.toastOid != 0 and p.sizeOf(lay, values, i) > TOAST_THRESHOLD - hoff) {
+                p.external[i] = p.sizeOf(lay, values, i) - 4;
+            }
+            p.measure(lay, values, hoff);
+        }
+    }
+    while (p.len > TOAST_THRESHOLD and lay.toastOid != 0) {
+        let i = p.biggest(lay, values, tried, false);
+        if (i < 0) { break; }
+        safe {
+            p.external[i] = p.sizeOf(lay, values, i) - 4;
+            p.measure(lay, values, hoff);
+        }
+    }
+    return p;
+}
+
+## The chunks of the values that a row's insertion moves to the catalog's TOAST table (toast_save_datum); an update
+## keeps those that did not change.
+safe func growToast(phys: CatPhysical, lay: PhysLayout, values: list[Datum], oldValues: list[Datum]): void {
+    if (lay.toastOid == 0) { return; }
+    let hoff = headerLen(values);
+    if (plainTupleLen(lay, values, hoff) <= TOAST_THRESHOLD) { return; }
+    let plan = planToast(lay, values, hoff);
+    var kept: list[int] = [];
+    if (oldValues.length() == values.length()) {
+        let old = planToast(lay, oldValues, headerLen(oldValues));
+        kept = old.external;
+    }
+    for (var i = 0; i < plan.external.length(); i = i + 1) {
+        var left = plan.external[i];
+        if (left == 0) { continue; }
+        if (kept.length() > 0) {
+            if (kept[i] > 0) {
+                let o = oldValues[i];
+                let n = values[i];
+                if (sameDatum(o, n)) { continue; }
+            }
+        }
+        while (left > 0) {
+            var n = left;
+            if (n > TOAST_MAX_CHUNK) { n = TOAST_MAX_CHUNK; }
+            left = left - n;
+            match (phys.rels.get(lay.toastOid)) {
+                Some(h) => {
+                    var hh = h;
+                    # header, chunk_id, chunk_seq and the length word of chunk_data
+                    hh.heapInsert(36 + n);
+                }
+                None => { }
+            }
+            match (phys.rels.get(lay.toastIndexOid)) {
+                Some(ix) => {
+                    var x = ix;
+                    x.indexInsert(20);
+                }
+                None => { }
+            }
+        }
+    }
+}
+
+## The offset of a row's data: the header with the null bitmap.
+func headerLen(values: list[Datum]): int {
     var hasNull = false;
     for (v in values) {
         if (v is Datum.Null) { hasNull = true; }
     }
-    var hoff = 23;
-    if (hasNull) { hoff = hoff + (values.length() + 7) / 8; }
-    hoff = maxAlign(hoff);
+    if (hasNull) { return maxAlign(23 + (values.length() + 7) / 8); }
+    return 24;
+}
+
+func plainTupleLen(lay: PhysLayout, values: list[Datum], hoff: int): int {
+    let cols = lay.columns;
     var off = 0;
     var i = 0;
     for (v in values) {
@@ -227,9 +400,17 @@ func heapTupleLen(lay: PhysLayout, values: list[Datum]): int {
         if (not (v is Datum.Null)) { off = addColumn(off, cols[i], v); }
         i = i + 1;
     }
-    var len = hoff + off;
-    if (len > TOAST_THRESHOLD) { len = TOAST_THRESHOLD; }
-    return len;
+    return hoff + off;
+}
+
+## heap_form_tuple's t_len for a row of the catalog, long values compressed or moved out of line.
+func heapTupleLen(lay: PhysLayout, values: list[Datum]): int {
+    let hoff = headerLen(values);
+    let len = plainTupleLen(lay, values, hoff);
+    if (len <= TOAST_THRESHOLD) { return len; }
+    let plan = planToast(lay, values, hoff);
+    if (plan.len > BLCKSZ - PAGE_HEADER - 4) { return TOAST_THRESHOLD; }
+    return plan.len;
 }
 
 ## The page space of an index entry for `values` (index_form_tuple: 8-byte header, MAXALIGN'd, plus its line
@@ -342,6 +523,13 @@ pub class CatPhysRel {
     pub modifier func indexInsert(size: int): void {
         if (size <= self.free) {
             self.free = self.free - size;
+            return;
+        }
+        if (self.leaves == 0) {
+            # the first entry of an empty index makes its root
+            self.nblocks = self.nblocks + 1;
+            self.leaves = 1;
+            self.free = BT_USABLE - size;
             return;
         }
         if (self.leaves <= 1) {
@@ -507,6 +695,7 @@ pub safe func catPhysWrite(phys: CatPhysical, relid: int, values: list[Datum], o
                 }
                 None => { }
             }
+            growToast(phys, lay, values, oldValues);
             # heap_update is HOT when no indexed column changes (and the new version fits on the page)
             var hot = false;
             if (oldValues.length() == values.length()) {
