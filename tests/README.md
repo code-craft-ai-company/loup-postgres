@@ -339,6 +339,9 @@ statements give the same result with any plan (checked against the reference its
 receive functions (`recv`) and sequences of broken protocol messages (`messages`). The answers, errors with all their
 fields included, must be the reference's, and the server must go on serving.
 
+`tools/fuzz/diff_fuzz.py REFHOST REFPORT HOST PORT --kind KIND` runs seeded statements of one kind (`--help` lists them;
+`qid` compares the query identifiers that `EXPLAIN (VERBOSE)` shows) on both servers and writes what differs.
+
 `tools/fuzz/proto_fuzz.py REFHOST REFPORT HOST PORT [--kind start|msg]` compares whole reply streams: `start` for startup
 packets (versions, encryption requests, parameters, `options` switches), `msg` for sessions of mostly sensible messages
 over prepared statements, portals, COPY and function calls. `--only RUN` repeats one and prints both replies.

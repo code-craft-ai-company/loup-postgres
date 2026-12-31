@@ -1,6 +1,7 @@
 # `loup test`: loading a large module graph costs ~11 kB and minutes per source line
 
-Status: not filed (needs the user's go-ahead).
+Status: much better since Loup 1.36.3 (`main` of 2026-12-31): the module graph loads in about 2 minutes with 3.6 GB,
+beside a server build on 4 cores. Not filed.
 
 ## What we see (Loup Lite 1.36.1, `loup test`, interpreted `host.dual` modules)
 

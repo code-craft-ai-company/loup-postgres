@@ -130,3 +130,15 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   a failed WAL write is a PANIC at once, not at commit.
 - All contrib suites on b66: as before, pg_plan_advice's `syntax` passes now.
 - All 71 wire case files on b67: no difference but the reference's leftovers, OIDs, and 14o/14p/14q's functions.
+
+## After b70 (2026-12-31)
+- Toolchain: Loup's `main` of 2026-12-31 (block-based loops, SIMD). `tools/toolchain-commit` names the head of the loup
+  branch, which adds two interpreter fixes: a program with one live finalizable object (an `io.buffer.Buffer`) marked its
+  whole heap at almost every release. `loup test` of the server's modules now loads in about 2 minutes with 3.6 GB;
+  `ruleutils_catalog_test` went from over 9 minutes to 2:41, `brin_types_test` from over 25 minutes to 8.
+- Query identifiers were wrong for every query with a column (`Var.varnullingrels` was not read) and for DISTINCT FROM
+  and NULLIF: found by a new fuzz kind `qid`, which compares the identifiers EXPLAIN VERBOSE shows. b71: 0 of 1,800 differ.
+- Startup packets: 7,000 damaged ones showed one difference (a setting with bytes that are not UTF-8), fixed.
+- System catalogs' TOAST tables grow with long comments and function bodies (test_decoding/rewrite reads their size).
+- Contrib suites with `-D` on b70: what differs is 14o, 14p and 14q's, but for pg_stat_statements/parallel (a query
+  runs without worker processes, so their counts are not there).

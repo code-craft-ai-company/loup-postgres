@@ -9,7 +9,7 @@ statement, growth of the resident size) and then made again in a program of ten 
 | `match f() { Text(s) => ..., Bytes(b) => { return g(b); } }` where `g` returns a list built from `b` | every payload of that enum | fixed | fixed |
 | `match f() { Ok(v) => { return Ok(g(v)); } }` where `g` copies by `v.slice(..)` | the list | fixed | fixed |
 | `a == mk()`, `a != mk()`, `mk() != a` for a class, an interface or an `Option` of a class | the object of `mk()` | fixed | fixed |
-| `g(o!)` where `o` is a `var o: string?` assigned in an inner block | the string | open | fixed |
+| `g(o!)` where `o` is a `var o: string?` assigned in an inner block | the string | fixed (loup#4936) | fixed |
 | `match mk() { Some(b) => { ... b[0] ... } }` over an `Option[list]` | the list | open | was never affected |
 | `return Row(v = f1(v0))` where the answer comes up a chain of more than three functions, each written before the one it calls | the enum `v0` and all it holds | fixed | fixed (test `memory/answer_long_chain`) |
 | an answer built of the bytes `b[i]` of an enum's `bytes` payload (`match d { Bytes(b) => ... }`) | the enum | fixed | fixed (test `memory/bytes_payload_answer`) |
