@@ -39,9 +39,10 @@ deps_of() {
         memoize) echo "point create_index" ;;
         event_trigger|psql) echo "point create_misc create_index create_am" ;;
         amutils) echo "$geo geometry create_misc create_index create_index_spgist hash_index brin" ;;
-        btree_index|rowtypes|portals|subselect|inherit|updatable_views|misc|misc_functions|limit|window|plancache|union|select_distinct|aggregates|planner_est) echo "point create_index" ;;
+        select|select_distinct_on|explain|btree_index|rowtypes|portals|subselect|inherit|updatable_views|misc|misc_functions|limit|window|plancache|union|select_distinct|aggregates|planner_est) echo "point create_index" ;;
         join|alter_table|brin|brin_bloom|brin_multi|create_am) echo "point create_misc create_index" ;;
         select_parallel|with) echo "create_misc" ;;
+        numeric_big) echo "numeric" ;;
         select_views) echo "create_view" ;;
         multirangetypes) echo "rangetypes" ;;
     esac

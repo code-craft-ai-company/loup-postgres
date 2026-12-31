@@ -2,9 +2,8 @@
 """Generate source/backend/catalog/sqlbodies.loup: the pg_proc.prosqlbody values initdb's system_functions.sql
 gives the built-in SQL-standard functions (CREATE OR REPLACE FUNCTION ... RETURN / BEGIN ATOMIC).
 
-The catalog store holds the bootstrap rows only (specs/catalog-store.md, "Gaps"): for these functions prosrc is
-'see system_functions.sql' and prosqlbody is NULL. The planner's inline_function reads the body from here until
-the store runs system_functions.sql itself. The bodies are parse-analysed Query trees (nodeToString), so they are
+In the bootstrap rows prosrc of these functions is 'see system_functions.sql' and prosqlbody is NULL;
+source/backend/catalog/catboot.loup puts the bodies from here in their place. The bodies are parse-analysed Query trees (nodeToString), so they are
 taken from a reference cluster rather than re-derived:
 
     python3 -I tools/catalog/gen_sqlbodies.py --port 55191 [--host 127.0.0.1] [--psql PATH]
@@ -52,7 +51,7 @@ def main():
         '#',
         "# pg_proc.prosqlbody of the built-in functions whose body initdb's system_functions.sql sets (prosrc 'see",
         "# system_functions.sql' in the bootstrap rows): nodeToString of the parse-analysed RETURN Query or of the",
-        '# BEGIN ATOMIC statement list. The catalog store has the bootstrap rows only (specs/catalog-store.md).',
+        '# BEGIN ATOMIC statement list. catboot.loup puts them in the rows.',
         '',
         '## The prosqlbody text initdb gives built-in function `oid`, None for any other function.',
         'pub func systemFunctionSqlBody(oid: int): string? {',
