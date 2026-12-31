@@ -106,3 +106,11 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
 - rowtypes_alter: 34 to 24 diff lines with the per-session SQL function bodies.
 - Isolation: 135 of 139, the same four as before (three need pg_stat_get_activity, wave 14q; deadlock-parallel reports
   its steps in another order).
+- b64: isolation, regress and the wire cases as before. A one-row SELECT makes about 3,000 objects (4,600 on b63).
+- A sweep of 400 statements for memory growth: caught errors, row values, `CREATE INDEX` with extended statistics and
+  joins kept 130 to 1,900 bytes each. Four causes were in the compiler (`status/loup-asks/native-small-leaks-of-common-shapes.md`), the others in ad02a4a.
+- Fuzz seeds 2001 and 2002 of eleven kinds (5,500 scripts, b64) found one difference: the columns of
+  `select a from (select x from t order by x limit 1) s(a)` were named after the inner query (Limit and LockRows took
+  their outer plan's descriptor instead of their own target list's).
+- Fewer objects a statement: the parser's empty reductions, `GucSession.lookup`, small Bitmapsets and unions that equal
+  one of their inputs, NodeList made with its cells.
