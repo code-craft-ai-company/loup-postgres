@@ -140,6 +140,8 @@ keeps every error that the program ever catches: 900 to 1400 bytes each. Bind th
 `tools/lint/edata_fields.py` finds the others. A function that answers `bytes` did not release the objects made for its
 arguments (a session's object for each `to_tsvector` and `record_send`): fixed in the compiler after 1.36.3.
 
+More shapes that kept memory, and which of them the compiler now frees: `status/loup-asks/native-small-leaks-of-common-shapes.md`.
+
 ## Pitfall: a list given to a function value
 
 In the whole server a call through a function value (`let f = HOOK[0]; f(p.w, ...)`) copies its list arguments, 0.5 us

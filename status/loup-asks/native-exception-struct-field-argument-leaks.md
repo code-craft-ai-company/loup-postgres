@@ -16,6 +16,9 @@ fine: `let d = e.edata; f(d, d.context)`, `"a" + e.edata.message`, `e.edata.mess
 What the compiler could do: a string read out of a value block and lent to a call is counted for the call
 (`vb_str_read_consumed` in loup-llvm accepts only runtime calls as a use), or the refusal stays with the function it is in.
 
+The struct itself as a method's argument is the same case: `self.show(e.edata)` keeps the error, `let ed = e.edata;
+self.show(ed)` does not. So is a field read straight off a call that answers the struct (`let x = make().edata`).
+
 Here `tools/lint/edata_fields.py` finds such places.
 
 # `Option[bytes]` from a call, rendered
