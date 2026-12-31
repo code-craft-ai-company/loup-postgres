@@ -384,11 +384,12 @@ class LoupEmitter:
         m = self.m
         rows = []
         for n in self.class_nodes():
-            if not self.concrete(n) or n in m.no_query_jumble or n in m.custom_query_jumble or n in m.alias_of:
+            if not self.concrete(n) or n in m.no_query_jumble or n in m.custom_query_jumble:
                 continue
             if n not in m.info:
                 continue
-            lines = self.walk_lines(n)
+            of = m.alias_of.get(n, n)   # a typedef'd node walks as the one it names
+            lines = self.walk_lines(of)
             if lines is None:
                 if n not in ('Const', 'ExtensibleNode'):
                     raise nm.NodeGenError('%s is jumbled but has no walk' % n)
@@ -396,7 +397,7 @@ class LoupEmitter:
             walked = [re.search(r' = w\.\w+\("([^"]+)"', x).group(1) for x in lines if ' = w.' in x]
             if walked != list(m.info[n]['fields']):
                 raise nm.NodeGenError('%s: walk does not visit every field' % n)
-            rows.append((self.tagnum[n], n, ''.join(self.jumble_code(n, f) for f in walked)))
+            rows.append((self.tagnum[n], n, ''.join(self.jumble_code(of, f) for f in walked)))
         rows.sort()
         out = [HEADER.format(sources='src/include/nodes/*.h (queryjumblefuncs.funcs.c)')]
         out.append('# What query jumbling does with each field of a node, one letter per field in the order of its `walk`:\n'
