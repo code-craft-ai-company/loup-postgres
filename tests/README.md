@@ -339,6 +339,10 @@ statements give the same result with any plan (checked against the reference its
 receive functions (`recv`) and sequences of broken protocol messages (`messages`). The answers, errors with all their
 fields included, must be the reference's, and the server must go on serving.
 
+`tools/fuzz/proto_fuzz.py REFHOST REFPORT HOST PORT [--kind start|msg]` compares whole reply streams: `start` for startup
+packets (versions, encryption requests, parameters, `options` switches), `msg` for sessions of mostly sensible messages
+over prepared statements, portals, COPY and function calls. `--only RUN` repeats one and prints both replies.
+
 ## Statement trees and error locations against a reference server
 
 - `python3 -I tests/harness/tools/diff_trees.py REFPORT LOUPPORT raw|parse|rewritten|plan OUTDIR FILE.sql...` runs SQL
