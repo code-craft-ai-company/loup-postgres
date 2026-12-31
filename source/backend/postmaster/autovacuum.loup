@@ -1,0 +1,651 @@
+@mode(host.dual)
+
+# The autovacuum launcher, which decides which database gets a worker next, and the worker, which vacuums and analyzes
+# the tables of its database that need it. Upstream: src/backend/postmaster/autovacuum.c.
+#
+# The launcher has no session here: it is a task of the server that looks at the shared catalogs and the cumulative
+# statistics (autovacuum_main.loup runs it and starts the workers).
+
+from backend.access.transam.multixact import (MultiXactIdPrecedes, ReadNextMultiXactId);
+from backend.access.transam.transam import (ReadNextTransactionId, TransactionIdPrecedes);
+from backend.access.brin.brin import (brinSummarizeRangeOf);
+from backend.access.heap.vacuumlazy import (LazyVacuumParams);
+from backend.catalog.catstore import (CatTuple, Datum);
+from backend.catalog.catxact import (sharedCatalogs);
+from backend.catalog.dependency_delete import (ObjectAddr, performDeletion);
+from backend.catalog.generated.pg_class_d import (Anum_pg_class_oid, Anum_pg_class_relisshared, Anum_pg_class_relkind,
+    Anum_pg_class_relname, Anum_pg_class_relnamespace, Anum_pg_class_relpersistence);
+from backend.catalog.generated.pg_database_d import (Anum_pg_database_datallowconn, Anum_pg_database_datconnlimit,
+    Anum_pg_database_datfrozenxid, Anum_pg_database_datistemplate, Anum_pg_database_datminmxid,
+    Anum_pg_database_oid, DatabaseRelationId);
+from backend.catalog.generated.syscache_ids import (DATABASEOID, RELOID);
+from backend.catalog.heap import (RelationRelationId, catalogTuples);
+from backend.catalog.namespaces import (tempOwnerPid);
+from backend.catalog.rellock import (ConditionalLockRelationOid, UnlockRelationOid);
+from backend.commands.vacuum import (VACOPT_ANALYZE, VACOPT_PROCESS_MAIN, VACOPT_SKIP_DATABASE_STATS,
+    VACOPT_SKIP_LOCKED, VACOPT_VACUUM, autovacuumRel);
+from backend.commands.vacuum_relstats import (vac_update_datfrozenxid);
+from backend.commands.vacuum_report import (myDatabaseName);
+from backend.postmaster.autovacuum_scores import (AutoVacOpts, AutoVacSettings, ToastOptions, VacNeed,
+    autoVacSettings, extract_autovac_opts, relation_needs_vacanalyze);
+from backend.postmaster.autovacuum_state import (AVW_BRINSummarizeRange, AutoVacWorker, AutoVacuumWorkItem,
+    autoVacuumShmem, av_worker_available);
+from backend.postmaster.worker_session import (WorkerBody, WorkerHost);
+from backend.storage.lmgr.lock_table import (AccessExclusiveLock, findLockBackend, lockBackend);
+from backend.storage.lmgr.proc import (checkForInterrupts);
+from backend.utils.activity.backend_status import (STATE_RUNNING, pgstat_report_activity);
+from backend.utils.activity.pgstat import (DB_LAST_AUTOVAC, PGSTAT_KIND_DATABASE, pgstat_report_autovac, sharedEntry,
+    statNow);
+from backend.utils.cache.lsyscache import (get_namespace_name);
+from backend.utils.cache.syscache import (SearchSysCache1, SysCache);
+from backend.utils.errcodes import (ERRCODE_SUCCESSFUL_COMPLETION, ERRCODE_WARNING);
+from backend.utils.error.elog import (ErrorData, PgError, withErrorContext);
+from backend.utils.error.notices import (NoticeSink);
+from backend.utils.misc.guc import (GucSession, PGC_SUSET, PGC_S_OVERRIDE);
+from backend.utils.misc.injection_point import (INJECTION_POINT);
+from backend.utils.time.snapmgr import (MyProc);
+
+const MIN_AUTOVAC_SLEEPTIME_MS: int = 100;
+const MAX_AUTOVAC_SLEEPTIME_MS: int = 300000;
+const XID_MASK: int = 4294967295;
+const InvalidBlockNumber: int = 4294967295;
+
+# ---------------------------------------------------------------- the launcher
+
+## avw_dbase.
+class AutoVacDatabase {
+    pub let oid: int;
+    pub let frozenxid: int;
+    pub let minmulti: int;
+
+    pub func constructor(oid: int, frozenxid: int, minmulti: int) {
+        self.oid = oid;
+        self.frozenxid = frozenxid;
+        self.minmulti = minmulti;
+    }
+}
+
+## get_database_list, without the invalid ones.
+safe func get_database_list(): list[AutoVacDatabase] {
+    var out: list[AutoVacDatabase] = [];
+    let v = sharedCatalogs();
+    for (t in v.relation(DatabaseRelationId).tuples) {
+        if (t.getInt(Anum_pg_database_datconnlimit) == -2) { continue; }
+        out.push(AutoVacDatabase(t.getOid(Anum_pg_database_oid), t.getInt(Anum_pg_database_datfrozenxid),
+            t.getInt(Anum_pg_database_datminmxid)));
+    }
+    return out;
+}
+
+safe func hasStatEntry(db: int): bool { return sharedEntry(PGSTAT_KIND_DATABASE, db, 0) != None; }
+
+safe func lastAutovacOf(db: int): int {
+    match (sharedEntry(PGSTAT_KIND_DATABASE, db, 0)) {
+        Some(e) => { return e.v[DB_LAST_AUTOVAC]; }
+        None => { return 0; }
+    }
+}
+
+## (nextId - age), not one of the special values below `first`.
+func limitBefore(nextId: int, age: int, first: int): int {
+    let x = (nextId - age) & XID_MASK;
+    if (x < first) { return (x - first) & XID_MASK; }
+    return x;
+}
+
+## AutoVacLauncherMain. Times are microseconds since 2000.
+pub class AutoVacLauncher {
+    let gucs: GucSession;
+    ## DatabaseList: the databases by when they get their next worker, the soonest first, and when.
+    pub var dbs: list[int] = [];
+    pub var nextWorker: list[int] = [];
+
+    pub func constructor(gucs: GucSession) { self.gucs = gucs; }
+
+    ## rebuild_database_list: `newdb` (0: none) comes first, then the known ones in their order, then the others.
+    pub safe modifier func rebuild(newdb: int): void {
+        var all: list[int] = [];
+        if (newdb != 0) { if (hasStatEntry(newdb)) { all.push(newdb); } }
+        # (from the one whose turn is last: DatabaseList's head)
+        for (var i = self.dbs.length() - 1; i >= 0; i = i - 1) {
+            if (hasStatEntry(self.dbs[i]) and not all.contains(self.dbs[i])) { all.push(self.dbs[i]); }
+        }
+        for (d in get_database_list()) {
+            if (hasStatEntry(d.oid) and not all.contains(d.oid)) { all.push(d.oid); }
+        }
+        # the highest score is the first to get a worker
+        var next: list[int] = [];
+        var times: list[int] = [];
+        let n = all.length();
+        if (n > 0) {
+            var step = 1000 * self.gucs.intValue("autovacuum_naptime") / n;
+            if (step <= MIN_AUTOVAC_SLEEPTIME_MS) { step = 110; }
+            var at = statNow();
+            for (var i = n - 1; i >= 0; i = i - 1) {
+                at = at + step * 1000;
+                next.push(all[i]);
+                times.push(at);
+            }
+        }
+        self.dbs = next;
+        self.nextWorker = times;
+    }
+
+    ## launcher_determine_sleep, in ms.
+    pub safe modifier func determineSleep(canLaunch: bool): int {
+        var ms = self.gucs.intValue("autovacuum_naptime") * 1000;
+        if (canLaunch and self.dbs.length() > 0) {
+            ms = self.untilNext();
+            if (ms <= 0) {
+                self.rebuild(0);
+                if (self.dbs.length() > 0) { ms = self.untilNext(); }
+            }
+        }
+        if (ms < MIN_AUTOVAC_SLEEPTIME_MS) { return MIN_AUTOVAC_SLEEPTIME_MS; }
+        if (ms > MAX_AUTOVAC_SLEEPTIME_MS) { return MAX_AUTOVAC_SLEEPTIME_MS; }
+        return ms;
+    }
+
+    func untilNext(): int { return (self.nextWorker[0] - statNow()) / 1000; }
+
+    ## The part of the main loop after the nap; what it has to report.
+    pub safe modifier func turn(): list[ErrorData] {
+        var out: list[ErrorData] = [];
+        let now = statNow();
+        var sh = autoVacuumShmem();
+        var can = av_worker_available(self.gucs);
+        if (sh.starting.length() > 0) {
+            # a worker that does not get anywhere: give up on it
+            var wait = self.gucs.intValue("autovacuum_naptime");
+            if (wait > 60) { wait = 60; }
+            if (now - sh.starting[0].launchtime >= wait * 1000000) {
+                sh.starting = [];
+                out.push(ErrorData(severity = "WARNING", sqlstate = ERRCODE_WARNING,
+                    message = "autovacuum worker took too long to start; canceled", file = "autovacuum.c", line = 736,
+                    routine = "AutoVacLauncherMain"));
+            } else {
+                can = false;
+            }
+        }
+        if (not can) { return out; }
+        if (self.dbs.length() == 0) {
+            self.launchWorker(now);
+        } else if (self.nextWorker[0] <= now) {
+            self.launchWorker(now);
+        }
+        return out;
+    }
+
+    ## Is it soon the database's turn, or has it just been?
+    func isScheduled(db: int, now: int): bool {
+        for (var i = 0; i < self.dbs.length(); i = i + 1) {
+            if (self.dbs[i] != db) { continue; }
+            let at = self.nextWorker[i];
+            return at > now and at - now < self.gucs.intValue("autovacuum_naptime") * 1000000;
+        }
+        return false;
+    }
+
+    ## do_start_worker: asks for a worker; the database it is for, 0 for none.
+    pub safe modifier func startWorker(): int {
+        var sh = autoVacuumShmem();
+        if (not av_worker_available(self.gucs)) { return 0; }
+        let xidLimit = limitBefore(ReadNextTransactionId(), self.gucs.intValue("autovacuum_freeze_max_age"), 3);
+        let multiLimit = limitBefore(ReadNextMultiXactId(),
+            self.gucs.intValue("autovacuum_multixact_freeze_max_age"), 1);
+        let now = statNow();
+        var best: list[AutoVacDatabase] = [];
+        var forXid = false;
+        var forMulti = false;
+        var skipped = false;
+        for (d in get_database_list()) {
+            if (TransactionIdPrecedes(d.frozenxid, xidLimit)) {
+                var better = best.length() == 0;
+                if (not better) { better = TransactionIdPrecedes(d.frozenxid, best[0].frozenxid); }
+                if (better) { best = [d]; }
+                forXid = true;
+                continue;
+            }
+            if (forXid) { continue; }
+            if (MultiXactIdPrecedes(d.minmulti, multiLimit)) {
+                var better = best.length() == 0;
+                if (not better) { better = MultiXactIdPrecedes(d.minmulti, best[0].minmulti); }
+                if (better) { best = [d]; }
+                forMulti = true;
+                continue;
+            }
+            if (forMulti) { continue; }
+            # nobody has ever connected to it
+            if (not hasStatEntry(d.oid)) { continue; }
+            skipped = self.isScheduled(d.oid, now);
+            if (skipped) { continue; }
+            var better = best.length() == 0;
+            if (not better) { better = lastAutovacOf(d.oid) < lastAutovacOf(best[0].oid); }
+            if (better) { best = [d]; }
+        }
+        if (best.length() > 0) {
+            let db = best[0].oid;
+            sh.starting = [AutoVacWorker(db, now)];
+            return db;
+        }
+        # the only databases are ones whose turn has been: the list is not right any more
+        if (skipped) { self.rebuild(0); }
+        return 0;
+    }
+
+    ## launch_worker.
+    safe modifier func launchWorker(now: int): void {
+        let db = self.startWorker();
+        if (db == 0) { return; }
+        var dbs: list[int] = [];
+        var times: list[int] = [];
+        for (var i = 0; i < self.dbs.length(); i = i + 1) {
+            if (self.dbs[i] == db) { continue; }
+            dbs.push(self.dbs[i]);
+            times.push(self.nextWorker[i]);
+        }
+        if (dbs.length() == self.dbs.length()) {
+            self.rebuild(db);
+            return;
+        }
+        # it is the last one now
+        dbs.push(db);
+        times.push(now + self.gucs.intValue("autovacuum_naptime") * 1000000);
+        self.dbs = dbs;
+        self.nextWorker = times;
+    }
+}
+
+# ---------------------------------------------------------------- the worker
+
+## TableToProcess.
+class TableToProcess {
+    pub let oid: int;
+    pub let score: float;
+
+    pub func constructor(oid: int, score: float) {
+        self.oid = oid;
+        self.score = score;
+    }
+}
+
+## The highest score first, equal ones in their order (a merge sort).
+func byScore(tables: list[TableToProcess]): list[TableToProcess] {
+    let n = tables.length();
+    if (n < 2) { return tables; }
+    let left = byScore(tables.slice(0, n / 2));
+    let right = byScore(tables.slice(n / 2, n));
+    var out: list[TableToProcess] = [];
+    var i = 0;
+    var j = 0;
+    while (i < left.length() or j < right.length()) {
+        var takeLeft = j >= right.length();
+        if (not takeLeft and i < left.length()) { takeLeft = left[i].score >= right[j].score; }
+        if (takeLeft) {
+            out.push(left[i]);
+            i = i + 1;
+        } else {
+            out.push(right[j]);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+func orOwn(own: int, other: int): int {
+    if (own >= 0) { return own; }
+    return other;
+}
+
+func isTableOrMatview(ct: CatTuple): bool {
+    let kind = ct.getText(Anum_pg_class_relkind);
+    return kind == "r" or kind == "m";
+}
+
+func isTemp(ct: CatTuple): bool { return ct.getText(Anum_pg_class_relpersistence) == "t"; }
+
+## Is the owner of a temporary table's schema gone (TEMP_NAMESPACE_IDLE)?
+safe func isOrphan(cache: SysCache, ct: CatTuple): bool {
+    let pid = tempOwnerPid(cache, ct.getOid(Anum_pg_class_relnamespace));
+    if (pid == MyProc().pid) { return false; }
+    return findLockBackend(pid) == None;
+}
+
+safe func classRow(cache: SysCache, relid: int): list[CatTuple] {
+    match (SearchSysCache1(cache, RELOID, Datum.Int(relid))) {
+        Some(t) => { return [t]; }
+        None => { return []; }
+    }
+}
+
+## "nsp.rel" of a relation, or "" when it is gone.
+safe func qualifiedName(cache: SysCache, relid: int): string {
+    for (ct in classRow(cache, relid)) {
+        let nsp = get_namespace_name(cache, ct.getOid(Anum_pg_class_relnamespace)) ?? "";
+        if (nsp == "") { return ""; }
+        return nsp + "." + ct.getText(Anum_pg_class_relname);
+    }
+    return "";
+}
+
+## AutoVacWorkerMain.
+pub class AutoVacWorkerBody : WorkerBody {
+    ## default_freeze_min_age and the others are 0: a template, or a database that takes no connections.
+    var freezeAll: bool = false;
+    var toast: ToastOptions = ToastOptions();
+
+    pub func constructor() { super(); }
+
+    override pub safe modifier func run(host: WorkerHost): void {
+        var h = host;
+        let pid = MyProc().pid;
+        var sh = autoVacuumShmem();
+        let me = sh.startWorker(pid);
+        if (me.length() == 0) {
+            h.log(ErrorData(severity = "WARNING", sqlstate = ERRCODE_WARNING,
+                message = "autovacuum worker started without a worker entry", file = "autovacuum.c", line = 1596,
+                routine = "AutoVacWorkerMain"));
+            return;
+        }
+        let w: AutoVacWorker = me[0];
+        var be = lockBackend(pid);
+        be.autovacuum = true;
+        self.prepareOptions(h);
+        try {
+            pgstat_report_autovac(w.dboid);
+            self.doAutovacuum(h, w);
+        } catch (PgError as e) {
+            sh.endWorker(pid);
+            throw e;
+        }
+        sh.endWorker(pid);
+    }
+
+    ## The settings that a worker runs with, whatever the configuration says.
+    safe modifier func prepareOptions(h0: WorkerHost): void {
+        var h = h0;
+        let names = ["search_path", "zero_damaged_pages", "statement_timeout", "transaction_timeout", "lock_timeout",
+            "idle_in_transaction_session_timeout", "default_transaction_isolation", "stats_fetch_consistency"];
+        let values = ["", "false", "0", "0", "0", "0", "read committed", "none"];
+        for (var i = 0; i < names.length(); i = i + 1) {
+            h.setOption(names[i], Some(values[i]), PGC_SUSET, PGC_S_OVERRIDE);
+        }
+        let sync = h.gucs.stringValue("synchronous_commit");
+        if (sync != "off" and sync != "local") {
+            h.setOption("synchronous_commit", Some("local"), PGC_SUSET, PGC_S_OVERRIDE);
+        }
+    }
+
+    ## The tables that need work, the most urgent first; the orphaned temporary ones go into `orphans`.
+    safe modifier func collectTables(cache: SysCache, g: AutoVacSettings, edits orphans: list[int]):
+            list[TableToProcess] {
+        var out: list[TableToProcess] = [];
+        let rows = catalogTuples(cache, RelationRelationId);
+        var toast = ToastOptions();
+        for (ct in rows) {
+            if (not isTableOrMatview(ct)) { continue; }
+            let relid = ct.getOid(Anum_pg_class_oid);
+            if (isTemp(ct)) {
+                if (isOrphan(cache, ct)) { orphans.push(relid); }
+                continue;
+            }
+            let opts = extract_autovac_opts(ct);
+            let need = relation_needs_vacanalyze(ct, opts, g);
+            if (need.dovacuum or need.doanalyze) { out.push(TableToProcess(relid, need.most)); }
+            toast.add(ct, opts);
+        }
+        self.toast = toast;
+        for (ct in rows) {
+            if (ct.getText(Anum_pg_class_relkind) != "t" or isTemp(ct)) { continue; }
+            let opts = toast.effective(ct, extract_autovac_opts(ct));
+            let need = relation_needs_vacanalyze(ct, opts, g);
+            if (need.dovacuum) { out.push(TableToProcess(ct.getOid(Anum_pg_class_oid), need.most)); }
+        }
+        if (g.freezeScoreWeight != 0.0 or g.multixactFreezeScoreWeight != 0.0 or g.vacuumScoreWeight != 0.0 or
+                g.vacuumInsertScoreWeight != 0.0 or g.analyzeScoreWeight != 0.0) {
+            return byScore(out);
+        }
+        return out;
+    }
+
+    ## Drops an orphaned temporary table, each in a transaction of its own.
+    safe modifier func dropOrphan(h0: WorkerHost, relid: int): void {
+        var h = h0;
+        let cache = h.begin();
+        checkForInterrupts(lockBackend(MyProc().pid));
+        if (not ConditionalLockRelationOid(cache, relid, AccessExclusiveLock)) { return; }
+        for (ct in classRow(cache, relid)) {
+            if (isTableOrMatview(ct) and isTemp(ct) and isOrphan(cache, ct)) {
+                h.log(ErrorData(severity = "LOG", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION,
+                    message = "autovacuum: dropping orphan temp table \"" + myDatabaseName(cache) + "." +
+                        qualifiedName(cache, relid) + "\"",
+                    file = "autovacuum.c", line = 2303, routine = "do_autovacuum"));
+                h.pushSnapshot();
+                # (PERFORM_DELETION_QUIETLY)
+                performDeletion(cache, ObjectAddr(RelationRelationId, relid, 0), true, NoticeSink());
+                h.popSnapshot();
+                h.commit();
+                return;
+            }
+        }
+        UnlockRelationOid(cache, relid, AccessExclusiveLock);
+    }
+
+    ## do_autovacuum.
+    safe modifier func doAutovacuum(h0: WorkerHost, me: AutoVacWorker): void {
+        var h = h0;
+        var w = me;
+        var cache = h.begin();
+        INJECTION_POINT("autovacuum-worker-start");
+        match (SearchSysCache1(cache, DATABASEOID, Datum.Int(MyProc().databaseId))) {
+            Some(d) => {
+                self.freezeAll = d.getBool(Anum_pg_database_datistemplate) or
+                    not d.getBool(Anum_pg_database_datallowconn);
+            }
+            None => { }
+        }
+        var orphans: list[int] = [];
+        let tables = self.collectTables(cache, autoVacSettings(h.gucs), edits: orphans);
+        for (o in orphans) { self.dropOrphan(h, o); }
+        var didVacuum = false;
+        var concurrent = false;
+        for (t in tables) {
+            cache = h.begin();
+            checkForInterrupts(lockBackend(MyProc().pid));
+            h.followConfig();
+            var isShared = false;
+            var there = false;
+            for (ct in classRow(cache, t.oid)) {
+                there = true;
+                isShared = ct.getBool(Anum_pg_class_relisshared);
+            }
+            if (not there) { continue; }
+            if (self.isTaken(t.oid)) {
+                concurrent = true;
+                continue;
+            }
+            w.sharedrel = isShared;
+            w.tableoid = t.oid;
+            if (self.processTable(h, w, t.oid)) { didVacuum = true; }
+            w.tableoid = 0;
+            w.sharedrel = false;
+            w.dobalance = true;
+        }
+        self.doWorkItems(h);
+        # update pg_database.datfrozenxid, unless other workers do all the work (they will)
+        if (didVacuum or not concurrent) {
+            cache = h.begin();
+            h.pushSnapshot();
+            vac_update_datfrozenxid(cache, h.notices);
+            h.popSnapshot();
+        }
+        h.flushNotices();
+        if (h.inTransaction()) { h.commit(); }
+    }
+
+    ## Does another worker process table `relid` now?
+    safe func isTaken(relid: int): bool {
+        let pid = MyProc().pid;
+        let db = MyProc().databaseId;
+        for (o in autoVacuumShmem().running) {
+            if (o.pid == pid or (not o.sharedrel and o.dboid != db)) { continue; }
+            if (o.tableoid == relid) { return true; }
+        }
+        return false;
+    }
+
+    ## table_recheck_autovac: does the table need it still? Its parameters go into `opts`.
+    safe func recheck(cache: SysCache, gucs: GucSession, relid: int, edits opts: list[AutoVacOpts]): VacNeed {
+        for (ct in classRow(cache, relid)) {
+            for (o in self.toast.effective(ct, extract_autovac_opts(ct))) { opts.push(o); }
+            return relation_needs_vacanalyze(ct, opts, autoVacSettings(gucs));
+        }
+        return VacNeed();
+    }
+
+    safe func vacuumParams(gucs: GucSession, o: AutoVacOpts, wraparound: bool): LazyVacuumParams {
+        var p = LazyVacuumParams();
+        p.freezeMinAge = 0;
+        p.freezeTableAge = 0;
+        p.multiFreezeMinAge = 0;
+        p.multiFreezeTableAge = 0;
+        if (not self.freezeAll) {
+            p.freezeMinAge = gucs.intValue("vacuum_freeze_min_age");
+            p.freezeTableAge = gucs.intValue("vacuum_freeze_table_age");
+            p.multiFreezeMinAge = gucs.intValue("vacuum_multixact_freeze_min_age");
+            p.multiFreezeTableAge = gucs.intValue("vacuum_multixact_freeze_table_age");
+        }
+        p.freezeMinAge = orOwn(o.freezeMinAge, p.freezeMinAge);
+        p.freezeTableAge = orOwn(o.freezeTableAge, p.freezeTableAge);
+        p.multiFreezeMinAge = orOwn(o.multiFreezeMinAge, p.multiFreezeMinAge);
+        p.multiFreezeTableAge = orOwn(o.multiFreezeTableAge, p.multiFreezeTableAge);
+        p.freezeMaxAge = gucs.intValue("autovacuum_freeze_max_age");
+        p.multiFreezeMaxAge = gucs.intValue("autovacuum_multixact_freeze_max_age");
+        p.failsafeAge = gucs.intValue("vacuum_failsafe_age");
+        p.multiFailsafeAge = gucs.intValue("vacuum_multixact_failsafe_age");
+        p.truncateGuc = gucs.boolValue("vacuum_truncate");
+        if (o.parallelWorkers == 0) { p.nworkers = -1; }
+        if (o.parallelWorkers > 0) { p.nworkers = o.parallelWorkers; }
+        p.workMemKb = gucs.intValue("autovacuum_work_mem");
+        if (p.workMemKb == -1) { p.workMemKb = gucs.intValue("maintenance_work_mem"); }
+        p.ringBuffers = gucs.intValue("vacuum_buffer_usage_limit") / 8;
+        let most = gucs.intValue("shared_buffers") / 8;
+        if (p.ringBuffers > most) { p.ringBuffers = most; }
+        p.isAutovacuum = true;
+        p.isWraparound = wraparound;
+        p.logMinDuration = orOwn(o.logVacuumMinDuration, gucs.intValue("log_autovacuum_min_duration"));
+        return p;
+    }
+
+    ## One table; false when there was nothing to do.
+    safe modifier func processTable(h0: WorkerHost, me: AutoVacWorker, relid: int): bool {
+        var h = h0;
+        var w = me;
+        let gucs = h.gucs;
+        var cache = h.begin();
+        var found: list[AutoVacOpts] = [];
+        let need = self.recheck(cache, gucs, relid, edits: found);
+        if (not need.dovacuum and not need.doanalyze) { return false; }
+        var o = AutoVacOpts();
+        var own = false;
+        for (x in found) {
+            o = x;
+            own = true;
+        }
+        var options = 0;
+        if (need.dovacuum) { options = VACOPT_VACUUM | VACOPT_PROCESS_MAIN | VACOPT_SKIP_DATABASE_STATS; }
+        if (need.doanalyze) { options = options | VACOPT_ANALYZE; }
+        if (not need.wraparound) { options = options | VACOPT_SKIP_LOCKED; }
+        let params = self.vacuumParams(gucs, o, need.wraparound);
+        # (without storage parameters the limit is 0 upstream: neither counts)
+        w.costDelay = o.vacuumCostDelay;
+        w.costLimit = o.vacuumCostLimit;
+        w.logAnalyzeMin = orOwn(o.logAnalyzeMinDuration, gucs.intValue("log_autoanalyze_min_duration"));
+        w.dobalance = not (own and (o.vacuumCostLimit > 0 or o.vacuumCostDelay >= 0.0));
+        var sh = autoVacuumShmem();
+        sh.recalculateBalance();
+        INJECTION_POINT("autovacuum-worker-cost-balanced");
+        let name = qualifiedName(cache, relid);
+        if (name == "") { return false; }
+        let database = myDatabaseName(cache);
+        var activity = "autovacuum: ANALYZE ";
+        var what = "automatic analyze of table \"";
+        if (need.dovacuum) {
+            activity = "autovacuum: VACUUM ";
+            if (need.doanalyze) { activity = "autovacuum: VACUUM ANALYZE "; }
+            what = "automatic vacuum of table \"";
+        }
+        activity = activity + name;
+        if (need.wraparound) { activity = activity + " (to prevent wraparound)"; }
+        pgstat_report_activity(STATE_RUNNING, Some(activity), statNow());
+        var be = lockBackend(MyProc().pid);
+        be.forWraparound = need.wraparound;
+        let relname = classRow(cache, relid)[0].getText(Anum_pg_class_relname);
+        try {
+            h.pushSnapshot();
+            let env = h.env();
+            autovacuumRel(env, relid, relname, options, params, w.logAnalyzeMin, h, h.notices);
+            h.popSnapshot();
+            h.flushNotices();
+            h.commit();
+        } catch (PgError as e) {
+            be.forWraparound = false;
+            self.reportFailure(h, e, what + database + "." + name + "\"");
+        }
+        be.forWraparound = false;
+        # a cancel that came too late is not for the next table
+        be.queryCancel = false;
+        return true;
+    }
+
+    ## An error ends the work on one table; what ends the process ends all.
+    safe modifier func reportFailure(h0: WorkerHost, e: PgError, context: string): void {
+        if (e.edata.severity != "ERROR") { throw e; }
+        var h = h0;
+        h.flushNotices();
+        let told = withErrorContext(e, context);
+        h.log(told.edata);
+        h.abort();
+    }
+
+    ## What sessions have asked for: BRIN page ranges to be summarized.
+    safe modifier func doWorkItems(h0: WorkerHost): void {
+        var h = h0;
+        let db = MyProc().databaseId;
+        var sh = autoVacuumShmem();
+        let items = sh.items;
+        for (i in items) {
+            if (i.active or i.database != db) { continue; }
+            var item = i;
+            item.active = true;
+            self.performWorkItem(h, item);
+            sh.removeItem(item);
+            checkForInterrupts(lockBackend(MyProc().pid));
+            h.followConfig();
+        }
+    }
+
+    ## perform_work_item.
+    safe modifier func performWorkItem(h0: WorkerHost, item: AutoVacuumWorkItem): void {
+        var h = h0;
+        let cache = h.begin();
+        let name = qualifiedName(cache, item.relation);
+        if (name == "" or item.kind != AVW_BRINSummarizeRange) { return; }
+        let database = myDatabaseName(cache);
+        var activity = "autovacuum: BRIN summarize " + name;
+        if (item.blockNumber != InvalidBlockNumber) { activity = activity + " " + item.blockNumber.to_string(); }
+        pgstat_report_activity(STATE_RUNNING, Some(activity), statNow());
+        try {
+            h.pushSnapshot();
+            h.env();
+            brinSummarizeRangeOf(cache, item.relation, item.blockNumber);
+            h.popSnapshot();
+            h.flushNotices();
+            h.commit();
+        } catch (PgError as e) {
+            self.reportFailure(h, e, "processing work entry for relation \"" + database + "." + name + "\"");
+        }
+        var be = lockBackend(MyProc().pid);
+        be.queryCancel = false;
+    }
+}

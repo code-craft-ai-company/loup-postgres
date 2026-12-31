@@ -62,7 +62,7 @@ FAMILIES = [
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
     ("array", ["arrayfuncs", "arrayfuncs_binary", "array_userfuncs", "array_agg_parallel", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
-             "backend.catalog.pg_publication", "backend.foreign.foreign",
+             "backend.catalog.pg_publication", "backend.foreign.foreign", "backend.postmaster.autovacuum_scores",
              "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "mcxtfuncs", "pg_upgrade_support", "backend.libpq.be_fsstubs",
              "dbsize", "dbsize_database", "collation_version", "backend.catalog.catalog_funcs", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
              "backend.utils.misc.pg_controldata", "backend.utils.misc.pg_config",

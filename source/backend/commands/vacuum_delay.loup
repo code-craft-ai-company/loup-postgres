@@ -1,0 +1,231 @@
+@mode(host.dual)
+
+# Cost-based vacuum delay: what the running VACUUM or ANALYZE has read and dirtied since its last nap, and the nap.
+# Upstream: src/backend/commands/vacuum.c (vacuum_delay_point), src/backend/postmaster/autovacuum.c
+# (VacuumUpdateCosts, AutoVacuumUpdateCostLimit).
+#
+# All sessions share one buffer pool and its counters, and others run while this one naps: what they read then is left
+# out, here and in the closing report (vacuum_report.loup). The passes over the indexes have no delay point of their
+# own; what they cost counts at the next one of the heap.
+
+import system.time;
+from backend.commands.progress import (PROGRESS_ANALYZE_DELAY_TIME, PROGRESS_VACUUM_DELAY_TIME);
+from backend.executor.instrument import (pgWalUsage);
+from backend.postmaster.autovacuum_state import (autoVacuumShmem, myAutoVacWorker);
+from backend.postmaster.worker_session import (WorkerHost);
+from backend.storage.buffer.bufmgr import (bufferPool);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (canWait, canWaitForLatch, waitForLatch);
+from backend.utils.activity.backend_status import (pgstat_progress_incr_param);
+from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
+from backend.utils.misc.conf_shared import (configShared);
+from backend.utils.misc.guc import (GucSession);
+from backend.utils.time.snapmgr import (MyProc);
+
+## Of one backend's running VACUUM or ANALYZE.
+pub class VacuumCost {
+    pub let pid: int;
+    let gucs: GucSession;
+    ## The autovacuum worker's session, which follows the configuration files ([]: a statement).
+    let host: list[WorkerHost];
+    var configGen: int;
+    ## VacuumCostActive, vacuum_cost_delay (ms), vacuum_cost_limit and VacuumCostBalance.
+    var active: bool = false;
+    var delay: float = 0.0;
+    var limit: int = 200;
+    var balance: int = 0;
+    ## What is left of the naps below a millisecond.
+    var owed: float = 0.0;
+    var failsafe: bool = false;
+    ## The pool's counters at the last delay point.
+    var hits: int = 0;
+    var nreads: int = 0;
+    var dirtied: int = 0;
+    ## What the others have counted while this one slept: buffers hit, read, dirtied, WAL records and bytes.
+    pub var others: list[int] = [0, 0, 0, 0, 0];
+    ## How long it has slept.
+    pub var sleptNs: int = 0;
+    ## ANALYZE asks for every row of the sample.
+    var calls: int = 0;
+
+    pub func constructor(gucs: GucSession, host: list[WorkerHost]) {
+        self.pid = MyProc().pid;
+        self.gucs = gucs;
+        self.host = host;
+        safe { self.configGen = configShared().generation; }
+        safe { self.rebase(); }
+    }
+
+    ## AutoVacuumUpdateCostLimit.
+    safe modifier func updateLimit(): void {
+        for (w in myAutoVacWorker()) {
+            if (w.costLimit > 0) {
+                self.limit = w.costLimit;
+                return;
+            }
+            var l = self.gucs.intValue("autovacuum_vacuum_cost_limit");
+            if (l <= 0) { l = self.gucs.intValue("vacuum_cost_limit"); }
+            if (w.dobalance) {
+                let n = autoVacuumShmem().nworkersForBalance;
+                if (n > 1) { l = l / n; }
+                if (l < 1) { l = 1; }
+            }
+            self.limit = l;
+        }
+    }
+
+    ## VacuumUpdateCosts.
+    pub safe modifier func update(): void {
+        self.delay = self.gucs.realValue("vacuum_cost_delay");
+        self.limit = self.gucs.intValue("vacuum_cost_limit");
+        for (w in myAutoVacWorker()) {
+            let d = self.gucs.realValue("autovacuum_vacuum_cost_delay");
+            if (w.costDelay >= 0.0) {
+                self.delay = w.costDelay;
+            } else if (d >= 0.0) {
+                self.delay = d;
+            }
+        }
+        self.updateLimit();
+        self.active = self.delay > 0.0 and not self.failsafe;
+        if (not self.active) { self.balance = 0; }
+    }
+
+    ## track_cost_delay_timing.
+    pub func timed(): bool { return self.gucs.boolValue("track_cost_delay_timing"); }
+
+    ## The failsafe: no more naps.
+    pub modifier func stopNaps(): void {
+        self.failsafe = true;
+        self.active = false;
+        self.balance = 0;
+    }
+
+    safe modifier func rebase(): void {
+        let p = bufferPool();
+        self.hits = p.hits;
+        self.nreads = p.nreads;
+        self.dirtied = p.dirtied;
+    }
+
+    safe modifier func collect(): void {
+        if (self.active) {
+            let p = bufferPool();
+            let g = self.gucs;
+            self.balance = self.balance + (p.hits - self.hits) * g.intValue("vacuum_cost_page_hit") +
+                (p.nreads - self.nreads) * g.intValue("vacuum_cost_page_miss") +
+                (p.dirtied - self.dirtied) * g.intValue("vacuum_cost_page_dirty");
+        }
+        self.rebase();
+    }
+
+    ## Back after others have run.
+    safe modifier func back(walRecords: int, walBytes: int): void {
+        let p = bufferPool();
+        let w = pgWalUsage();
+        let o = self.others;
+        self.others = [o[0] + p.hits - self.hits, o[1] + p.nreads - self.nreads, o[2] + p.dirtied - self.dirtied,
+            o[3] + w.records - walRecords, o[4] + w.bytes - walBytes];
+        self.rebase();
+    }
+
+    safe modifier func nap(ms: int, analyze: bool): void {
+        let start = system.time.monotonicNs();
+        let end = start + ms * 1000000;
+        let be = lockBackend(self.pid);
+        # (a latch that something else sets does not end it)
+        while (true) {
+            let left = end - system.time.monotonicNs();
+            if (left <= 0) { break; }
+            waitForLatch(be, (left + 999999) / 1000000, "Timeout", "VacuumDelay");
+        }
+        if (not self.timed()) { return; }
+        let slept = system.time.monotonicNs() - start;
+        self.sleptNs = self.sleptNs + slept;
+        if (analyze) {
+            pgstat_progress_incr_param(PROGRESS_ANALYZE_DELAY_TIME, slept);
+        } else {
+            pgstat_progress_incr_param(PROGRESS_VACUUM_DELAY_TIME, slept);
+        }
+    }
+
+    pub safe modifier func point(analyze: bool): void {
+        if (analyze) {
+            self.calls = self.calls + 1;
+            if (self.calls % 16 != 0) { return; }
+        }
+        self.collect();
+        let wal = pgWalUsage();
+        let records = wal.records;
+        let bytes = wal.bytes;
+        CHECK_FOR_INTERRUPTS();
+        let latest = configShared().generation;
+        if (latest != self.configGen or configShared().requested) {
+            self.configGen = latest;
+            for (h0 in self.host) {
+                var h = h0;
+                h.followConfig();
+                self.update();
+            }
+        }
+        if (self.active and self.balance >= self.limit) {
+            var msec = self.delay * (self.balance as float) / (self.limit as float);
+            if (msec > self.delay * 4.0) { msec = self.delay * 4.0; }
+            msec = msec + self.owed;
+            let whole = msec as int;
+            self.owed = msec - (whole as float);
+            if (whole > 0 and canWait()) {
+                if (canWaitForLatch()) { self.nap(whole, analyze); }
+            }
+            self.balance = 0;
+            self.updateLimit();
+            CHECK_FOR_INTERRUPTS();
+        }
+        self.back(records, bytes);
+    }
+}
+
+## The backends that vacuum or analyze now.
+var RUNNING: list[VacuumCost] = [];
+
+pub safe func beginVacuumCost(gucs: GucSession, host: list[WorkerHost]): void {
+    endVacuumCost();
+    var c = VacuumCost(gucs, host);
+    c.update();
+    RUNNING.push(c);
+}
+
+pub safe func endVacuumCost(): void {
+    let pid = MyProc().pid;
+    var kept: list[VacuumCost] = [];
+    for (c in RUNNING) { if (c.pid != pid) { kept.push(c); } }
+    RUNNING = kept;
+}
+
+pub safe func myVacuumCost(): list[VacuumCost] {
+    if (RUNNING.length() == 0) { return []; }
+    let pid = MyProc().pid;
+    var out: list[VacuumCost] = [];
+    for (c in RUNNING) { if (c.pid == pid) { out.push(c); } }
+    return out;
+}
+
+## VacuumFailsafeActive: the running VACUUM does not nap any more.
+pub safe func stopVacuumNaps(): void {
+    for (c0 in myVacuumCost()) {
+        var c = c0;
+        c.stopNaps();
+    }
+}
+
+## vacuum_delay_point.
+pub safe func vacuum_delay_point(analyze: bool): void {
+    for (var i = 0; i < RUNNING.length(); i = i + 1) {
+        if (RUNNING[i].pid == MyProc().pid) {
+            var c: VacuumCost = RUNNING[i];
+            c.point(analyze);
+            return;
+        }
+    }
+    CHECK_FOR_INTERRUPTS();
+}
