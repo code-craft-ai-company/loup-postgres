@@ -17,8 +17,10 @@
 # Locks are not needed (statements of different sessions never interleave) and are no-ops; pins are counted,
 # per pool and per backend, so a failed statement's pins are released at abort (the ResourceOwner's job).
 
+from backend.utils.activity.pgstat import (BGW_ALLOC, IOCONTEXT_NORMAL, IOOBJECT_RELATION, IOOBJECT_TEMP_RELATION, IOOP_EXTEND,
+    pgstat_count_bgwriter, IOCONTEXT_BULKWRITE, IOOP_EVICT, IOOP_HIT, IOOP_READ, IOOP_REUSE, IOOP_WRITE, pgstatSession, setPoolCollector);
 from backend.utils.misc.text_settings import (noteLocalBuffers);
-from backend.storage.page.bufpage import (PageData, newPageData, PAGE_WORDS, pageCopyInto, SizeOfPageHeaderData);
+from backend.storage.page.bufpage import (BLCKSZ, PageData, newPageData, PAGE_WORDS, pageCopyInto, SizeOfPageHeaderData);
 from backend.storage.file.io_usage import (tempIOUsage);
 from backend.storage.smgr.smgr import (smgr, RelFileLocator, INVALID_PROC_NUMBER);
 from backend.utils.error.elog import (PgError, makeError);
@@ -60,6 +62,12 @@ pub class BufRel {
     pub var vmChanged: list[int] = [];
     ## smgr_targblock of each backend that inserts (relcache's RelationGetTargetBlock), by its pid.
     pub var targBlock: dict[int, int] = {};
+    ## The relation in the statistics (0: none, as for the maps) and its database, and what the running session read of it
+    ## since `collectPool`: the blocks, and those of them that were not in the pool.
+    pub var statRel: int = 0;
+    pub var statDb: int = 0;
+    pub var statFetched: int = 0;
+    pub var statReads: int = 0;
     ## The storage was dropped: whoever still holds this has to look the relation up again.
     pub var gone: bool = false;
 
@@ -68,6 +76,18 @@ pub class BufRel {
         self.key = key;
         self.fork = fork;
     }
+}
+
+## One backend's buffers of temporary relations, and the clock hand that looks for one to give up.
+class LocalBuffers {
+    pub var ids: list[int] = [];
+    pub var hand: int = 0;
+    ## The place in `ids` for the next buffer (-1: a new one).
+    pub var place: int = -1;
+    ## How often each buffer was used lately (BM_MAX_USAGE_COUNT at most).
+    pub var usage: dict[int, int] = {};
+
+    pub func constructor() {}
 }
 
 ## The buffer pool. Buffer ids start at 1 (0 is InvalidBuffer).
@@ -82,6 +102,12 @@ pub class BufferPool {
     ## Pins held by each backend: count by pid * 2^32 + buffer.
     pub var pins: dict[int, int] = {};
     pub var spilledPins: int = 0;
+    ## The pages of temporary relations each backend has in the pool: not more than its temp_buffers.
+    pub var locals: dict[int, LocalBuffers] = {};
+    ## The ring of a vacuum (a BufferAccessStrategy): its size, whose it is, and what it read into the pool.
+    pub var ringSize: int = 0;
+    pub var ringOwner: int = 0;
+    pub var ring: list[int] = [];
     ## NLocalPinnedBuffers: the pages of temporary relations each backend has pinned.
     pub var localPinned: dict[int, int] = {};
     ## pgBufferUsage: blocks found in the pool, read from storage, dirtied (clean before) and written (new blocks); the
@@ -94,11 +120,19 @@ pub class BufferPool {
     pub var localReads: int = 0;
     pub var localDirtied: int = 0;
     pub var localWritten: int = 0;
+    ## Calls that made relations longer.
+    pub var extensions: int = 0;
+    pub var localExtensions: int = 0;
+    ## The relations with counts for the statistics, and what `collectPool` has handed over of the counts above.
+    pub var counted: list[BufRel] = [];
+    pub var seen: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     ## Time spent reading, with track_io_timing.
     pub var sharedReadNs: int = 0;
     pub var localReadNs: int = 0;
     ## Changes of pages that the WAL covers (pgWalUsage.wal_records, see utils/activity/statement_monitor.loup).
     pub var changes: int = 0;
+    ## Whole pages that the WAL has (pgWalUsage.wal_fpi).
+    pub var pageImages: int = 0;
     ## Counts index vacuums: an index scan may flag entries dead only when none has run since it read their page
     ## (a heap TID can be another row's after one).
     pub var indexVacuums: int = 0;
@@ -129,7 +163,10 @@ var PINNER: list[int] = [0];
 
 ## The server's buffer pool.
 pub safe func bufferPool(): BufferPool {
-    if (POOL.length() == 0) { POOL.push(BufferPool()); }
+    if (POOL.length() == 0) {
+        POOL.push(BufferPool());
+        setPoolCollector(collectPool);
+    }
     return POOL[0];
 }
 
@@ -137,6 +174,7 @@ pub safe func bufferPool(): BufferPool {
 pub safe func resetBufferPool(): void {
     POOL = [];
     POOL.push(BufferPool());
+    setPoolCollector(collectPool);
     for (var i = 0; i < PIN_SLOTS; i = i + 1) {
         PIN_KEYS[i] = 0;
         PIN_COUNTS[i] = 0;
@@ -267,8 +305,173 @@ pub safe func bufRelFor(loc: RelFileLocator, fork: int): BufRel {
     return br;
 }
 
+type WalFlusher = fn(): void;
+var WAL_FLUSHER: Option[WalFlusher] = None;
+
+## The WAL's function that makes everything done so far durable: no changed page goes to its file before that.
+pub func setWalFlusher(f: WalFlusher): void { WAL_FLUSHER = Some(f); }
+
+safe func flushWal(): void {
+    if (not bufferPool().walOn) { return; }
+    match (WAL_FLUSHER) {
+        Some(f) => { f(); }
+        None => {}
+    }
+}
+
+## Write the buffer's page to its file when it changed; whether it had to. (The WAL is flushed.)
+safe func writeBuffer(buf: int): bool {
+    var pool = bufferPool();
+    if (not pool.dirty[buf]) { return false; }
+    let br: BufRel = pool.owner[buf];
+    var s = smgr();
+    s.write(br.key, br.fork, pool.blockOf[buf], pool.pages[buf]);
+    pool.dirty[buf] = false;
+    return true;
+}
+
+## Take an unpinned buffer out of the pool (InvalidateBuffer); its page is written.
+safe func dropBuffer(buf: int): void {
+    var pool = bufferPool();
+    var br: BufRel = pool.owner[buf];
+    br.blocks[pool.blockOf[buf]] = InvalidBuffer;
+    pool.blockOf[buf] = -1;
+    if (pool.logged.contains(buf)) { pool.logged.remove(buf); }
+    pool.freeList.push(buf);
+}
+
+## GetLocalVictimBuffer: with temp_buffers pages of temporary relations in the pool, the session gives up one that was
+## not used lately.
+safe func makeLocalRoom(own: int): void {
+    var pool = bufferPool();
+    if (not pool.locals.contains(own)) { return; }
+    var l: LocalBuffers = pool.locals[own];
+    let n = l.ids.length();
+    if (n < TEMP_BUFFERS) { return; }
+    var tries = n;
+    while (tries > 0) {
+        if (l.hand >= n) { l.hand = 0; }
+        let at = l.hand;
+        let id = l.ids[at];
+        l.hand = at + 1;
+        if (pool.blockOf[id] == -1 or pool.owner[id].tempOwner != own) {
+            # (its relation is gone)
+            l.usage.remove(id);
+            l.place = at;
+            return;
+        }
+        if (pool.refcount[id] == 0) {
+            let used = l.usage.get(id) ?? 0;
+            if (used == 0) {
+                var s = pgstatSession();
+                if (writeBuffer(id)) {
+                    pool.localWritten = pool.localWritten + 1;
+                    pool.written = pool.written + 1;
+                    pool.seen[8] = pool.seen[8] + 1;
+                    pool.seen[9] = pool.seen[9] + 1;
+                    s.countIo(IOOBJECT_TEMP_RELATION, IOCONTEXT_NORMAL, IOOP_WRITE, 1, BLCKSZ, 0);
+                }
+                dropBuffer(id);
+                s.countIo(IOOBJECT_TEMP_RELATION, IOCONTEXT_NORMAL, IOOP_EVICT, 1, 0, 0);
+                l.usage.remove(id);
+                l.place = at;
+                return;
+            }
+            l.usage[id] = used - 1;
+            tries = n;
+        } else {
+            tries = tries - 1;
+        }
+    }
+}
+
+safe func noteLocalBuffer(own: int, buf: int): void {
+    var pool = bufferPool();
+    if (not pool.locals.contains(own)) { pool.locals[own] = LocalBuffers(); }
+    var l: LocalBuffers = pool.locals[own];
+    if (not l.usage.contains(buf)) {
+        if (l.place >= 0) { l.ids[l.place] = buf; } else { l.ids.push(buf); }
+    }
+    l.place = -1;
+    l.usage[buf] = 0;
+}
+
+## A vacuum's reads go through a ring of `size` buffers (0: none) from here on: with the ring full, what is in it leaves
+## the pool. (All at once: the WAL has to be flushed before a changed page is written.)
+pub safe func beginBufferRing(size: int): void {
+    var pool = bufferPool();
+    pool.ringSize = size;
+    pool.ringOwner = PINNER[0];
+    pool.ring = [];
+}
+
+pub safe func endBufferRing(): void {
+    var pool = bufferPool();
+    if (pool.ringOwner != PINNER[0]) { return; }
+    pool.ringSize = 0;
+    pool.ring = [];
+}
+
+safe func ringRead(buf: int): void {
+    var pool = bufferPool();
+    if (pool.ring.length() >= pool.ringSize) {
+        var n = 0;
+        var wrote = 0;
+        flushWal();
+        for (b in pool.ring) {
+            if (pool.refcount[b] > 0 or pool.blockOf[b] == -1) { continue; }
+            if (pool.owner[b].tempOwner != INVALID_PROC_NUMBER) { continue; }
+            if (writeBuffer(b)) { wrote = wrote + 1; }
+            dropBuffer(b);
+            n = n + 1;
+        }
+        pool.ring = [];
+        var s = pgstatSession();
+        if (n > 0) { s.countIo(IOOBJECT_RELATION, s.ioContext, IOOP_REUSE, n, 0, 0); }
+        if (wrote > 0) {
+            s.countIo(IOOBJECT_RELATION, s.ioContext, IOOP_WRITE, wrote, wrote * BLCKSZ, 0);
+            pool.written = pool.written + wrote;
+            pool.seen[8] = pool.seen[8] + wrote;
+        }
+    }
+    pool.ring.push(buf);
+}
+
+## FlushRelationBuffers: the fork's changed pages go to its file.
+pub safe func FlushRelationBuffers(br: BufRel): void {
+    flushWal();
+    var n = 0;
+    for (b in br.blocks) { if (b != InvalidBuffer) { if (writeBuffer(b)) { n = n + 1; } } }
+    if (n == 0) { return; }
+    var pool = bufferPool();
+    var s = pgstatSession();
+    pool.written = pool.written + n;
+    pool.seen[8] = pool.seen[8] + n;
+    if (br.tempOwner != INVALID_PROC_NUMBER) {
+        pool.localWritten = pool.localWritten + n;
+        pool.seen[9] = pool.seen[9] + n;
+        s.countIo(IOOBJECT_TEMP_RELATION, IOCONTEXT_NORMAL, IOOP_WRITE, n, n * BLCKSZ, 0);
+    } else {
+        s.countIo(IOOBJECT_RELATION, IOCONTEXT_NORMAL, IOOP_WRITE, n, n * BLCKSZ, 0);
+    }
+}
+
+## A fork that was written as a whole leaves the pool: upstream's smgr_bulk_write does not go through the buffers.
+pub safe func leavePool(br: BufRel): void {
+    let pool = bufferPool();
+    flushWal();
+    for (var i = 0; i < br.blocks.length(); i = i + 1) {
+        let b = br.blocks[i];
+        if (b == InvalidBuffer) { continue; }
+        if (pool.refcount[b] > 0) { continue; }
+        writeBuffer(b);
+        dropBuffer(b);
+    }
+}
+
 safe func newBuffer(br: BufRel, blk: int): int {
     var pool = bufferPool();
+    if (br.tempOwner != INVALID_PROC_NUMBER) { makeLocalRoom(br.tempOwner); }
     var id = 0;
     if (pool.freeList.length() > 0) {
         id = pool.freeList[pool.freeList.length() - 1];
@@ -288,6 +491,7 @@ safe func newBuffer(br: BufRel, blk: int): int {
         pool.owner.push(br);
         pool.blockOf.push(blk);
     }
+    if (br.tempOwner != INVALID_PROC_NUMBER) { noteLocalBuffer(br.tempOwner, id); }
     return id;
 }
 
@@ -321,7 +525,14 @@ safe func pin(buf: int): void {
     var pool = bufferPool();
     if (pool.refcount[buf] == 0) {
         let br: BufRel = pool.owner[buf];
-        if (br.tempOwner != INVALID_PROC_NUMBER) { countLocalPin(br, 1); }
+        if (br.tempOwner != INVALID_PROC_NUMBER) {
+            countLocalPin(br, 1);
+            if (pool.locals.contains(br.tempOwner)) {
+                var l: LocalBuffers = pool.locals[br.tempOwner];
+                let used = l.usage.get(buf) ?? 0;
+                if (used < 5) { l.usage[buf] = used + 1; }
+            }
+        }
     }
     pool.refcount[buf] = pool.refcount[buf] + 1;
     let k = PINNER[0] * 4294967296 + buf;
@@ -337,6 +548,15 @@ pub safe func ReadBuffer(br: BufRel, blk: int): int {
     }
     var b = br.blocks[blk];
     if (br.tempOwner != INVALID_PROC_NUMBER) { checkLocalPins(br, b); }
+    if (br.statRel != 0) {
+        var c = br;
+        if (br.statFetched == 0) {
+            var pool = bufferPool();
+            pool.counted.push(br);
+        }
+        c.statFetched = br.statFetched + 1;
+        if (b == InvalidBuffer) { c.statReads = br.statReads + 1; }
+    }
     if (b == InvalidBuffer) {
         b = newBuffer(br, blk);
         var pool = bufferPool();
@@ -357,6 +577,7 @@ pub safe func ReadBuffer(br: BufRel, blk: int): int {
         let took = io.clock() - began;
         if (br.tempOwner == INVALID_PROC_NUMBER) {
             pool.sharedReadNs = pool.sharedReadNs + took;
+            if (pool.ringSize > 0 and pool.ringOwner == PINNER[0]) { ringRead(b); }
         } else {
             pool.localReads = pool.localReads + 1;
             pool.localReadNs = pool.localReadNs + took;
@@ -402,8 +623,74 @@ pub safe func ExtendBufferedRelBy(br: BufRel, n: int): list[int] {
     noteRelChanged(br);
     var pool = bufferPool();
     pool.written = pool.written + n;
-    if (br.tempOwner != INVALID_PROC_NUMBER) { pool.localWritten = pool.localWritten + n; }
+    pool.extensions = pool.extensions + 1;
+    if (br.tempOwner != INVALID_PROC_NUMBER) {
+        pool.localWritten = pool.localWritten + n;
+        pool.localExtensions = pool.localExtensions + 1;
+    }
     return out;
+}
+
+## ExtendBufferedRelBy for the rows of a bulk insert (BAS_BULKWRITE).
+pub safe func ExtendBufferedRelInBulk(br: BufRel, n: int): list[int] {
+    let out = ExtendBufferedRelBy(br, n);
+    if (br.tempOwner != INVALID_PROC_NUMBER) { return out; }
+    var pool = bufferPool();
+    pool.seen[6] = pool.seen[6] + 1;
+    pool.seen[8] = pool.seen[8] + n;
+    var s = pgstatSession();
+    s.countIo(IOOBJECT_RELATION, IOCONTEXT_BULKWRITE, IOOP_EXTEND, 1, n * BLCKSZ, 0);
+    return out;
+}
+
+## What the pool has counted since the last call goes to the statistics of the running session.
+pub safe func collectPool(): void {
+    var pool = bufferPool();
+    var s = pgstatSession();
+    if (pool.counted.length() > 0) {
+        for (br0 in pool.counted) {
+            var br = br0;
+            if (s.trackCounts) {
+                var t = s.table(br.statRel, br.statDb);
+                t.blocksFetched = t.blocksFetched + br.statFetched;
+                t.blocksHit = t.blocksHit + br.statFetched - br.statReads;
+            }
+            br.statFetched = 0;
+            br.statReads = 0;
+        }
+        pool.counted.clear();
+    }
+    let now = [pool.hits, pool.localHits, pool.nreads, pool.localReads, pool.sharedReadNs, pool.localReadNs,
+        pool.extensions, pool.localExtensions, pool.written, pool.localWritten];
+    var d: list[int] = [];
+    var any = false;
+    for (var i = 0; i < now.length(); i = i + 1) {
+        d.push(now[i] - pool.seen[i]);
+        if (d[i] != 0) { any = true; }
+    }
+    if (not any) { return; }
+    pool.seen = now;
+    # (every page read or made got a buffer: buffers_alloc)
+    let made = d[2] - d[3] + d[8] - d[9];
+    if (made > 0) { pgstat_count_bgwriter(BGW_ALLOC, made); }
+    let c = s.ioContext;
+    if (d[0] > d[1]) { s.countIo(IOOBJECT_RELATION, c, IOOP_HIT, d[0] - d[1], 0, 0); }
+    if (d[2] > d[3]) { s.countIo(IOOBJECT_RELATION, c, IOOP_READ, d[2] - d[3], (d[2] - d[3]) * BLCKSZ, d[4]); }
+    if (d[6] > d[7]) { s.countIo(IOOBJECT_RELATION, c, IOOP_EXTEND, d[6] - d[7], (d[8] - d[9]) * BLCKSZ, 0); }
+    if (d[1] > 0) { s.countIo(IOOBJECT_TEMP_RELATION, IOCONTEXT_NORMAL, IOOP_HIT, d[1], 0, 0); }
+    if (d[3] > 0) { s.countIo(IOOBJECT_TEMP_RELATION, IOCONTEXT_NORMAL, IOOP_READ, d[3], d[3] * BLCKSZ, d[5]); }
+    if (d[7] > 0) { s.countIo(IOOBJECT_TEMP_RELATION, IOCONTEXT_NORMAL, IOOP_EXTEND, d[7], d[9] * BLCKSZ, 0); }
+}
+
+## The relation's block I/O from here on belongs to `context` (IOCONTEXT_*); the previous one.
+pub safe func setIoContext(context: int): int {
+    var s = pgstatSession();
+    let was = s.ioContext;
+    if (was != context) {
+        collectPool();
+        s.ioContext = context;
+    }
+    return was;
 }
 
 ## The last pin of a buffer is gone.

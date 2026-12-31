@@ -66,6 +66,7 @@ FAMILIES = [
              "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "mcxtfuncs", "pg_upgrade_support", "backend.libpq.be_fsstubs",
              "dbsize", "dbsize_database", "collation_version", "backend.catalog.catalog_funcs", "xid8funcs", "tablespace_funcs", "tid_fmgr", "genfile", "hbafuncs",
              "backend.utils.misc.pg_controldata", "backend.utils.misc.pg_config",
+             "pgstatfuncs", "pgstatfuncs_activity", "visibility", "backend.replication.stat_funcs",
              "backend.utils.activity.wait_event_funcs", "backend.libpq.port_info",
              "backend.access.transam.commit_ts", "backend.access.transam.rmgr", "backend.backup.walsummary",
              "backend.commands.extension_fmgr", "backend.replication.slotfuncs",
