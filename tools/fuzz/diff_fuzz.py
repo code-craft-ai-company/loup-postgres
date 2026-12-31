@@ -20,6 +20,7 @@ rolled back), srf (set-returning functions, ROWS FROM, ordinality), json (SQL/JS
 constraints and indexes, changed by ALTER TABLE, with \\d of the result), pl (PL/pgSQL blocks), fn (SQL functions and
 prepared statements), trig (triggers, updatable views, row security), part (partitioned tables), sess (cursors,
 savepoints, sequences, prepared statements, settings), nest (derived tables with column aliases, their plans and views),
+qid (query identifiers of the other kinds' queries),
 type (enums, domains, composite and range types).
 """
 import argparse
@@ -1082,6 +1083,16 @@ class Gen:
 HEAD = "\\set VERBOSITY verbose\nset statement_timeout = '20s';\nset timezone = 'America/Los_Angeles';\n"
 
 
+def query_id_query(g, n):
+    """EXPLAIN of a query of another kind, for its query identifier alone (`only_ids`)."""
+    make = [g.query, g.expr_query, g.srf_query, g.json_query, g.poly_query, g.nest_query][n % 6]
+    return "set compute_query_id = on;\nexplain (verbose, costs off) " + make().lstrip()
+
+
+def only_ids(s):
+    return "".join(l + "\n" for l in s.splitlines() if "Query Identifier:" in l or "ERROR:" in l)
+
+
 def sections(out):
     parts = re.split(r"^#q (\d+)\n", out, flags=re.M)
     return {int(parts[i]): parts[i + 1] for i in range(1, len(parts) - 1, 2)}
@@ -1103,7 +1114,7 @@ def main():
     p.add_argument("--queries", type=int, default=1000)
     p.add_argument("--batch", type=int, default=100)
     p.add_argument("--db", default="postgres")
-    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly,ddl,pl,fn,trig,part,sess,nest,type")
+    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly,ddl,pl,fn,trig,part,sess,nest,type,qid")
     p.add_argument("--out")
     p.add_argument("--no-ordered-sets", action="store_true", help="no ordered-set aggregates")
     p.add_argument("--print", action="store_true", dest="show")
@@ -1111,7 +1122,7 @@ def main():
     ref, our = Run(a.refhost, a.refport, a.db), Run(a.host, a.port, a.db)
     cat = Catalog(ref)
     kinds = a.kind.split(",")
-    if set(kinds) & {"query", "dml", "srf", "json", "poly", "pl", "fn", "trig", "part", "sess", "nest"}:
+    if set(kinds) & {"query", "dml", "srf", "json", "poly", "pl", "fn", "trig", "part", "sess", "nest", "qid"}:
         for s in (ref, our):
             t = s.out(table_script())
             if "ERROR" in t:
@@ -1123,7 +1134,8 @@ def main():
         qs.append({"expr": g.expr_query, "query": g.query, "input": g.input_query, "dml": g.dml_query,
                    "srf": g.srf_query, "json": g.json_query, "poly": g.poly_query, "ddl": g.ddl_query,
                    "pl": g.pl_query, "fn": g.fn_query, "trig": g.trig_query, "part": g.part_query,
-                   "sess": g.sess_query, "nest": g.nest_query, "type": g.type_query}[k]())
+                   "sess": g.sess_query, "nest": g.nest_query, "type": g.type_query,
+                   "qid": lambda: query_id_query(g, n // len(kinds))}[k]())
     if a.show:
         for n, q in enumerate(qs):
             print("%d: %s;" % (n, q))
@@ -1141,6 +1153,8 @@ def main():
         for n in range(lo, min(lo + a.batch, len(qs))):
             u, v = x.get(n, "(no answer)\n"), y.get(n, "(no answer)\n")
             errors += "ERROR:" in u
+            if qs[n].startswith("set compute_query_id"):
+                u, v = only_ids(u), only_ids(v)
             if u == v:
                 continue
             if sorted(u.splitlines()) == sorted(v.splitlines()):
