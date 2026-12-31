@@ -1,4 +1,4 @@
-# Eight common shapes that kept memory natively (found on 1.36.3, fixed on the loup branch of this project)
+# Nine common shapes that kept memory natively (found on 1.36.3, fixed on the loup branch of this project)
 
 Each one leaked 30 to 350 bytes per statement of the server. All were found by `lk1`-style runs (3,000 executions of one
 statement, growth of the resident size) and then made again in a program of ten lines.
@@ -12,6 +12,7 @@ statement, growth of the resident size) and then made again in a program of ten 
 | `g(o!)` where `o` is a `var o: string?` assigned in an inner block | the string | open | fixed |
 | `match mk() { Some(b) => { ... b[0] ... } }` over an `Option[list]` | the list | open | was never affected |
 | `return Row(v = f1(v0))` where the answer comes up a chain of more than three functions, each written before the one it calls | the enum `v0` and all it holds | fixed | fixed (test `memory/answer_long_chain`) |
+| an answer built of the bytes `b[i]` of an enum's `bytes` payload (`match d { Bytes(b) => ... }`) | the enum | fixed | fixed (test `memory/bytes_payload_answer`) |
 | `es.cur = Some(e)` where `cur` is a class field of type `S?` and `S` a struct with strings; a class field of type `S` | the struct and its strings, at each write and at the object's end | open | open |
 
 Without the fix: bind the value first (`let q = mk(); if (a == q)`, `let s = o!; g(s)`), and

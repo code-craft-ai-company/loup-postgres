@@ -97,8 +97,8 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   ordered-set aggregates (14o), plans that differ because the fuzz tables are bloated, and one NOTICE: upstream analyses a
   SQL function's body once per session, ours analysed it at every new call site, so a parse-time NOTICE came again (fixed
   in dca467f).
-- Seeds 131 and 268 of kind `ddl` stay different: upstream's CREATE INDEX folds the expressions of the table's extended
-  statistics (plan_create_index_workers) and raises their error, ours does not look at them there.
+- Seeds 131 and 268 of kind `ddl`: CREATE INDEX folds the expressions of the table's extended statistics as upstream's
+  plan_create_index_workers does (`checkIndexBuildStatistics`).
 
 ## After b63 (2026-12-30)
 - Notices, warnings and infos carry the CONTEXT of the SQL and PL/pgSQL functions they come from, also while a function is
@@ -120,3 +120,13 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   could not be read any more (the relcache kept the old columns, RemoveAttributeById now changes the pg_class row);
   `to_jsonb` of a domain over date read the day number as a timestamp; GREATEST and LEAST of a domain found no
   comparison function; the constant part of a domain's CHECK is folded, and fails, when the domain is first looked at.
+
+## After b66 (2026-12-31)
+- Toolchain: Loup's `main` of this day (1.36.3) with one more fix (a `bytes` payload is a list of numbers): a statement
+  with a row value kept 130 to 820 bytes, now none.
+- `tools/fuzz/proto_fuzz.py` compares reply streams of damaged startup packets and message sequences. About 3,000 runs:
+  what it found is in 6b2b581; what stays different is COPY (14p).
+- A server without a data directory kept the WAL records of logical decoding for ever and copied them for every row;
+  a failed WAL write is a PANIC at once, not at commit.
+- All contrib suites on b66: as before, pg_plan_advice's `syntax` passes now.
+- All 71 wire case files on b67: no difference but the reference's leftovers, OIDs, and 14o/14p/14q's functions.
