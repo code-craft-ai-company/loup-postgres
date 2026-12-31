@@ -142,3 +142,8 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
 - System catalogs' TOAST tables grow with long comments and function bodies (test_decoding/rewrite reads their size).
 - Contrib suites with `-D` on b70: what differs is 14o, 14p and 14q's, but for pg_stat_statements/parallel (a query
   runs without worker processes, so their counts are not there).
+- b73 (57f8c2e): regress unchanged, isolation 135 of 139 (the same four), recovery TAP 25 of 58, each other one on the
+  list above. A standby without a stream kept the WAL segment open that `restore_command` had replaced meanwhile, fixed.
+- 114 unit files were run one by one, all pass now. The failures were outdated expectations or setups, but for the
+  standby's segment.
+- E17.7 again on b72: about 5,000 scripts and 600 message sequences; only ordered-set aggregates (14o) differ.
