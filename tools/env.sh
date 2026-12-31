@@ -1,7 +1,7 @@
 # Source this file: `. tools/env.sh`
-# Puts the project's pinned Loup toolchain (Loup's main at tools/toolchain-commit, after 1.36.2: block loops,
+# Puts the project's pinned Loup toolchain (Loup's main at tools/toolchain-commit, after 1.36.3: block loops,
 # incremental native builds; tools/build_toolchain.sh makes it) first on PATH. It is looked for in $LOUP_HOME, ~/.loup.
-LOUP_PG_LOUP_VERSION="1.36.2"
+LOUP_PG_LOUP_VERSION="1.36.3"
 LOUP_HOME="${LOUP_HOME:-$HOME/.loup}"
 export PATH="$LOUP_HOME/bin:$PATH"
 if ! loup --version 2>/dev/null | grep -q "^loup ${LOUP_PG_LOUP_VERSION} "; then
