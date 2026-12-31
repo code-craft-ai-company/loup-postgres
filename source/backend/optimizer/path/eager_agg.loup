@@ -1,0 +1,733 @@
+@mode(host.dual)
+
+# Eager aggregation: a partial aggregate below a join, when the grouping keys of the query and the join's columns can
+# group the rows of one side already. Each relation that can be aggregated early gets a "grouped" companion relation.
+# Upstream: setup_eager_aggregation of src/backend/optimizer/plan/initsplan.c, build_simple_grouped_rel and
+# create_rel_agg_info of util/relnode.c, generate_grouped_paths of path/allpaths.c,
+# add_child_rel_pathkey_equivalences of path/equivclass.c. (The grouped join relations are made in path/joinrels.loup.)
+
+from backend.nodes.nodes import (Node, NodeList, Bitmapset);
+from backend.nodes.list import (listCells);
+from backend.nodes.copyfuncs import (copyObject);
+from backend.nodes.equalfuncs import (equal);
+from backend.nodes.bitmapset import (bms_add_member, bms_add_members, bms_copy, bms_difference, bms_equal,
+    bms_is_member, bms_is_subset, bms_members, bms_membership, bms_next_member, bms_nonempty_difference, bms_overlap);
+from backend.nodes.generated.nodetags import (T_Aggref, T_GroupingFunc, T_PlaceHolderVar, T_Var);
+from backend.nodes.generated.node_enums import (AGG_HASHED, AGG_SORTED, AGGSPLIT_INITIAL_SERIAL, JOIN_ANTI,
+    JOIN_SEMI, RELOPT_OTHER_JOINREL, RELOPT_OTHER_MEMBER_REL, RELOPT_OTHER_UPPER_REL);
+from backend.nodes.generated.parsenodes import (RangeTblEntry, SortGroupClause);
+from backend.nodes.generated.pathnodes import (AggClauseInfo, AggTransInfo, EquivalenceClass, EquivalenceMember,
+    GroupingExprInfo, Path, PathKey, PathTarget, RelAggInfo, RelOptInfo, SpecialJoinInfo);
+from backend.nodes.generated.primnodes import (Aggref, TargetEntry, Var);
+from backend.catalog.pg_constraint import (check_functional_grouping);
+from backend.parser.parse_oper import (GetDefaultOpClass, SortGroupOperators, get_sort_group_operators);
+from backend.utils.adt.pg_locale import (localeOfCollation);
+from backend.utils.adt.selfuncs_groups import (estimate_num_groups);
+from backend.utils.cache.lsyscache import (get_opclass_family, get_opclass_input_type, get_opfamily_proc);
+from backend.utils.fmgroids import (F_BTVARSTREQUALIMAGE);
+from backend.optimizer.util.optnodes import (asList, exprCollation, exprType, nodeList, planError);
+from backend.optimizer.util.plancore import (PRoot, asPath, asTarget, create_empty_pathtarget, pathCells);
+from backend.optimizer.util.clauses import (contain_volatile_functions, planner_parse_state);
+from backend.optimizer.util.constfold import (get_func_leakproof);
+from backend.optimizer.util.vars import (pull_var_clause, pull_varnos, PVC_INCLUDE_AGGREGATES, PVC_RECURSE_AGGREGATES,
+    PVC_RECURSE_PLACEHOLDERS, PVC_RECURSE_WINDOWFUNCS);
+from backend.optimizer.util.tlist import (add_column_to_pathtarget, add_new_column_to_pathtarget,
+    get_sortgroupclause_tle, make_tlist_from_pathtarget);
+from backend.optimizer.util.lsys import (get_mergejoin_opfamilies, get_opfamily_member_for_cmptype,
+    get_ordering_op_properties, COMPARE_EQ);
+from backend.optimizer.util.relnode import (find_base_rel, find_base_rel_noerr);
+from backend.optimizer.util.joinrel_part import (adjust_appendrel_attrs_multilevel_join, adjust_child_relids_n,
+    appinfoLevels);
+from backend.optimizer.util.inherit import (mark_dummy_rel);
+from backend.optimizer.util.pathnode import (add_path, create_incremental_sort_path, create_projection_path,
+    create_sort_path, is_dummy_rel, set_cheapest);
+from backend.optimizer.util.pathnode_gather import (add_partial_path);
+from backend.optimizer.path.costsize import (AggClauseCosts, set_pathtarget_cost_width);
+from backend.optimizer.path.equivclass import (add_child_eq_member, asEC, emsOf, emsWithChildren,
+    get_eclass_for_sort_expr);
+from backend.optimizer.path.pathkeys import (make_pathkeys_for_sortclauses, pathkeys_count_contained_in, pks);
+from backend.optimizer.plan.distribute import (oidList);
+from backend.optimizer.plan.grouping import (create_agg_path, grouping_is_hashable, grouping_is_sortable);
+from backend.optimizer.plan.partial_agg import (mark_partial_aggref);
+from backend.optimizer.plan.uniquepaths import (copyRelOptInfo);
+from backend.optimizer.prep.prepagg import (get_agg_clause_costs);
+
+const BTREE_AM_OID: int = 403;
+const BTEQUALIMAGE_PROC: int = 4;
+const BMS_MULTIPLE: int = 2;
+
+func asNode(l: NodeList?): Node? {
+    match (l) {
+        Some(x) => {
+            let n: Node = x;
+            return Some(n);
+        }
+        None => { return None; }
+    }
+}
+
+func isMember(l: list[Node?], e: Node?): bool {
+    for (x in l) { if (equal(x, e)) { return true; } }
+    return false;
+}
+
+## IS_OTHER_REL(rel).
+pub func isOtherRelation(rel: RelOptInfo): bool {
+    return rel.reloptkind == RELOPT_OTHER_MEMBER_REL or rel.reloptkind == RELOPT_OTHER_JOINREL
+        or rel.reloptkind == RELOPT_OTHER_UPPER_REL;
+}
+
+## The grouped companion of a relation (rel->grouped_rel).
+pub func groupedRelOf(rel: RelOptInfo): RelOptInfo? {
+    match (rel.grouped_rel) {
+        Some(g) => {
+            let r: RelOptInfo = g as RelOptInfo;
+            return Some(r);
+        }
+        None => { return None; }
+    }
+}
+
+## grouped_rel->agg_info.
+pub func aggInfoOf(grouped_rel: RelOptInfo): RelAggInfo {
+    let i: RelAggInfo = grouped_rel.agg_info! as RelAggInfo;
+    return i;
+}
+
+## Whether eager aggregation is under consideration at all.
+pub func eagerAggregationOn(root: PRoot): bool {
+    return root.agg_clause_list != None and root.group_expr_list != None;
+}
+
+# ---------------------------------------------------------------- setup (initsplan.c)
+
+## setup_eager_aggregation(root): find out whether the query allows it, and collect its aggregates and grouping
+## expressions.
+pub safe func setup_eager_aggregation(root: PRoot): void {
+    # Don't apply eager aggregation if disabled by user.
+    if (not root.env.settings.enable_eager_aggregate) { return; }
+    # Don't apply eager aggregation if there are no available GROUP BY clauses, with grouping sets, or with DISTINCT /
+    # ORDER BY aggregates.
+    if (root.processed_groupClause == None or root.q.groupingSets != None or root.numOrderedAggs > 0) { return; }
+    # If there are any aggregates that do not support partial mode, or any partial aggregates that are
+    # non-serializable, do not apply eager aggregation.
+    if (root.hasNonPartialAggs or root.hasNonSerialAggs) { return; }
+    # We don't try to apply eager aggregation if there are set-returning functions in targetlist.
+    if (root.q.hasTargetSRFs) { return; }
+    # Eager aggregation only makes sense if there are multiple base rels in the query.
+    if (bms_membership(root.all_baserels) != BMS_MULTIPLE) { return; }
+    # Don't apply eager aggregation if any aggregate poses a risk of excessive memory usage during partial
+    # aggregation (is_partial_agg_memory_risky).
+    for (e in listCells(root.aggtransinfos)) {
+        let ti: AggTransInfo = e! as AggTransInfo;
+        if (ti.aggtransspace < 0) { return; }
+    }
+    # Collect aggregate expressions and plain Vars that appear in the targetlist and havingQual.
+    create_agg_clause_infos(root);
+    if (root.agg_clause_list == None) { return; }
+    # Collect grouping expressions that appear in grouping clauses.
+    create_grouping_expr_infos(root);
+}
+
+## create_agg_clause_infos(root).
+safe func create_agg_clause_infos(root0: PRoot): void {
+    var root = root0;
+    var exprs = pull_var_clause(asNode(root.processed_tlist), PVC_INCLUDE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS |
+        PVC_RECURSE_PLACEHOLDERS);
+    # Aggregates and Vars contained in the HAVING clause need the same treatment as those in the target list.
+    if (root.q.havingQual != None) {
+        for (e in pull_var_clause(root.q.havingQual, PVC_INCLUDE_AGGREGATES | PVC_RECURSE_PLACEHOLDERS)) {
+            exprs.push(e);
+        }
+    }
+    var agg_clauses: list[Node?] = [];
+    var tlist_vars: list[Node?] = [];
+    var aggregate_relids: Bitmapset? = None;
+    for (e in exprs) {
+        let n: Node = e!;
+        # For now we don't try to support GROUPING() expressions.
+        if (n.tag == T_GroupingFunc) { return; }
+        # Collect plain Vars for future reference
+        if (n.tag == T_Var) {
+            if (not isMember(tlist_vars, e)) { tlist_vars.push(e); }
+            continue;
+        }
+        let aggref: Aggref = n as Aggref;
+        # We cannot push down aggregates that contain volatile functions, nor, when there are securityQuals, ones
+        # whose function is not leakproof.
+        if (contain_volatile_functions(root.env, e)) { return; }
+        if (root.qual_security_level > 0 and not get_func_leakproof(root.env.cache, aggref.aggfnoid)) { return; }
+        let agg_eval_at = pull_varnos(Some(root), e);
+        # If all base relations in the query are referenced by aggregate functions, then eager aggregation is not
+        # applicable.
+        aggregate_relids = bms_add_members(aggregate_relids, agg_eval_at);
+        if (bms_is_subset(root.all_baserels, aggregate_relids)) { return; }
+        var info = AggClauseInfo();
+        info.aggref = e;
+        info.agg_eval_at = agg_eval_at;
+        let infoNode: Node = info;
+        if (not isMember(agg_clauses, Some(infoNode))) { agg_clauses.push(Some(infoNode)); }
+    }
+    root.agg_clause_list = nodeList(agg_clauses);
+    root.tlist_vars = nodeList(tlist_vars);
+}
+
+## Whether equal values of the expression's type and collation are always the same bytes, as its default btree operator
+## class says: then rows that a join treats as equal fall into one group too.
+safe func equalIsImage(root: PRoot, expr: Node?): bool {
+    let cache = root.env.cache;
+    let opclass = GetDefaultOpClass(planner_parse_state(cache), exprType(expr), BTREE_AM_OID);
+    if (opclass == 0) { return false; }
+    let opfamily = get_opclass_family(cache, opclass);
+    let opcintype = get_opclass_input_type(cache, opclass);
+    if (opfamily == 0 or opcintype == 0) { return false; }
+    let proc = get_opfamily_proc(cache, opfamily, opcintype, opcintype, BTEQUALIMAGE_PROC);
+    if (proc == 0) { return false; }
+    if (proc == F_BTVARSTREQUALIMAGE) {
+        let loc = localeOfCollation(exprCollation(expr));
+        return loc.deterministic;
+    }
+    return true;
+}
+
+## create_grouping_expr_infos(root).
+safe func create_grouping_expr_infos(root0: PRoot): void {
+    var root = root0;
+    var infos: list[Node?] = [];
+    for (e in listCells(root.processed_groupClause)) {
+        let sgc: SortGroupClause = e! as SortGroupClause;
+        let tle = get_sortgroupclause_tle(sgc, root.processed_tlist);
+        # For now we only support plain Vars as grouping expressions.
+        let expr = tle.expr;
+        let en: Node = expr!;
+        if (en.tag != T_Var) { return; }
+        # Eager aggregation is only possible if equality implies image equality for each grouping key.
+        if (not equalIsImage(root, expr)) { return; }
+        var info = GroupingExprInfo();
+        info.expr = copyObject(expr);
+        info.sortgroupref = tle.ressortgroupref;
+        match (get_eclass_for_sortgroupclause(root, sgc, expr)) {
+            Some(ec) => {
+                let ecn: Node = ec;
+                info.ec = Some(ecn);
+            }
+            None => { }
+        }
+        let infoNode: Node = info;
+        infos.push(Some(infoNode));
+    }
+    root.group_expr_list = nodeList(infos);
+}
+
+## get_eclass_for_sortgroupclause(root, sgc, expr): the equivalence class of a grouping expression, if there is one.
+safe func get_eclass_for_sortgroupclause(root: PRoot, sgc: SortGroupClause, expr: Node?): EquivalenceClass? {
+    # Punt if the group clause is not sortable
+    if (sgc.sortop == 0) { return None; }
+    let cache = root.env.cache;
+    let props = get_ordering_op_properties(cache, sgc.sortop);
+    if (props == None) {
+        throw planError("operator " + sgc.sortop.to_string() + " is not a valid ordering operator", "initsplan.c", 986,
+            "get_eclass_for_sortgroupclause");
+    }
+    let p: list[int] = props!;
+    let opfamily = p[0];
+    let opcintype = p[1];
+    let equality_op = get_opfamily_member_for_cmptype(cache, opfamily, opcintype, opcintype, COMPARE_EQ);
+    if (equality_op == 0) {
+        throw planError("missing operator " + COMPARE_EQ.to_string() + "(" + opcintype.to_string() + "," +
+            opcintype.to_string() + ") in opfamily " + opfamily.to_string(), "initsplan.c", 1003,
+            "get_eclass_for_sortgroupclause");
+    }
+    let fams = get_mergejoin_opfamilies(cache, equality_op);
+    if (fams.length() == 0) {
+        throw planError("could not find opfamilies for equality operator " + equality_op.to_string(), "initsplan.c",
+            1007, "get_eclass_for_sortgroupclause");
+    }
+    let famList = oidList(fams);
+    return get_eclass_for_sort_expr(root, expr, famList, opcintype, exprCollation(expr), sgc.tleSortGroupRef, None,
+        false);
+}
+
+# ---------------------------------------------------------------- grouped relations (relnode.c)
+
+## setup_simple_grouped_rels(root): the grouped relations of the base relations and their members.
+pub safe func setup_simple_grouped_rels(root: PRoot): void {
+    if (not eagerAggregationOn(root)) { return; }
+    for (var rti = 1; rti < root.rels.length(); rti = rti + 1) {
+        match (root.rels[rti]) {
+            Some(rel) => { build_simple_grouped_rel(root, rel); }
+            None => { }
+        }
+    }
+}
+
+## build_simple_grouped_rel(root, rel).
+safe func build_simple_grouped_rel(root: PRoot, rel0: RelOptInfo): void {
+    var rel = rel0;
+    # We should have available aggregate expressions and grouping expressions, otherwise we cannot reach here.
+    if (is_dummy_rel(rel)) { return; }
+    # Prepare the information needed to create grouped paths for this simple relation.
+    match (create_rel_agg_info(root, rel, true)) {
+        Some(info0) => {
+            # If grouped paths for the given simple relation are not considered useful, skip building it.
+            if (not info0.agg_useful) { return; }
+            var info = info0;
+            # Track the set of relids at which partial aggregation is applied.
+            info.apply_agg_at = bms_copy(rel.relids);
+            var grouped_rel = build_grouped_rel(rel);
+            grouped_rel.reltarget = info.target;
+            grouped_rel.rows = info.grouped_rows;
+            let infoNode: Node = info;
+            grouped_rel.agg_info = Some(infoNode);
+            let gn: Node = grouped_rel;
+            rel.grouped_rel = Some(gn);
+        }
+        None => { }
+    }
+}
+
+## build_grouped_rel(root, rel): a copy of the relation without its paths and partitioning, for its grouped paths.
+pub safe func build_grouped_rel(rel: RelOptInfo): RelOptInfo {
+    var g = copyRelOptInfo(rel);
+    # Clear path info
+    g.pathlist = None;
+    g.ppilist = None;
+    g.partial_pathlist = None;
+    g.cheapest_startup_path = None;
+    g.cheapest_total_path = None;
+    g.cheapest_parameterized_paths = None;
+    # Clear partition info
+    g.part_scheme = None;
+    g.nparts = -1;
+    g.boundinfo = None;
+    g.partbounds_merged = false;
+    g.partition_qual = None;
+    g.part_rels = None;
+    g.live_parts = None;
+    g.all_partrels = None;
+    g.partexprs = None;
+    g.nullable_partexprs = None;
+    g.consider_partitionwise_join = false;
+    # Clear FDW-related info
+    g.serverid = 0;
+    g.fdwroutine = None;
+    g.fdw_private = None;
+    g.rows = 0.0;
+    return g;
+}
+
+safe func adjustedList(root: PRoot, l: NodeList?, rel: RelOptInfo): NodeList? {
+    let n = asNode(l);
+    let a = adjust_appendrel_attrs_multilevel_join(root, n, rel.relids, rel.top_parent_relids);
+    return asList(a);
+}
+
+safe func adjustedTarget(root: PRoot, n: Node?, rel: RelOptInfo): Node? {
+    let t: PathTarget = n! as PathTarget;
+    var out = PathTarget();
+    out.exprs = adjustedList(root, t.exprs, rel);
+    out.sortgrouprefs = t.sortgrouprefs;
+    out.cost = t.cost;
+    out.width = t.width;
+    out.has_volatile_expr = t.has_volatile_expr;
+    let r: Node = out;
+    return Some(r);
+}
+
+## The estimates of a RelAggInfo: the number of groups, and whether they are few enough to be worth it.
+safe func estimateGroupedRows(root: PRoot, info0: RelAggInfo, rel: RelOptInfo): void {
+    var info = info0;
+    info.grouped_rows = estimate_num_groups(root, info.group_exprs, rel.rows, None);
+    info.agg_useful = rel.rows / info.grouped_rows >= root.env.settings.min_eager_agg_group_size;
+}
+
+## create_rel_agg_info(root, rel, calculate_grouped_rows): what is needed to create grouped paths for the relation
+## (None: it cannot be grouped here).
+pub safe func create_rel_agg_info(root: PRoot, rel: RelOptInfo, calculate_grouped_rows: bool): RelAggInfo? {
+    # If this is a child rel, the grouped rel for its parent rel must have been created if it can. So we can just use
+    # parent's RelAggInfo if there is one, with appropriate variable substitutions.
+    if (isOtherRelation(rel)) {
+        let top: RelOptInfo = rel.top_parent! as RelOptInfo;
+        match (groupedRelOf(top)) {
+            Some(tg) => {
+                let src = aggInfoOf(tg);
+                var info = RelAggInfo();
+                info.target = adjustedTarget(root, src.target, rel);
+                info.agg_input = adjustedTarget(root, src.agg_input, rel);
+                info.group_clauses = src.group_clauses;
+                info.group_exprs = adjustedList(root, src.group_exprs, rel);
+                info.grouped_rows = src.grouped_rows;
+                info.agg_useful = src.agg_useful;
+                if (calculate_grouped_rows) { estimateGroupedRows(root, info, rel); }
+                return Some(info);
+            }
+            None => { return None; }
+        }
+    }
+    # Check if it's possible to produce grouped paths for this relation.
+    if (not eager_aggregation_possible_for_relation(root, rel)) { return None; }
+    # Create targets for the grouped paths and for the input paths of the grouped paths.
+    let target = create_empty_pathtarget();
+    let agg_input = create_empty_pathtarget();
+    var clauses: list[Node?] = [];
+    var exprs: list[Node?] = [];
+    if (not init_grouping_targets(root, rel, target, agg_input, edits: clauses, edits: exprs)) { return None; }
+    # Eager aggregation is not applicable if there are no available grouping expressions.
+    if (clauses.length() == 0) { return None; }
+    # Add aggregates to the grouping target.
+    for (e in listCells(root.agg_clause_list)) {
+        let ac: AggClauseInfo = e! as AggClauseInfo;
+        let c = copyObject(ac.aggref);
+        let aggref: Aggref = c! as Aggref;
+        mark_partial_aggref(aggref, AGGSPLIT_INITIAL_SERIAL);
+        add_column_to_pathtarget(target, c, 0);
+    }
+    # Set the estimated eval cost and output width for both targets
+    set_pathtarget_cost_width(root, target);
+    set_pathtarget_cost_width(root, agg_input);
+    var info = RelAggInfo();
+    let tn: Node = target;
+    let an: Node = agg_input;
+    info.target = Some(tn);
+    info.agg_input = Some(an);
+    info.group_clauses = nodeList(clauses);
+    info.group_exprs = nodeList(exprs);
+    if (calculate_grouped_rows) { estimateGroupedRows(root, info, rel); }
+    return Some(info);
+}
+
+## eager_aggregation_possible_for_relation(root, rel).
+safe func eager_aggregation_possible_for_relation(root: PRoot, rel: RelOptInfo): bool {
+    # Check to see if the given relation is in the nullable side of an outer join.
+    for (cur in bms_members(rel.relids)) {
+        match (find_base_rel_noerr(root, cur)) {
+            Some(baserel) => { if (not bms_is_subset(baserel.nulling_relids, rel.relids)) { return false; } }
+            None => { }
+        }
+    }
+    # For similar reasons, we don't want to push partial aggregation into the nullable side of a semi or anti join.
+    for (e in listCells(root.join_info_list)) {
+        let sj: SpecialJoinInfo = e! as SpecialJoinInfo;
+        if (sj.jointype != JOIN_SEMI and sj.jointype != JOIN_ANTI) { continue; }
+        if (bms_overlap(rel.relids, sj.min_righthand) and not bms_is_subset(sj.min_lefthand, rel.relids)) {
+            return false;
+        }
+    }
+    # For now we don't try to support join clauses that contain volatile functions, or PlaceHolderVars.
+    for (e in listCells(rel.joininfo)) { if (contain_volatile_functions(root.env, e)) { return false; } }
+    for (e in listCells(asTarget(rel.reltarget).exprs)) { if (e!.tag == T_PlaceHolderVar) { return false; } }
+    # Check if all aggregate expressions can be evaluated on this relation level.
+    for (e in listCells(root.agg_clause_list)) {
+        let ac: AggClauseInfo = e! as AggClauseInfo;
+        # Give up if any aggregate requires relations other than the current one.
+        if (not bms_is_subset(ac.agg_eval_at, rel.relids)) { return false; }
+    }
+    return true;
+}
+
+func clauseByRef(root: PRoot, ref: int): Node? {
+    for (e in listCells(root.processed_groupClause)) {
+        let c: SortGroupClause = e! as SortGroupClause;
+        if (c.tleSortGroupRef == ref) { return e; }
+    }
+    throw planError("ORDER/GROUP BY expression not found in list", "tlist.c", 443, "get_sortgroupref_clause");
+}
+
+## init_grouping_targets(root, rel, target, agg_input, &group_clauses, &group_exprs): the columns of the grouped
+## relation and of its input, and the clauses to group by; false when it is not possible.
+safe func init_grouping_targets(root: PRoot, rel: RelOptInfo, target: PathTarget, agg_input: PathTarget,
+        edits clauses: list[Node?], edits exprs: list[Node?]): bool {
+    var possibly_dependent: list[Node?] = [];
+    # Identify the max sortgroupref
+    var maxRef = 0;
+    for (e in listCells(root.processed_tlist)) {
+        let tle: TargetEntry = e! as TargetEntry;
+        if (tle.ressortgroupref > maxRef) { maxRef = tle.ressortgroupref; }
+    }
+    # At this point, all Vars from this relation that are needed by upper joins or are required in the final
+    # targetlist should already be present in its reltarget.
+    for (e in listCells(asTarget(rel.reltarget).exprs)) {
+        let v: Var = e! as Var;
+        # Get the sortgroupref if the expr can act as grouping expression.
+        let ref = get_expression_sortgroupref(root, e);
+        if (ref > 0) {
+            let sgc = clauseByRef(root, ref);
+            # If the target expression can be used as a grouping key, it should be emitted by the grouped paths.
+            add_column_to_pathtarget(target, e, ref);
+            add_column_to_pathtarget(agg_input, e, ref);
+            # ... and it is used as a grouping key, once
+            if (not isMember(clauses, sgc)) {
+                clauses.push(sgc);
+                exprs.push(e);
+            }
+        } else if (is_var_needed_by_join(root, v, rel)) {
+            # The expression is needed for an upper join but is neither in the GROUP BY clause nor derivable from it.
+            # Eager aggregation is only valid if equality implies image equality for it.
+            if (not equalIsImage(root, e)) { return false; }
+            # Create the SortGroupClause.
+            let ops = get_sort_group_operators(planner_parse_state(root.env.cache), exprType(e), false, true, false);
+            maxRef = maxRef + 1;
+            var sgc = SortGroupClause();
+            sgc.tleSortGroupRef = maxRef;
+            sgc.sortop = ops.ltOpr;
+            sgc.eqop = ops.eqOpr;
+            sgc.hashable = ops.isHashable;
+            add_column_to_pathtarget(target, e, maxRef);
+            add_column_to_pathtarget(agg_input, e, maxRef);
+            let sn: Node = sgc;
+            clauses.push(Some(sn));
+            exprs.push(e);
+        } else if (is_var_in_aggref_only(root, v)) {
+            # The expression is referenced by an aggregate function pushed down to this relation and does not appear
+            # elsewhere in the targetlist or havingQual. Add it to 'agg_input' but not to 'target'.
+            add_new_column_to_pathtarget(agg_input, e);
+        } else {
+            # The expression may be functionally dependent on other expressions in the target, but we cannot verify
+            # this until all target expressions have been constructed.
+            possibly_dependent.push(e);
+        }
+    }
+    # Now we can verify whether an expression is functionally dependent on others.
+    for (e in possibly_dependent) {
+        let v: Var = e! as Var;
+        let rte: RangeTblEntry = root.rtes[v.varno]!;
+        var grouped: list[int] = [];
+        for (t in listCells(target.exprs)) {
+            let tn: Node = t!;
+            if (tn.tag != T_Var) { continue; }
+            let tv: Var = tn as Var;
+            if (tv.varno == v.varno and tv.varlevelsup == v.varlevelsup) { grouped.push(tv.varattno); }
+        }
+        if (rte.relid == 0 or check_functional_grouping(root.env.cache, rte.relid, grouped) == 0) {
+            # We may arrive here with a grouping expression that is proven redundant by EquivalenceClass processing,
+            # such as 't1.a' in a query with "where t1.a = 1 group by t1.a": the planner gives up then.
+            return false;
+        }
+        # The expression is functionally dependent on other target expressions
+        add_new_column_to_pathtarget(target, e);
+        add_new_column_to_pathtarget(agg_input, e);
+    }
+    return true;
+}
+
+## is_var_in_aggref_only(root, var): the Var is used by an aggregate and nowhere else in the target list or HAVING.
+safe func is_var_in_aggref_only(root: PRoot, v: Var): bool {
+    let vn: Node = v;
+    # Search the list of aggregate expressions for the Var.
+    var found = false;
+    for (e in listCells(root.agg_clause_list)) {
+        let ac: AggClauseInfo = e! as AggClauseInfo;
+        if (not bms_is_member(v.varno, ac.agg_eval_at)) { continue; }
+        let vars = pull_var_clause(ac.aggref, PVC_RECURSE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS |
+            PVC_RECURSE_PLACEHOLDERS);
+        if (isMember(vars, Some(vn))) {
+            found = true;
+            break;
+        }
+    }
+    return found and not isMember(listCells(root.tlist_vars), Some(vn));
+}
+
+## is_var_needed_by_join(root, var, rel): a join above the relation needs the Var.
+func is_var_needed_by_join(root: PRoot, v: Var, rel: RelOptInfo): bool {
+    # Note that when checking if the Var is needed by joins above, we want to exclude cases where the Var is only
+    # needed in the final targetlist. So include "relation 0" in the check.
+    let relids = bms_add_member(rel.relids, 0);
+    let baserel = find_base_rel(root, v.varno);
+    let needed = root.attrNeeded[v.varno][v.varattno - baserel.min_attr];
+    return bms_nonempty_difference(needed, Some(relids));
+}
+
+## get_expression_sortgroupref(root, expr): the sortgroupref of the grouping clause that the Var stands for, itself or
+## through an equivalence class; 0 for none.
+func get_expression_sortgroupref(root: PRoot, expr: Node?): int {
+    let v: Var = expr! as Var;
+    for (e in listCells(root.group_expr_list)) {
+        let ge: GroupingExprInfo = e! as GroupingExprInfo;
+        # The given expression is one of the grouping expressions.
+        if (equal(expr, ge.expr)) { return ge.sortgroupref; }
+        # If we have found EC for the grouping expression, check whether the expression is in it.
+        if (ge.ec == None) { continue; }
+        let ec: EquivalenceClass = ge.ec! as EquivalenceClass;
+        if (not bms_is_member(v.varno, ec.ec_relids)) { continue; }
+        if (exprType(expr) != exprType(ge.expr)) { continue; }
+        for (em in emsOf(ec)) { if (equal(expr, em.em_expr)) { return ge.sortgroupref; } }
+    }
+    return 0;
+}
+
+# ---------------------------------------------------------------- grouped paths (allpaths.c)
+
+## What each grouped path of generate_grouped_paths is made with.
+class GroupedPathMaker {
+    pub let root: PRoot;
+    pub let grouped_rel: RelOptInfo;
+    pub let info: RelAggInfo;
+    pub let costs: AggClauseCosts;
+    pub let pathkeys: NodeList?;
+
+    pub func constructor(root: PRoot, grouped_rel: RelOptInfo, info: RelAggInfo, costs: AggClauseCosts,
+            pathkeys: NodeList?) {
+        self.root = root;
+        self.grouped_rel = grouped_rel;
+        self.info = info;
+        self.costs = costs;
+        self.pathkeys = pathkeys;
+    }
+
+    ## The path whose rows are to be grouped, with the columns that the aggregate needs.
+    safe func input(path: Path): Path {
+        let p = create_projection_path(self.root, self.grouped_rel, path, asTarget(self.info.agg_input));
+        return p;
+    }
+
+    safe func agg(input: Path, strategy: int, numGroups: float): Path {
+        let costs = self.costs;
+        let p = create_agg_path(self.root, self.grouped_rel, input, asTarget(self.info.target), strategy,
+            AGGSPLIT_INITIAL_SERIAL, self.info.group_clauses, None, Some(costs), numGroups);
+        return p;
+    }
+
+    ## Sorted grouping over `path`: with a sort when it is the cheapest one, an incremental one when it can be, none
+    ## when it is in order. None: the path is of no use.
+    pub safe func sorted(path: Path, cheapest: bool, numGroups: float): Path? {
+        let root = self.root;
+        let inc = root.env.settings.enable_incremental_sort;
+        let keys = self.pathkeys;
+        let cc = pathkeys_count_contained_in(keys, path.pathkeys);
+        let is_sorted = cc[0] == 1;
+        let presorted = cc[1];
+        # Ignore if not sorted and not the cheapest, unless an incremental sort can use it
+        if (not is_sorted and not cheapest and (presorted == 0 or not inc)) { return None; }
+        # Since the path originates from a non-grouped relation that is not aware of eager aggregation, we must
+        # ensure that it provides the correct input for partial aggregation.
+        let input = self.input(path);
+        if (is_sorted) { return Some(self.agg(input, AGG_SORTED, numGroups)); }
+        # We've no need to consider both a sort and incremental sort.
+        if (presorted == 0 or not inc) {
+            let sp = create_sort_path(root, self.grouped_rel, input, keys, -1.0);
+            return Some(self.agg(sp, AGG_SORTED, numGroups));
+        }
+        let ip = create_incremental_sort_path(root, self.grouped_rel, input, keys, presorted, -1.0);
+        return Some(self.agg(ip, AGG_SORTED, numGroups));
+    }
+
+    pub safe func hashed(path: Path, numGroups: float): Path {
+        let input = self.input(path);
+        return self.agg(input, AGG_HASHED, numGroups);
+    }
+}
+
+## generate_grouped_paths(root, grouped_rel, rel): the paths of the grouped relation that aggregate the rows of `rel`.
+pub safe func generate_grouped_paths(root: PRoot, grouped_rel: RelOptInfo, rel: RelOptInfo): void {
+    if (is_dummy_rel(rel)) {
+        mark_dummy_rel(root, grouped_rel);
+        return;
+    }
+    let info = aggInfoOf(grouped_rel);
+    # We push partial aggregation only to the lowest possible level in the join tree that is deemed useful.
+    if (not bms_equal(info.apply_agg_at, rel.relids) or not info.agg_useful) { return; }
+    let agg_costs = get_agg_clause_costs(root, AGGSPLIT_INITIAL_SERIAL);
+    # Determine whether it's possible to perform sort-based implementations of grouping, and generate the pathkeys
+    # that represent the grouping requirements in that case.
+    let can_sort = grouping_is_sortable(info.group_clauses);
+    var group_pathkeys: NodeList? = None;
+    if (can_sort) {
+        # For child relations the top parent's target gives the keys
+        var top = info;
+        if (isOtherRelation(rel)) {
+            let tp: RelOptInfo = rel.top_parent! as RelOptInfo;
+            let tg: RelOptInfo = groupedRelOf(tp)!;
+            top = aggInfoOf(tg);
+        }
+        let tlist = make_tlist_from_pathtarget(asTarget(top.target));
+        group_pathkeys = make_pathkeys_for_sortclauses(root, info.group_clauses, tlist);
+        if (isOtherRelation(rel)) { add_child_rel_pathkey_equivalences(root, rel, group_pathkeys); }
+    }
+    # Determine whether we should consider hash-based implementations of grouping.
+    let can_hash = info.group_clauses != None and grouping_is_hashable(info.group_clauses);
+    let maker = GroupedPathMaker(root, grouped_rel, info, agg_costs, group_pathkeys);
+    # Consider whether we should generate partially aggregated non-partial paths, and partial ones in parallel workers
+    if (rel.pathlist != None) {
+        let cheapest = asPath(rel.cheapest_total_path);
+        let n = estimate_num_groups(root, info.group_exprs, cheapest.rows, None);
+        if (can_sort) {
+            # Use any available suitably-sorted path as input, and also consider sorting the cheapest-total path
+            for (p in pathCells(rel.pathlist)) {
+                # Since the path originates from a non-grouped relation, a parameterized one is used only when it is
+                # the cheapest.
+                let is_cheapest = p == cheapest;
+                if (p.param_info != None and not is_cheapest) { continue; }
+                match (maker.sorted(p, is_cheapest, n)) {
+                    Some(np) => { add_path(grouped_rel, np); }
+                    None => { }
+                }
+            }
+        }
+        if (can_hash) { add_path(grouped_rel, maker.hashed(cheapest, n)); }
+    }
+    let partials = pathCells(rel.partial_pathlist);
+    if (grouped_rel.consider_parallel and partials.length() > 0) {
+        let cheapest = partials[0];
+        let n = estimate_num_groups(root, info.group_exprs, cheapest.rows, None);
+        if (can_sort) {
+            for (p in partials) {
+                match (maker.sorted(p, p == cheapest, n)) {
+                    Some(np) => { add_partial_path(grouped_rel, np); }
+                    None => { }
+                }
+            }
+        }
+        if (can_hash) { add_partial_path(grouped_rel, maker.hashed(cheapest, n)); }
+    }
+}
+
+## The grouped paths of a finished relation, where it has a grouped companion (part of set_rel_pathlist,
+## standard_join_search and generate_partitionwise_join_paths).
+pub safe func set_grouped_rel_pathlist(root: PRoot, rel: RelOptInfo): void {
+    if (not eagerAggregationOn(root)) { return; }
+    match (groupedRelOf(rel)) {
+        Some(g) => {
+            generate_grouped_paths(root, g, rel);
+            set_cheapest(g);
+        }
+        None => { }
+    }
+}
+
+## add_child_rel_pathkey_equivalences(root, child_rel, pathkeys): child members of the path keys' equivalence classes
+## for the child relation, where a parent member can be computed at its parent.
+safe func add_child_rel_pathkey_equivalences(root: PRoot, child_rel: RelOptInfo, pathkeys: NodeList?): void {
+    let top = child_rel.top_parent_relids;
+    let levels = appinfoLevels(root, child_rel.relids, top);
+    for (pk in pks(pathkeys)) {
+        let ec = asEC(pk.pk_eclass);
+        # Ignore volatile ECs
+        if (ec.ec_has_volatile) { continue; }
+        for (cur in emsOf(ec)) {
+            # Consider only members that reference and can be computed at child's topmost parent rel.
+            if (cur.em_is_const or not bms_is_subset(cur.em_relids, top)) { continue; }
+            if (hasChildMember(ec, cur, child_rel)) { continue; }
+            var relids = cur.em_relids;
+            var k = levels.length() - 1;
+            while (k >= 0) {
+                let lvl = levels[k];
+                relids = adjust_child_relids_n(relids, lvl);
+                k = k - 1;
+            }
+            let child_relid = bms_next_member(bms_difference(relids, top), -1);
+            if (child_relid < 0) { continue; }
+            let child_expr = adjust_appendrel_attrs_multilevel_join(root, cur.em_expr, child_rel.relids, top);
+            add_child_eq_member(root, ec, -1, child_expr, relids, cur.em_jdomain, cur, cur.em_datatype, child_relid);
+        }
+    }
+}
+
+func hasChildMember(ec: EquivalenceClass, parent: EquivalenceMember, child_rel: RelOptInfo): bool {
+    for (em in emsWithChildren(ec, child_rel.relids)) {
+        if (em.em_parent == None) { continue; }
+        let p: EquivalenceMember = em.em_parent! as EquivalenceMember;
+        if (p == parent and bms_is_subset(em.em_relids, child_rel.relids)) { return true; }
+    }
+    return false;
+}

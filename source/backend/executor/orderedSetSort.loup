@@ -1,0 +1,235 @@
+@mode(host.dual)
+
+# The executor's half of the ordered-set aggregates (backend/utils/adt/orderedsetaggs.loup): the sort of a group's inputs.
+# Upstream: ordered_set_startup, ordered_set_shutdown, hypothetical_check_argtypes and the reading loops of
+# hypothetical_rank_common and hypothetical_dense_rank_final in src/backend/utils/adt/orderedsetaggs.c.
+
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.fmgr.datum import (Datum);
+from backend.utils.fmgr.fmgrapi import (FunctionCallInfo, FunctionCallInvoke, get_fn_expr_argtype, setArg, setArgRef);
+from backend.utils.fmgr.fmgr import (fmgr_info);
+from backend.utils.cache.syscache import (SysCache);
+from backend.utils.cache.lsyscache import (get_opcode);
+from backend.utils.adt.orderedsetaggs import (OrderedSetAgg, OrderedSetGroup);
+from backend.nodes.list import (listCells);
+from backend.nodes.nodeFuncs import (exprCollation);
+from backend.nodes.generated.primnodes import (Aggref, TargetEntry);
+from backend.nodes.generated.parsenodes import (SortGroupClause);
+from backend.executor.execnodes import (ExecCopySlot, TupleDesc, TupleTableSlot, execWorkMemSettings);
+from backend.executor.execTypes import (exprType, exprTypmod, nodeOf);
+from backend.executor.execGrouping import (TupleMatcher);
+from backend.executor.execTuplesort import (Tuplesort);
+from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
+
+const AGGKIND_NORMAL: int = 110;
+const AGGKIND_HYPOTHETICAL: int = 104;
+const Int4LessOperator: int = 97;
+const Int4EqualOperator: int = 96;
+const INT4OID: int = 23;
+
+func startupError(message: string, line: int): PgError {
+    return PgError(makeError(ERRCODE_INTERNAL_ERROR, message, "orderedsetaggs.c", line, "ordered_set_startup"));
+}
+
+## OSAPerQueryState: made once per transition state of the Agg node.
+pub class SortedSetAgg : OrderedSetAgg {
+    let cache: SysCache;
+    let aggkind: int;
+    ## rescan_needed: several aggregates read the state.
+    let rescan: bool;
+    var desc: TupleDesc;
+    var cols: list[int] = [];
+    var ops: list[int] = [];
+    var eqops: list[int] = [];
+    var colls: list[int] = [];
+    var nullsFirst: list[bool] = [];
+
+    pub func constructor(a: Aggref, cache: SysCache, isShared: bool) {
+        super();
+        self.cache = cache;
+        self.aggkind = a.aggkind;
+        self.rescan = isShared;
+        var d = TupleDesc();
+        for (c in listCells(a.args)) {
+            let te = nodeOf(c) as TargetEntry;
+            safe { d.addAttr("arg", exprType(te.expr), exprTypmod(te.expr), exprCollation(te.expr)); }
+        }
+        for (sc in listCells(a.aggorder)) {
+            let sgc = nodeOf(sc) as SortGroupClause;
+            var col = 0;
+            for (c in listCells(a.args)) {
+                let te = nodeOf(c) as TargetEntry;
+                if (te.ressortgroupref == sgc.tleSortGroupRef) { break; }
+                col = col + 1;
+            }
+            self.cols.push(col);
+            self.ops.push(sgc.sortop);
+            self.eqops.push(sgc.eqop);
+            self.colls.push(d.attcollation[col]);
+            self.nullsFirst.push(sgc.nulls_first);
+        }
+        if (a.aggkind == AGGKIND_HYPOTHETICAL) {
+            # Add an integer flag column as the last sort column
+            self.cols.push(d.natts);
+            self.ops.push(Int4LessOperator);
+            self.eqops.push(Int4EqualOperator);
+            self.colls.push(0);
+            self.nullsFirst.push(false);
+            safe { d.addAttr("flag", INT4OID, -1, 0); }
+        }
+        self.desc = d;
+    }
+
+    override pub safe modifier func startGroup(useTuples: bool): OrderedSetGroup {
+        if (self.aggkind == AGGKIND_NORMAL) {
+            throw startupError("ordered-set aggregate support function called for non-ordered-set aggregate", 146);
+        }
+        if (not useTuples and (self.cols.length() != 1 or self.aggkind == AGGKIND_HYPOTHETICAL)) {
+            throw startupError("ordered-set aggregate support function does not support multiple aggregated columns",
+                252);
+        }
+        let d = self.desc;
+        var so = Tuplesort(d);
+        so.setMemory(execWorkMemSettings()[0], self.rescan, false, not useTuples);
+        for (var k = 0; k < self.cols.length(); k = k + 1) {
+            let c = self.cols[k];
+            so.addKey(self.cache, c + 1, self.ops[k], self.colls[k], self.nullsFirst[k], not d.attbyval[c]);
+        }
+        var eqfuncs: list[int] = [];
+        for (op in self.eqops) { eqfuncs.push(get_opcode(self.cache, op)); }
+        return SortedSetGroup(so, d, self.cols, eqfuncs, self.colls);
+    }
+}
+
+## OSAPerGroupState.
+class SortedSetGroup : OrderedSetGroup {
+    var so: Tuplesort;
+    let desc: TupleDesc;
+    var slot: TupleTableSlot;
+    let cols: list[int];
+    let eqfuncs: list[int];
+    let colls: list[int];
+    var equalFc: list[FunctionCallInfo] = [];
+
+    pub func constructor(so: Tuplesort, desc: TupleDesc, cols: list[int], eqfuncs: list[int], colls: list[int]) {
+        super();
+        self.so = so;
+        self.desc = desc;
+        self.slot = TupleTableSlot(desc);
+        self.cols = cols;
+        self.eqfuncs = eqfuncs;
+        self.colls = colls;
+        self.sortColType = desc.atttypid[0];
+        self.typByVal = desc.attbyval[0];
+    }
+
+    override pub safe modifier func putDatum(edits fc: FunctionCallInfo): void {
+        self.setColumn(edits: fc, 0);
+        self.putSlotRow();
+    }
+
+    safe modifier func setColumn(edits fc: FunctionCallInfo, i: int): void {
+        var s = self.slot;
+        s.isnull[i] = fc.argnull[i + 1];
+        if (not fc.argnull[i + 1]) {
+            s.values[i] = fc.args[i + 1];
+            if (not self.desc.attbyval[i]) { s.refs[i] = fc.argref[i + 1]; }
+        }
+    }
+
+    safe modifier func putSlotRow(): void {
+        var s = self.slot;
+        s.storeVirtual();
+        self.so.putSlot(edits: s);
+    }
+
+    override pub safe modifier func putRow(edits fc: FunctionCallInfo, nargs: int, flag: int): void {
+        for (var i = 0; i < nargs; i = i + 1) { self.setColumn(edits: fc, i); }
+        if (nargs < self.desc.natts) {
+            var s = self.slot;
+            s.values[nargs] = flag;
+            s.isnull[nargs] = false;
+        }
+        self.putSlotRow();
+    }
+
+    override pub safe modifier func startReading(): void {
+        if (self.sort_done) {
+            self.so.rescan();
+            return;
+        }
+        self.so.performSort();
+        self.markSorted();
+    }
+
+    override pub safe modifier func skipRows(n: int): bool {
+        var s = self.slot;
+        return self.so.skipTuples(n, edits: s);
+    }
+
+    override pub safe modifier func nextDatum(): bool {
+        CHECK_FOR_INTERRUPTS();
+        var s = self.slot;
+        if (not self.so.getSlot(edits: s)) { return false; }
+        self.isnull = s.isnull[0];
+        self.word = s.values[0];
+        if (not self.typByVal and not s.isnull[0]) { self.ref = s.refs[0]; }
+        return true;
+    }
+
+    override pub safe modifier func equalsValue(word: int, ref: Datum, collation: int): bool {
+        if (self.equalFc.length() == 0) {
+            self.equalFc.push(FunctionCallInfo(fmgr_info(self.eqfuncs[0]), 2, collation, None, None));
+        }
+        var fc: FunctionCallInfo = self.equalFc[0];
+        if (self.typByVal) {
+            setArg(edits: fc, 0, self.word);
+            setArg(edits: fc, 1, word);
+        } else {
+            setArgRef(edits: fc, 0, self.ref);
+            setArgRef(edits: fc, 1, ref);
+        }
+        return FunctionCallInvoke(edits: fc) != 0;
+    }
+
+    override pub safe func argTypesMatch(edits fc: FunctionCallInfo, nargs: int): int {
+        # check that we have an int4 flag column
+        if (nargs + 1 != self.desc.natts or self.desc.atttypid[nargs] != INT4OID) { return 1152; }
+        # check that direct args match in type with aggregated args
+        for (var i = 0; i < nargs; i = i + 1) {
+            if (get_fn_expr_argtype(fc.flinfo, i + 1) != self.desc.atttypid[i]) { return 1160; }
+        }
+        return 0;
+    }
+
+    override pub safe modifier func rowsBeforeFlagged(nargs: int, dense: bool): int {
+        var s = self.slot;
+        var last = TupleTableSlot(self.desc);
+        var haveLast = false;
+        var matcher: list[TupleMatcher] = [];
+        let n = self.cols.length() - 1;
+        if (dense) {
+            matcher.push(TupleMatcher(self.cols.slice(0, n), self.eqfuncs.slice(0, n), self.colls.slice(0, n),
+                self.desc));
+        }
+        var rows = 0;
+        while (self.so.getSlot(edits: s)) {
+            if (not s.isnull[nargs] and s.values[nargs] != 0) { break; }
+            # count non-distinct tuples
+            var repeated = false;
+            if (dense) {
+                var m: TupleMatcher = matcher[0];
+                repeated = haveLast and m.matchSlots(edits: s, edits: last, n);
+                ExecCopySlot(edits: last, edits: s);
+                haveLast = true;
+            }
+            if (not repeated) { rows = rows + 1; }
+            CHECK_FOR_INTERRUPTS();
+        }
+        s.clear();
+        return rows;
+    }
+
+    override pub safe modifier func shutdown(): void { self.so.close(); }
+}

@@ -60,7 +60,7 @@ FAMILIES = [
     ("numeric", ["numeric", "cash", "formatting_num"]),
     ("datetime", ["date", "timestamp", "formatting", "datetime_zones"]),
     # arrays (E09.10); a module name with dots is a module path under source/ (upstream's file is elsewhere)
-    ("array", ["arrayfuncs", "arrayfuncs_binary", "array_userfuncs", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
+    ("array", ["arrayfuncs", "arrayfuncs_binary", "array_userfuncs", "array_agg_parallel", "backend.access.nbtree.nbtcompare", "backend.access.hash.hashfunc"]),
     ("reg", ["regproc", "partitionfuncs", "enum_funcs", "domains", "acl_funcs", "ruleutils_fmgr", "sequence_fmgr",
              "backend.catalog.pg_publication", "backend.foreign.foreign",
              "backend.catalog.objectaddress", "backend.catalog.objectaddress_identity", "amutils", "misc_catalog", "mcxtfuncs", "pg_upgrade_support", "backend.libpq.be_fsstubs",
@@ -76,7 +76,7 @@ FAMILIES = [
     # regular expressions, SIMILAR TO and LIKE (E09.6)
     ("regex", ["regexp", "like"]),
     # aggregate support functions (transition, final, inverse, combine)
-    ("agg", ["float_agg", "numeric_agg", "aggstate", "interval_agg"]),
+    ("agg", ["float_agg", "numeric_agg", "aggstate", "orderedsetaggs", "interval_agg"]),
     # json and jsonb (E09.15)
     ("json", ["json", "jsonb", "jsonb_op", "jsonfuncs", "jsonfuncs_populate"]),
     # jsonpath (E09.16)
