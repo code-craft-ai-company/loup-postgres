@@ -114,3 +114,9 @@ Run with Loup's `initdb`, `postgres` and client tools through PostgreSQL::Test::
   their outer plan's descriptor instead of their own target list's).
 - Fewer objects a statement: the parser's empty reductions, `GucSession.lookup`, small Bitmapsets and unions that equal
   one of their inputs, NodeList made with its cells.
+- Three more kinds of fuzz scripts: `sess` (cursors, savepoints, sequences, prepared statements, settings), `nest`
+  (derived tables with column aliases, plans, views) and `type` (enums, domains, composite and range types, altered and
+  dropped). About 4,000 scripts on b64 showed: a table whose composite-type column went with `DROP TYPE ... CASCADE`
+  could not be read any more (the relcache kept the old columns, RemoveAttributeById now changes the pg_class row);
+  `to_jsonb` of a domain over date read the day number as a timestamp; GREATEST and LEAST of a domain found no
+  comparison function; the constant part of a domain's CHECK is folded, and fails, when the domain is first looked at.
