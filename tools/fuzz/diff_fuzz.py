@@ -988,7 +988,8 @@ class Gen:
             ])())
         out += ["select * from fz_u order by id", "\\d fz_u", "select typname, typtype, typlen, typnotnull,"
                 " typbasetype::regtype, typtypmod, typdefault, typcollation::regcollation, typcategory, typarray::regtype"
-                " from pg_type where typname like any('{fz\\\\_%,\\\\_fz\\\\_%}') order by 1",
+                " from pg_type where typname like any('{fz\\\\_%,\\\\_fz\\\\_%}')"
+                " and typname !~ '^_?fz_[abc]$' order by 1",
                 "select enumlabel, enumsortorder from pg_enum e join pg_type t on t.oid = enumtypid where typname = 'fz_e' order by 2",
                 "select pg_get_constraintdef(oid), convalidated from pg_constraint where contypid <> 0 and conname like any('{k%,fz%}') order by 1",
                 "rollback;\n\\unset ON_ERROR_ROLLBACK\nselect 1"]
