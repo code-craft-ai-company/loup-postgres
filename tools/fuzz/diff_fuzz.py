@@ -1063,6 +1063,158 @@ class Gen:
             q = "select count(*) from (%s) s" % self.named(q)
         return q
 
+    # COPY: tables, queries and generated input through the text, CSV, binary and JSON formats
+
+    COPY_COLS = [("a", "int4"), ("b", "text"), ("c", "date"), ("d", "numeric(8,2)"), ("e", "bool"),
+                 ("f", "text not null default 'dflt'"), ("g", "int4[]"), ("h", "float8"), ("i", "varchar(5)")]
+    COPY_GOOD = {"int4": ["1", "-7", "42", "2147483647", " 5 "], "date": ["2024-02-29", "infinity", "1 jan 2001"],
+                 "text": ["abc", "a b", "\u00e9t\u00e9", "", "x" * 40, "tab\\tx", "\\x41\\102", "a\\", "\\\\", 'q"q', "''"],
+                 "numeric": ["1.5", "-3.14159", "999999.99", "NaN", "1e3"], "bool": ["t", "false", "on", "0"],
+                 "int4[]": ["{1,2}", "{}", "{NULL,3}"], "float8": ["1.25", "-inf", "1e-7"],
+                 "varchar": ["ab", "vwxyz", "abc  "]}
+    COPY_BAD = ["zz", "99999999999", "1234567.891", "{1,", "2024-13-40", "toolong", "\\.", "\\N", "\\D", "DD", "NULL",
+                '"', "1\\"]
+
+    def copy_options(self, fmt, frm, cols):
+        """Options that mostly go together; now and then one that does not."""
+        r = self.r
+        o = []
+        if fmt != "text" or r.random() < 0.1:
+            o.append("format " + fmt)
+        odd = r.random() < 0.05
+        if fmt in ("text", "csv") or odd:
+            if r.random() < 0.3:
+                o.append("delimiter " + r.choice(["','", "'|'", "';'", "' '", "e'\\t'", "'x'", "'ab'", "'\\'", "'.'"]))
+            if r.random() < 0.3:
+                o.append("null " + r.choice(["'NULL'", "''", "'\\N'", "'x'", "'-'", "e'a\\nb'"]))
+            if r.random() < 0.25:
+                o.append("header " + r.choice(["true", "false", "match", "1", "2", "0", "on", "maybe", "-1"]))
+            if frm and r.random() < 0.2:
+                o.append("default " + r.choice(["'\\D'", "'DD'", "'NULL'", "e'\\r'"]))
+            if r.random() < 0.08:
+                o.append("encoding " + r.choice(["'latin1'", "'utf8'", "'sql_ascii'", "'nope'", "'win1252'", "'sjis'"]))
+        if fmt == "csv" or odd:
+            if r.random() < 0.3:
+                o.append("quote " + r.choice(["'\"'", "''''", "'~'", "'ab'", "','"]))
+            if r.random() < 0.25:
+                o.append("escape " + r.choice(["'\"'", "'\\'", "'~'", "''"]))
+            if r.random() < 0.3:
+                some = ", ".join(c for c, _ in r.sample(cols, r.randrange(1, min(4, len(cols) + 1))))
+                k = r.choice(["*", "*", "(%s)" % some, "(%s)" % some, "(nocol)", "(a, a)", "()"])
+                o.append(r.choice(["force_not_null ", "force_null "] if frm else ["force_quote "]) + k)
+        if fmt == "json" and r.random() < 0.4:
+            o.append("force_array" + r.choice(["", " true", " false", " 3"]))
+        if frm:
+            if r.random() < 0.45:
+                o.append("on_error " + r.choice(["ignore", "ignore", "set_null", "stop", "nope"]))
+            if r.random() < 0.25:
+                o.append("log_verbosity " + r.choice(["verbose", "default", "silent", "loud"]))
+            if r.random() < 0.2:
+                o.append("reject_limit " + r.choice(["1", "2", "5", "0", "-3", "'x'"]))
+            if r.random() < 0.05:
+                o.append("freeze")
+        if r.random() < 0.02:
+            o.append(r.choice(["format text", "nosuch", "format 'x'", "force_quote *", "freeze off"]))
+        r.shuffle(o)
+        return " with (%s)" % ", ".join(o) if o else ""
+
+    def copy_field(self, ty, delim, null):
+        r = self.r
+        if r.random() < 0.12:
+            return null
+        base = ty.split("(")[0].split()[0]
+        return r.choice(self.COPY_GOOD[base]) if r.random() < 0.88 else r.choice(self.COPY_BAD + [delim])
+
+    def copy_input(self, cols, fmt, delim, null, header):
+        r = self.r
+        lines = []
+        if header:
+            names = [c for c, _ in cols]
+            if r.random() < 0.15:
+                names[r.randrange(len(names))] = r.choice(["zz", "", null, "A"])
+            lines.append(delim.join(names))
+        for _ in range(r.randrange(0, 7)):
+            fs = [self.copy_field(t, delim, null) for _, t in cols]
+            if fmt == "csv":
+                fs = ['"%s"' % f.replace('"', '""') if r.random() < 0.3 or delim in f or '"' in f and r.random() < 0.9
+                      else f for f in fs]
+                if r.random() < 0.05:
+                    fs[0] = '"two\nlines"'
+            if r.random() < 0.05:
+                fs = fs[:-1] if r.random() < 0.5 else fs + ["extra"]
+            lines.append(delim.join(fs))
+        eol = "\r\n" if r.random() < 0.08 else "\n"
+        text = eol.join(lines)
+        if text and r.random() > 0.05:
+            text += eol
+        # (psql ends the data at the first line that is \.)
+        text = "".join(l for l in text.splitlines(True) if l.strip("\r\n") != "\\.")
+        return text + "\n" if text and not text.endswith("\n") else text
+
+    def copy_query(self):
+        r = self.r
+        form = r.random()
+        fmt = r.choice(["text", "text", "csv", "csv", "csv", "json", "binary"])
+        if form < 0.35:
+            # out
+            fmt = "csv" if fmt == "binary" else fmt
+            t = r.choice(["fz_a", "fz_b", "fz_c"])
+            cols = [tuple(c.split()) for c in TABLES[t]]
+            if r.random() < 0.4:
+                pick = r.sample(cols, r.randrange(1, len(cols) + 1))
+                names = [c for c, _ in pick]
+                if r.random() < 0.05:
+                    names.append(r.choice(["nocol", names[0], "ctid"]))
+                src = "%s (%s)" % (t, ", ".join(names))
+            elif r.random() < 0.5:
+                pick, src = cols, t
+            else:
+                pick, src = cols, "(select * from %s order by id limit %d)" % (t, r.randrange(0, 12))
+                if r.random() < 0.3:
+                    pick, src = [("id", "int4")], "(%s)" % self.query()
+            return "copy %s to stdout%s" % (src, self.copy_options(fmt, False, pick))
+        cols = r.sample(self.COPY_COLS, r.randrange(1, 7))
+        mk = "drop table if exists fz_cp;\ncreate table fz_cp (%s)" % ", ".join("%s %s" % c for c in cols)
+        names = [c for c, _ in cols]
+        show = "select * from fz_cp order by ctid"
+        if form < 0.45 and self.filedir:
+            # through a file, there and back
+            f = quote(self.filedir + "/fz_copy.dat")
+            t = r.choice(["fz_a", "fz_b", "fz_c"])
+            fmt = r.choice(["binary", "binary", "csv", "text"])
+            return ("copy (select * from %s order by id) to %s with (format %s);\n"
+                    "select md5(pg_read_binary_file(%s));\ncreate temp table fz_ct (like %s);\n"
+                    "copy fz_ct from %s with (format %s);\nselect * from fz_ct order by id;\ndrop table fz_ct" % (
+                        t, f, fmt, f, t, f, fmt))
+        if fmt in ("binary", "json") and r.random() < 0.8:
+            fmt = "csv"
+        o = self.copy_options(fmt, True, cols)
+        delim = re.search(r"delimiter '(.)'", o)
+        delim = delim.group(1) if delim else "," if fmt == "csv" and "delimiter" not in o else "\t"
+        null = re.search(r"null '([^']*)'", o)
+        null = null.group(1) if null else "" if fmt == "csv" else "\\N"
+        head = re.search(r"header (true|match|1|on)", o) is not None
+        where = " where " + r.choice(["true", names[0] + " is not null", "random() < 2", "nocol > 1",
+                                      "tableoid > 0::oid", "exists (select 1)"]) if r.random() < 0.12 else ""
+        given = " (%s)" % ", ".join(names) if r.random() < 0.6 else ""
+        if given and len(cols) > 1 and r.random() < 0.2:
+            cols = cols[:-1]
+            given = " (%s)" % ", ".join(c for c, _ in cols)
+        pre = ""
+        if r.random() < 0.12:
+            pre = (";\ncreate function pg_temp.fz_cpf() returns trigger language plpgsql as $$ begin "
+                   "raise notice '%', new; return case when random() < 2 then new end; end $$;\n"
+                   "create trigger t before insert on fz_cp for each row execute function pg_temp.fz_cpf()")
+        elif r.random() < 0.15:
+            pre = ";\ncreate unique index on fz_cp (%s)" % names[0]
+        elif r.random() < 0.1:
+            pre = ";\nalter table fz_cp add check (%s is not null)" % names[0]
+        if r.random() < 0.04:
+            pre += ";\nbegin;\ntruncate fz_cp"
+            show += ";\ncommit"
+        return "%s%s;\ncopy fz_cp%s from stdin%s%s;\n%s\\.\n%s" % (
+            mk, pre, given, o, where, self.copy_input(cols, fmt, delim, null, head), show)
+
     def named(self, q):
         return q
 
@@ -1114,7 +1266,8 @@ def main():
     p.add_argument("--queries", type=int, default=1000)
     p.add_argument("--batch", type=int, default=100)
     p.add_argument("--db", default="postgres")
-    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly,ddl,pl,fn,trig,part,sess,nest,type,qid")
+    p.add_argument("--kind", default="expr,query,input,dml,srf,json,poly,ddl,pl,fn,trig,part,sess,nest,type,qid,copy")
+    p.add_argument("--filedir", help="a directory both servers may write to, for COPY through files")
     p.add_argument("--out")
     p.add_argument("--no-ordered-sets", action="store_true", help="no ordered-set aggregates")
     p.add_argument("--print", action="store_true", dest="show")
@@ -1122,7 +1275,7 @@ def main():
     ref, our = Run(a.refhost, a.refport, a.db), Run(a.host, a.port, a.db)
     cat = Catalog(ref)
     kinds = a.kind.split(",")
-    if set(kinds) & {"query", "dml", "srf", "json", "poly", "pl", "fn", "trig", "part", "sess", "nest", "qid"}:
+    if set(kinds) & {"query", "dml", "srf", "json", "poly", "pl", "fn", "trig", "part", "sess", "nest", "qid", "copy"}:
         for s in (ref, our):
             t = s.out(table_script())
             if "ERROR" in t:
@@ -1130,11 +1283,12 @@ def main():
     qs = []
     for n in range(a.queries):
         g = Gen(cat, random.Random("%d/%d" % (a.seed, n)), not a.no_ordered_sets)
+        g.filedir = a.filedir
         k = kinds[n % len(kinds)]
         qs.append({"expr": g.expr_query, "query": g.query, "input": g.input_query, "dml": g.dml_query,
                    "srf": g.srf_query, "json": g.json_query, "poly": g.poly_query, "ddl": g.ddl_query,
                    "pl": g.pl_query, "fn": g.fn_query, "trig": g.trig_query, "part": g.part_query,
-                   "sess": g.sess_query, "nest": g.nest_query, "type": g.type_query,
+                   "sess": g.sess_query, "nest": g.nest_query, "type": g.type_query, "copy": g.copy_query,
                    "qid": lambda: query_id_query(g, n // len(kinds))}[k]())
     if a.show:
         for n, q in enumerate(qs):
