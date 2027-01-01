@@ -43,5 +43,33 @@ Differences from Tcl 8.6:
 
 Differences from upstream's PL/Tcl: none known in the suite of src/pl/tcl.
 
-## PL/Perl and PL/Python
-Not begun. The same division: `source/port/perl`, `source/port/python` and `source/pl/plperl`, `source/pl/plpython`.
+## PL/Perl
+`source/port/perl/` is an interpreter of Perl 5 written from Perl's documentation and by comparing with the installed
+`perl` 5.38 (its source is under licences that do not suit and was not read); `source/pl/plperl/` is plperl.c, Util.xs
+and SPI.xs. Upstream's own Perl programs (`plc_perlboot.pl`, `plc_trusted.pl`) run unchanged.
+
+| Files | Contents |
+|---|---|
+| `perl_parse`, `perl_ast`, `perl_names` | programs, read into trees with their variables already in numbered slots |
+| `perl_interp`, `perl_rt`, `perl_funcs`, `perl_val` | their evaluation, packages, overloading, operators, values |
+| `perl_regex`, `perl_match`, `perl_format` | regular expressions; `sprintf`, `pack` |
+| `perl_modules`, `perl_modtexts`, `lib/` | modules: in Loup, or in Perl (`tools/perl/gen_modtexts.py` makes the texts) |
+| `perl_files` | files, directories and programs, for interpreters that are not trusted |
+| `pl_spi` (in `source/pl`) | what PL/Tcl and PL/Perl share: subtransactions, prepared queries, rows |
+
+`build/perlrun` runs programs (`--trusted`: under the operation mask); `tools/perl/compare.py` compares it with `perl`.
+
+The operation mask of plperl (Opcode) is a flag of each built-in function: the parser refuses it with Perl's own text.
+
+Differences from Perl 5.38:
+- Missing: `DESTROY`, weak references (`weaken` does nothing), formats, smartmatch, indirect object syntax
+  (`new Foo`), `*F{IO}`, threads, sockets, modules that need C other than those in `perl_modules`.
+- `fc`, `say`'s features and `state` are known without `use feature` in more places than Perl's.
+- After a syntax error the messages that follow the first can differ.
+
+Differences from upstream's PL/Perl:
+- `plperl.on_init` runs when a session makes its first interpreter, not when the library is loaded.
+- A running function can be cancelled, also by `statement_timeout`.
+
+## PL/Python
+Not begun. The same division: `source/port/python` and `source/pl/plpython`.
