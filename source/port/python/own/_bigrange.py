@@ -22,6 +22,14 @@ class longrange_iterator:
     def __length_hint__(self):
         return self._left
 
+    def __reduce__(self):
+        return iter, (range(self._next, self._next + self._left * self._step, self._step),), None
+
+    def __setstate__(self, n):
+        n = min(max(n, 0), self._left)
+        self._next += n * self._step
+        self._left -= n
+
 
 class range:
     """range(stop) -> range object

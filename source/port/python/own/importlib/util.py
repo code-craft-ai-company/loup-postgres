@@ -50,3 +50,28 @@ def find_spec(name, package=None):
 def module_from_spec(spec):
     """Create a module based on the provided spec."""
     return type(sys)(spec.name)
+
+
+def cache_from_source(path, debug_override=None, *, optimization=None):
+    """Given the path to a .py file, return the path to its .pyc file."""
+    head, _, tail = path.rpartition('/')
+    base = tail.rpartition('.')[0] or tail
+    almost = '%s.%s' % (base, sys.implementation.cache_tag)
+    optimization = '' if optimization is None else str(optimization)
+    if optimization != '':
+        if not optimization.isalnum():
+            raise ValueError('{!r} is not alphanumeric'.format(optimization))
+        almost += '.opt-' + optimization
+    return (head + '/' if head else '') + '__pycache__/' + almost + '.pyc'
+
+
+def source_from_cache(path):
+    """Given the path to a .pyc. file, return the path to its .py file."""
+    head, _, file = path.rpartition('/')
+    head, _, cache = head.rpartition('/')
+    if cache != '__pycache__':
+        raise ValueError('__pycache__ not bottom-level directory in %r' % (path,))
+    dots = file.count('.')
+    if dots not in {2, 3}:
+        raise ValueError('expected only 2 or 3 dots in %r' % (file,))
+    return (head + '/' if head else '') + file.partition('.')[0] + '.py'
