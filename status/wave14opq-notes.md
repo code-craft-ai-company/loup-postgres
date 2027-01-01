@@ -72,3 +72,7 @@ Known differences:
   it until the row is rewritten); pg_column_size shows it.
 - test_aio and brin/02_wal_consistency test the insides of upstream's AIO and the BRIN WAL records; neither exists here in
   that form.
+
+- pg_basebackup 012_incremental_progress test 5 ("incremental backup estimate is much smaller"): accepted. Our catalogs are
+  state files under `pg_catalog/` (5.4 MB a database, sent whole), not heap files; on an almost empty cluster they are half
+  of any backup.
