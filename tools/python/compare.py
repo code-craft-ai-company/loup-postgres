@@ -45,6 +45,7 @@ def main():
     ap.add_argument("--ours", default="build/pyrun")
     ap.add_argument("--max", type=int, default=20)
     ap.add_argument("--lines", type=int, default=12)
+    ap.add_argument("--width", type=int, default=200)
     ap.add_argument("files", nargs="+")
     args = ap.parse_args()
     args.ours = os.path.abspath(args.ours)
@@ -64,7 +65,7 @@ def main():
             if bad <= args.max:
                 diff = [l for l in difflib.unified_diff(theirs.split("\n"), ours.split("\n"), lineterm="", n=0)
                         if l[:3] not in ("---", "+++") and l[:2] != "@@"]
-                print("=== program %d: %s\n%s" % (n, text.split("\n")[0], "\n".join(l[:200] for l in diff[:args.lines])))
+                print("=== program %d: %s\n%s" % (n, text.split("\n")[0], "\n".join(l[:args.width] for l in diff[:args.lines])))
     print("%d of %d differ" % (bad, total))
     return bad != 0
 

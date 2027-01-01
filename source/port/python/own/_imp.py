@@ -3,6 +3,10 @@
 check_hash_based_pycs = 'default'
 
 
+def _override_frozen_modules_for_tests(x, /):
+    """(internal-only) Override PyConfig.use_frozen_modules."""
+
+
 def lock_held():
     return False
 

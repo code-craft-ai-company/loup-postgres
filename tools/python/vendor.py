@@ -11,13 +11,16 @@ import os, shutil, sys
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "source", "port", "python", "lib")
 
 LEFT_OUT = set("""
-__hello__.py __phello__ _aix_support.py _osx_support.py _pyio.py aifc.py asyncio bz2.py cProfile.py cgi.py cgitb.py compileall.py
+__hello__.py __phello__ _aix_support.py _osx_support.py _pyio.py aifc.py bz2.py cProfile.py cgi.py cgitb.py compileall.py
 crypt.py ctypes curses dbm ensurepip ftplib.py http idlelib imaplib.py importlib io.py lib2to3 lzma.py mailbox.py
-modulefinder.py msilib multiprocessing nntplib.py pipes.py poplib.py profile.py pstats.py pty.py py_compile.py pydoc.py
-pydoc_data shelve.py site-packages site.py smtplib.py socket.py socketserver.py sqlite3 ssl.py subprocess.py sunau.py
+modulefinder.py msilib multiprocessing nntplib.py pipes.py poplib.py profile.py pstats.py pty.py py_compile.py
+pydoc_data shelve.py site-packages site.py smtplib.py socket.py socketserver.py sqlite3 ssl.py sunau.py
 symtable.py telnetlib.py test tkinter trace.py tracemalloc.py tty.py turtle.py turtledemo venv webbrowser.py wsgiref xmlrpc
 zipapp.py zipimport.py _pylong.py LICENSE.txt __pycache__ _sitebuiltins.py
 """.split())
+
+# Parts of packages that belong to other systems or that source/port/python/own has.
+PARTS = ("asyncio/proactor_events.py", "asyncio/unix_events.py", "asyncio/windows_events.py", "asyncio/windows_utils.py")
 
 # The messages of the modules in C, where those in Python have others.
 CHANGES = {
@@ -58,9 +61,11 @@ def main():
         rel = os.path.relpath(folder, source)
         folders[:] = sorted(d for d in folders if d not in ("__pycache__", "test", "tests") and not (rel == "." and d in LEFT_OUT))
         for name in sorted(files):
-            if not name.endswith(".py") or rel == "." and name in LEFT_OUT:
+            if not name.endswith(".py") or (rel == "." and name in LEFT_OUT):
                 continue
             where = os.path.normpath(os.path.join(rel, name))
+            if where in PARTS:
+                continue
             text = open(os.path.join(folder, name), encoding="utf-8").read()
             for old, new in CHANGES.get(where, ()):
                 if old not in text:

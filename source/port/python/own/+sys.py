@@ -121,6 +121,35 @@ def unraisablehook(unraisable, /):
     excepthook(unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback)
 
 
+_asyncgen_hooks = _make('sys.asyncgen_hooks', 'firstiter finalizer')((None, None))
+_origin_depth = 0
+
+
+def get_asyncgen_hooks():
+    """Return the installed asynchronous generators hooks."""
+    return _asyncgen_hooks
+
+
+def set_asyncgen_hooks(firstiter=..., finalizer=...):
+    """Set a finalizer for async generators objects."""
+    global _asyncgen_hooks
+    a, b = _asyncgen_hooks
+    _asyncgen_hooks = type(_asyncgen_hooks)((a if firstiter is ... else firstiter, b if finalizer is ... else finalizer))
+
+
+def get_coroutine_origin_tracking_depth():
+    """Check status of origin tracking for coroutine objects in this thread."""
+    return _origin_depth
+
+
+def set_coroutine_origin_tracking_depth(depth):
+    """Enable or disable origin tracking for coroutine objects in this thread."""
+    global _origin_depth
+    if depth < 0:
+        raise ValueError('depth must be >= 0')
+    _origin_depth = depth
+
+
 __displayhook__ = displayhook
 __excepthook__ = excepthook
 __unraisablehook__ = unraisablehook

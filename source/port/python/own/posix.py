@@ -389,6 +389,30 @@ def WTERMSIG(status):
     return status & 127
 
 
+WNOHANG, WUNTRACED, WCONTINUED = 1, 2, 8
+
+
+def WIFSTOPPED(status):
+    """Return True if the process returning status was stopped."""
+    return status & 255 == 127
+
+
+def WSTOPSIG(status):
+    """Return the signal that stopped the process that provided the status value."""
+    return status >> 8 & 255
+
+
+def waitpid(pid, options, /):
+    """Wait for completion of a given child process."""
+    import errno
+    raise ChildProcessError(errno.ECHILD, strerror(errno.ECHILD))
+
+
+def wait():
+    """Wait for completion of a child process."""
+    return waitpid(-1, 0)
+
+
 def waitstatus_to_exitcode(status):
     """Convert a wait status to an exit code."""
     return -(status & 127) if status & 127 else status >> 8
