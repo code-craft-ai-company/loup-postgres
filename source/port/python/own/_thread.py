@@ -1,21 +1,44 @@
-# The module _thread: there is one thread.
+# The module _thread: there is one thread. A new one runs at once, until it ends.
 
 error = RuntimeError
 TIMEOUT_MAX = 9223372036.0
-_ident = 1
+_idents = [139637976727552]
 
 
 def get_ident():
     """Return a non-zero integer that uniquely identifies the current thread."""
-    return 139637976727552
+    return _idents[-1]
 
 
 get_native_id = get_ident
+_last = [139637976727552]
+_sentinels = {}
 
 
 def start_new_thread(function, args, kwargs={}, /):
     """Start a new thread and return its identifier."""
-    raise RuntimeError("can't start new thread")
+    if not callable(function):
+        raise TypeError('first arg must be callable')
+    if not isinstance(args, tuple):
+        raise TypeError('2nd arg must be a tuple')
+    _last[0] -= 8392704
+    ident = _last[0]
+    _idents.append(ident)
+    try:
+        function(*args, **kwargs)
+    except SystemExit:
+        pass
+    except BaseException as e:
+        import sys
+        import traceback
+        print('Exception ignored in thread started by: %r' % (function,), file=sys.stderr)
+        traceback.print_exception(type(e), e, e.__traceback__)
+    finally:
+        _idents.pop()
+        for lock in _sentinels.pop(ident, ()):
+            if lock.locked():
+                lock.release()
+    return ident
 
 
 start_new = start_new_thread
@@ -42,7 +65,7 @@ def stack_size(size=0, /):
 
 
 def _count():
-    return 0
+    return len(_idents) - 1
 
 
 class LockType:
@@ -170,7 +193,10 @@ def _excepthook(args):
 
 
 def _set_sentinel():
-    return allocate_lock()
+    """Set a sentinel lock that will be released when the current thread state is finalized."""
+    lock = allocate_lock()
+    _sentinels.setdefault(get_ident(), []).append(lock)
+    return lock
 
 
 from _loup import native as _mark_native

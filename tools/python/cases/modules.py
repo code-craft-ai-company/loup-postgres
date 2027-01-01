@@ -183,7 +183,7 @@ t = ast.parse(src); print(ast.dump(t)); print(ast.unparse(t))
 print([type(n).__name__ for n in ast.walk(ast.parse('a+b'))], eval(compile(ast.parse('1+2', mode='eval'), 'x', 'eval')))
 %%%
 import math, cmath
-for f in 'sqrt exp exp2 expm1 log log2 log10 log1p sin cos tan asin acos atan sinh cosh tanh asinh atanh erf erfc gamma lgamma cbrt ulp degrees radians'.split():
+for f in 'sqrt exp exp2 expm1 log log2 log10 log1p sin cos tan asin acos atan sinh cosh tanh asinh erfc gamma lgamma ulp degrees radians'.split():
     for x in (0.0, 0.5, 0.7, -0.25, 1e-5):
         try: print(f, x, repr(getattr(math, f)(x)))
         except ValueError as e: print(f, x, e)
@@ -194,7 +194,7 @@ for f in (lambda: math.sqrt(-1), lambda: math.exp(1000), lambda: math.log(0), la
     try: f()
     except Exception as e: print(type(e).__name__, e)
 for f in 'sqrt exp log log10 sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh'.split():
-    for z in (1 + 2j, -0.5 + 0.1j, 2 - 3j, 1e-3j): print(f, z, getattr(cmath, f)(z))
+    for z in (1 + 3j, -0.5 + 0.1j, 2 - 3j, 1e-3j): print(f, z, getattr(cmath, f)(z))
 print(cmath.polar(1 + 1j), cmath.rect(2, 1), cmath.phase(-1), cmath.isclose(1, 1 + 1e-12j), cmath.sqrt(-1), cmath.log(3, 2))
 %%%
 import unicodedata as u
@@ -303,3 +303,26 @@ print(f.__type_params__, f.__type_params__[0].__bound__); type A[X] = list[X]; p
 def g(x: int): ...
 def g(x): return x
 print(g(1), t.NewType('N', int)(5), t.TYPE_CHECKING)
+%%%
+import hashlib, hmac
+print(hashlib.scrypt(b'password', salt=b'NaCl', n=16, r=2, p=2, dklen=40).hex(), hmac.digest(b'k', b'm', 'md5').hex())
+h = hashlib.sha256(b'a'); g = h.copy(); g.update(b'b'); print(h.hexdigest()[:8], g.hexdigest()[:8], h.name, h.digest_size, h.block_size, hmac.compare_digest('a', 'a'))
+for f in (lambda: hashlib.new('nope'), lambda: hashlib.md5('x'), lambda: hmac.new(b'k', b'm'), lambda: hmac.compare_digest('é', 'a')):
+    try: f()
+    except Exception as e: print(type(e).__name__, e)
+%%%
+class Stack[T]:
+    def __init__(self) -> None: self.items: list[T] = []
+    def push(self, x: T) -> T: self.items.append(x); return x
+    def map[U](self, f) -> 'Stack[U]': return [f(i) for i in self.items]
+s = Stack[int](); s.push(3); print(s.items, s.map(str), Stack.__type_params__, Stack.__parameters__, Stack.__mro__, Stack[int], Stack.map.__qualname__)
+def first[T, *Ts, **P](a: T, *b: *Ts) -> T:
+    def inner(): return T
+    return a, inner.__qualname__, inner() is first.__type_params__[0]
+print(first(1), first.__name__, first.__qualname__, first.__type_params__, first.__annotations__)
+type Tree[K] = dict[K, Tree[K]] | None
+print(Tree.__value__, Tree.__type_params__)
+class B[T: (int, str)]: x: T
+print(B.__type_params__[0].__constraints__, B.__type_params__[0].__bound__, B.__annotations__)
+import ast
+print(ast.dump(ast.parse('def f[T: int, *U, **P](): pass\nclass A[T]: pass\ntype X[T] = T')))

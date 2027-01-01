@@ -31,13 +31,33 @@ _digits = [4300]
 
 
 def _implementation():
-    class namespace:
-        name = 'cpython'
-        cache_tag = 'cpython-312'
-        version = version_info
-        hexversion = 51119088
-        _multiarch = 'x86_64-linux-gnu'
-    return namespace
+    def init(self, /, **names):
+        self.__dict__.update(names)
+
+    def show(self):
+        name = 'namespace' if type(self) is SimpleNamespace else type(self).__name__
+        d = self.__dict__
+        if id(self) in shown:
+            return name + '(...)'
+        shown.append(id(self))
+        try:
+            return '%s(%s)' % (name, ', '.join('%s=%r' % i for i in d.items()))
+        finally:
+            shown.pop()
+
+    def equal(self, other):
+        if not isinstance(other, SimpleNamespace):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    def reduce(self):
+        return type(self), (), self.__dict__
+    shown = []
+    SimpleNamespace = type('SimpleNamespace', (), {
+        '__module__': 'types', '__doc__': 'A simple attribute-based namespace.\n\nSimpleNamespace(**kwargs)',
+        '__init__': init, '__repr__': show, '__eq__': equal, '__reduce__': reduce, '__hash__': None})
+    return SimpleNamespace(name='cpython', cache_tag='cpython-312', version=version_info, hexversion=51119088,
+                           _multiarch='x86_64-linux-gnu')
 
 
 implementation = _implementation()

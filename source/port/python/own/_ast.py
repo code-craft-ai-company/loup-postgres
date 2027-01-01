@@ -305,7 +305,8 @@ def _aliases(nodes):
 
 
 def _params(n):
-    return [_at(TypeVar(x), n) for x in n[13]]
+    return [_at((TypeVar(x[4], _opt(x[7])) if x[3] == 0 else (TypeVarTuple if x[3] == 1 else ParamSpec)(x[4])), x)
+            for x in n[14]]
 
 
 _stmts = {

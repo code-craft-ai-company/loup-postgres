@@ -154,6 +154,56 @@ class TypeVarTuple(_Param):
         return typing._typevartuple_prepare_subst(self, alias, args)
 
 
+class _Lazy:
+    """An attribute whose value is computed when it is asked for (def f[T: bound], type X = value)."""
+
+    def __init__(self, name, check):
+        self.name = name
+        self.check = check
+
+    def __get__(self, obj, cls=None):
+        if obj is None:
+            return self
+        d = obj.__dict__
+        v = d['_' + self.name]()
+        if self.check and isinstance(v, tuple) != (self.name == '__constraints__'):
+            v = None if self.name == '__bound__' else ()
+        d[self.name] = v
+        return v
+
+
+TypeVar.__bound__ = _Lazy('__bound__', True)
+TypeVar.__constraints__ = _Lazy('__constraints__', True)
+
+
+def _generic(what, a, b=None, c=()):
+    """What statements with type parameters are made of."""
+    if what == 9:
+        a.__type_params__ = b
+        return a
+    if what == 8:
+        import typing
+        return Generic[tuple(typing.Unpack[t] if type(t) is TypeVarTuple else t for t in a)]
+    if what == 10:
+        return _alias(a, b, c)
+    t = TypeVar.__new__(TypeVar) if what == 0 else TypeVarTuple(a) if what == 1 else ParamSpec(a, infer_variance=True)
+    if what == 0:
+        t.__name__ = a
+        _variance(t, False, False, True)
+        t.__dict__['___bound__'] = t.__dict__['___constraints__'] = b or (lambda: None)
+        if b is None:
+            t.__bound__, t.__constraints__ = None, ()
+    t.__module__ = _caller()
+    return t
+
+
+def _alias(name, value, params=()):
+    t = TypeAliasType.__new__(TypeAliasType)
+    t.__name__, t.__type_params__, t.__module__ = name, params, _caller()
+    t.__dict__['___value__'] = value
+    return t
+
+
 class TypeAliasType:
     """Type alias."""
     __module__ = 'typing'
@@ -183,6 +233,9 @@ class TypeAliasType:
     def __ror__(self, other):
         import typing
         return typing.Union[other, self]
+
+
+TypeAliasType.__value__ = _Lazy('__value__', False)
 
 
 class Generic:
