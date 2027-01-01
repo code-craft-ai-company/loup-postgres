@@ -28,7 +28,7 @@ def localeconv():
 
 def getencoding():
     """Get the current locale encoding."""
-    return 'utf-8'
+    return 'UTF-8'
 
 
 def nl_langinfo(key, /):

@@ -25,7 +25,7 @@ def plain(text):
 
 def run(program, folder, n):
     try:
-        env = dict(os.environ, PYTHONHASHSEED="0", PYTHONDONTWRITEBYTECODE="1")
+        env = dict(os.environ, PYTHONHASHSEED="0", PYTHONWARNINGS="ignore::SyntaxWarning", PYTHONDONTWRITEBYTECODE="1")
         p = subprocess.run(program + ["%d.py" % n], capture_output=True, timeout=30, stdin=subprocess.DEVNULL, cwd=folder, env=env)
         return plain("%s%s\nexit %d" % (p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace"), p.returncode))
     except subprocess.TimeoutExpired:

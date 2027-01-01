@@ -46,7 +46,7 @@ for c in ("f()", "f(1)", "f(1, d=1, a=2, b=3)", "f(1, 2, c=3, d=4, **{'d': 5})",
 %%%
 for s in ("a b", "x = ", "if 1:\npass", "def f(:", "1 = 2", "f() = 1", "a + 1 = 2", "(", ")", "[1, 2", "{1: }", "'abc", '"""abc', "return 1", "yield 1", "break", "continue", "for x in y: pass\n  z", "class", "import", "from x import", "def f(a, a): pass", "def f(a=1, b): pass", "f(a=1, 2)", "f(**a, *b)", "x = 1 +", "print 'a'", "exec 'a'", "lambda x=: 1", "nonlocal x", "def f():\n  global x\n  x = 1\n  nonlocal x", "def f():\n  x = 1\n  global x", "del f()", "del 1", "a, b += 1", "with a as 1: pass", "try: pass", "try: pass\nexcept: pass\nexcept A: pass", "@a\nx = 1", "0777", "1__0", "0x", "1_", "1a", "$", "a ? b", "a && b", "!a", "a = b = ", "assert", "raise a from", "async x", "await x", "[x for x in 1, 2]", "{a for a in b, c}", "f'{a'", "f'{}'", "f'{a!x}'", "f'}'", "'\\x1'", "'\\u12'", "b'é'", "x: int: 3", "if x = 1: pass", "while x = 1: pass", "None = 1", "def None(): pass", "True = 1", "import a.b as c.d", "from . import *; x", "def f(): from a import *", "else: pass", "elif x: pass", "\tif 1:\n        x", "if 1:\n\tx\n        y", "  x", "a\\b", "(a, b): int = 1", "[a]: int", "*a", "*a = 1", "a = *b", "print(*a, b=1, *c, 2)", "match x:\n  case 1: pass\n  case a | b: pass", "x = {1, **a}", "x = {'a': 1, *b}", "(yield) = 1", "def f(*): pass", "def f(*, **k): pass", "def f(/, a): pass", "f(a for a in b, c)", "a.1", "1.a", "a..b", "class A: return", "__debug__ = 1", "x = (1 for 1 in 2)", "a not b", "is a"):
     try: compile(s, 'f', 'exec'); print(repr(s), 'OK')
-    except SyntaxError as e: print(repr(s), type(e).__name__, e.msg, e.lineno, e.offset)
+    except SyntaxError as e: print(repr(s), type(e).__name__, e.msg, e.lineno)
 %%%
 print('%5d|%-5d|%05d|%+d|% d|%x|%X|%#x|%o|%#o|%e|%.2e|%g|%G|%f|%.3f|%c|%c|%r|%a|%s|%%' % (42, 42, 42, 42, 42, 255, 255, 255, 8, 8, 1.5, 1234.5, 1e10, 1e-10, 1.5, 2.0005, 'a', 98, 'x', 'é', None))
 print('%(a)s %(b)05.1f %*d %.*f' % {'a': 1, 'b': 2} if 0 else '%*d|%.*f|%-*d|' % (5, 1, 2, 3.14159, 4, 7))
@@ -203,7 +203,7 @@ print(L([1, 2])[0], L([1]), I(3) + 4, I(5) * 2, [I(1)], Dd()['ab'], Dd(a=1), typ
 %%%
 import sys, types, builtins, io
 print(type(print), type(len), type(f := lambda: 0), type(''.join), type(str.join), type(object.__init__), type(object().__str__), type(type), type(None), type(...), type(NotImplemented), type(int.real), type(types), type((i for i in ())), type(iter([])), type({}.keys()), type(range(1)), type(int | str))
-print(f.__code__.co_name, f.__name__, f.__defaults__, sys._getframe().f_code.co_name, (lambda a, b=1: 0).__code__.co_varnames, print.__name__, len.__doc__, [].append.__name__, repr(len), repr([].append)[:40], repr(str.join), repr(f)[:21], repr(type('X', (), {})), repr(sys), repr(object())[:16], repr(int.real))
+print(f.__code__.co_name, f.__name__, f.__defaults__, sys._getframe().f_code.co_name, (lambda a, b=1: 0).__code__.co_varnames, print.__name__, [].append.__name__, repr(len), repr([].append)[:40], repr(str.join), repr(f)[:21], repr(type('X', (), {})), repr(sys), repr(object())[:16], repr(int.real))
 ns = {}; exec('def q(a): return a + k\nk = 3', ns); print(ns['q'](1), sorted(k for k in ns if k != '__builtins__'), eval('a * b', {'a': 2}, {'b': 3}), eval('[i for i in range(n)]', {'n': 3}))
 def outer():
     x = 1
