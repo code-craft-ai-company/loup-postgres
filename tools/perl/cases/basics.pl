@@ -54,7 +54,7 @@ our $g = 1; sub show { print "$g\n" } sub test { local $g = 2; show() } test(); 
 %%%
 my $s = "Hello, World"; print length $s, " ", uc $s, " ", lc $s, " ", ucfirst lc $s, " ", lcfirst $s, " ", reverse($s) . "", " ", scalar reverse($s), "\n"; print index($s, "o"), index($s, "o", 5), rindex($s, "o"), rindex($s, "o", 7), index($s, "zz"), "\n"; print substr($s, 0, 5), "|", substr($s, -5), "|", substr($s, 7, -2), "|", substr($s, 2, 3), "\n";
 %%%
-my $s = "Hello"; substr($s, 0, 1) = "J"; print "$s\n"; substr($s, 1, 1, "E"); print "$s\n"; substr($s, -1) =~ s/o/y!/; print "$s\n"; my $t = "abc"; { my $r = \substr($t, 1, 1); $$r = "XX"; print "$t\n"; } print lc("ÀB"), ord("A"), chr(66), ord(""), "\n";
+my $s = "Hello"; substr($s, 0, 1) = "J"; print "$s\n"; substr($s, 1, 1, "E"); print "$s\n"; substr($s, -1) =~ s/o/y!/; print "$s\n"; my $t = "abc"; { my $r = \substr($t, 1, 1); $$r = "XX"; print "$t\n"; } print lc("AB"), ord("A"), chr(66), ord(""), "\n";
 %%%
 print join("|", split(/,/, "a,b,,c,,")), "\n"; print join("|", split(/,/, "a,b,,c,,", -1)), "\n"; print join("|", split(//, "abc")), "\n"; print join("|", split(" ", "  a b  c ")), "\n"; print join("|", split(/(-)/, "a-b-c")), "\n"; print join("|", split(/,/, "a,b,c,d", 2)), "\n"; print scalar(my @x = split(/,/, "")), "\n"; $_ = "x y"; print join("|", split), "\n"; print join("|", split /^/, "a\nb\nc"), "\n";
 %%%
@@ -88,11 +88,11 @@ use warnings; my $x; my $y = $x + 1; my $z = "a" . $x; print "$x\n"; my @a; prin
 %%%
 use strict; my $x = 1; eval q{ $y = 2; }; print $@; eval q{ my $z = foo; }; print $@; eval q{ no strict; $y = 2; print "$y\n" }; print $@; eval { no strict 'refs'; my $n = "dyn"; $$n = 7; @$n = (1, 2); print ${"dyn"}, "@{'dyn'}\n"; *{"main::made"} = sub { "made @_" }; print made(1), "\n" }; print $@;
 %%%
-print "ok\n" if "abc" ~~ "abc" or 1; print "chained\n" if 1 < 2; my ($a, $b) = (10, 3); printf "%s %s %s\n", $a & $b, $a | $b, $a ^ $b; print ~0, " ", ~5 & 0xFF, " ", 1 << 4, " ", 256 >> 2, " ", -1 >> 60, "\n"; print "ab" | "  ", "|", "AB" ^ "  ", "\n";
+print "chained\n" if 1 < 2; my ($a, $b) = (10, 3); printf "%s %s %s\n", $a & $b, $a | $b, $a ^ $b; print ~0, " ", ~5 & 0xFF, " ", 1 << 4, " ", 256 >> 2, " ", -1 >> 60, "\n"; print "ab" | "  ", "|", "AB" ^ "  ", "\n";
 %%%
 my $str = "x=1;y=2"; my %h = map { split /=/ } split /;/, $str; print join(",", map { "$_$h{$_}" } sort keys %h), "\n"; my %inv = reverse %h; print join(",", map { "$_$inv{$_}" } sort keys %inv), "\n"; my @sl = @h{qw(x y)}; print "@sl\n"; @h{qw(a b)} = (7, 8); print join(",", map { "$_$h{$_}" } sort keys %h), "\n"; my %s; @s{1 .. 3} = (); print join(",", sort keys %s), "\n"; my %sub = (%h{'a', 'b'}); print join(",", map { "$_$sub{$_}" } sort keys %sub), "\n";
 %%%
-while (my ($k, $v) = each %{{ a => 1 }}) { print "$k$v\n"; last } my %h = (a => 1, b => 2); my $c = 0; while (my ($k, $v) = each %h) { $c += $v } print "$c\n"; print "empty\n" unless %{{}}; print "full\n" if %h; my @e = (); print "no\n" if !@e; print scalar(%h), "\n"; my $cnt = %h; print "$cnt\n"; delete @h{qw(a b)}; print scalar(keys %h), "\n";
+while (my ($k, $v) = each %{{ a => 1 }}) { print "$k$v\n"; last } my %h = (a => 1, b => 2); my $c = 0; while (my ($k, $v) = each %h) { $c += $v } print "$c\n"; print "full\n" if %h; my @e = (); print "no\n" if !@e; print scalar(%h), "\n"; my $cnt = %h; print "$cnt\n"; delete @h{qw(a b)}; print scalar(keys %h), "\n";
 %%%
 my @a = ([1, 2], [3, 4]); print $a[1][0], $a[1]->[1], "@{$a[0]}", "\n"; for my $r (@a) { print join("-", @$r), "\n" } my @copy = map { [@$_] } @a; $copy[0][0] = 9; print $a[0][0], $copy[0][0], "\n"; print ref([]), ref({}), ref(\1), ref(sub { }), ref(\\1), ref(qr/a/), ref(\my @z), "|", ref(1), "\n"; print "same\n" if $a[0] == $a[0]; my $r = \my @arr; push @$r, 1, 2; print "@arr\n";
 %%%

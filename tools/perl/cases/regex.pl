@@ -8,7 +8,7 @@ my $s = "The quick brown fox"; my @w = $s =~ /(\w+)/g; print scalar(@w), "@w\n";
 %%%
 my $re = qr/(\d+)/i; print "$re\n"; print "a12b" =~ $re ? $1 : "no", "\n"; print "x-5" =~ /x-$re/ ? $1 : "no", "\n"; my @l = map { qr/$_/ } qw(a b); print "b" =~ $l[1] ? "y" : "n", "\n"; my $x = qr/a.c/sx; print "$x", ref $x, "\n"; my $str = "a.c"; print "abc" =~ /^\Q$str\E$/ ? 1 : 0, "a.c" =~ /^\Q$str\E$/ ? 1 : 0, "\n";
 %%%
-print join("|", "aXbXc" =~ /^(.*?)X(.*)$/), "\n"; print "foobar" =~ /foo(?=bar)/ ? "$&" : "", "foobaz" =~ /foo(?!bar)/ ? "$&" : "", "\n"; print "price 100" =~ /(?<=price )\d+/ ? $& : "", "\n"; print "abab" =~ /^(ab)\1$/ ? "y" : "n", "\n"; print "aaa" =~ /a{2}/ ? $& : "", "aaaa" =~ /a{2,3}/ ? $& : "", "aaaa" =~ /a{2,}?/ ? $& : "", "\n";
+print join("|", "aXbXc" =~ /^(.*?)X(.*)$/), "\n"; print "foobar" =~ /foo(?=bar)/ ? "$&" : "", "foobaz" =~ /foo(?!bar)/ ? "$&" : "", "\n"; print "price 100" =~ /(?<=price )\d+/ ? $& : "", "\n"; print "abab" =~ /^(ab)\1$/ ? "y" : "n", "\n"; print "aaa" =~ /a{2}/ ? "$&" : "", "aaaa" =~ /a{2,3}/ ? "$&" : "", "aaaa" =~ /a{2,}?/ ? "$&" : "", "\n";
 %%%
 my $t = "line1\nline2\nline3"; my @m = $t =~ /^(\w+)$/mg; print "@m\n"; print $t =~ /1.l/ ? 1 : 0, $t =~ /1.l/s ? 1 : 0, "\n"; print $t =~ /\Aline1$/m ? 1 : 0, $t =~ /line3\z/ ? 1 : 0, "a\n" =~ /a$/ ? 1 : 0, "a\n" =~ /a\z/ ? 1 : 0, "a\n" =~ /a\Z/ ? 1 : 0, "\n"; my $x = "a b # c"; print $x =~ / a \s b [ ] \# # comment
  /x ? "x ok" : "x no", "\n";
