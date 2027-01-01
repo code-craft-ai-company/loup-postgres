@@ -72,4 +72,32 @@ Differences from upstream's PL/Perl:
 - A running function can be cancelled, also by `statement_timeout`.
 
 ## PL/Python
-Not begun. The same division: `source/port/python` and `source/pl/plpython`.
+`source/port/python/` is Python 3.12 after CPython's sources (licence in its `LICENSE.md`); `source/pl/plpython/` is upstream's
+`plpy_*.c`.
+
+| Files | Contents |
+|---|---|
+| `py_lex`, `py_parse`, `py_ast`, `py_scope`, `py_compile`, `py_code` | programs: from text to instructions of a machine with registers |
+| `py_vm`, `py_resume`, `py_rt`, `py_make`, `py_attrs`, `py_generic`, `py_val` | their execution, generators and coroutines, classes, attributes, values |
+| `py_num`, `py_text`, `py_codec`, `py_format`, `py_seq`, `py_dict`, `py_map`, `py_iter`, `py_memory` | the built-in types |
+| `py_builtins`, `py_math`, `py_itertools`, `py_sre`, `py_re`, `py_misc`, `py_posix`, `py_tree`, `py_natives` | built-in functions and the modules that CPython has in C |
+| `lib/`, `own/` | the library in Python: CPython's (`tools/python/vendor.py`), and replacements of modules in C |
+| `pl_transform` (in `source/pl`) | the transforms of a function, for PL/Python and PL/Perl |
+
+The library is installed in `share/python` (`tools/contrib/install_extensions.py`); each session has one interpreter.
+
+`build/pyrun` runs programs; `tools/python/compare.py` compares it with `python3.12`.
+
+Differences from CPython 3.12:
+- No reference cycles are collected, `__del__` is not called and a weak reference keeps its object.
+- Threads run to their end when they are started; no sockets, no processes, no `ctypes` and no modules that are
+  compiled libraries (numpy and the like).
+- The same program needs 3 to 6 times as long.
+
+Differences from upstream's PL/Python:
+- A running function can be cancelled, also by `statement_timeout`.
+
+## Transforms
+`contrib/{bool,hstore,jsonb}_plperl` and `contrib/{hstore,jsonb,ltree}_plpython`: their functions take and return values of the
+language, so the handlers call the Loup function of the C symbol (`contrib/plperl_transforms.loup`,
+`contrib/plpython_transforms.loup`). A transform with another C function is refused when it is used.

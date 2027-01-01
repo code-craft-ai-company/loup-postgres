@@ -8,6 +8,8 @@ Fields and globals named like a method that the standard library calls on its ow
 (`Duration`'s `-` calls `this.minus(other)`) do the same harm: the may-write summary takes such a field for a function
 value, so an arithmetic `-` may run any function that is used as a value, and the runtime's allocator and every release
 with it. A field `minus` in format()'s parser kept 18 lists of reference lanes from releasing what a store replaces.
+A method or a top-level function of such a name is called outright by the same summary: the `repr` of the Python
+runtime, which can run any Python code, did the same to six lists of `Datum`.
 
 Prints both; exit status 1 when there are any.
 """
@@ -20,6 +22,7 @@ LIBRARY_CALLS = ("minus|plus|multipliedBy|dividedBy|durationSince|negated|compar
                  "totalNanoseconds|toMillis|to_string|toString|render|repr")
 FIELD = re.compile(r"^(?:    )?(?:pub )?(?:var|let|const) (?:%s)\s*[:=]" % LIBRARY_CALLS)
 TYPE = re.compile(r"^(?:pub |sealed |abstract )*(?:class|struct) ")
+CALLED = re.compile(r"^(?:    )?(?:(?:pub|safe|override|modifier|async) )*func (?:%s)\(" % LIBRARY_CALLS)
 METHOD = re.compile(r"^\s+(?:pub |safe |override |modifier |async )*func finalize\(")
 
 
@@ -38,6 +41,10 @@ def main():
                     if METHOD.match(line):
                         found += 1
                         print("%s:%d: a method named finalize is the class's finalizer"
+                              % (os.path.relpath(path, ROOT), number))
+                    elif CALLED.match(line):
+                        found += 1
+                        print("%s:%d: a function with the name of a method that the standard library calls"
                               % (os.path.relpath(path, ROOT), number))
                     elif FIELD.match(line) and (line[0] != " " or in_type):
                         found += 1

@@ -20,7 +20,11 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 
 # The directories in contrib/ that no library is named after: intarray's is _int, spi has one library per
 # trigger, xml2's is pgxml, and intagg only has SQL files.
-OTHER_DIRS = ["intagg", "intarray", "spi", "xml2"]
+# ... and the libraries of the transforms for PL/Python end in 3.
+OTHER_DIRS = ["hstore_plpython", "intagg", "intarray", "jsonb_plpython", "ltree_plpython", "spi", "xml2"]
+
+# The languages that no cluster has from the start (src/pl).
+LANGUAGES = ["plperl", "plpython", "tcl"]
 
 
 def upstream_dir():
@@ -55,6 +59,17 @@ def install(source, share):
     return n
 
 
+def install_python(share):
+    """The library of PL/Python's interpreter (source/pl/plpython/plpy_files.loup reads it)."""
+    n = 0
+    for part in ("own", "lib"):
+        dest = os.path.join(share, "python", part)
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.copytree(os.path.join(ROOT, "source", "port", "python", part), dest)
+        n += sum(len(files) for _, _, files in os.walk(dest))
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
@@ -69,8 +84,9 @@ def main():
         source = os.path.join(upstream, "contrib", module)
         if os.path.isdir(source):
             n += install(source, args.dir)
-    # src/pl/tcl (the other languages come with initdb)
-    n += install(os.path.join(upstream, "src", "pl", "tcl"), args.dir)
+    for language in LANGUAGES:
+        n += install(os.path.join(upstream, "src", "pl", language), args.dir)
+    n += install_python(args.dir)
     if args.tests:
         modules = os.path.join(upstream, "src", "test", "modules")
         for module in implemented_modules() + ["test_extensions"]:
