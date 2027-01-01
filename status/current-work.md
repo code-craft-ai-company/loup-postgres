@@ -1,5 +1,8 @@
 # Current work — 2027-01-01
 
+## Wave 16a (2027-01-01, cloud session, same branch)
+- status/wave16a-notes.md: PL/Tcl (E16.1, E16.4). Next: PL/Perl.
+
 ## Waves 14o, 14p, 14q and autovacuum (2026-12-31, cloud session, same branch)
 - status/wave14opq-notes.md: written here by the user's decision, merged to main. Now open: E17.3 (TAP suites), E17.4
   (module suites), E17.7 and E17.8 (fuzzing, robustness), E17.9 (speed).
