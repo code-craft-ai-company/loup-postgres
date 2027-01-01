@@ -41,19 +41,21 @@ from backend.commands.vacuum_report import (myDatabaseName, reportElapsedUs, rep
     reportStart);
 from backend.storage.page.bufpage import (PageIsNew, PageIsEmpty, PageIsAllVisible, PageSetAllVisible,
     PageSetPruneXidRaw, PageGetHeapFreeSpace, PageGetMaxOffsetNumber, ItemIdIsUsed, ItemIdIsDead, ItemIdSetUnused,
-    PageRepairFragmentation, PageClearFull, BLCKSZ, SizeOfPageHeaderData);
+    PageTruncateLinePointerArray, PageClearFull, BLCKSZ, SizeOfPageHeaderData);
 from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, MarkBufferDirty,
-    RecordPageWithFreeSpace, GetRecordedFreeSpace, FreeSpaceMapVacuum, DropRelationBuffers, openBlocks);
+    RecordPageWithFreeSpace, GetRecordedFreeSpace, FreeSpaceMapVacuum, DropRelationBuffers, openBlocks,
+    ConditionalLockBufferForCleanup);
 from backend.storage.smgr.smgr import (smgr, MAIN_FORKNUM);
 from backend.access.heap.visibilitymap import (visibilitymap_get_status, visibilitymap_set, visibilitymap_count,
     visibilitymap_truncate, VISIBILITYMAP_ALL_VISIBLE, VISIBILITYMAP_ALL_FROZEN);
-from backend.access.heap.pruneheap import (heap_page_all_visible_bits, heap_page_prune_and_freeze_vacuum);
+from backend.access.heap.pruneheap import (heap_page_all_visible_bits, heap_page_look_without_prune,
+    heap_page_prune_and_freeze_vacuum);
 from backend.access.transam.transam import (ReadNextTransactionId, TransactionIdIsNormal, TransactionIdPrecedes,
     TransactionIdPrecedesOrEquals, FirstNormalTransactionId);
 from backend.utils.time.snapmgr import (OldestNonRemovableXid, MyProc);
 from backend.utils.misc.injection_point import (INJECTION_POINT);
 from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
-from backend.storage.lmgr.proc import (canWait, waitForLatch);
+from backend.storage.lmgr.proc import (canWait, canWaitForLatch, waitForLatch);
 from backend.storage.lmgr.lock_table import (lockBackend);
 from backend.catalog.rellock import (ConditionalLockRelationOid, UnlockRelationOid);
 from backend.utils.cache.relcache import (Relation, RelationForgetTargetBlocks);
@@ -151,6 +153,9 @@ class LVRelState {
     pub var lpdeadItemPages: int = 0;
     ## Dead line pointers found (of a table with indexes).
     pub var lpdeadItems: int = 0;
+    ## Dead rows that stay because others had their pages pinned, and those pages.
+    pub var missedDeadTuples: int = 0;
+    pub var missedDeadPages: int = 0;
     pub var tuplesDeleted: int = 0;
     pub var tuplesFrozen: int = 0;
     pub var frozenTuplePages: int = 0;
@@ -308,6 +313,53 @@ safe func scanNewOrEmpty(rel: Relation, buf: int, blk: int, edits v: LVRelState)
         return true;
     }
     return false;
+}
+
+## lazy_scan_noprune, for a page that another backend has pinned; false: it must be frozen, whatever that takes.
+safe func scanNoprune(rel: Relation, buf: int, blk: int, hasindex: bool, edits v: LVRelState): bool {
+    # (code that cannot wait goes on: nobody reads the page meanwhile)
+    if (not canWait() or not canWaitForLatch()) { return false; }
+    let r = heap_page_look_without_prune(rel, buf, v.oldestXmin, v.freezeLimit, v.newRelfrozenXid, v.multiCutoff);
+    if (r.mustFreeze and v.aggressive) { return false; }
+    v.newRelfrozenXid = r.newRelfrozenXid;
+    if (r.minMulti != 0 and MultiXactIdPrecedes(r.minMulti, v.newRelminMxid)) { v.newRelminMxid = r.minMulti; }
+    var missed = r.missedDeadTuples;
+    var hastup = r.hastup;
+    let ndead = r.deadOffs.length();
+    if (ndead > 0) {
+        if (hasindex) {
+            let offs = r.deadOffs;
+            for (o in offs) { v.deadItems.push(blk * 65536 + o); }
+            v.lpdeadItems = v.lpdeadItems + ndead;
+            v.lpdeadItemPages = v.lpdeadItemPages + 1;
+            pgstat_progress_update_param(PROGRESS_VACUUM_NUM_DEAD_ITEM_IDS, v.deadItems.length());
+            pgstat_progress_update_param(PROGRESS_VACUUM_DEAD_TUPLE_BYTES, deadItemBytes(v));
+        } else {
+            hastup = true;
+            missed = missed + ndead;
+        }
+    }
+    v.liveTuples = v.liveTuples + (r.liveTuples as float);
+    v.recentlyDeadTuples = v.recentlyDeadTuples + (r.recentlyDeadTuples as float);
+    v.missedDeadTuples = v.missedDeadTuples + missed;
+    if (missed > 0) { v.missedDeadPages = v.missedDeadPages + 1; }
+    if (hastup) { v.nonemptyPages = blk + 1; }
+    let freespace = PageGetHeapFreeSpace(BufferGetPage(buf));
+    ReleaseBuffer(buf);
+    RecordPageWithFreeSpace(rel.br, blk, freespace);
+    return true;
+}
+
+# How often a VACUUM that waits for a page looks at its pins again (ms).
+const CLEANUP_LOCK_RECHECK: int = 10;
+
+## LockBufferForCleanup: until the caller's is the only pin.
+safe func LockBufferForCleanup(buf: int): void {
+    if (not canWait() or not canWaitForLatch()) { return; }
+    while (not ConditionalLockBufferForCleanup(buf)) {
+        waitForLatch(lockBackend(MyProc().pid), CLEANUP_LOCK_RECHECK, "Buffer", "BufferCleanup");
+        CHECK_FOR_INTERRUPTS();
+    }
 }
 
 ## count_nondeletable_pages: the number of leading pages to keep (the last page with any used line pointer).
@@ -472,6 +524,10 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
             ReleaseBuffer(buf);
             continue;
         }
+        if (not ConditionalLockBufferForCleanup(buf)) {
+            if (scanNoprune(rel, buf, blk, hasindex, edits: v)) { continue; }
+            LockBufferForCleanup(buf);
+        }
         let r = heap_page_prune_and_freeze_vacuum(rel, buf, v.oldestXmin, v.freezeLimit, not hasindex,
             v.newRelfrozenXid, v.multiCutoff);
         v.newRelfrozenXid = r.newRelfrozenXid;
@@ -558,7 +614,8 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
     if (allFrozen > allVisible) { allFrozen = allVisible; }
     vac_update_relstats(cache, rel.relid, v.relPages, newLiveTuples, allVisible, allFrozen, hasindex, frozenxid,
         minmxid, false);
-    pgstat_report_vacuum(rel.relid, rel.dbOid, newLiveTuples as int, v.recentlyDeadTuples as int, statStart);
+    pgstat_report_vacuum(rel.relid, rel.dbOid, newLiveTuples as int,
+        (v.recentlyDeadTuples as int) + v.missedDeadTuples, statStart);
     pgstat_progress_end_command();
     doing.at(ERRCB_UNKNOWN, -1);
     var reports = params.verbose or params.logMinDuration == 0;
@@ -657,7 +714,7 @@ safe func vacuumReport(cache: SysCache, title: string, v: LVRelState, origRelPag
         oldfrozenxid: int, nowfrozenxid: int, mxidLine: string, indexoids: list[int]): string {
     let removed = origRelPages - v.relPages;
     # (int64) new_rel_tuples
-    let remain = (newLiveTuples + v.recentlyDeadTuples) as int;
+    let remain = ((newLiveTuples + v.recentlyDeadTuples) as int) + v.missedDeadTuples;
     let recentlyDead = v.recentlyDeadTuples as int;
     let frozenPages = v.newVisibleFrozen + v.newAllFrozen;
     var s = title + ": index scans: " + v.numIndexScans.to_string() + "\n";
@@ -666,6 +723,10 @@ safe func vacuumReport(cache: SysCache, title: string, v: LVRelState, origRelPag
         "% of total), 0 eagerly scanned\n";
     s = s + "tuples: " + v.tuplesDeleted.to_string() + " removed, " + remain.to_string() + " remain, " +
         recentlyDead.to_string() + " are dead but not yet removable\n";
+    if (v.missedDeadTuples > 0) {
+        s = s + "tuples missed: " + v.missedDeadTuples.to_string() + " dead from " + v.missedDeadPages.to_string() +
+            " pages not removed due to cleanup lock contention\n";
+    }
     s = s + "removable cutoff: " + v.oldestXmin.to_string() + ", which was " +
         vacXidDiff(ReadNextTransactionId(), v.oldestXmin) + " XIDs old when operation ended\n";
     if (nowfrozenxid != oldfrozenxid) {
@@ -958,7 +1019,8 @@ safe func vacuumHeapRel(rel: Relation, edits v: LVRelState, frame: VacuumErrorFr
 safe func vacuumHeapPage(rel: Relation, buf: int, blk: int, offs: list[int], edits v: LVRelState): void {
     var p = BufferGetPage(buf);
     for (off in offs) { ItemIdSetUnused(edits: p, off); }
-    PageRepairFragmentation(edits: p);
+    # (not PageRepairFragmentation: others may have the page pinned)
+    PageTruncateLinePointerArray(edits: p);
     PageClearFull(edits: p);
     let bits = heap_page_all_visible_bits(rel, edits: p);
     if (bits != 0) {
