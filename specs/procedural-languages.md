@@ -63,7 +63,7 @@ The operation mask of plperl (Opcode) is a flag of each built-in function: the p
 
 Differences from Perl 5.38:
 - Missing: `DESTROY`, weak references (`weaken` does nothing), formats, smartmatch, indirect object syntax
-  (`new Foo`), `*F{IO}`, threads, sockets, modules that need C other than those in `perl_modules`.
+  (`new Foo`), threads, sockets, modules that need C other than those in `perl_modules`.
 - `fc`, `say`'s features and `state` are known without `use feature` in more places than Perl's.
 - After a syntax error the messages that follow the first can differ.
 
@@ -89,12 +89,19 @@ The library is installed in `share/python` (`tools/contrib/install_extensions.py
 `build/pyrun` runs programs; `tools/python/compare.py` compares it with `python3.12`.
 
 Differences from CPython 3.12:
-- No reference cycles are collected, `__del__` is not called and a weak reference keeps its object.
+- No reference cycles are collected (a class made while a function runs keeps about 1 KB, a function that refers to
+  itself its variables), `__del__` is not called and a weak reference keeps its object.
 - Threads run to their end when they are started; no sockets, no processes, no `ctypes` and no modules that are
   compiled libraries (numpy and the like).
 - The same program needs 3 to 6 times as long.
 
+`json` is `py_json.loup` also with an indent, so the traceback of an error there has no lines of the library.
+
+Cursors: upstream closes one when Python frees its object. Here `plpySweep` looks, after each call and before each new
+cursor, which of the session's cursors only the session's list still has, by their counts of references.
+
 Differences from upstream's PL/Python:
+- A generator that a query leaves before its end (`LIMIT`) is dropped without running its `finally`.
 - A running function can be cancelled, also by `statement_timeout`.
 
 ## Transforms

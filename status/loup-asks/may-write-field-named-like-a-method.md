@@ -21,4 +21,9 @@ field: it is gone.
 **Ask:** where `recv_method` has an entry for the receiver (the checker resolved the method), add neither the edge to
 functions of the name nor the one to function values.
 
+**The same with methods (2027-01-01):** a method of the program with the name is added as well when the receiver is a
+built-in type. The Python runtime's `toInt` (which can run any Python code) was taken for the string's `toInt` in
+`finalize -> toString -> encodeComponent -> toInt`, and eight `list[Datum]` fields were never released again.
+`LOUP_MAYWRITE_PATH="M:finalize,V"` (on our branch of loup) prints such a way.
+
 **Here:** the field is renamed, and `tools/lint/finalizers.py` looks for such names.

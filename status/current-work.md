@@ -2,7 +2,8 @@
 
 ## Wave 16a (2027-01-01, cloud session, same branch)
 - status/wave16a-notes.md: PL/Tcl (E16.1, E16.4).
-- status/wave16b-notes.md: PL/Perl (E16.3). Next: PL/Python (E16.2), the transforms (E16.5).
+- status/wave16b-notes.md: PL/Perl (E16.3).
+- status/wave16c-notes.md: PL/Python (E16.2) and the transforms (E16.5). Next: E17 (see wave14opq-notes.md).
 
 ## Waves 14o, 14p, 14q and autovacuum (2026-12-31, cloud session, same branch)
 - status/wave14opq-notes.md: written here by the user's decision, merged to main. Now open: E17.3 (TAP suites), E17.4
