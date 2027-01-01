@@ -124,6 +124,9 @@ The server runs for a long time, and these patterns make native code grow on eve
   the server's build): write `d[k] = v`.
 - Do not return a function value that a class keeps in a list as an `Option` from a method: in the server it came back
   null natively (a small program does not show it). Keep an object with a method instead.
+- Never read a struct field straight off a call (`pathTarget(p).cost`: the object stays) nor pass a list that a call
+  makes straight to an overridden method (`s.run(lane(fc))`: its elements stay). Write `let t = pathTarget(p);` first;
+  `tools/lint/off_call.py` finds the places.
 - Never pass a list literal straight to a call you return: `return g(a, [k]);` leaks the list when g
   returns a heap value. Write `let ks = [k]; return g(a, ks);`.
 - Never declare a local of a class, list or Option type without a value (`var t: HeapTuple;`, assigned later in
