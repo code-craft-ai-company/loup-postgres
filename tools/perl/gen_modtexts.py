@@ -3,6 +3,7 @@
 Perl's library modules, source/port/perl/lib/**/*.pm, and upstream's plc_perlboot.pl and plc_trusted.pl.
 --check: only says whether the file is up to date."""
 import os
+import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -33,6 +34,8 @@ def program(path, strip):
     if strip:  # without the comment of the file, which says where it goes
         while lines and lines[0].startswith('#'):
             lines.pop(0)
+    else:  # as upstream's text2macro.pl does
+        lines = [l for l in lines if not re.match(r'(#.*|\s*)$', l)] + ['']
     return '\n'.join(lines)
 
 
