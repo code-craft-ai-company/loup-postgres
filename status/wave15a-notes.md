@@ -90,8 +90,8 @@ Differences left:
   the conversion of version 18's multixacts. What only 9.x clusters need (hash indexes, `pg_clog`) is written but never ran.
 - The server has binary-upgrade mode (`postgres -b`, the `binary_upgrade_*` functions,
   `source/backend/utils/init/binary_upgrade.loup`), for an upgrade from one cluster of this server to another; a cluster
-  of upstream's has another file format (user decision 2026-12-06). It is compile-checked only. Expected to be missing:
-  large objects, whose rows are catalog rows here and not in a file that pg_upgrade could copy.
+  of upstream's has another file format (user decision 2026-12-06). Large objects, whose rows are
+  catalog rows here and not in a file that pg_upgrade could copy, come with our pg_dump (wave14opq-notes.md).
 - CREATE DATABASE checks and stores all its options. The only encoding is UTF8, the only locales are C, POSIX, C.UTF-8
   and the built-in provider's; any other encoding is refused (0A000) instead of silently ignored.
 

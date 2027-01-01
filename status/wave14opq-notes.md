@@ -93,3 +93,11 @@ Known differences:
 - The programs take arguments in any encoding (`commandArguments`, common/escaped_text.loup).
 - VACUUM counts the memory of dead items as upstream's TidStore does (`access/common/tidstore_memory.loup`), so that the
   number of index passes and "memory usage" in VERBOSE are upstream's.
+- Every src/bin, ssl and ldap suite passes with our own programs too (pg_waldump 001: see above; psql 010 needs readline).
+- pg_upgrade: our pg_dump copies large objects in binary upgrade mode (their rows are catalog rows here).
+- A database has its own default tablespace (`catalog/dbspace.loup`): CREATE DATABASE ... TABLESPACE and ALTER DATABASE ...
+  SET TABLESPACE place the relations and the catalogs' files there; DROP DATABASE removes the whole directory.
+- SQL functions are inlined in expressions that the planner does not see: constraints, defaults, index and partition key
+  expressions (`installPlannerEnvSource`). Unit tests without it evaluate the function instead.
+- Left as it is: `EXECUTE` of a prepared SAVEPOINT outside a transaction block ends upstream's session with FATAL
+  ("DefineSavepoint: unexpected state STARTED"); ours reports that SAVEPOINT needs a transaction block.
