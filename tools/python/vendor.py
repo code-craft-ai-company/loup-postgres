@@ -24,6 +24,13 @@ PARTS = ("asyncio/proactor_events.py", "asyncio/unix_events.py", "asyncio/window
 
 # The messages of the modules in C, where those in Python have others.
 CHANGES = {
+    # (our _json indents, too)
+    "json/encoder.py": [
+        ("""        if (_one_shot and c_make_encoder is not None
+                and self.indent is None):
+""", """        if _one_shot and c_make_encoder is not None:
+"""),
+    ],
     "_py_abc.py": [
         ("""from _weakrefset import WeakSet
 """, """from _weakrefset import WeakSet

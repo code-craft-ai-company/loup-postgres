@@ -9,7 +9,8 @@ Fields and globals named like a method that the standard library calls on its ow
 value, so an arithmetic `-` may run any function that is used as a value, and the runtime's allocator and every release
 with it. A field `minus` in format()'s parser kept 18 lists of reference lanes from releasing what a store replaces.
 A method or a top-level function of such a name is called outright by the same summary: the `repr` of the Python
-runtime, which can run any Python code, did the same to six lists of `Datum`.
+runtime, which can run any Python code, did the same to six lists of `Datum`; its `toInt` did it again (finalize ->
+toString -> encodeComponent -> toInt). `LOUP_MAYWRITE_PATH="M:finalize,V"` makes loup-llvm print such a way.
 
 Prints both; exit status 1 when there are any.
 """
@@ -19,7 +20,8 @@ import sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "source")
 LIBRARY_CALLS = ("minus|plus|multipliedBy|dividedBy|durationSince|negated|compareTo|hashCode|totalSeconds|"
-                 "totalNanoseconds|toMillis|to_string|toString|render|repr")
+                 "totalNanoseconds|toMillis|to_string|toString|render|repr|toInt|to_int|toFloat|to_float|"
+                 "encodeComponent|decodeComponent")
 FIELD = re.compile(r"^(?:    )?(?:pub )?(?:var|let|const) (?:%s)\s*[:=]" % LIBRARY_CALLS)
 TYPE = re.compile(r"^(?:pub |sealed |abstract )*(?:class|struct) ")
 CALLED = re.compile(r"^(?:    )?(?:(?:pub|safe|override|modifier|async) )*func (?:%s)\(" % LIBRARY_CALLS)
