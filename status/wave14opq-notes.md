@@ -76,3 +76,20 @@ Known differences:
 - pg_basebackup 012_incremental_progress test 5 ("incremental backup estimate is much smaller"): accepted. Our catalogs are
   state files under `pg_catalog/` (5.4 MB a database, sent whole), not heap files; on an almost empty cluster they are half
   of any backup.
+
+## TAP suites (E17.3), 2027-01-01
+- With upstream's client programs against our server: everything in recovery, subscription, pg_basebackup,
+  authentication, ssl, ldap, interfaces, src/bin and contrib passes, except for the tests below. Most of the client
+  suites pass with our own programs too (`tools/build_tools.sh`; only ecpg and the OAuth hook client are missing).
+- Differences that come from the design (one process; own format of files and WAL) and stay:
+  - recovery 013, 017, 022, 041 and part of 019 and 046: they kill a backend, look at shared memory, stop a
+    walsender or the checkpointer as a process, or expect a restartpoint that takes time.
+  - recovery 039, 042, 043 and pg_waldump 001 (4 tests): they write WAL pages themselves or expect upstream's records.
+  - amcheck 005 and pg_visibility 002: they damage or read the visibility map's file; ours is in the state file.
+  - pg_basebackup 012 test 5: see above.
+- A TAP run needs: a working directory of its own for the tests that read files next to them (recovery 027, pg_upgrade
+  002, test_plan_advice 001), `OPENSSL=openssl` for ssl 001, and a `pg_config.h` with HAVE_LIBZ for our own programs,
+  because the tests read from it that archives are compressed by default.
+- The programs take arguments in any encoding (`commandArguments`, common/escaped_text.loup).
+- VACUUM counts the memory of dead items as upstream's TidStore does (`access/common/tidstore_memory.loup`), so that the
+  number of index passes and "memory usage" in VERBOSE are upstream's.
