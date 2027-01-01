@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs Tcl snippets with Tcl's own tclsh and with ours (source/port/tcl) and shows where they differ.
 
-Usage: compare.py [--tclsh PROGRAM] [--ours PROGRAM] [--max N] FILE...
+Usage: compare.py [--tclsh PROGRAM] [--ours PROGRAM] [--max N] [--short] FILE...
 
 A file holds snippets separated by lines "%%%". Each runs in two ways, as a literal body of catch (which Tcl compiles in
 place) and as the value of a variable; the results, the options of catch and errorInfo are compared.
@@ -9,7 +9,8 @@ place) and as the value of a variable; the results, the options of catch and err
 import argparse, concurrent.futures, difflib, os, subprocess, sys, tempfile
 
 # tclsh: without the `unknown` of init.tcl, which a safe interpreter has not either
-HEAD = "catch {rename unknown {}}\n"
+# (after it has loaded the library of `clock`)
+HEAD = "catch {clock format 0}\ncatch {clock scan 0 -format %Y}\ncatch {rename unknown {}}\n"
 
 WAYS = [
     "set __c [catch {\n%s\n} __r __o]\n",
@@ -23,6 +24,12 @@ catch {dict unset __o -during -errorstack}
 if {$__c != 1} {catch {dict unset __o -errorcode}}
 puts "options <$__o>"
 if {$__c == 1} {puts "info <$::errorInfo>\\ncode <$::errorCode>"}
+"""
+# --short: without the trace, for what Tcl has written in Tcl
+SHORT = """
+puts "code $__c"
+puts "result <$__r>"
+if {$__c == 1} {puts "code <$::errorCode>"}
 """
 
 
@@ -38,7 +45,7 @@ def check(job):
     args, name, n, way, text, folder = job
     path = os.path.join(folder, "%d-%d.tcl" % (n, way))
     with open(path, "w") as f:
-        f.write(HEAD + WAYS[way] % text + TAIL)
+        f.write(HEAD + WAYS[way] % text + (SHORT if args.short else TAIL))
     return name, n, way, text, run(args.tclsh, path), run(args.ours, path)
 
 
@@ -46,6 +53,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tclsh", default="tclsh8.6")
     ap.add_argument("--ours", default="build/tclsh")
+    ap.add_argument("--short", action="store_true")
     ap.add_argument("--max", type=int, default=20)
     ap.add_argument("files", nargs="+")
     args = ap.parse_args()
