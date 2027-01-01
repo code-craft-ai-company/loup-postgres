@@ -2,8 +2,21 @@
 # source/port/perl/perl_modtexts.loup.
 package IO::Handle;
 sub new { my $class = shift; require Symbol; bless Symbol::gensym(), $class }
-sub autoflush { 1 }
-sub flush { '0 but true' }
+sub autoflush {
+    my $old = select $_[0];
+    my $was = $|;
+    $| = @_ > 1 ? $_[1] : 1;
+    select $old;
+    return $was;
+}
+sub flush {
+    my $old = select $_[0];
+    my $was = $|;
+    $| = 1;
+    $| = $was;
+    select $old;
+    return '0 but true';
+}
 sub blocking { 1 }
 sub print { my $self = shift; print $self @_ }
 sub printf { my $self = shift; my $format = shift; printf $self $format, @_ }

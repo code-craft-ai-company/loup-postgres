@@ -21,3 +21,86 @@ my @a = (5, 3, 9); my ($min) = sort { $a <=> $b } @a; print "$min\n"; print "@{[
 use Errno qw(ENOENT EACCES);
 open(my $f, "<", "/nonexistent") or print "no: ", $!+0, " ", ENOENT, " ", ($!{ENOENT} ? "yes" : "no"), ($!{EACCES} ? "yes" : "no"), "\n";
 print Errno::EPIPE(), " ", (exists $!{EINTR} ? 1 : 0), (exists $!{EFOO} ? 1 : 0), "\n";
+%%%
+use IO::Handle; 
+our ($x, @x, %x) = (5); @x = (1,2); %x = (k => 'v'); sub x { "code" }
+my $sx = *x{SCALAR}; print $$sx, "@{*x{ARRAY}}", *x{HASH}{k}, *x{CODE}->(), *x{NAME}, *x{PACKAGE}, "\n";
+my $g = \*x; print ${*$g{ARRAY}}[1], ${*{$g}{HASH}}{k}, defined *nn{CODE} ? 1 : 0, defined *nn{ARRAY} ? 1 : 0, ref *nn{SCALAR}, ref *x{GLOB}, "\n";
+print ref(*STDOUT{IO}), "\n"; print {*STDOUT{IO}} "hi\n"; my $io = *STDOUT{IO}; print $io "there\n"; print fileno(*STDOUT{IO}), "\n";
+my $fh = \*STDOUT; print fileno($fh), *{$fh}{PACKAGE}, *{$fh}{NAME}, defined(*{$fh}{BAD}) ? 1 : 0, "\n";
+*STDOUT{IO}->autoflush(1); *STDOUT{IO}->print("m\n"); my $q = "" . *STDOUT{IO}; $q =~ s/\(.*//; print "$q\n"; print *STDOUT{IO}->can("print") ? 1 : 0, UNIVERSAL::isa(*STDOUT{IO}, "IO::File") ? 1 : 0, "\n";
+%%%
+use IO::Handle; my $r = eval { STDOUT->autoflush(1) }; print defined $r ? "r=$r" : $@, "\n"; STDOUT->print("x\n"); STDOUT->printf("%d\n", 3); my $fh = \*STDOUT; $fh->print("y\n"); eval { $fh->say("z") }; print STDOUT->opened ? 1 : 0, STDOUT->fileno, "\n";
+%%%
+open(my $f, '>', "/dev/null"); $| = 5; my $o = select($f); print STDOUT $|, "\n"; $| = 1; select($o); print $|, "\n"; $| = 0; select($f); print STDOUT $|, "\n"; $|--; print STDOUT $|, "\n"; $|--; print STDOUT $|,"\n";
+%%%
+for my $e (split /\n/, <<'X') { print "$e => ", eval $e, "\n"; }
+1e18+1e18
+1e18+1
+1+1e18
+1e18+1e17
+1e16+1e16
+1e16+2e16
+2e16+1
+2e16+2
+1e18-1e17
+1e18*2
+2*1e18
+1e16*1e2
+9007199254740993.0+1
+9007199254740994.0+1
+9007199254740992.0+9007199254740992.0
+9007199254740991.0+1
+9007199254740991.0+2
+1e17+0
+1e17-0
+0+1e17
+1e17*1
+my $x=1e17; $x+1
+my $x=1e17; my $y=1e17; $x+$y
+my $x=1e17; my $y=3e17; $x+$y
+my $x=1e17; my $y=3; $x*$y
+my $x=-1e17; my $y=3; $x*$y
+-1e17+1
+-1e17-1e17
+1e16+1e3
+1e16+1e15
+9e18+1e17
+9.3e18+1e17
+1e19+1e19
+2**53
+2**54
+2**62+1e18
+2**62*1
+3**30+1
+3**35+1
+3**30
+3**35
+X
+%%%
+for my $e (split /\n/, <<'X') { print "$e => ", eval $e, "\n"; }
+4e18+1e17
+4.6e18+1e10
+4.7e18+1e10
+4.5e18+1e17
+4.5e18+2e17
+4e18-5e18
+5e18-4e18
+4.7e18-4.6e18
+4.5e18-4.6e18
+-4e18-5e18
+1e17+0.5
+2.3e18+2.3e18
+2.3e18+2.4e18
+X
+%%%
+use Data::Dumper; $Data::Dumper::Indent = 0;
+my $n = 5; my $s = "$n"; my $i = "7"; my $z = $i + 0; my $f = 2.0; my $g = 6/2;
+for my $u (0, 1) { $Data::Dumper::Useqq = $u; $Data::Dumper::Sortkeys = 1;
+print Dumper("1", 1, 1.0, 1e3, -1, "-1", 0, "0", 1.5, "1.5", 12345678901, "12345678901", 123456789, 1234567890, -123456789, -1234567890, $n, $s, $f, $g, "01", "", undef, "a", 1e20, [1,"1",1.0], { 1 => "1", "01" => 1, a => 1.0, -1 => -1, 12345678901 => 1 }, 1==0, -0.0, "1e3", \1, \"1"), "\n"; }
+$Data::Dumper::Useqq = 0; $Data::Dumper::Useperl = 1; print Dumper("1", 1, 1.0, "-1", 1.5, 1234567890);
+%%%
+use IO::Handle;
+open(my $f, '>', "io2.out") or die; my $o = $f->autoflush; print "$o|", $f->autoflush(0), "|", $f->autoflush, "\n"; $f->print("l1\nl2\nl3"); $f->close; print $f->opened ? 1 : 0, "\n";
+use IO::File; $f = IO::File->new("io2.out", "r"); print ref($f), $f->getline, $f->tell, join("|", $f->getlines), $f->eof ? 1 : 0, "\n"; $f->seek(0, 0); print $f->input_line_number, <$f>, "\n"; $f->binmode; $f->close;
+print defined(IO::File->new("/nonexistent/x")) ? 1 : 0, "\n"; my $t = IO::File->new("io2.out", "a"); print $t->printf("%s", "zz"), $t->flush ? 1 : 0; undef $t; print -s "io2.out", "\n"; print $f->blocking, "\n" if 0;

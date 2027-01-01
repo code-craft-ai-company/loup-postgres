@@ -27,7 +27,7 @@ sub new {
     bless {
         values => $values, names => $names || [], Indent => $Indent, Terse => $Terse, Useqq => $Useqq, Pad => $Pad,
         Sortkeys => $Sortkeys, Maxdepth => $Maxdepth, Varname => $Varname, Quotekeys => $Quotekeys, Pair => $Pair,
-        Trailingcomma => $Trailingcomma, Deepcopy => $Deepcopy, Purity => $Purity, Useperl => 0, Deparse => 0,
+        Trailingcomma => $Trailingcomma, Deepcopy => $Deepcopy, Purity => $Purity, Useperl => $Useperl, Deparse => 0,
         Sparseseen => 0,
     }, $class;
 }
@@ -53,7 +53,8 @@ sub Dump {
         } elsif ($name !~ /^\$/) {
             $name = "\$$name";
         }
-        my $text = _dump($value, $name, @$self{qw(Indent Terse Useqq Sortkeys Maxdepth Quotekeys Pair Trailingcomma)});
+        my $text = _dump($value, $name, @$self{qw(Indent Terse Useqq Sortkeys Maxdepth Quotekeys Pair Trailingcomma
+            Useperl)});
         $text =~ s/^/$self->{Pad}/gm if length $self->{Pad};
         push @out, $text;
     }
