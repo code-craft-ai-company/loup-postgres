@@ -23,3 +23,20 @@ __doc__ = getattr(_sys.modules.get('operator'), '__doc__', None)
 from _loup import native as _mark_native
 _mark_native(globals())
 del _mark_native
+
+
+def index(a, /):
+    """Same as a.__index__()"""
+    try:
+        f = type(a).__index__
+    except AttributeError:
+        raise TypeError("'%s' object cannot be interpreted as an integer" % type(a).__name__) from None
+    r = f(a)
+    if not isinstance(r, int):
+        raise TypeError('__index__ returned non-int (type %s)' % type(r).__name__)
+    return r
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native
