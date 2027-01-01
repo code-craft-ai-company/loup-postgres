@@ -45,6 +45,7 @@ from backend.storage.page.bufpage import (PageIsNew, PageIsEmpty, PageIsAllVisib
 from backend.storage.buffer.bufmgr import (ReadBuffer, ReleaseBuffer, BufferGetPage, MarkBufferDirty,
     RecordPageWithFreeSpace, GetRecordedFreeSpace, FreeSpaceMapVacuum, DropRelationBuffers, openBlocks,
     ConditionalLockBufferForCleanup);
+from common.pg_prng import (pg_global_prng_state);
 from backend.storage.smgr.smgr import (smgr, MAIN_FORKNUM);
 from backend.access.heap.visibilitymap import (visibilitymap_get_status, visibilitymap_set, visibilitymap_count,
     visibilitymap_truncate, VISIBILITYMAP_ALL_VISIBLE, VISIBILITYMAP_ALL_FROZEN);
@@ -103,6 +104,8 @@ pub class LazyVacuumParams {
     pub var failsafeAge: int = 1600000000;
     pub var multiFailsafeAge: int = 1600000000;
     pub var disablePageSkipping: bool = false;
+    ## vacuum_max_eager_freeze_failure_rate (0: no eager scanning).
+    pub var maxEagerFreezeFailureRate: float = 0.03;
     ## VacOptValue: unspecified until vacuum_rel looks at the storage parameter and the GUC.
     pub var truncate: int = VACOPTVALUE_UNSPECIFIED;
     ## The vacuum_truncate GUC.
@@ -143,6 +146,15 @@ class LVRelState {
     pub var skipwithvm: bool = true;
     pub var nextUnskippableBlock: int = -1;
     pub var currentBlock: int = -1;
+    ## Eager scanning: where the next region starts (-1: none), what may still fail in this region and succeed in all, and
+    ## whether the next block to scan is one of those.
+    pub var nextEagerRegionStart: int = -1;
+    pub var eagerMaxFails: int = 0;
+    pub var eagerRemainingFails: int = 0;
+    pub var eagerRemainingSuccesses: int = 0;
+    pub var eagerSuccessLimit: int = 0;
+    pub var nextIsEager: bool = false;
+    pub var eagerScannedPages: int = 0;
     pub var oldestXmin: int = 0;
     pub var freezeLimit: int = 0;
     pub var multiCutoff: int = 0;
@@ -255,18 +267,71 @@ safe func checkFailsafe(cache: SysCache, rel: Relation, relfrozenxid: int, relmi
         file = "vacuumlazy.c", line = 2951, routine = "lazy_check_wraparound_failsafe"));
 }
 
-## find_next_unskippable_block (no eager scanning): sets nextUnskippableBlock; true when it skipped over an
-## all-visible page that is not all-frozen.
+const EAGER_SCAN_REGION_SIZE: int = 4096;
+const MAX_EAGER_FREEZE_SUCCESS_RATE: float = 0.2;
+
+## heap_vacuum_eager_scan_setup: a VACUUM that is not aggressive also scans some pages that are all-visible, but not
+## all-frozen, so that the next aggressive one has less to do.
+safe func eagerScanSetup(rel: Relation, relfrozenxid: int, relminmxid: int, params: LazyVacuumParams,
+        edits v: LVRelState): void {
+    let rate = params.maxEagerFreezeFailureRate;
+    if (rate == 0.0 or v.aggressive or v.relPages < 2 * EAGER_SCAN_REGION_SIZE) { return; }
+    let oldXids = TransactionIdIsNormal(relfrozenxid) and TransactionIdPrecedes(relfrozenxid, v.freezeLimit);
+    let oldMultis = relminmxid != 0 and MultiXactIdPrecedes(relminmxid, v.multiCutoff);
+    if (not oldXids and not oldMultis) { return; }
+    let counts = visibilitymap_count(rel.br);
+    v.eagerRemainingSuccesses = (((counts[0] - counts[1]) as float) * MAX_EAGER_FREEZE_SUCCESS_RATE) as int;
+    v.eagerSuccessLimit = v.eagerRemainingSuccesses;
+    if (v.eagerRemainingSuccesses == 0) { return; }
+    var prng = pg_global_prng_state();
+    v.nextEagerRegionStart = prng.uint32() % EAGER_SCAN_REGION_SIZE;
+    v.eagerMaxFails = (rate * (EAGER_SCAN_REGION_SIZE as float)) as int;
+    let firstRegion = 1.0 - (v.nextEagerRegionStart as float) / (EAGER_SCAN_REGION_SIZE as float);
+    v.eagerRemainingFails = ((v.eagerMaxFails as float) * firstRegion) as int;
+}
+
+## lazy_scan_heap's count of an eagerly scanned page, as a success (`frozen`) or a failure.
+safe func eagerScanned(cache: SysCache, rel: Relation, frozen: bool, verbose: bool, notices: NoticeSink,
+        edits v: LVRelState): void {
+    if (not frozen) {
+        if (v.eagerRemainingFails > 0) { v.eagerRemainingFails = v.eagerRemainingFails - 1; }
+        return;
+    }
+    if (v.eagerRemainingSuccesses > 0) { v.eagerRemainingSuccesses = v.eagerRemainingSuccesses - 1; }
+    if (v.eagerRemainingSuccesses > 0) { return; }
+    if (v.eagerMaxFails > 0) {
+        var severity = "DEBUG2";
+        if (verbose) { severity = "INFO"; }
+        vacuumSays(notices, severity, "disabling eager scanning after freezing " + v.eagerSuccessLimit.to_string() +
+            " eagerly scanned blocks of relation \"" + myDatabaseName(cache) + "." + nspNameOf(cache, rel.relnamespace) +
+            "." + rel.relname + "\"", 1522, "lazy_scan_heap");
+    }
+    v.eagerRemainingFails = 0;
+    v.nextEagerRegionStart = -1;
+    v.eagerMaxFails = 0;
+}
+
+## find_next_unskippable_block: sets nextUnskippableBlock; true when it skipped over an all-visible page that is not
+## all-frozen.
 func findNextUnskippable(rel: Relation, edits v: LVRelState): bool {
     var blk = v.nextUnskippableBlock + 1;
     var skipsallvis = false;
+    v.nextIsEager = false;
     while (true) {
         let bits = visibilitymap_get_status(rel.br, blk);
+        if (v.nextEagerRegionStart >= 0 and blk >= v.nextEagerRegionStart) {
+            v.eagerRemainingFails = v.eagerMaxFails;
+            v.nextEagerRegionStart = v.nextEagerRegionStart + EAGER_SCAN_REGION_SIZE;
+        }
         if ((bits & VISIBILITYMAP_ALL_VISIBLE) == 0) { break; }
         if (blk == v.relPages - 1) { break; }
         if (not v.skipwithvm) { break; }
         if ((bits & VISIBILITYMAP_ALL_FROZEN) == 0) {
             if (v.aggressive) { break; }
+            if (v.eagerRemainingFails > 0) {
+                v.nextIsEager = true;
+                break;
+            }
             skipsallvis = true;
         }
         blk = blk + 1;
@@ -500,6 +565,7 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
             vacuumInfo(notices, "vacuuming " + fullname, 843, "heap_vacuum_rel");
         }
     }
+    eagerScanSetup(rel, relfrozenxid, relminmxid, params, edits: v);
     v.doIndexVacuuming = params.indexCleanup != VACOPTVALUE_DISABLED;
     checkFailsafe(cache, rel, relfrozenxid, relminmxid, params, edits: v, notices);
     let pvs = parallelInit(cache, rel, indexoids, params, v);
@@ -518,6 +584,8 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
         if (blk < 0) { break; }
         pgstat_progress_update_param(PROGRESS_VACUUM_HEAP_BLKS_SCANNED, blk);
         v.scannedPages = v.scannedPages + 1;
+        let eager = v.nextIsEager and blk == v.nextUnskippableBlock;
+        if (eager) { v.eagerScannedPages = v.eagerScannedPages + 1; }
         doing.at(ERRCB_SCAN_HEAP, blk);
         let buf = ReadBuffer(rel.br, blk);
         if (scanNewOrEmpty(rel, buf, blk, edits: v)) {
@@ -542,6 +610,9 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
         if (r.newlyAllVisible) { v.newAllVisible = v.newAllVisible + 1; }
         if (r.newlyVisibleFrozen) { v.newVisibleFrozen = v.newVisibleFrozen + 1; }
         if (r.newlyAllFrozen) { v.newAllFrozen = v.newAllFrozen + 1; }
+        if (eager) {
+            eagerScanned(cache, rel, r.newlyVisibleFrozen or r.newlyAllFrozen, params.verbose, notices, edits: v);
+        }
         if (r.hastup) { v.nonemptyPages = blk + 1; }
         if (hasindex and r.lpdeadItems > 0) {
             # the page's dead line pointers, for the index pass
@@ -720,7 +791,7 @@ safe func vacuumReport(cache: SysCache, title: string, v: LVRelState, origRelPag
     var s = title + ": index scans: " + v.numIndexScans.to_string() + "\n";
     s = s + "pages: " + removed.to_string() + " removed, " + v.relPages.to_string() + " remain, " +
         v.scannedPages.to_string() + " scanned (" + reportPercent(v.scannedPages, origRelPages) +
-        "% of total), 0 eagerly scanned\n";
+        "% of total), " + v.eagerScannedPages.to_string() + " eagerly scanned\n";
     s = s + "tuples: " + v.tuplesDeleted.to_string() + " removed, " + remain.to_string() + " remain, " +
         recentlyDead.to_string() + " are dead but not yet removable\n";
     if (v.missedDeadTuples > 0) {
