@@ -45,3 +45,20 @@ a relation's row type after a change of owner.
 `listOfLists[k][i].regref[0]` makes loup-llvm stop releasing all elements of `ExprState.regref` in the whole program
 (`tools/leakcheck/unfreed_types.sh` on the build's log shows it). Ordered-set aggregates keep their expressions in one flat
 list with the first index and the number for each call: status/loup-asks/native-list-of-lists-element-field.md.
+
+## Checks of 2027-01-01
+- Upstream's parallel_schedule against a cluster with autovacuum on: 243 of 243. The regress suites of src/test/modules:
+  70 of 70 without a difference.
+- Isolation suite: 136 of 139 before the lock fixes of this day. Isolation specs of src/test/modules and contrib: all pass but
+  the ones below.
+- Fixed from those specs: REINDEX CONCURRENTLY waits for the users of the table and of its TOAST table in every phase;
+  ALTER SCHEMA RENAME locks the schema; login event triggers lock the database's flag; REPACK (CONCURRENTLY) waits for
+  the running transactions and locks the TOAST table; logical decoding gives each change the catalogs of its own time, not
+  those of the commit.
+
+Known differences:
+- injection_points/syscache-update-pruned: it prunes pg_class pages under a syscache entry. Our catalogs are not pages.
+- injection_points/repack_dropped: the whole-row value of a table leaves out the data of a dropped column (upstream keeps
+  it until the row is rewritten); pg_column_size shows it.
+- test_aio and brin/02_wal_consistency test the insides of upstream's AIO and the BRIN WAL records; neither exists here in
+  that form.
