@@ -69,6 +69,8 @@ def main():
         source = os.path.join(upstream, "contrib", module)
         if os.path.isdir(source):
             n += install(source, args.dir)
+    # src/pl/tcl (the other languages come with initdb)
+    n += install(os.path.join(upstream, "src", "pl", "tcl"), args.dir)
     if args.tests:
         modules = os.path.join(upstream, "src", "test", "modules")
         for module in implemented_modules() + ["test_extensions"]:

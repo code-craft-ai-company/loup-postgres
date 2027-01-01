@@ -1,0 +1,232 @@
+@mode(host.dual)
+
+# What PL/Tcl keeps: the interpreters of each session, their functions and prepared queries, and the calls that run.
+# Upstream: src/pl/tcl/pltcl.c (pltcl_interp_desc, pltcl_proc_desc, pltcl_query_desc, pltcl_call_state).
+#
+# The server is one process, so an interpreter belongs to a session (its PID) as well as to a user (0 for PL/TclU, whose
+# functions share one). Interpreters go when their session ends.
+
+from backend.executor.execnodes import (TupleDesc);
+from backend.commands.trigger_types import (TriggerData);
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.parser.parse_node import (ParseEnv);
+from backend.storage.ipc.proc_exit import (on_every_proc_exit);
+from backend.storage.lmgr.lock_table import (lockBackend);
+from backend.storage.lmgr.proc import (canWait, napForLatch);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR);
+from backend.utils.fmgr.fmgrsession import (SqlFunctionRows);
+from backend.utils.init.interrupts import (CHECK_FOR_INTERRUPTS);
+from backend.utils.time.snapmgr import (MyProc);
+from backend.utils.misc.stack_depth import (stack_is_too_deep);
+from pl.plpgsql.src.pl_exec import (PLExecState, PLHost);
+from pl.plpgsql.src.plpgsql import (PLExpr, PLFunction);
+from port.tcl.tcl_commands import (tclNewInterp);
+from port.tcl.tcl_interp import (TclCmd, TclHost, TclInterp);
+from port.user_sys import (sleepMs);
+import system.time;
+
+## The server as the interpreters see it.
+class PltclHost : TclHost {
+    pub func constructor() { super(); }
+
+    override pub func now(): int { return system.time.realtimeNs() / 1000; }
+
+    ## (Upstream's scripts cannot be cancelled outside of SPI.)
+    override pub safe func tick(): void { CHECK_FOR_INTERRUPTS(); }
+
+    override pub safe func sleep(ms: int): void {
+        var left = ms;
+        while (left > 0) {
+            CHECK_FOR_INTERRUPTS();
+            let some = if (left > 100) { 100 } else { left };
+            if (canWait()) {
+                let be = lockBackend(MyProc().pid);
+                napForLatch(be, some, "Extension", "Extension");
+            } else {
+                sleepMs(some);
+            }
+            left = left - some;
+        }
+    }
+
+    override pub func stackIsLow(): bool { return stack_is_too_deep(); }
+}
+
+## A function that an interpreter has as a procedure (pltcl_proc_desc).
+pub class PltclProc {
+    pub var user_proname: string = "";
+    pub var internal_proname: string = "";
+    pub var fn_oid: int = 0;
+    pub var isTrigger: bool = false;
+    ## Its pg_proc row when it was made.
+    pub var fn_tid: int = 0;
+    pub var fn_readonly: bool = false;
+    pub var nargs: int = 0;
+    pub var argtypes: list[int] = [];
+    pub var argIsRow: list[bool] = [];
+    ## Its result.
+    pub var result_typid: int = 0;
+    pub var fn_retisset: bool = false;
+    pub var fn_retistuple: bool = false;
+    pub var fn_retisdomain: bool = false;
+    ## The Tcl procedure.
+    pub var cmd: TclCmd? = None;
+    ## The name and the kind of function that SPI runs statements for.
+    pub var spi: PLFunction;
+
+    pub func constructor() { self.spi = PLFunction(); }
+}
+
+## A query that spi_prepare made (pltcl_query_desc): `function` has its parameters as variables.
+pub class PltclQuery {
+    pub var qname: string = "";
+    pub var argtypes: list[int] = [];
+    pub var function: PLFunction;
+    pub var expr: PLExpr;
+
+    pub func constructor(function: PLFunction, expr: PLExpr) {
+        self.function = function;
+        self.expr = expr;
+    }
+}
+
+## A call of a function (pltcl_call_state).
+pub class PltclCall {
+    pub let proc: PltclProc;
+    pub let env: ParseEnv;
+    pub let penv: PlannerEnv;
+    pub let host: PLHost;
+    ## Transaction control is refused in it.
+    pub var isAtomic: bool = true;
+    ## The arguments that are NULL (a function that is no trigger).
+    pub var argnull: list[bool] = [];
+    ## The trigger call; `inTrigger` also for an event trigger.
+    pub var td: TriggerData? = None;
+    pub var inTrigger: bool = false;
+    ## return_null was called.
+    pub var isnull: bool = false;
+    ## The result's columns, and those a row may not set: generated ones.
+    pub var retDesc: TupleDesc? = None;
+    pub var generated: list[bool] = [];
+    ## The rows of return_next.
+    pub var rows: SqlFunctionRows? = None;
+    var es: PLExecState? = None;
+
+    pub func constructor(proc: PltclProc, env: ParseEnv, penv: PlannerEnv, host: PLHost) {
+        self.proc = proc;
+        self.env = env;
+        self.penv = penv;
+        self.host = host;
+    }
+
+    ## Its connection to SPI.
+    pub safe modifier func spi(): PLExecState {
+        match (self.es) {
+            Some(x) => {
+                let es: PLExecState = x;
+                return es;
+            }
+            None => {}
+        }
+        let es: PLExecState = PLExecState(self.proc.spi, self.host, self.env, self.penv);
+        var e = es;
+        e.isAtomic = self.isAtomic;
+        e.readonly_func = self.proc.fn_readonly;
+        e.runsSelectInto = true;
+        self.es = Some(es);
+        return es;
+    }
+}
+
+## An interpreter (pltcl_interp_desc).
+pub class PltclInterp {
+    ## The session's backend PID, and the user: 0 for PL/TclU.
+    pub let session: int;
+    pub let user_id: int;
+    pub let trusted: bool;
+    pub var tcl: TclInterp;
+    ## Its start function has run.
+    pub var ready: bool = false;
+    pub var procs: list[PltclProc] = [];
+    pub var queries: dict[string, PltclQuery] = {};
+    pub var queryCount: int = 0;
+    ## The calls that run, innermost last, and replaced procedures that may be running.
+    pub var calls: list[PltclCall] = [];
+    pub var retired: list[PltclProc] = [];
+
+    pub func constructor(session: int, user_id: int, trusted: bool) {
+        self.session = session;
+        self.user_id = user_id;
+        self.trusted = trusted;
+        let h: TclHost = PltclHost();
+        safe { self.tcl = tclNewInterp(h, trusted); }
+    }
+
+    pub func call(): PltclCall {
+        let n = self.calls.length();
+        if (n == 0) {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "no PL/Tcl function is running", "pltcl.c", 0, "pltcl"));
+        }
+        return self.calls[n - 1];
+    }
+
+    ## The interpreter and its commands refer to each other: this ends that.
+    pub safe modifier func dispose(): void {
+        self.procs = [];
+        self.queries = {};
+        self.calls = [];
+        self.retired = [];
+        var t = self.tcl;
+        t.dispose();
+    }
+}
+
+var INTERPRETERS: list[PltclInterp] = [];
+var exitNoted: bool = false;
+
+## The interpreter of session `pid` for a user, None when there is none yet.
+pub func pltclInterpOf(pid: int, user_id: int, trusted: bool): PltclInterp? {
+    for (var i = 0; i < INTERPRETERS.length(); i = i + 1) {
+        let p = INTERPRETERS[i];
+        if (p.session == pid and p.user_id == user_id and p.trusted == trusted) { return Some(p); }
+    }
+    return None;
+}
+
+pub func pltclAddInterp(p: PltclInterp): void {
+    if (not exitNoted) {
+        exitNoted = true;
+        on_every_proc_exit(pltclSessionEnds);
+    }
+    INTERPRETERS.push(p);
+}
+
+## An interpreter whose start function failed.
+pub safe func pltclDropInterp(gone: PltclInterp): void {
+    var left: list[PltclInterp] = [];
+    for (var i = 0; i < INTERPRETERS.length(); i = i + 1) {
+        let p = INTERPRETERS[i];
+        if (p.session == gone.session and p.user_id == gone.user_id and p.trusted == gone.trusted) { continue; }
+        left.push(p);
+    }
+    INTERPRETERS = left;
+    var g = gone;
+    g.dispose();
+}
+
+func pltclSessionEnds(pid: int): void {
+    var mine: list[PltclInterp] = [];
+    for (var i = 0; i < INTERPRETERS.length(); i = i + 1) {
+        let p = INTERPRETERS[i];
+        if (p.session == pid) { mine.push(p); }
+    }
+    for (var i = 0; i < mine.length(); i = i + 1) {
+        let p = mine[i];
+        safe { pltclDropInterp(p); }
+    }
+}
+
+pub func pltclError(sqlstate: string, message: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, "pltcl.c", line, routine));
+}
