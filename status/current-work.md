@@ -1,11 +1,15 @@
-# Current work — 2026-12-08
+# Current work — 2027-01-01
+
+## Waves 14o, 14p, 14q and autovacuum (2026-12-31, cloud session, same branch)
+- status/wave14opq-notes.md: written here by the user's decision, merged to main. Now open: E17.3 (TAP suites), E17.4
+  (module suites), E17.7 and E17.8 (fuzzing, robustness), E17.9 (speed).
+- Standard check of a build from now on: upstream's whole parallel_schedule against a cluster with a data directory, with
+  autovacuum off and on, and the suites of src/test/modules.
 
 ## Wave 15d (2026-12-28, cloud session, same branch)
 - status/wave15d-notes.md: the toolchain is Loup's main, SIMD, incremental builds, faster scans, sorts and index
   builds; upstream's TAP suites, suite by suite; scoreboard tests/compat/regress-each-2026-12-30.txt (190 of 232 files
   identical).
-- What still differs waits for waves 14o, 14p and 14q, which have not been pushed: nearly every remaining regress
-  difference and every TAP failure that is not by design (list in wave15d-notes.md).
 - Finished on this branch: roadmap items E01.2, E01.10, E01.11, E01.14-E01.16, E06.1-E06.6, E08.6, E09.17, E09.19-E09.21,
   E10.9, E12.4, E13.1-E13.6, E14.1-E14.9, E15.1-E15.5, E15.7, E17.6. Open: E17.7 (tools/fuzz/diff_fuzz.py, twelve kinds of
   queries; findings in wave15d-notes.md), E17.3 (TAP), E17.4 (module tests that need 14p or
@@ -28,9 +32,6 @@
 - status/wave14s-notes.md: what they contain, what to run after a build, and the plan for locks that wait (E04.10).
 
 ## Wave 14r (2026-12-22, cloud session, branch claude/upbeat-fermat-kkbd4s)
-- Started from the last pushed main, so it does not contain waves 14o, 14p and 14q, which are on the lead's machine only.
-  Merging them will conflict most in utility.loup, simple_query.loup, fmgrtab*.loup (regenerate) and the *_recv / *_send
-  functions if 14p added its own.
 - What it contains, what is left and which wire cases to run: status/wave14r-notes.md. Scoreboard of a build from the
   middle of the wave: tests/compat/regress-each-2026-12-22.txt.
 
