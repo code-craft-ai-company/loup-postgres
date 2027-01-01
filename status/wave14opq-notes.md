@@ -25,7 +25,6 @@ are in `main`. If the lead's branches turn up, they are superseded.
 - `postmaster/autovacuum*.loup`; the cost-based delay is in `commands/vacuum_delay.loup`, parallel index vacuuming in
   `commands/vacuumparallel.loup`. The launcher is a task, its workers are sessions without a client.
 - A session that waits for a worker's lock cancels the worker (`storage/lmgr/deadlock.loup`).
-- Open: the launcher's row in pg_stat_activity does not follow a reload that turns autovacuum off or on.
 
 ## What the whole parallel schedule showed
 Until now the files of the regression suite ran one at a time, without a data directory. Running upstream's
@@ -56,7 +55,18 @@ list with the first index and the number for each call: status/loup-asks/native-
   the running transactions and locks the TOAST table; logical decoding gives each change the catalogs of its own time, not
   those of the commit.
 
+- From the recovery TAP suite: a promoted standby lost rows when it crashed before its first checkpoint (the lengths of
+  relations learned in recovery were written as truncations); sequences on a standby are ahead as upstream's; table
+  synchronization of logical replication had stopped working with the new COPY; a new logical slot could miss a
+  transaction that was committing; a standby checks the settings that must not be lower than the primary's.
+- VACUUM leaves pages that others have pinned (lazy_scan_noprune), waits for them when it must freeze, and scans
+  eagerly (vacuum_max_eager_freeze_failure_rate).
+
 Known differences:
+- src/test/recovery: 013 and 022 (SIGKILL or SIGQUIT to one backend: the sessions share a process), 017 (shared memory of
+  a process tree), the part of 019 that stops a walsender with SIGSTOP, 039 and 043 (bytes of WAL records), 042 (a backup
+  without backup_label starts with upstream's pg_control), 041 (when a restartpoint is made).
+- VACUUM VERBOSE: upstream's read-ahead has one more page pinned than ours, so "tuples missed" can count fewer.
 - injection_points/syscache-update-pruned: it prunes pg_class pages under a syscache entry. Our catalogs are not pages.
 - injection_points/repack_dropped: the whole-row value of a table leaves out the data of a dropped column (upstream keeps
   it until the row is rewritten); pg_column_size shows it.
