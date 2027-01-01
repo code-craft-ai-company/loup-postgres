@@ -2,8 +2,8 @@
 
 # The apply worker of a subscription: receives the publisher's changes and applies them. Upstream:
 # src/backend/replication/logical/worker.c. The changes of rows are in apply_change.loup, what a worker keeps in
-# worker_state.loup. Transactions that the publisher streams before their end are kept until it commits them, also with
-# streaming = parallel: there are no parallel apply workers.
+# worker_state.loup. Transactions that the publisher streams before their end are kept until it commits them, or with
+# streaming = parallel handed to parallel apply workers (applyparallelworker.loup).
 
 import system.time;
 from backend.utils.activity.pgstat import (SUB_APPLY_ERRORS, SUB_SEQ_ERRORS, SUB_TABLE_ERRORS, pgstatSession,
@@ -23,10 +23,17 @@ from backend.replication.libpqwalreceiver.libpqwalreceiver import (LogicalStream
     RECEIVED_NOTHING, walrcv_connect);
 from backend.replication.logical.apply_change import (apply_handle_delete, apply_handle_insert,
     apply_handle_truncate, apply_handle_update, begin_replication_step, end_replication_step);
+from backend.replication.logical.applyparallelworker import (ProcessParallelApplyMessages, pa_allocate_worker,
+    pa_decr_and_wait_stream_block, pa_find_worker, pa_lock_stream, pa_lock_transaction, pa_send_data,
+    pa_start_subtrans, pa_stream_abort, pa_switch_to_partial_serialize, pa_unlock_stream, pa_unlock_transaction,
+    pa_xact_finish, restOfMessage);
 from backend.replication.logical.launcher import (ApplyLauncherForgetWorkerStartTime, LogicalRepWorker,
-    WORKERTYPE_SEQUENCESYNC, WORKERTYPE_TABLESYNC);
+    WORKERTYPE_APPLY, WORKERTYPE_PARALLEL_APPLY, WORKERTYPE_SEQUENCESYNC, WORKERTYPE_TABLESYNC,
+    logicalrep_worker_wakeup, stopParallelApplyWorkers);
 from backend.replication.logical.origin import (replorigin_by_name, replorigin_create, replorigin_get_progress,
     replorigin_session_setup, replorigin_xact_clear);
+from backend.replication.logical.parallel_shared import (FS_SERIALIZE_DONE, PARALLEL_TRANS_FINISHED,
+    PARALLEL_TRANS_STARTED, SpooledTransaction);
 from backend.replication.logical.proto_read import (MSG_BEGIN, MSG_BEGIN_PREPARE, MSG_COMMIT, MSG_COMMIT_PREPARED,
     MSG_DELETE, MSG_INSERT, MSG_MESSAGE, MSG_ORIGIN, MSG_PREPARE, MSG_RELATION, MSG_ROLLBACK_PREPARED,
     MSG_STREAM_ABORT, MSG_STREAM_COMMIT, MSG_STREAM_PREPARE, MSG_STREAM_START, MSG_STREAM_STOP, MSG_TRUNCATE,
@@ -35,10 +42,10 @@ from backend.replication.logical.proto_read import (MSG_BEGIN, MSG_BEGIN_PREPARE
     logicalrep_read_stream_abort, logicalrep_read_stream_commit, logicalrep_read_stream_start);
 from backend.replication.logical.retention import (DeadTupleRetention, RDT_GET_CANDIDATE_XID);
 from backend.replication.logical.syncutils import (AllTablesyncsReady, ProcessSyncingRelations, logOf);
-from backend.replication.logical.worker_state import (LogicalWorker, SpooledTransaction, adoptSubscription,
+from backend.replication.logical.worker_state import (LogicalWorker, ParallelApplyWorkerInfo, adoptSubscription,
     apply_worker_exit, clear_subscription_skip_lsn, lastCommitEnd, maybe_reread_subscription,
     maybe_start_skipping_changes, setOriginXact, stop_skipping_changes, workerError);
-from backend.storage.lmgr.lock_table import (AccessShareLock, lockBackend);
+from backend.storage.lmgr.lock_table import (AccessExclusiveLock, AccessShareLock, lockBackend);
 from backend.storage.lmgr.proc import (checkForInterrupts, napForLatch, timestampNow, waitForLatch);
 from backend.utils.adt.pg_lsn import (pg_lsn_out);
 from backend.utils.cache.lsyscache import (get_rel_name);
@@ -66,6 +73,7 @@ safe func apply_handle_commit_internal(w0: LogicalWorker, c: RemoteXact): void {
         setOriginXact(c.endLsn, c.time);
         h.commit();
         if (h.inBlock()) { h.endBlock(); }
+        reportStats(false);
         w.storeFlushPosition(c.endLsn, lastCommitEnd());
         h.flushNotices();
     } else {
@@ -130,6 +138,7 @@ safe func apply_handle_prepare(w0: LogicalWorker, m0: MsgBuf): void {
     end_replication_step(w);
     var h = w.host;
     h.commit();
+    reportStats(false);
     # a prepared transaction is flushed at once
     w.storeFlushPosition(p.endLsn, 0);
     w.inRemote = false;
@@ -151,6 +160,7 @@ safe func apply_handle_commit_prepared(w0: LogicalWorker, m0: MsgBuf): void {
     h.finishPrepared(gid, true);
     end_replication_step(w);
     h.commit();
+    reportStats(false);
     w.storeFlushPosition(p.endLsn, lastCommitEnd());
     w.inRemote = false;
     ProcessSyncingRelations(w, p.endLsn);
@@ -174,6 +184,7 @@ safe func apply_handle_rollback_prepared(w0: LogicalWorker, m0: MsgBuf): void {
         h.commit();
         clear_subscription_skip_lsn(w, p.endLsn);
     }
+    reportStats(false);
     w.storeFlushPosition(p.endLsn, 0);
     w.inRemote = false;
     ProcessSyncingRelations(w, p.endLsn);
@@ -182,19 +193,61 @@ safe func apply_handle_rollback_prepared(w0: LogicalWorker, m0: MsgBuf): void {
 
 # ---------------------------------------------------------------- streamed transactions
 
-## handle_streamed_transaction: a change of a transaction that is streamed is kept.
-safe func handle_streamed_transaction(w: LogicalWorker, kind: int, m0: MsgBuf): bool {
+## What went wrong in a worker was no SQL error.
+pub func unexpectedFailure(text: string): PgError {
+    return PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_INTERNAL_ERROR, message = text));
+}
+
+## pgstat_report_stat.
+safe func reportStats(force: bool): void {
+    var s = pgstatSession();
+    s.report(force, timestampNow());
+}
+
+func debugWorker(w0: LogicalWorker, message: string, line: int, routine: string): void {
+    var w = w0;
+    safe { w.debugLine(message, "worker.c", line, routine); }
+}
+
+## A message for the parallel apply worker of the transaction (TRANS_LEADER_SEND_TO_PARALLEL, and with the changes kept
+## aside TRANS_LEADER_PARTIAL_SERIALIZE): false when it was kept aside. `locked`: the leader holds the stream lock.
+safe func handOn(w: LogicalWorker, info: ParallelApplyWorkerInfo, kind: int, message: bytes, locked: bool): bool {
+    if (not info.serializes) {
+        if (pa_send_data(w, info, kind, message)) { return true; }
+        pa_switch_to_partial_serialize(w, info, locked);
+    }
+    let spool = info.joint.spool;
+    spool.write(kind, message);
+    return false;
+}
+
+## handle_streamed_transaction: whether the change is not to be applied here: it is for a parallel apply worker, or kept
+## until the transaction ends.
+safe func handle_streamed_transaction(w0: LogicalWorker, kind: int, m0: MsgBuf): bool {
+    var w = w0;
     if (not w.inStreamed) { return false; }
     var m = m0;
+    let whole = restOfMessage(m);
     let xid = pq_getmsgint(edits: m, 4);
     if (xid == 0) {
         throw workerError("invalid transaction ID in streamed replication transaction", 814,
             "handle_streamed_transaction");
     }
+    if (w.isParallel()) {
+        w.streamChanges = w.streamChanges + 1;
+        # a savepoint for the changes of each subtransaction
+        pa_start_subtrans(w, xid, w.streamXid);
+        return false;
+    }
+    for (info in pa_find_worker(w, w.streamXid)) {
+        handOn(w, info, kind, whole, false);
+        # the leader needs these too, for other transactions
+        return kind != MSG_RELATION and kind != MSG_TYPE;
+    }
     match (w.spooled.get(w.streamXid)) {
         Some(s) => {
             var t = s;
-            let rest = pq_getmsgbytes(edits: m, m.remaining());
+            let rest = restOfMessage(m);
             t.add(w.streamXid, xid, kind, rest);
         }
         None => { }
@@ -209,6 +262,7 @@ safe func apply_handle_stream_start(w0: LogicalWorker, m0: MsgBuf): void {
         throw workerError("duplicate STREAM START message", 1760, "apply_handle_stream_start");
     }
     w.inStreamed = true;
+    let whole = restOfMessage(m);
     let s = logicalrep_read_stream_start(edits: m);
     if (s.xid == 0) {
         throw workerError("invalid transaction ID in streamed replication transaction", 1774,
@@ -216,13 +270,45 @@ safe func apply_handle_stream_start(w0: LogicalWorker, m0: MsgBuf): void {
     }
     w.streamXid = s.xid;
     w.setContextXact(s.xid, 0);
+    for (p in w.parallel) {
+        var joint = p;
+        if (s.first) {
+            # until the transaction ends: the leader waits for it with this lock
+            pa_lock_transaction(w, s.xid, AccessExclusiveLock);
+            joint.xactState = PARALLEL_TRANS_STARTED;
+            logicalrep_worker_wakeup(WORKERTYPE_APPLY, w.me.subid, 0);
+        }
+        w.streamChanges = 0;
+        return;
+    }
+    if (s.first) { pa_allocate_worker(w, s.xid); }
+    for (info in pa_find_worker(w, s.xid)) {
+        if (handOn(w, info, MSG_STREAM_START, whole, not s.first)) {
+            # the worker may go on with this block
+            if (not s.first) { pa_unlock_stream(w, s.xid, AccessExclusiveLock); }
+            var joint = info.joint;
+            joint.pendingStreams = joint.pendingStreams + 1;
+        }
+        return;
+    }
     if (s.first or not w.spooled.contains(s.xid)) { w.spooled[s.xid] = SpooledTransaction(); }
 }
 
-safe func apply_handle_stream_stop(w0: LogicalWorker): void {
+safe func apply_handle_stream_stop(w0: LogicalWorker, m: MsgBuf): void {
     var w = w0;
     if (not w.inStreamed) {
         throw workerError("STREAM STOP message without STREAM START", 1916, "apply_handle_stream_stop");
+    }
+    for (joint in w.parallel) {
+        debugWorker(w, "applied " + w.streamChanges.to_string() + " changes in the streaming chunk", 1959,
+            "apply_handle_stream_stop");
+        pa_decr_and_wait_stream_block(w, joint);
+    }
+    for (info in pa_find_worker(w, w.streamXid)) {
+        # the worker waits for this lock when it has done the block (so that deadlocks are found)
+        if (not info.serializes) { pa_lock_stream(w, w.streamXid, AccessExclusiveLock); }
+        let whole = restOfMessage(m);
+        handOn(w, info, MSG_STREAM_STOP, whole, true);
     }
     w.inStreamed = false;
     w.streamXid = 0;
@@ -235,42 +321,102 @@ safe func apply_handle_stream_abort(w0: LogicalWorker, m0: MsgBuf): void {
     if (w.inStreamed) {
         throw workerError("STREAM ABORT message without STREAM STOP", 2109, "apply_handle_stream_abort");
     }
-    # (what comes after the XIDs with streaming = parallel is not needed)
-    let a = logicalrep_read_stream_abort(edits: m, false);
-    w.setContextXact(a.subxid, 0);
-    if (a.xid == a.subxid) {
-        w.dropSpooled(a.xid);
-    } else {
-        match (w.spooled.get(a.xid)) {
-            Some(s) => {
-                var t = s;
-                t.truncate(a.subxid);
-            }
-            None => { }
+    let whole = restOfMessage(m);
+    let a = logicalrep_read_stream_abort(edits: m, w.me.parallelApply);
+    let top = a.xid == a.subxid;
+    w.setContextXact(a.subxid, a.lsn);
+    let finished = "finished processing the STREAM ABORT command";
+    if (w.isParallel()) {
+        for (joint in w.parallel) {
+            pa_stream_abort(w, joint, a);
+            # the leader has counted the rollback to a savepoint as a block
+            if (not top) { pa_decr_and_wait_stream_block(w, joint); }
         }
+        debugWorker(w, finished, 2238, "apply_handle_stream_abort");
+        w.resetContext();
+        return;
+    }
+    let workers = pa_find_worker(w, a.xid);
+    for (info in workers) {
+        var joint = info.joint;
+        if (not top and not info.serializes) {
+            # let the worker go on, and wait again after the rollback
+            pa_unlock_stream(w, a.xid, AccessExclusiveLock);
+            joint.pendingStreams = joint.pendingStreams + 1;
+            pa_lock_stream(w, a.xid, AccessExclusiveLock);
+        }
+        let sent = handOn(w, info, MSG_STREAM_ABORT, whole, true);
+        if (top) {
+            if (not sent) { joint.filesetState = FS_SERIALIZE_DONE; }
+            pa_xact_finish(w, info, 0);
+        }
+    }
+    if (workers.length() == 0) {
+        if (top) {
+            w.dropSpooled(a.xid);
+        } else {
+            match (w.spooled.get(a.xid)) {
+                Some(s) => {
+                    var t = s;
+                    t.truncate(a.subxid);
+                }
+                None => { }
+            }
+        }
+        debugWorker(w, finished, 2135, "apply_handle_stream_abort");
     }
     w.resetContext();
 }
 
 ## apply_spooled_messages.
-safe func apply_spooled_messages(w0: LogicalWorker, xid: int, lsn: int): void {
+pub safe func apply_spooled_messages(w0: LogicalWorker, s: SpooledTransaction, xid: int, lsn: int): void {
     var w = w0;
-    maybe_start_skipping_changes(w, lsn);
+    let routine = "apply_spooled_messages";
+    if (not w.isParallel()) { maybe_start_skipping_changes(w, lsn); }
     begin_replication_step(w);
+    let path = w.me.subid.to_string() + "-" + xid.to_string() + ".changes";
+    debugWorker(w, "replaying changes from file \"" + path + "\"", 2311, routine);
     w.remoteFinalLsn = lsn;
     w.inRemote = true;
     end_replication_step(w);
-    match (w.spooled.get(xid)) {
-        Some(s) => {
-            for (var i = 0; i < s.messages.length(); i = i + 1) {
-                checkForInterrupts(lockBackend(MyProc().pid));
-                let m = MsgBuf(s.messages[i]);
-                dispatch(w, s.kinds[i], m);
-                breathe(w);
-            }
+    let n = s.messages.length();
+    for (var i = 0; i < n; i = i + 1) {
+        checkForInterrupts(lockBackend(MyProc().pid));
+        let m = MsgBuf(s.messages[i]);
+        apply_dispatch(w, s.kinds[i], m);
+        breathe(w);
+        if ((i + 1) % 1000 == 0) {
+            debugWorker(w, "replayed " + (i + 1).to_string() + " changes from file \"" + path + "\"", 2398, routine);
         }
-        None => { }
     }
+    debugWorker(w, "replayed " + n.to_string() + " (all) changes from file \"" + path + "\"", 2405, routine);
+}
+
+## The changes of transaction `xid` that were kept are applied.
+safe func applyKept(w: LogicalWorker, xid: int, lsn: int): void {
+    let s = w.spooled.get(xid) ?? SpooledTransaction();
+    apply_spooled_messages(w, s, xid, lsn);
+}
+
+## The transaction of a parallel apply worker has ended with a commit that ends at `end`.
+safe func parallelFinished(w0: LogicalWorker, xid: int, end: int): void {
+    var w = w0;
+    for (p in w.parallel) {
+        var joint = p;
+        joint.lastCommitEnd = end;
+        joint.xactState = PARALLEL_TRANS_FINISHED;
+        pa_unlock_transaction(w, xid, AccessExclusiveLock);
+    }
+    w.subxacts = [];
+}
+
+## The end of a streamed transaction goes to its parallel apply worker, and the leader waits until that is done.
+safe func finishInWorker(w: LogicalWorker, info: ParallelApplyWorkerInfo, kind: int, message: bytes, lsn: int): void {
+    if (not handOn(w, info, kind, message, true)) {
+        var joint = info.joint;
+        joint.filesetState = FS_SERIALIZE_DONE;
+    }
+    pa_xact_finish(w, info, lsn);
 }
 
 safe func apply_handle_stream_commit(w0: LogicalWorker, m0: MsgBuf): void {
@@ -279,11 +425,23 @@ safe func apply_handle_stream_commit(w0: LogicalWorker, m0: MsgBuf): void {
     if (w.inStreamed) {
         throw workerError("STREAM COMMIT message without STREAM STOP", 2426, "apply_handle_stream_commit");
     }
+    let whole = restOfMessage(m);
     let c = logicalrep_read_stream_commit(edits: m);
     w.setContextXact(c.xid, c.lsn);
-    apply_spooled_messages(w, c.xid, c.lsn);
-    apply_handle_commit_internal(w, c);
-    w.dropSpooled(c.xid);
+    let finished = "finished processing the STREAM COMMIT command";
+    let workers = pa_find_worker(w, c.xid);
+    if (w.isParallel()) {
+        apply_handle_commit_internal(w, c);
+        parallelFinished(w, c.xid, lastCommitEnd());
+        debugWorker(w, finished, 2505, "apply_handle_stream_commit");
+    } else if (workers.length() > 0) {
+        finishInWorker(w, workers[0], MSG_STREAM_COMMIT, whole, c.endLsn);
+    } else {
+        applyKept(w, c.xid, c.lsn);
+        apply_handle_commit_internal(w, c);
+        w.dropSpooled(c.xid);
+        debugWorker(w, finished, 2451, "apply_handle_stream_commit");
+    }
     ProcessSyncingRelations(w, c.endLsn);
     w.resetContext();
 }
@@ -297,17 +455,33 @@ safe func apply_handle_stream_prepare(w0: LogicalWorker, m0: MsgBuf): void {
     if (w.isTablesync()) {
         throw workerError("tablesync worker received a STREAM PREPARE message", 1559, "apply_handle_stream_prepare");
     }
+    let whole = restOfMessage(m);
     let p = logicalrep_read_prepare(edits: m, "stream prepare");
     w.setContextXact(p.xid, p.lsn);
-    apply_spooled_messages(w, p.xid, p.lsn);
-    # (when all its changes were skipped there is no transaction)
+    let finished = "finished processing the STREAM PREPARE command";
+    let workers = pa_find_worker(w, p.xid);
     var h = w.host;
-    h.begin();
-    apply_handle_prepare_internal(w, p);
-    h.commit();
-    w.storeFlushPosition(p.endLsn, 0);
-    w.inRemote = false;
-    w.dropSpooled(p.xid);
+    if (w.isParallel()) {
+        begin_replication_step(w);
+        apply_handle_prepare_internal(w, p);
+        end_replication_step(w);
+        h.commit();
+        parallelFinished(w, p.xid, 0);
+        debugWorker(w, finished, 1657, "apply_handle_stream_prepare");
+    } else if (workers.length() > 0) {
+        finishInWorker(w, workers[0], MSG_STREAM_PREPARE, whole, p.endLsn);
+    } else {
+        applyKept(w, p.xid, p.lsn);
+        # (when all its changes were skipped there is no transaction)
+        h.begin();
+        apply_handle_prepare_internal(w, p);
+        h.commit();
+        w.storeFlushPosition(p.endLsn, 0);
+        w.inRemote = false;
+        w.dropSpooled(p.xid);
+        debugWorker(w, finished, 1595, "apply_handle_stream_prepare");
+    }
+    reportStats(false);
     ProcessSyncingRelations(w, p.endLsn);
     stop_skipping_changes(w);
     clear_subscription_skip_lsn(w, p.lsn);
@@ -351,7 +525,7 @@ safe func applyChange(w: LogicalWorker, kind: int, m: MsgBuf): void {
 }
 
 ## apply_dispatch, the message's type having been read.
-safe func dispatch(w0: LogicalWorker, kind: int, m: MsgBuf): void {
+pub safe func apply_dispatch(w0: LogicalWorker, kind: int, m: MsgBuf): void {
     var w = w0;
     let saved = w.command;
     w.command = kind;
@@ -372,7 +546,7 @@ safe func dispatch(w0: LogicalWorker, kind: int, m: MsgBuf): void {
     } else if (kind == MSG_STREAM_START) {
         apply_handle_stream_start(w, m);
     } else if (kind == MSG_STREAM_STOP) {
-        apply_handle_stream_stop(w);
+        apply_handle_stream_stop(w, m);
     } else if (kind == MSG_STREAM_ABORT) {
         apply_handle_stream_abort(w, m);
     } else if (kind == MSG_STREAM_COMMIT) {
@@ -397,7 +571,7 @@ safe func dispatch(w0: LogicalWorker, kind: int, m: MsgBuf): void {
 # ---------------------------------------------------------------- the loop
 
 ## The other sessions get their turn now and then while many changes are applied.
-safe func breathe(w0: LogicalWorker): void {
+pub safe func breathe(w0: LogicalWorker): void {
     var w = w0;
     let now = system.time.monotonicNs();
     if (now - w.lastBreath < 20000000) { return; }
@@ -502,9 +676,11 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
     w.inLoop = true;
     while (true) {
         checkForInterrupts(be);
+        ProcessParallelApplyMessages(w);
         if (got == RECEIVED_NOTHING) { got = conn.receive(); }
         while (got != RECEIVED_NOTHING) {
             checkForInterrupts(be);
+            ProcessParallelApplyMessages(w);
             if (got == RECEIVED_END) {
                 w.logLine("data stream from publisher has ended", 4101, "LogicalRepApplyLoop");
                 break;
@@ -524,7 +700,7 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
                 if (lastReceived < end) { lastReceived = end; }
                 UpdateWorkerStats(w, lastReceived, sent, false);
                 let kind = pq_getmsgbyte(edits: m);
-                dispatch(w, kind, m);
+                apply_dispatch(w, kind, m);
                 retention.advance(w, false);
             } else if (c == 107) {
                 let end = pq_getmsgint64(edits: m);
@@ -609,6 +785,7 @@ safe func LogicalRepApplyLoop(w0: LogicalWorker, startpoint: int): void {
         }
         send_feedback(w, lastReceived, requestReply, requestReply);
         retention.advance(w, false);
+        if (not h.inTransaction()) { reportStats(true); }
     }
     w.inLoop = false;
     conn.endStreaming();
@@ -662,6 +839,11 @@ pub safe func start_apply(w: LogicalWorker, startpoint: int): void {
 
 # ---------------------------------------------------------------- starting
 
+func setParallelApply(w: LogicalWorker, on: bool): void {
+    var me = w.me;
+    safe { me.parallelApply = on; }
+}
+
 ## set_stream_options.
 pub safe func set_stream_options(w: LogicalWorker, slotname: string, startpoint: int): LogicalStreamOptions {
     var o = LogicalStreamOptions();
@@ -674,8 +856,10 @@ pub safe func set_stream_options(w: LogicalWorker, slotname: string, startpoint:
     if (v >= 160000) { o.protoVersion = 4; }
     o.publications = w.sub.publications;
     o.binary = w.sub.binary;
+    setParallelApply(w, false);
     if (v >= 160000 and w.sub.streaming == "p") {
         o.streaming = "parallel";
+        setParallelApply(w, true);
     } else if (v >= 140000 and w.sub.streaming != "f") {
         o.streaming = "on";
     }
@@ -750,7 +934,7 @@ pub safe func SetupApplyOrSyncWorker(host: WorkerHost, me0: LogicalRepWorker): L
     var me = me0;
     var h = host;
     let now = timestampNow();
-    if (me.kind != WORKERTYPE_SEQUENCESYNC) {
+    if (me.kind != WORKERTYPE_SEQUENCESYNC and me.kind != WORKERTYPE_PARALLEL_APPLY) {
         me.lastSendTime = now;
         me.lastRecvTime = now;
         me.replyTime = now;
@@ -773,7 +957,7 @@ pub safe func SetupApplyOrSyncWorker(host: WorkerHost, me0: LogicalRepWorker): L
     if (not sub.enabled) {
         w.logLine("logical replication worker for subscription \"" + sub.name +
             "\" will not start because the subscription was disabled during startup", 5909, routine);
-        throw apply_worker_exit(w);
+        if (not w.isParallel()) { throw apply_worker_exit(w); }
     }
     adoptSubscription(w, cache, sub);
     if (me.kind == WORKERTYPE_TABLESYNC) {
@@ -793,6 +977,14 @@ pub safe func SetupApplyOrSyncWorker(host: WorkerHost, me0: LogicalRepWorker): L
 pub safe func leaveWorker(w: LogicalWorker): void {
     replorigin_xact_clear(true);
     for (c in w.conn) { c.disconnect(); }
+    if (w.pool.length() > 0) {
+        # (their errors are no news any more)
+        try {
+            stopParallelApplyWorkers(w.me.subid);
+        } catch (PgError as e) {
+            # told to end while it waits for them: they have been told too
+        }
+    }
 }
 
 ## ApplyWorkerMain.
@@ -812,6 +1004,11 @@ pub class ApplyWorker : WorkerBody {
             let ed = e.edata;
             leaveWorker(w);
             throw PgError(ed);
+        } catch (Exception as e) {
+            # (the publisher would think that the worker is still there)
+            let text = e.message;
+            leaveWorker(w);
+            throw unexpectedFailure(text);
         }
         leaveWorker(w);
     }

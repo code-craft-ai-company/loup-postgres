@@ -15,7 +15,8 @@ from backend.commands.subscriptioncmds import (requiredConninfo);
 from backend.postmaster.worker_session import (WorkerHost, workerExit);
 from backend.replication.libpqwalreceiver.libpqwalreceiver import (PublisherConn);
 from backend.replication.logical.launcher import (ApplyLauncherForgetWorkerStartTime, LogicalRepWorker,
-    WORKERTYPE_APPLY, WORKERTYPE_TABLESYNC);
+    WORKERTYPE_APPLY, WORKERTYPE_PARALLEL_APPLY, WORKERTYPE_TABLESYNC);
+from backend.replication.logical.parallel_shared import (ParallelApplyShared, SpooledTransaction);
 from backend.replication.logical.proto_read import (logicalrep_message_type);
 from backend.replication.logical.relation import (RelMapEntry, RelationMap);
 from backend.storage.lmgr.lock_table import (AccessShareLock);
@@ -27,37 +28,22 @@ from backend.utils.error.elog import (ErrorData, PgError, errorDataCopy, makeErr
 from backend.utils.misc.guc import (PGC_BACKEND, PGC_S_OVERRIDE, PGC_S_SESSION);
 from backend.utils.time.snapmgr import (MyProc);
 
-## The changes of a transaction that the publisher streams before its end, kept until then: the type and the rest of
-## each message without its XID, and where each subtransaction begins. (Upstream spools them to files.)
-pub class SpooledTransaction {
-    pub var kinds: list[int] = [];
-    pub var messages: list[bytes] = [];
-    pub var subxids: list[int] = [];
-    pub var starts: list[int] = [];
+## ParallelApplyWorkerInfo: a parallel apply worker as its leader sees it.
+pub class ParallelApplyWorkerInfo {
+    pub let joint: ParallelApplyShared;
+    ## Its place in the table of workers.
+    pub let slot: int;
+    pub let generation: int;
+    pub var inUse: bool = false;
+    ## serialize_changes: the worker did not take the changes in time, the rest of them is kept aside.
+    pub var serializes: bool = false;
+    ## Whether the leader still wants to hear of its errors (error_mq_handle).
+    pub var errorQueue: bool = true;
 
-    pub func constructor() { }
-
-    ## subxact_info_add and stream_write_change.
-    pub modifier func add(top: int, xid: int, kind: int, message: bytes): void {
-        if (xid != top and not self.subxids.contains(xid)) {
-            self.subxids.push(xid);
-            self.starts.push(self.messages.length());
-        }
-        self.kinds.push(kind);
-        self.messages.push(message);
-    }
-
-    ## Forget subtransaction `xid` and those after it.
-    pub modifier func truncate(xid: int): void {
-        for (var i = self.subxids.length() - 1; i >= 0; i = i - 1) {
-            if (self.subxids[i] != xid) { continue; }
-            let at = self.starts[i];
-            self.kinds = self.kinds.slice(0, at);
-            self.messages = self.messages.slice(0, at);
-            self.subxids = self.subxids.slice(0, i);
-            self.starts = self.starts.slice(0, i);
-            return;
-        }
+    pub func constructor(joint: ParallelApplyShared, slot: int, generation: int) {
+        self.joint = joint;
+        self.slot = slot;
+        self.generation = generation;
     }
 }
 
@@ -82,6 +68,14 @@ pub class LogicalWorker {
     pub var inStreamed: bool = false;
     pub var streamXid: int = 0;
     pub var spooled: dict[int, SpooledTransaction] = {};
+
+    # of a leader: ParallelApplyWorkerPool and ParallelApplyTxnHash
+    pub var pool: list[ParallelApplyWorkerInfo] = [];
+    pub var parallelXacts: dict[int, ParallelApplyWorkerInfo] = {};
+    # of a parallel apply worker: MyParallelShared, subxactlist and parallel_stream_nchanges
+    pub var parallel: list[ParallelApplyShared] = [];
+    pub var subxacts: list[int] = [];
+    pub var streamChanges: int = 0;
 
     # apply_error_callback_arg, and whether the callback is on the stack
     pub var inLoop: bool = false;
@@ -118,6 +112,7 @@ pub class LogicalWorker {
 
     pub func isTablesync(): bool { return self.me.kind == WORKERTYPE_TABLESYNC; }
     pub func isLeader(): bool { return self.me.kind == WORKERTYPE_APPLY; }
+    pub func isParallel(): bool { return self.me.kind == WORKERTYPE_PARALLEL_APPLY; }
 
     pub func publisher(): PublisherConn { return self.conn[0]; }
 
@@ -157,6 +152,11 @@ pub class LogicalWorker {
             file = "worker.c", line = line, routine = routine));
     }
 
+    pub safe modifier func debugLine(message: string, file: string, line: int, routine: string): void {
+        self.report(ErrorData(severity = "DEBUG1", sqlstate = ERRCODE_SUCCESSFUL_COMPLETION, message = message,
+            file = file, line = line, routine = routine));
+    }
+
     ## set_apply_error_context_xact, reset_apply_error_context_info.
     pub modifier func setContextXact(xid: int, lsn: int): void {
         self.remoteXid = xid;
@@ -181,8 +181,18 @@ pub class LogicalWorker {
 
     pub modifier func dropSpooled(xid: int): void { self.spooled.remove(xid); }
 
-    ## store_flush_position.
+    pub modifier func dropFromPool(slot: int, generation: int): void {
+        var kept: list[ParallelApplyWorkerInfo] = [];
+        for (p in self.pool) {
+            let it = p;
+            if (it.slot != slot or it.generation != generation) { kept.push(it); }
+        }
+        self.pool = kept;
+    }
+
+    ## store_flush_position. (A parallel apply worker leaves it to its leader.)
     pub modifier func storeFlushPosition(remote: int, local: int): void {
+        if (self.isParallel()) { return; }
         self.remoteEnds.push(remote);
         self.localEnds.push(local);
     }
@@ -232,7 +242,8 @@ safe func applySettings(w: LogicalWorker): void {
     h.setOption("wal_receiver_timeout", value, PGC_BACKEND, PGC_S_SESSION);
 }
 
-## apply_worker_exit.
+## apply_worker_exit, for a worker that is not a parallel apply worker: such a one goes on, as its leader finds the same
+## change and ends it.
 pub safe func apply_worker_exit(w: LogicalWorker): PgError {
     # so that the launcher starts the worker again at once
     if (w.isLeader()) { ApplyLauncherForgetWorkerStartTime(w.me.subid); }
@@ -264,7 +275,7 @@ pub safe func maybe_reread_subscription(w0: LogicalWorker): void {
     if (not fresh.enabled) {
         w.logLine("logical replication worker for subscription \"" + name +
             "\" will stop because the subscription was disabled", 5138, routine);
-        throw apply_worker_exit(w);
+        if (not w.isParallel()) { throw apply_worker_exit(w); }
     }
     let conninfo = conninfoOf(cache, fresh.oid);
     let old = w.sub;
@@ -272,14 +283,24 @@ pub safe func maybe_reread_subscription(w0: LogicalWorker): void {
             fresh.binary != old.binary or fresh.streaming != old.streaming or
             fresh.passwordrequired != old.passwordrequired or fresh.origin != old.origin or
             fresh.owner != old.owner or not sameNames(fresh.publications, old.publications)) {
-        w.logLine("logical replication worker for subscription \"" + name +
-            "\" will restart because of a parameter change", 5180, routine);
-        throw apply_worker_exit(w);
+        if (w.isParallel()) {
+            w.logLine("logical replication parallel apply worker for subscription \"" + name +
+                "\" will stop because of a parameter change", 5176, routine);
+        } else {
+            w.logLine("logical replication worker for subscription \"" + name +
+                "\" will restart because of a parameter change", 5180, routine);
+            throw apply_worker_exit(w);
+        }
     }
     if (not fresh.ownersuperuser and old.ownersuperuser) {
-        w.logLine("logical replication worker for subscription \"" + name + "\" will restart because the " +
-            "subscription owner's superuser privileges have been revoked", 5198, routine);
-        throw apply_worker_exit(w);
+        if (w.isParallel()) {
+            w.logLine("logical replication parallel apply worker for subscription \"" + name + "\" will stop " +
+                "because the subscription owner's superuser privileges have been revoked", 5194, routine);
+        } else {
+            w.logLine("logical replication worker for subscription \"" + name + "\" will restart because the " +
+                "subscription owner's superuser privileges have been revoked", 5198, routine);
+            throw apply_worker_exit(w);
+        }
     }
     if (fresh.dbid != old.dbid) {
         throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "subscription " + w.me.subid.to_string() +
@@ -316,7 +337,7 @@ pub safe func stop_skipping_changes(w0: LogicalWorker): void {
 pub safe func clear_subscription_skip_lsn(w0: LogicalWorker, finishLsn: int): void {
     var w = w0;
     let mine = w.sub.skiplsn;
-    if (mine == 0) { return; }
+    if (mine == 0 or w.isParallel()) { return; }
     var h = w.host;
     let started = not h.inTransaction();
     let cache = h.begin();

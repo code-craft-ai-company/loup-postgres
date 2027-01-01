@@ -52,7 +52,8 @@ Written, type-checked in parts, and covered by unit tests only where named. None
 - dblink, foreign tables, postgres_fdw with asynchronous scans.
 
 Differences left:
-- No parallel apply workers: with `streaming = parallel` a transaction is kept until its commit, as with `on`.
+- Parallel apply workers (`streaming = parallel`) came later: applyparallelworker.loup and parallel_shared.loup. What the
+  leader and a worker share is an object; the two locks per transaction are upstream's, so deadlocks are found.
 - Commit timestamps are not recorded, so `*_origin_differs` and `update_deleted` conflicts are never reported, and the
   xmin of `pg_conflict_detection` does not advance.
 - Table synchronization copies in the text format also with `binary = true`, and inserts after the last row has come.

@@ -1,0 +1,299 @@
+@mode(host.dual)
+
+# Parallel apply workers: how the leader apply worker starts them, hands them the transactions that the publisher
+# streams, and waits for them; and what such a worker does at the ends of subtransactions. Upstream:
+# src/backend/replication/logical/applyparallelworker.c, whose header explains the two locks; the worker's main function
+# is in applyparallelworker_main.loup.
+
+from backend.libpq.pqformat_getmsg import (MsgBuf, pq_getmsgbytes);
+from backend.replication.logical.launcher import (WORKERTYPE_PARALLEL_APPLY, launchParallelApplyWorker,
+    logicalrep_pa_worker_stop, setBackendLatch);
+from backend.replication.logical.parallel_shared import (FS_EMPTY, FS_SERIALIZE_IN_PROGRESS, PARALLEL_TRANS_FINISHED,
+    PARALLEL_TRANS_STARTED, PARALLEL_TRANS_UNKNOWN, ParallelApplyShared, SpooledTransaction);
+from backend.replication.logical.proto_read import (RemoteStreamAbort);
+from backend.replication.logical.syncutils import (AllTablesyncsReady);
+from backend.replication.logical.worker_state import (LogicalWorker, ParallelApplyWorkerInfo, maybe_reread_subscription,
+    setOriginXact);
+from backend.storage.lmgr.lock import (LockAcquire, LockRelease);
+from backend.storage.lmgr.lock_table import (AccessExclusiveLock, AccessShareLock, LOCKTAG_APPLY_TRANSACTION, LockTag,
+    lockBackend, lockTag);
+from backend.storage.lmgr.proc import (timestampNow, waitForLatch);
+from backend.utils.errcodes import (ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+from backend.utils.error.elog import (ErrorData, PgError, makeError);
+from backend.utils.time.snapmgr import (MyProc);
+
+const DSM_QUEUE_SIZE: int = 16777216;
+const SHM_SEND_RETRY_INTERVAL_MS: int = 1000;
+const SHM_SEND_TIMEOUT_MS: int = 9000;
+const PARALLEL_APPLY_LOCK_STREAM: int = 0;
+const PARALLEL_APPLY_LOCK_XACT: int = 1;
+
+func parallelError(message: string, line: int, routine: string): PgError {
+    return PgError(makeError(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, message, "applyparallelworker.c", line,
+        routine));
+}
+
+func lostWorker(line: int, routine: string): PgError {
+    return parallelError("lost connection to the logical replication parallel apply worker", line, routine);
+}
+
+## What is left of a message that is being read.
+pub func restOfMessage(m0: MsgBuf): bytes {
+    var m = m0;
+    let at = m.cursor;
+    let n = m.remaining();
+    let rest = pq_getmsgbytes(edits: m, n);
+    safe { m.cursor = at; }
+    return rest;
+}
+
+# ---------------------------------------------------------------- locks
+
+func applyLockTag(w: LogicalWorker, xid: int, which: int): LockTag {
+    return lockTag(LOCKTAG_APPLY_TRANSACTION, w.me.dbid, w.me.subid, xid, which);
+}
+
+pub safe func pa_lock_stream(w: LogicalWorker, xid: int, mode: int): void {
+    LockAcquire(MyProc().pid, applyLockTag(w, xid, PARALLEL_APPLY_LOCK_STREAM), mode, true, false);
+}
+
+pub safe func pa_unlock_stream(w: LogicalWorker, xid: int, mode: int): void {
+    LockRelease(MyProc().pid, applyLockTag(w, xid, PARALLEL_APPLY_LOCK_STREAM), mode, true);
+}
+
+pub safe func pa_lock_transaction(w: LogicalWorker, xid: int, mode: int): void {
+    LockAcquire(MyProc().pid, applyLockTag(w, xid, PARALLEL_APPLY_LOCK_XACT), mode, true, false);
+}
+
+pub safe func pa_unlock_transaction(w: LogicalWorker, xid: int, mode: int): void {
+    LockRelease(MyProc().pid, applyLockTag(w, xid, PARALLEL_APPLY_LOCK_XACT), mode, true);
+}
+
+# ---------------------------------------------------------------- the leader: the pool
+
+## pa_can_start: only when all tables are synchronized, as the worker does not know how far a table is when its
+## transaction ends; and not with a transaction to be skipped, which could only be recognized at its end.
+safe func pa_can_start(w: LogicalWorker): bool {
+    if (not w.isLeader()) { return false; }
+    maybe_reread_subscription(w);
+    if (not w.me.parallelApply or w.sub.skiplsn != 0) { return false; }
+    return AllTablesyncsReady(w);
+}
+
+## pa_launch_parallel_worker: [] when there is none to be had.
+safe func pa_launch_parallel_worker(w0: LogicalWorker): list[ParallelApplyWorkerInfo] {
+    var w = w0;
+    for (p in w.pool) {
+        if (not p.inUse) {
+            let free = [p];
+            return free;
+        }
+    }
+    var h = w.host;
+    let joint = ParallelApplyShared(MyProc().pid);
+    let most = h.gucs.intValue("max_parallel_apply_workers_per_subscription");
+    let at = launchParallelApplyWorker(w.me, joint, most, h.notices);
+    h.flushNotices();
+    if (at.length() == 0) { return []; }
+    let info = ParallelApplyWorkerInfo(joint, at[0], at[1]);
+    w.pool.push(info);
+    let one = [info];
+    return one;
+}
+
+## pa_allocate_worker: for the transaction `xid`, if one can be had.
+pub safe func pa_allocate_worker(w0: LogicalWorker, xid: int): void {
+    var w = w0;
+    if (not pa_can_start(w)) { return; }
+    let got = pa_launch_parallel_worker(w);
+    for (p in got) {
+        var info = p;
+        if (w.parallelXacts.contains(xid)) {
+            throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "hash table corrupted", "applyparallelworker.c", 505,
+                "pa_allocate_worker"));
+        }
+        var s = info.joint;
+        s.xactState = PARALLEL_TRANS_UNKNOWN;
+        s.xid = xid;
+        info.inUse = true;
+        info.serializes = false;
+        w.parallelXacts[xid] = info;
+    }
+}
+
+## pa_find_worker: [] when the transaction has none.
+pub func pa_find_worker(w: LogicalWorker, xid: int): list[ParallelApplyWorkerInfo] {
+    var out: list[ParallelApplyWorkerInfo] = [];
+    match (w.parallelXacts.get(xid)) {
+        Some(p) => { out.push(p); }
+        None => { }
+    }
+    return out;
+}
+
+## pa_free_worker: its transaction is over. One that serialized changes may hold what is left of them, and more than
+## half of the limit are not kept.
+safe func pa_free_worker(w0: LogicalWorker, info0: ParallelApplyWorkerInfo): void {
+    var w = w0;
+    var info = info0;
+    w.parallelXacts.remove(info.joint.xid);
+    let most = w.host.gucs.intValue("max_parallel_apply_workers_per_subscription");
+    if (info.serializes or w.pool.length() > most / 2) {
+        info.errorQueue = false;
+        logicalrep_pa_worker_stop(info.joint, info.slot, info.generation);
+        w.dropFromPool(info.slot, info.generation);
+        return;
+    }
+    info.inUse = false;
+    info.serializes = false;
+}
+
+## ProcessParallelApplyMessages: an error of a worker is the leader's too.
+pub safe func ProcessParallelApplyMessages(w0: LogicalWorker): void {
+    var w = w0;
+    for (p in w.pool) {
+        if (not p.errorQueue) { continue; }
+        let s = p.joint;
+        if (s.errors.length() > 0) {
+            var context = "logical replication parallel apply worker";
+            if (s.errors[0] != "") { context = s.errors[0] + "\n" + context; }
+            # (not in the context of the change that the leader deals with)
+            w.inLoop = false;
+            throw PgError(ErrorData(severity = "ERROR", sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+                message = "logical replication parallel apply worker exited due to error", context = context,
+                file = "applyparallelworker.c", line = 1057, routine = "ProcessParallelApplyMessage"));
+        }
+        if (s.workerGone) { throw lostWorker(1144, "ProcessParallelApplyMessages"); }
+    }
+}
+
+# ---------------------------------------------------------------- the leader: sending
+
+## pa_send_data: false when the worker does not take it in time.
+pub safe func pa_send_data(w: LogicalWorker, info: ParallelApplyWorkerInfo, kind: int, message: bytes): bool {
+    var h = w.host;
+    if (h.gucs.stringValue("debug_logical_replication_streaming") == "immediate") { return false; }
+    var s = info.joint;
+    let n = message.length();
+    var since = 0;
+    while (true) {
+        ProcessParallelApplyMessages(w);
+        if (s.workerGone) {
+            throw parallelError("could not send data to shared-memory queue", 1197, "pa_send_data");
+        }
+        # (one that is longer than the queue goes through it in parts)
+        if (s.queueBytes == 0 or s.queueBytes + n <= DSM_QUEUE_SIZE) {
+            s.send(kind, message);
+            setBackendLatch(s.workerPid);
+            return true;
+        }
+        waitForLatch(lockBackend(MyProc().pid), SHM_SEND_RETRY_INTERVAL_MS, "IPC", "LogicalApplySendData");
+        let now = timestampNow();
+        if (since == 0) {
+            since = now;
+        } else if (now - since >= SHM_SEND_TIMEOUT_MS * 1000) {
+            return false;
+        }
+    }
+}
+
+## pa_switch_to_partial_serialize: the rest of the transaction does not go through the queue.
+pub safe func pa_switch_to_partial_serialize(w0: LogicalWorker, info0: ParallelApplyWorkerInfo,
+        streamLocked: bool): void {
+    var w = w0;
+    var info = info0;
+    var s = info.joint;
+    w.report(ErrorData(severity = "LOG", sqlstate = "00000", message = "logical replication apply worker will " +
+        "serialize the remaining changes of remote transaction " + s.xid.to_string() + " to a file",
+        file = "applyparallelworker.c", line = 1233, routine = "pa_switch_to_partial_serialize"));
+    info.serializes = true;
+    s.spool = SpooledTransaction();
+    if (not streamLocked) { pa_lock_stream(w, s.xid, AccessExclusiveLock); }
+    s.filesetState = FS_SERIALIZE_IN_PROGRESS;
+}
+
+## pa_wait_for_xact_state and pa_wait_for_xact_finish.
+safe func pa_wait_for_xact_finish(w: LogicalWorker, info: ParallelApplyWorkerInfo): void {
+    let s = info.joint;
+    while (s.xactState < PARALLEL_TRANS_STARTED) {
+        ProcessParallelApplyMessages(w);
+        waitForLatch(lockBackend(MyProc().pid), 10, "IPC", "LogicalParallelApplyStateChange");
+    }
+    # the worker holds this lock until it is done: a deadlock with it is found
+    pa_lock_transaction(w, s.xid, AccessShareLock);
+    pa_unlock_transaction(w, s.xid, AccessShareLock);
+    if (s.xactState != PARALLEL_TRANS_FINISHED) {
+        ProcessParallelApplyMessages(w);
+        throw lostWorker(1317, "pa_wait_for_xact_finish");
+    }
+}
+
+## pa_xact_finish: commits are to be in the publisher's order, so the leader waits for each. `remoteLsn`: where it ends
+## there, 0 when it has been rolled back.
+pub safe func pa_xact_finish(w0: LogicalWorker, info: ParallelApplyWorkerInfo, remoteLsn: int): void {
+    var w = w0;
+    let s = info.joint;
+    pa_unlock_stream(w, s.xid, AccessExclusiveLock);
+    pa_wait_for_xact_finish(w, info);
+    if (remoteLsn != 0) { w.storeFlushPosition(remoteLsn, s.lastCommitEnd); }
+    pa_free_worker(w, info);
+}
+
+# ---------------------------------------------------------------- the parallel apply worker
+
+func savepointName(w: LogicalWorker, xid: int): string {
+    return "pg_sp_" + w.sub.oid.to_string() + "_" + xid.to_string();
+}
+
+## pa_start_subtrans: a savepoint at the first change of a subtransaction, as it may be rolled back alone.
+pub safe func pa_start_subtrans(w0: LogicalWorker, xid: int, top: int): void {
+    var w = w0;
+    if (xid == top or w.subxacts.contains(xid)) { return; }
+    let name = savepointName(w, xid);
+    w.debugLine("defining savepoint " + name + " in logical replication parallel apply worker",
+        "applyparallelworker.c", 1392, "pa_start_subtrans");
+    var h = w.host;
+    h.defineSavepoint(name);
+    w.subxacts.push(xid);
+}
+
+## pa_stream_abort.
+pub safe func pa_stream_abort(w0: LogicalWorker, joint: ParallelApplyShared, a: RemoteStreamAbort): void {
+    var w = w0;
+    var s = joint;
+    var h = w.host;
+    setOriginXact(a.lsn, a.time);
+    if (a.subxid == a.xid) {
+        # (before the abort, as the leader need not wait for that)
+        s.xactState = PARALLEL_TRANS_FINISHED;
+        pa_unlock_transaction(w, a.xid, AccessExclusiveLock);
+        h.abort();
+        w.subxacts = [];
+        return;
+    }
+    let name = savepointName(w, a.subxid);
+    w.debugLine("rolling back to savepoint " + name + " in logical replication parallel apply worker",
+        "applyparallelworker.c", 1487, "pa_stream_abort");
+    for (var i = w.subxacts.length() - 1; i >= 0; i = i - 1) {
+        if (w.subxacts[i] != a.subxid) { continue; }
+        h.rollbackToSavepoint(name);
+        w.subxacts = w.subxacts.slice(0, i);
+        return;
+    }
+}
+
+## pa_decr_and_wait_stream_block: after a block of changes the worker waits for the leader to send the next one, on a
+## lock, so that a deadlock is found.
+pub safe func pa_decr_and_wait_stream_block(w: LogicalWorker, joint: ParallelApplyShared): void {
+    var s = joint;
+    if (s.pendingStreams == 0) {
+        if (s.filesetState != FS_EMPTY) { return; }
+        throw PgError(makeError(ERRCODE_INTERNAL_ERROR, "invalid pending streaming chunk 0", "applyparallelworker.c",
+            1623, "pa_decr_and_wait_stream_block"));
+    }
+    s.pendingStreams = s.pendingStreams - 1;
+    if (s.pendingStreams == 0) {
+        pa_lock_stream(w, s.xid, AccessShareLock);
+        pa_unlock_stream(w, s.xid, AccessShareLock);
+    }
+}
