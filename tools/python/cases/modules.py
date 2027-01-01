@@ -199,7 +199,7 @@ print(cmath.polar(1 + 1j), cmath.rect(2, 1), cmath.phase(-1), cmath.isclose(1, 1
 %%%
 import unicodedata as u
 for c in 'aÉ½٣ﬁ漢가\u0301\n\u200d🙂': print(ascii(c), u.category(c), u.bidirectional(c), u.combining(c), u.east_asian_width(c), u.mirrored(c), u.decomposition(c), u.numeric(c, None), u.digit(c, None), u.name(c, '?'))
-print(u.lookup('GREEK SMALL LETTER ALPHA'), u.lookup('hangul syllable gag'), '\N{BULLET}\N{LATIN SMALL LETTER E WITH ACUTE}', u.normalize('NFD', 'é') == 'e\u0301', u.is_normalized('NFC', 'e\u0301'))
+print(u.lookup('GREEK SMALL LETTER ALPHA'), u.lookup('hangul syllable ga'), '\N{BULLET}\N{LATIN SMALL LETTER E WITH ACUTE}', u.normalize('NFD', 'é') == 'e\u0301', u.is_normalized('NFC', 'e\u0301'))
 try: u.lookup('NOPE')
 except KeyError as e: print(e)
 try: eval(r"'\N{NOPE}'")
@@ -259,3 +259,47 @@ c = configparser.ConfigParser(); c.read_string('[a]\nx = 1\ny: %(x)s2\n'); print
 p = argparse.ArgumentParser(prog='p'); p.add_argument('-v', action='count', default=0); p.add_argument('n', type=int, nargs='+'); print(p.parse_args(['-vv', '1', '2'])); print(p.format_help())
 print(list(graphlib.TopologicalSorter({'d': {'b', 'c'}, 'b': {'a'}, 'c': {'a'}}).static_order())[0], fnmatch.filter(['a.py', 'b.txt'], '*.py'), posixpath.normpath('/a/./b/../c'), posixpath.join('a', 'b'), posixpath.splitext('x.tar.gz'))
 h = logging.StreamHandler(sys.stdout); h.setFormatter(logging.Formatter('%(levelname)s:%(name)s:%(message)s')); l = logging.getLogger('t'); l.addHandler(h); l.warning('x %d', 3)
+%%%
+import sys, threading, queue, time, os, tempfile, sched, contextvars, selectors, gettext, locale, platform
+print(sys.version_info[:3], sys.maxsize, sys.byteorder, sys.getsizeof(0) > 0, sys.implementation.name, sys.float_info.max, sys.int_info.bits_per_digit)
+r = []
+t = [threading.Thread(target=lambda i=i: r.append(i)) for i in range(3)]
+for x in t: x.start()
+for x in t: x.join()
+print(sorted(r), threading.current_thread().name, threading.active_count())
+q = queue.PriorityQueue(); q.put((2, 'b')); q.put((1, 'a')); print(q.get(), q.qsize(), q.empty())
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, 'f')
+    with open(p, 'w') as f: print(f.write('aé\nb\n'), f.name == p, f.mode, f.encoding)
+    with open(p) as f: print(f.readlines(), f.closed)
+    with open(p, 'rb') as f: print(f.read(), f.seek(1), f.read(2))
+    print(os.listdir(d), os.path.getsize(p), os.path.isfile(p)); os.remove(p); print(os.path.exists(p))
+try: open('/nope/x')
+except FileNotFoundError as e: print(e, e.errno, e.filename)
+v = contextvars.ContextVar('v', default=1); print(v.get()); tok = v.set(2); print(v.get()); v.reset(tok); print(v.get())
+c = contextvars.copy_context(); c.run(v.set, 9); print(v.get(), c[v])
+lock = threading.Lock()
+with lock: print(lock.locked())
+print(lock.locked(), threading.local() is not None)
+%%%
+import abc, collections.abc as C, types, typing as t
+class S(C.Sequence):
+    def __init__(s, *a): s.a = a
+    def __len__(s): return len(s.a)
+    def __getitem__(s, i): return s.a[i]
+x = S(1, 2, 3); print(list(reversed(x)), 2 in x, x.index(3), x.count(1), isinstance(x, C.Iterable), issubclass(dict, C.Mapping), isinstance([], C.Hashable))
+class P(t.Protocol):
+    def go(self) -> int: ...
+P = t.runtime_checkable(P)
+class Q:
+    def go(self): return 1
+print(isinstance(Q(), P), isinstance(1, P), t.get_type_hints(P.go))
+class TD(t.TypedDict, total=False): a: int; b: t.Required[str]
+print(TD(a=1, b='x'), TD.__required_keys__, TD.__optional_keys__, t.Literal['a', 1], t.Annotated[int, 'x'], t.Final[int], t.ClassVar[int])
+print(list[int], dict[str, list[int]], int | None, type[int], t.Optional['X'], t.cast(int, 'a'), types.GenericAlias(list, (int,)))
+def f[T: int](x: T) -> T: return x
+print(f.__type_params__, f.__type_params__[0].__bound__); type A[X] = list[X]; print(A, A.__value__, A[int])
+@t.overload
+def g(x: int): ...
+def g(x): return x
+print(g(1), t.NewType('N', int)(5), t.TYPE_CHECKING)

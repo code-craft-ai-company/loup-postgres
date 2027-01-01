@@ -26,3 +26,8 @@ def is_builtin(name, /):
 
 def is_frozen(name, /):
     return False
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

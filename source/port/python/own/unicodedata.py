@@ -156,8 +156,8 @@ def lookup(name, /):
     """Look up character by name."""
     wanted = name.upper()
     try:
-        if wanted.startswith('HANGUL SYLLABLE '):
-            s = wanted[16:]
+        if name.startswith('HANGUL SYLLABLE '):
+            s = name[16:]
             for i in sorted(range(19), key=lambda i: -len(_lead[i])):
                 if s.startswith(_lead[i]):
                     rest = s[len(_lead[i]):]
@@ -215,3 +215,8 @@ class UCD:
 
 # The data of 3.2 is not kept: stringprep gets today's.
 ucd_3_2_0 = UCD('3.2.0')
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

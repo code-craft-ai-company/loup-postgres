@@ -39,3 +39,8 @@ def _run_exitfuncs():
             import traceback
             print('Exception ignored in atexit callback: %r' % (func,), file=sys.stderr)
             traceback.print_exception(e)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

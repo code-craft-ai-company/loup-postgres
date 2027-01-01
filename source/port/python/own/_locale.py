@@ -72,3 +72,8 @@ def bindtextdomain(domain, dir, /):
 
 def bind_textdomain_codeset(domain, codeset, /):
     return codeset
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

@@ -566,3 +566,8 @@ class _deque_iterator:
 
 
 _deque_reverse_iterator = _deque_iterator
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

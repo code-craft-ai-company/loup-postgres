@@ -1562,10 +1562,6 @@ class FileIO(RawIOBase):
             if self._blksize <= 1:
                 self._blksize = DEFAULT_BUFFER_SIZE
 
-            if _setmode:
-                # don't translate newlines (\r\n <=> \n)
-                _setmode(fd, os.O_BINARY)
-
             self.name = file
             if self._appending:
                 # For consistent behaviour, we explicitly seek to the

@@ -321,3 +321,8 @@ class array:
 
 
 ArrayType = array
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

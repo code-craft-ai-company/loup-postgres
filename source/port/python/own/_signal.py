@@ -62,3 +62,8 @@ def valid_signals():
 
 def set_wakeup_fd(fd, /, *, warn_on_full_buffer=True):
     return -1
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

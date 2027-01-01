@@ -128,3 +128,8 @@ class Decompress:
 def decompressobj(wbits=15, zdict=b''):
     """Return a decompressor object."""
     return Decompress(wbits)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

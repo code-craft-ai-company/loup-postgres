@@ -48,6 +48,8 @@ def main():
     ap.add_argument("files", nargs="+")
     args = ap.parse_args()
     args.ours = os.path.abspath(args.ours)
+    lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "source", "port", "python")
+    os.environ.setdefault("LOUP_PYTHONLIB", "%s/own:%s/lib" % (lib, lib))
     bad = total = 0
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(4) as pool:
         jobs = []

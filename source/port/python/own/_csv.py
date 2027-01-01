@@ -371,3 +371,8 @@ def writer(file, /, dialect=None, **options):
 
 
 Reader, Writer = _reader, _writer
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

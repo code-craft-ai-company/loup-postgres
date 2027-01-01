@@ -200,3 +200,8 @@ def b2a_qp(data, quotetabs=False, istext=True, header=False):
                 out.append(c)
             i += 1
     return bytes(out)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

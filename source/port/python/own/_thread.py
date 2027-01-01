@@ -171,3 +171,8 @@ def _excepthook(args):
 
 def _set_sentinel():
     return allocate_lock()
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

@@ -234,8 +234,21 @@ def _pairs(n, ctx):
     keys, values = [], []
     for k, v in zip(n[11], n[12]):
         keys.append(None if k[0] == 29 else _expr(k))
-        values.append(_expr(k[7]) if k[0] == 29 else _expr(v))
+        values.append(_expr(v))
     return Dict(keys, values)
+
+
+def _joined(n, spec=False):
+    values = _all(n[11])
+    if spec and values and isinstance(values[-1], FormattedValue):
+        values.append(Constant(''))
+    return JoinedStr(values)
+
+
+def _spec(n):
+    if n is None:
+        return None
+    return _at(_joined(n, True), n) if n[0] == 31 else _expr(n)
 
 
 _exprs = {
@@ -266,8 +279,8 @@ _exprs = {
     28: lambda n, c: Await(_expr(n[7])),
     29: lambda n, c: Starred(_expr(n[7], c), c),
     30: lambda n, c: NamedExpr(_expr(n[7], _store), _expr(n[8])),
-    31: lambda n, c: JoinedStr(_all(n[11])),
-    32: lambda n, c: FormattedValue(_expr(n[7]), n[3] or -1, _opt(n[8])),
+    31: lambda n, c: _joined(n),
+    32: lambda n, c: FormattedValue(_expr(n[7]), n[3] or -1, _spec(n[8])),
 }
 
 
@@ -358,3 +371,8 @@ def _source(tree, mode):
     if mode == 'single':
         tree = Module(tree.body, [])
     return ast.unparse(tree)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

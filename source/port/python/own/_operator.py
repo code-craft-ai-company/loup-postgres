@@ -18,3 +18,8 @@ def _compare_digest(a, b, /):
 
 import sys as _sys
 __doc__ = getattr(_sys.modules.get('operator'), '__doc__', None)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

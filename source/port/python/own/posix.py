@@ -425,3 +425,8 @@ def _exit(status):
 def abort():
     """Abort the interpreter immediately."""
     _posix.kill(getpid(), 6)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

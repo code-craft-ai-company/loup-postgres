@@ -316,3 +316,8 @@ def unpack_from(format, /, buffer, offset=0):
 def iter_unpack(format, buffer, /):
     """Return an iterator yielding tuples unpacked from the given bytes."""
     return _of(format).iter_unpack(buffer)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

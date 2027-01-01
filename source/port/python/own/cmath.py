@@ -466,3 +466,8 @@ def isclose(a, b, *, rel_tol=1e-09, abs_tol=0.0):
 
 
 del _table
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

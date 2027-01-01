@@ -634,3 +634,8 @@ def charmap_decode(data, errors=None, mapping=None, /):
         out.append(v)
         i += 1
     return ''.join(out), len(data)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

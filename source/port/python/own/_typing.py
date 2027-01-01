@@ -200,3 +200,8 @@ class Generic:
     def __init_subclass__(cls, *args, **kwargs):
         import typing
         return typing._generic_init_subclass(cls, *args, **kwargs)
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

@@ -208,3 +208,8 @@ def load(file, /):
     if r.at < len(data):
         file.seek(r.at - len(data), 1)
     return x
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

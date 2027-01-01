@@ -135,3 +135,8 @@ def getweakrefs(object, /):
 
 def _remove_dead_weakref(dct, key, /):
     """Atomically remove key from dict if its weakref is dead."""
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native

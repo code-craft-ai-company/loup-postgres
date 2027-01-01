@@ -125,3 +125,8 @@ def _parts(text):
             yield False, _number(name)
         else:
             raise ValueError("Only '.' or '[' may follow ']' in format field specifier")
+
+
+from _loup import native as _mark_native
+_mark_native(globals())
+del _mark_native
