@@ -26,6 +26,7 @@ from backend.commands.progress import (PROGRESS_VACUUM_DEAD_TUPLE_BYTES, PROGRES
     PROGRESS_VACUUM_STARTED_BY_AUTOVACUUM_WRAPAROUND, PROGRESS_VACUUM_STARTED_BY_MANUAL,
     PROGRESS_VACUUM_TOTAL_HEAP_BLKS);
 from backend.utils.activity.pgstat import (pgstat_report_vacuum, statNow);
+from backend.access.common.tidstore_memory import (TidStoreMemory);
 from backend.access.index.index_bulk_delete import (index_bulk_delete);
 from backend.access.index.amkind import (BLOOM_AM_KIND, DUMMY_AM_KIND);
 from contrib.bloom.bloom import (blvacuumcleanup);
@@ -177,6 +178,11 @@ class LVRelState {
     pub var newAllFrozen: int = 0;
     pub var numIndexScans: int = 0;
     pub var doIndexVacuuming: bool = true;
+    ## consider_bypass_optimization.
+    pub var considerBypass: bool = true;
+    ## How often deadItems began anew, and the memory that upstream had used for them by then.
+    pub var deadItemsResets: int = 0;
+    pub var deadItemsBytes: int = 0;
     ## The indexes a pass returned statistics for, and what the report says of their pages.
     pub var statOids: list[int] = [];
     pub var statPages: list[string] = [];
@@ -381,7 +387,8 @@ safe func scanNewOrEmpty(rel: Relation, buf: int, blk: int, edits v: LVRelState)
 }
 
 ## lazy_scan_noprune, for a page that another backend has pinned; false: it must be frozen, whatever that takes.
-safe func scanNoprune(rel: Relation, buf: int, blk: int, hasindex: bool, edits v: LVRelState): bool {
+safe func scanNoprune(rel: Relation, buf: int, blk: int, hasindex: bool, edits v: LVRelState,
+        mem: TidStoreMemory): bool {
     # (code that cannot wait goes on: nobody reads the page meanwhile)
     if (not canWait() or not canWaitForLatch()) { return false; }
     let r = heap_page_look_without_prune(rel, buf, v.oldestXmin, v.freezeLimit, v.newRelfrozenXid, v.multiCutoff);
@@ -394,11 +401,9 @@ safe func scanNoprune(rel: Relation, buf: int, blk: int, hasindex: bool, edits v
     if (ndead > 0) {
         if (hasindex) {
             let offs = r.deadOffs;
+            let start = v.deadItems.length();
             for (o in offs) { v.deadItems.push(blk * 65536 + o); }
-            v.lpdeadItems = v.lpdeadItems + ndead;
-            v.lpdeadItemPages = v.lpdeadItemPages + 1;
-            pgstat_progress_update_param(PROGRESS_VACUUM_NUM_DEAD_ITEM_IDS, v.deadItems.length());
-            pgstat_progress_update_param(PROGRESS_VACUUM_DEAD_TUPLE_BYTES, deadItemBytes(v));
+            deadItemsAdded(edits: v, mem, blk, start);
         } else {
             hastup = true;
             missed = missed + ndead;
@@ -567,6 +572,7 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
     }
     eagerScanSetup(rel, relfrozenxid, relminmxid, params, edits: v);
     v.doIndexVacuuming = params.indexCleanup != VACOPTVALUE_DISABLED;
+    v.considerBypass = params.indexCleanup != VACOPTVALUE_ENABLED;
     checkFailsafe(cache, rel, relfrozenxid, relminmxid, params, edits: v, notices);
     let pvs = parallelInit(cache, rel, indexoids, params, v);
     if (params.isAutovacuum and pvs.length() > 0) { INJECTION_POINT("autovacuum-start-parallel-vacuum"); }
@@ -577,9 +583,17 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
     pgstat_progress_update_param(PROGRESS_VACUUM_PHASE, PROGRESS_VACUUM_PHASE_SCAN_HEAP);
     pgstat_progress_update_param(PROGRESS_VACUUM_TOTAL_HEAP_BLKS, v.relPages);
     pgstat_progress_update_param(PROGRESS_VACUUM_MAX_DEAD_TUPLE_BYTES, params.workMemKb * 1024);
+    let mem = TidStoreMemory(params.workMemKb * 1024, pvs.length() > 0);
+    let pass = IndexPassInfo(relfrozenxid, relminmxid, oldRelPages, oldRelTuples, params);
     while (true) {
         # (the passes over the indexes run without a break: no page may be split behind them)
         vacuum_delay_point(false);
+        if (v.deadItems.length() > 0 and mem.isFull()) {
+            v.considerBypass = false;
+            lazyVacuum(cache, rel, indexoids, edits: v, mem, pass, pvs, notices, frame);
+            FreeSpaceMapVacuum(rel.br);
+            pgstat_progress_update_param(PROGRESS_VACUUM_PHASE, PROGRESS_VACUUM_PHASE_SCAN_HEAP);
+        }
         let blk = nextBlock(rel, edits: v);
         if (blk < 0) { break; }
         pgstat_progress_update_param(PROGRESS_VACUUM_HEAP_BLKS_SCANNED, blk);
@@ -593,7 +607,7 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
             continue;
         }
         if (not ConditionalLockBufferForCleanup(buf)) {
-            if (scanNoprune(rel, buf, blk, hasindex, edits: v)) { continue; }
+            if (scanNoprune(rel, buf, blk, hasindex, edits: v, mem)) { continue; }
             LockBufferForCleanup(buf);
         }
         let r = heap_page_prune_and_freeze_vacuum(rel, buf, v.oldestXmin, v.freezeLimit, not hasindex,
@@ -616,42 +630,24 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
         if (r.hastup) { v.nonemptyPages = blk + 1; }
         if (hasindex and r.lpdeadItems > 0) {
             # the page's dead line pointers, for the index pass
+            let start = v.deadItems.length();
             let dp = BufferGetPage(buf);
             let maxoff = PageGetMaxOffsetNumber(dp);
             for (var off = 1; off <= maxoff; off = off + 1) {
                 if (ItemIdIsDead(dp, off)) {
                     v.deadItems.push(blk * 65536 + off);
-                    v.lpdeadItems = v.lpdeadItems + 1;
                 }
             }
-            v.lpdeadItemPages = v.lpdeadItemPages + 1;
-            pgstat_progress_update_param(PROGRESS_VACUUM_NUM_DEAD_ITEM_IDS, v.deadItems.length());
-            pgstat_progress_update_param(PROGRESS_VACUUM_DEAD_TUPLE_BYTES, deadItemBytes(v));
+            if (v.deadItems.length() > start) { deadItemsAdded(edits: v, mem, blk, start); }
         }
         let freespace = PageGetHeapFreeSpace(BufferGetPage(buf));
         ReleaseBuffer(buf);
         RecordPageWithFreeSpace(rel.br, blk, freespace);
     }
     pgstat_progress_update_param(PROGRESS_VACUUM_HEAP_BLKS_SCANNED, v.relPages);
-    # lazy_vacuum: the index entries that point at the dead line pointers, then the line pointers themselves
     checkFailsafe(cache, rel, relfrozenxid, relminmxid, params, edits: v, notices);
     let doIndexCleanup = params.indexCleanup != VACOPTVALUE_DISABLED and not v.failsafe;
-    if (hasindex and doIndexCleanup and v.deadItems.length() > 0) {
-        # INDEX_CLEANUP ON never bypasses the index pass
-        var threshold = v.relPages * BYPASS_THRESHOLD_PERCENT / 100;
-        if (params.indexCleanup == VACOPTVALUE_ENABLED) { threshold = 0; }
-        if (v.lpdeadItemPages >= threshold) {
-            let liveNow = newLiveTuplesOf(oldRelPages, oldRelTuples, v);
-            vacuumIndexes(cache, rel, indexoids, edits: v, liveNow, pvs, notices, frame);
-            pgstat_progress_update_param(PROGRESS_VACUUM_PHASE, PROGRESS_VACUUM_PHASE_VACUUM_HEAP);
-            doing.at(ERRCB_VACUUM_HEAP, -1);
-            vacuumHeapRel(rel, edits: v, frame);
-            doing.at(ERRCB_SCAN_HEAP, v.relPages - 1);
-            v.numIndexScans = 1;
-        } else {
-            v.doIndexVacuuming = false;
-        }
-    }
+    if (v.deadItems.length() > 0) { lazyVacuum(cache, rel, indexoids, edits: v, mem, pass, pvs, notices, frame); }
     pgstat_progress_update_param(PROGRESS_VACUUM_HEAP_BLKS_VACUUMED, v.relPages);
     if (hasindex and doIndexCleanup) {
         let heapTuples = newLiveTuplesOf(oldRelPages, oldRelTuples, v);
@@ -704,7 +700,7 @@ safe func vacuumHeapTable(cache: SysCache, rel: Relation, params: LazyVacuumPara
         var severity = "LOG";
         if (params.verbose) { severity = "INFO"; }
         vacuumSays(notices, severity, report + reportUsage(started) +
-            deadItemsUsage(v, params.workMemKb) + "system usage: " + reportRusage(started), 1226, "heap_vacuum_rel");
+            deadItemsUsage(v, mem, params.workMemKb) + "system usage: " + reportRusage(started), 1226, "heap_vacuum_rel");
     }
 }
 
@@ -851,23 +847,78 @@ func indexPagesLine(st: IndexBulkDeleteResult): string {
         st.pagesDeleted.to_string() + " currently deleted, " + st.pagesFree.to_string() + " reusable\n";
 }
 
-## The "memory usage" line. The sizes are estimates of what upstream's TidStore takes: 24 kB empty, and about
-## 400 bytes for each page with dead line pointers.
-## TidStoreMemoryUsage.
-func deadItemBytes(v: LVRelState): int {
-    if (v.lpdeadItems > 0) { return 40960 + v.lpdeadItemPages * 400; }
-    return 24576;
+## dead_items_add, for the TIDs that `v.deadItems` has from `start` on: those of one page.
+safe func deadItemsAdded(edits v: LVRelState, m: TidStoreMemory, blk: int, start: int): void {
+    var mem = m;
+    let total = v.deadItems.length();
+    mem.add(blk, total - start, v.deadItems[total - 1] % 65536);
+    v.lpdeadItems = v.lpdeadItems + total - start;
+    v.lpdeadItemPages = v.lpdeadItemPages + 1;
+    pgstat_progress_update_param(PROGRESS_VACUUM_NUM_DEAD_ITEM_IDS, total);
+    pgstat_progress_update_param(PROGRESS_VACUUM_DEAD_TUPLE_BYTES, mem.usage());
 }
 
-func deadItemsUsage(v: LVRelState, workMemKb: int): string {
-    let bytes = deadItemBytes(v);
-    var resets = " across 0 resets";
-    if (v.lpdeadItems > 0) {
-        resets = " across 1 reset";
-    }
+## The "memory usage" line.
+func deadItemsUsage(v: LVRelState, mem: TidStoreMemory, workMemKb: int): string {
+    let bytes = v.deadItemsBytes + mem.usage();
+    var resets = " resets";
+    if (v.deadItemsResets == 1) { resets = " reset"; }
     return "memory usage: dead item storage " + pg_snprintf_fixed(2, (bytes as float) / 1048576.0) +
-        " MB accumulated" + resets + " (limit " + pg_snprintf_fixed(2, (workMemKb as float) / 1024.0) +
-        " MB each)\n";
+        " MB accumulated across " + v.deadItemsResets.to_string() + resets + " (limit " +
+        pg_snprintf_fixed(2, (workMemKb as float) / 1024.0) + " MB each)\n";
+}
+
+## What the passes over the indexes need to know of the VACUUM.
+class IndexPassInfo {
+    pub let relfrozenxid: int;
+    pub let relminmxid: int;
+    pub let oldRelPages: int;
+    pub let oldRelTuples: float;
+    pub let params: LazyVacuumParams;
+
+    pub func constructor(relfrozenxid: int, relminmxid: int, oldRelPages: int, oldRelTuples: float,
+            params: LazyVacuumParams) {
+        self.relfrozenxid = relfrozenxid;
+        self.relminmxid = relminmxid;
+        self.oldRelPages = oldRelPages;
+        self.oldRelTuples = oldRelTuples;
+        self.params = params;
+    }
+}
+
+## lazy_vacuum: the index entries that point at the dead line pointers found so far go, then the line pointers; the
+## caller begins to collect anew.
+safe func lazyVacuum(cache: SysCache, rel: Relation, indexoids: list[int], edits v: LVRelState, m: TidStoreMemory,
+        pass: IndexPassInfo, pvs: list[ParallelVacuumState], notices: NoticeSink, frame: VacuumErrorFrame): void {
+    var mem = m;
+    var doing = frame;
+    if (v.doIndexVacuuming) {
+        # INDEX_CLEANUP ON never bypasses the index pass, nor does a VACUUM that made one already
+        var bypass = false;
+        if (v.considerBypass and v.relPages > 0) {
+            let threshold = v.relPages * BYPASS_THRESHOLD_PERCENT / 100;
+            bypass = v.lpdeadItemPages < threshold and mem.usage() < 33554432;
+        }
+        if (bypass) {
+            v.doIndexVacuuming = false;
+        } else {
+            let params = pass.params;
+            checkFailsafe(cache, rel, pass.relfrozenxid, pass.relminmxid, params, edits: v, notices);
+            if (not v.failsafe) {
+                let liveNow = newLiveTuplesOf(pass.oldRelPages, pass.oldRelTuples, v);
+                vacuumIndexes(cache, rel, indexoids, edits: v, liveNow, pvs, notices, frame);
+                pgstat_progress_update_param(PROGRESS_VACUUM_PHASE, PROGRESS_VACUUM_PHASE_VACUUM_HEAP);
+                doing.at(ERRCB_VACUUM_HEAP, -1);
+                vacuumHeapRel(rel, edits: v, frame);
+                doing.at(ERRCB_SCAN_HEAP, v.relPages - 1);
+            }
+        }
+    }
+    # dead_items_reset
+    v.deadItemsResets = v.deadItemsResets + 1;
+    v.deadItemsBytes = v.deadItemsBytes + mem.usage();
+    mem.clear();
+    v.deadItems = [];
 }
 
 pub const BYPASS_THRESHOLD_PERCENT: int = 2;
@@ -998,7 +1049,13 @@ safe func vacuumIndexes(cache: SysCache, rel: Relation, indexoids: list[int], ed
     for (var k = 0; k < pass.having.length(); k = k + 1) {
         let oid = indexoids[pass.having[k]];
         let info = RelationGetIndexInfo(cache, oid);
-        let stats = resultAt(pass.results, k);
+        var stats = resultAt(pass.results, k);
+        var before = 0;
+        # (upstream's statistics of an index go on from pass to pass)
+        for (var i = 0; i < v.statOids.length(); i = i + 1) {
+            if (v.statOids[i] == oid) { before = v.statDeleted[i]; }
+        }
+        stats.pagesNewlyDeleted = stats.pagesNewlyDeleted + before;
         var tuples = stats.numIndexTuples;
         # (the heap's count is an estimate when pages were skipped; hash indexes keep their own)
         if (tuples > heapTuples and v.scannedPages >= v.relPages and info.relam != 405) { tuples = heapTuples; }
@@ -1007,9 +1064,10 @@ safe func vacuumIndexes(cache: SysCache, rel: Relation, indexoids: list[int], ed
         v.statPages.push(indexPagesLine(stats));
         v.statDeleted.push(stats.pagesNewlyDeleted);
     }
+    v.numIndexScans = v.numIndexScans + 1;
     pgstat_progress_update_param(PROGRESS_VACUUM_INDEXES_TOTAL, 0);
     pgstat_progress_update_param(PROGRESS_VACUUM_INDEXES_PROCESSED, 0);
-    pgstat_progress_update_param(PROGRESS_VACUUM_NUM_INDEX_VACUUMS, 1);
+    pgstat_progress_update_param(PROGRESS_VACUUM_NUM_INDEX_VACUUMS, v.numIndexScans);
 }
 
 ## lazy_cleanup_all_indexes.
