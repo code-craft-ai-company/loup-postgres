@@ -1,4 +1,5 @@
 from _weakrefset import WeakSet
+from _loup import shape as _shape
 
 
 def get_cache_token():
@@ -44,6 +45,9 @@ class ABCMeta(type):
                 if getattr(value, "__isabstractmethod__", False):
                     abstracts.add(name)
         cls.__abstractmethods__ = frozenset(abstracts)
+        if '__abc_tpflags__' in namespace:
+            _shape(cls, 1 if cls.__abc_tpflags__ == 1 << 5 else 2)
+            del cls.__abc_tpflags__
         # Set up inheritance registry
         cls._abc_registry = WeakSet()
         cls._abc_cache = WeakSet()
@@ -66,6 +70,7 @@ class ABCMeta(type):
             # This would create a cycle, which is bad for the algorithm below
             raise RuntimeError("Refusing to create an inheritance cycle")
         cls._abc_registry.add(subclass)
+        _shape(subclass, cls)
         ABCMeta._abc_invalidation_counter += 1  # Invalidate negative cache
         return subclass
 

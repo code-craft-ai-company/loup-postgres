@@ -24,6 +24,22 @@ PARTS = ("asyncio/proactor_events.py", "asyncio/unix_events.py", "asyncio/window
 
 # The messages of the modules in C, where those in Python have others.
 CHANGES = {
+    "_py_abc.py": [
+        ("""from _weakrefset import WeakSet
+""", """from _weakrefset import WeakSet
+from _loup import shape as _shape
+"""),
+        ("""        # Set up inheritance registry
+""", """        if '__abc_tpflags__' in namespace:
+            _shape(cls, 1 if cls.__abc_tpflags__ == 1 << 5 else 2)
+            del cls.__abc_tpflags__
+        # Set up inheritance registry
+"""),
+        ("""        cls._abc_registry.add(subclass)
+""", """        cls._abc_registry.add(subclass)
+        _shape(subclass, cls)
+"""),
+    ],
     "_pydatetime.py": [
         ("""raise ValueError('year must be in %d..%d' % (MINYEAR, MAXYEAR), year)""", """raise ValueError('year %i is out of range' % year)"""),
         ("""raise ValueError('month must be in 1..12', month)""", """raise ValueError('month must be in 1..12')"""),

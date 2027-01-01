@@ -35,8 +35,6 @@ def _pack_int(c, size, order, v, native):
     else:
         low, high = 0, (1 << bits) - 1
     if not low <= v <= high:
-        if size == 8 and c not in 'qQ' and native or size == 8 and native:
-            raise error('int too large to convert' if c in 'qQ' or c not in 'lLnNP' else 'argument out of range')
         raise error("'%s' format requires %d <= number <= %d" % (c, low, high))
     return v.to_bytes(size, order, signed=c in _signed)
 
