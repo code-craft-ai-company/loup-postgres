@@ -1,0 +1,281 @@
+@mode(host.dual)
+
+# What PL/Python keeps: the interpreter of each session, its functions with their dictionaries, and the calls that run.
+# Upstream: src/pl/plpython/plpy_main.c (PLyExecutionContext), plpy_procedure.c (PLyProcedure, PLy_statics_hash),
+# plpy_subxactobject.c (explicit_subtransactions).
+#
+# The server is one process, so an interpreter belongs to a session (its PID). It goes when the session ends.
+
+from backend.optimizer.util.plannerenv import (PlannerEnv);
+from backend.parser.parse_node import (ParseEnv);
+from backend.storage.ipc.proc_exit import (on_every_proc_exit);
+from backend.utils.error.elog import (PgError, makeError);
+from backend.utils.fmgr.fmgrsession import (SqlFunctionCall, SqlSetState);
+from backend.utils.time.snapmgr import (MyProc);
+from pl.pl_spi import (PLSub);
+from pl.plpgsql.src.pl_exec import (PLExecState, PLHost);
+from pl.plpgsql.src.plpgsql import (PLFunction);
+from port.python.py_machine import (PyHost, PyMachine);
+from port.python.py_val import (PyCode, PyDict, pyNull, PyObj, pyStrOf, PyType);
+
+# ---------------------------------------------------------------- what only the native server has
+
+## Files, the clock and the like for the interpreters; the server installs the implementation (plpy_files.loup).
+pub class PlpyIO {
+    pub var host: PyHost;
+
+    pub func constructor(host: PyHost) { self.host = host; }
+
+    ## An interpreter begins: its sys.path and sys.argv.
+    pub safe func starts(it: PyMachine): void { }
+
+    ## Whether nobody refers to `all[i]` any more but this list. The first of them is such an object, for comparison.
+    pub safe func unused(all: list[PyObj], i: int): bool { return false; }
+}
+
+var PLPY_IO: PlpyIO = PlpyIO(PyHost());
+
+pub func plpySetIO(io: PlpyIO): void { PLPY_IO = io; }
+
+pub func plpyIO(): PlpyIO { return PLPY_IO; }
+
+# ---------------------------------------------------------------- functions and calls
+
+## PLySavedArgs: the arguments of an outer call of the same function.
+pub class PlpySavedArgs {
+    pub var names: list[string] = [];
+    pub var vals: list[PyObj] = [];
+
+    pub func constructor() { }
+}
+
+## PLySRFState: a set that a function is returning.
+pub class PlpySet : SqlSetState {
+    pub let proc: PlpyProc;
+    pub let iterator: PyObj;
+    ## The arguments while other calls run.
+    pub var saved: PlpySavedArgs;
+
+    pub func constructor(proc: PlpyProc, iterator: PyObj) {
+        super();
+        self.proc = proc;
+        self.iterator = iterator;
+        self.saved = PlpySavedArgs();
+    }
+}
+
+pub const PLPY_NOT_TRIGGER: int = 0;
+pub const PLPY_TRIGGER: int = 1;
+pub const PLPY_EVENT_TRIGGER: int = 2;
+
+## A function that an interpreter has (PLyProcedure).
+pub class PlpyProc {
+    ## "": the code of a DO block.
+    pub var proname: string = "";
+    pub var pyname: string = "";
+    pub var fn_oid: int = 0;
+    pub var kind: int = PLPY_NOT_TRIGGER;
+    ## What else a function has a dictionary of its own for (CachedFunctionHashKey).
+    pub var key: string = "";
+    ## Its pg_proc row when it was made.
+    pub var fn_tid: int = 0;
+    pub var fn_readonly: bool = false;
+    pub var is_setof: bool = false;
+    pub var is_procedure: bool = false;
+    ## Its result; 0 for a trigger.
+    pub var result_oid: int = 0;
+    pub var argnames: list[string] = [];
+    pub var argtypes: list[int] = [];
+    ## The program that was compiled.
+    pub var src: string = "";
+    pub var code: PyCode? = None;
+    pub var globals: PyDict;
+    pub var calldepth: int = 0;
+    pub var argstack: list[PlpySavedArgs] = [];
+    ## The name and the kind of function that SPI runs statements for.
+    pub var spi: PLFunction;
+
+    pub func constructor() {
+        self.globals = PyDict();
+        self.spi = PLFunction();
+    }
+}
+
+## A call of a function (PLyExecutionContext); without `proc` the function is still being compiled.
+pub class PlpyCall {
+    pub var proc: PlpyProc? = None;
+    pub let env: ParseEnv;
+    pub let penv: PlannerEnv;
+    pub let host: PLHost;
+    ## Transaction control is refused in it.
+    pub var isAtomic: bool = true;
+    ## What the call expects of a function that returns rows.
+    pub var call: SqlFunctionCall? = None;
+    var es: PLExecState? = None;
+
+    pub func constructor(env: ParseEnv, penv: PlannerEnv, host: PLHost) {
+        self.env = env;
+        self.penv = penv;
+        self.host = host;
+    }
+
+    pub func function(): PlpyProc {
+        match (self.proc) {
+            Some(p) => { return p; }
+            None => { throw plpyNotRunning(); }
+        }
+    }
+
+    ## Its connection to SPI.
+    pub safe modifier func spi(): PLExecState {
+        match (self.es) {
+            Some(x) => {
+                let es: PLExecState = x;
+                return es;
+            }
+            None => {}
+        }
+        let p = self.function();
+        let es: PLExecState = PLExecState(p.spi, self.host, self.env, self.penv);
+        var e = es;
+        e.isAtomic = self.isAtomic;
+        e.readonly_func = p.fn_readonly;
+        e.runsSelectInto = true;
+        self.es = Some(es);
+        return es;
+    }
+}
+
+func plpyNotRunning(): PgError {
+    return plpyError("XX000", "no Python function is currently executing", "plpy_main.c", 391,
+        "PLy_current_execution_context");
+}
+
+# ---------------------------------------------------------------- sessions
+
+## The PL/Python of a session.
+pub class PlpySession {
+    pub let pid: int;
+    pub var python: PyMachine;
+    ## The dictionary of __main__, which every function gets a copy of (PLy_interp_globals).
+    pub var globals: PyDict;
+    pub var procs: list[PlpyProc] = [];
+    ## SD of each function; a trigger function has one for each table (PLy_statics_hash).
+    pub var statics: dict[string, PyDict] = {};
+    ## The calls that run, innermost last (PLy_execution_contexts).
+    pub var calls: list[PlpyCall] = [];
+    ## explicit_subtransactions, innermost last.
+    pub var subs: list[PLSub] = [];
+    ## The cursors that are open, behind an object that nobody else has.
+    pub var cursors: list[PyObj];
+    ## plpy.Error, plpy.Fatal, plpy.SPIError.
+    pub var errors: list[PyType] = [];
+    ## Those of plpy.spiexceptions by SQLSTATE.
+    pub var exceptions: dict[string, PyType] = {};
+    ## decimal.Decimal, once it is needed.
+    pub var decimal: PyObj;
+
+    pub func constructor(pid: int, host: PyHost) {
+        self.pid = pid;
+        self.python = PyMachine(host);
+        self.globals = PyDict();
+        self.cursors = [PyDict()];
+        self.decimal = pyNull();
+    }
+
+    pub func current(): PlpyCall {
+        let n = self.calls.length();
+        if (n == 0) { throw plpyNotRunning(); }
+        return self.calls[n - 1];
+    }
+
+    ## The function that runs, if one does (exec_ctx->curr_proc).
+    pub func currentProc(): PlpyProc? {
+        let n = self.calls.length();
+        if (n == 0) { return None; }
+        let c = self.calls[n - 1];
+        return c.proc;
+    }
+
+}
+
+var PLPY_SESSIONS: list[PlpySession] = [];
+var plpyExitNoted: bool = false;
+
+## PL/Python of the session that runs; None: it has not started (plpy_main's plpySession starts it).
+pub func plpyKnownSession(): PlpySession? {
+    let pid = MyProc().pid;
+    for (var i = 0; i < PLPY_SESSIONS.length(); i = i + 1) {
+        let s = PLPY_SESSIONS[i];
+        if (s.pid == pid) { return Some(s); }
+    }
+    return None;
+}
+
+pub func plpyAddSession(s: PlpySession): void {
+    if (not plpyExitNoted) {
+        plpyExitNoted = true;
+        on_every_proc_exit(plpySessionEnds);
+    }
+    PLPY_SESSIONS.push(s);
+}
+
+func plpySessionEnds(pid: int): void {
+    var left: list[PlpySession] = [];
+    var mine: list[PlpySession] = [];
+    for (var i = 0; i < PLPY_SESSIONS.length(); i = i + 1) {
+        let s = PLPY_SESSIONS[i];
+        if (s.pid == pid) { mine.push(s); } else { left.push(s); }
+    }
+    PLPY_SESSIONS = left;
+    for (var i = 0; i < mine.length(); i = i + 1) {
+        let s = mine[i];
+        safe { plpyDispose(s); }
+    }
+}
+
+## The session's objects refer to each other in circles, which are cut here. (As upstream, no atexit function runs.)
+pub safe func plpyDispose(s0: PlpySession): void {
+    var s = s0;
+    s.calls = [];
+    s.subs = [];
+    s.cursors = [];
+    for (var i = 0; i < s0.procs.length(); i = i + 1) {
+        let p = s0.procs[i];
+        plpyForget(p);
+        var g = p.globals;
+        g.clear();
+    }
+    s.procs = [];
+    for (k in s0.statics.keys()) {
+        match (s0.statics.get(k)) {
+            Some(d) => {
+                var m = d;
+                m.clear();
+            }
+            None => {}
+        }
+    }
+    s.statics = {};
+    var g = s0.globals;
+    g.clear();
+    s.errors = [];
+    s.exceptions = {};
+    s.decimal = pyNull();
+    let it = s0.python;
+    it.close();
+}
+
+## PLy_procedure_delete: the function's dictionary does not hold the function any longer.
+pub safe func plpyForget(p0: PlpyProc): void {
+    var p = p0;
+    let g = p0.globals;
+    var gm = g;
+    let at = g.findStr(pyStrOf(p0.pyname));
+    if (at >= 0) { gm.removeAt(at); }
+    p.code = None;
+}
+
+pub func plpyError(sqlstate: string, message: string, file: string, line: int, routine: string): PgError {
+    return PgError(makeError(sqlstate, message, file, line, routine));
+}
