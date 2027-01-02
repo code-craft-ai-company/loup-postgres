@@ -1,0 +1,475 @@
+@mode(host.dual)
+
+# Getting tickets from a key distribution center with a ticket-granting ticket (RFC 4120, section 3.3): the one for a
+# service, with referrals to other realms (RFC 6806), and a forwarded ticket-granting ticket for a service to use.
+# Requests go over TCP.
+
+from interfaces.libpq.libpq_int import (LPQ_EAGAIN, LPQ_EINPROGRESS, LPQ_EINTR, LibpqSockets, SockAddr);
+from port.krb5.krb5_crypto import (KrbKey, krbChecksumType, krbEnctypeKnown, krbEnctypes, krbKeyLength);
+from port.krb5.krb5_files import (KrbCache, KrbConfig);
+from port.krb5.krb5_messages import (AP_OPTS_MUTUAL_REQUIRED, KDC_OPT_CANONICALIZE, KRB_NT_SRV_HST,
+    KU_TGS_REP_SESSION, KU_TGS_REP_SUBKEY, KU_TGS_REQ_AUTH, KU_TGS_REQ_CHECKSUM, KrbCred, KrbFault, KrbFields, KrbPrincipal,
+    TKT_FORWARDABLE, TKT_FORWARDED, TKT_MAY_POSTDATE, TKT_PROXIABLE, TKT_RENEWABLE, ctxTag, derApReq, derAuthenticator,
+    derFlags, derGeneral, derName, derNumber, derTime, joined, krbBadEncoding, krbErrorText, krbFault, krbMessage,
+    krbMessageIs, krbProtocolFault, krbTgtName, krbTicketIn);
+from port.krb5.krb5_messages import (appTag);
+from port.tls.der import (DER_OCTET_STRING, DER_SEQUENCE, derMake);
+
+const KDC_PORT: int = 88;
+## How long to wait for one address.
+const KDC_WAIT_MS: int = 10000;
+const MAX_KDC_REPLY: int = 1048576;
+const MAX_REFERRALS: int = 10;
+
+const PA_TGS_REQ: int = 1;
+const KRB_GENERIC_ERROR: int = 60;
+const KDC_S_PRINCIPAL_UNKNOWN: int = 7;
+
+# ---------------------------------------------------------------- finding and asking a server
+
+class KdcAddress {
+    pub var host: string;
+    pub var port: int = KDC_PORT;
+
+    ## host, host:port, [address] or [address]:port.
+    pub func constructor(text: string) {
+        self.host = text;
+        var portAt = -1;
+        if (text.startsWith("[")) {
+            let end = text.indexOf("]");
+            if (end > 0) {
+                self.host = text.substring(1, end);
+                if (text.substring(end + 1, text.length()).startsWith(":")) { portAt = end + 2; }
+            }
+        } else if (text.indexOf(":") == text.lastIndexOf(":") and text.indexOf(":") > 0) {
+            portAt = text.indexOf(":") + 1;
+            self.host = text.substring(0, portAt - 1);
+        }
+        if (portAt > 0) {
+            var p = 0;
+            for (var i = portAt; i < text.length(); i = i + 1) {
+                let c = "0123456789".indexOf(text.substring(i, i + 1));
+                if (c < 0 or p > 65535) { break; }
+                p = p * 10 + c;
+            }
+            if (p > 0 and p < 65536) { self.port = p; }
+        }
+    }
+}
+
+safe func kdcHosts(io0: LibpqSockets, config: KrbConfig, realm: string): list[string] {
+    let io = io0;
+    var hosts = config.values("realms\n" + realm + "\nkdc");
+    for (h in config.values("realms\n" + realm + "\nmaster_kdc")) { hosts.push(h); }
+    if (hosts.length() == 0 and config.flag("dns_lookup_kdc", true)) {
+        hosts = io.serviceHosts("_kerberos._tcp." + realm);
+    }
+    return hosts;
+}
+
+## Waits until the socket is ready: false when the time is over.
+safe func kdcReady(io0: LibpqSockets, fd: int, toWrite: bool, end: int): bool {
+    let io = io0;
+    while (true) {
+        let left = (end - io.nowUs()) / 1000;
+        if (left <= 0) { return false; }
+        let r = io.poll(fd, not toWrite, toWrite, left);
+        if (r > 0) { return true; }
+        if (r < 0 and r != -LPQ_EINTR) { return false; }
+    }
+    return false;
+}
+
+## The reply to `request`, which has its length in front; empty when the server cannot be used.
+safe func askAddress(io0: LibpqSockets, addr: SockAddr, request: list[int]): list[int] {
+    let io = io0;
+    let none: list[int] = [];
+    let fd = io.open(addr.family);
+    if (fd < 0) { return none; }
+    let end = io.nowUs() + KDC_WAIT_MS * 1000;
+    let r = io.connect(fd, addr);
+    var ok = r == 0 or r == -LPQ_EINPROGRESS or r == -LPQ_EINTR;
+    if (ok and r != 0) { ok = kdcReady(io, fd, true, end) and io.pendingError(fd) == 0; }
+    var at = 0;
+    while (ok and at < request.length()) {
+        let n = io.send(fd, request, at, request.length() - at);
+        if (n > 0) { at = at + n; } else if (n == -LPQ_EAGAIN or n == -LPQ_EINTR) {
+            ok = kdcReady(io, fd, true, end);
+        } else {
+            ok = false;
+        }
+    }
+    var got: list[int] = [];
+    var want = 4;
+    while (ok and got.length() < want) {
+        let n = io.recv(fd, edits: got, want - got.length());
+        if (n == -LPQ_EAGAIN or n == -LPQ_EINTR) { ok = kdcReady(io, fd, false, end); } else if (n <= 0) { ok = false; }
+        if (want == 4 and got.length() == 4) {
+            want = 4 + ((got[0] << 24) | (got[1] << 16) | (got[2] << 8) | got[3]);
+            if (want > MAX_KDC_REPLY) { ok = false; }
+        }
+    }
+    io.close(fd);
+    if (not ok) { return none; }
+    return got.slice(4, got.length());
+}
+
+## krb5_sendto_kdc: the reply of the first server of `realm` that answers.
+safe func askKdc(io0: LibpqSockets, config: KrbConfig, realm: string, message: list[int],
+        edits problem: list[KrbFault]): list[int] {
+    let io = io0;
+    let hosts = kdcHosts(io, config, realm);
+    if (hosts.length() == 0) {
+        problem.push(krbFault("Cannot find KDC for realm \"" + realm + "\""));
+        return [];
+    }
+    let n = message.length();
+    let request = [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255] + message;
+    for (h in hosts) {
+        let kdc = KdcAddress(h);
+        let found = io.lookup(kdc.host, kdc.port, false);
+        for (a in found.addrs) {
+            let reply = askAddress(io, a, request);
+            if (reply.length() > 0) { return reply; }
+        }
+    }
+    problem.push(krbFault("Cannot contact any KDC for realm '" + realm + "'"));
+    return [];
+}
+
+# ---------------------------------------------------------------- the exchange
+
+## The options that a request takes over from the ticket in use.
+const TICKET_OPTIONS: int = 0x54800000;
+
+safe func replyFault(d: list[int]): KrbFault {
+    let f = krbMessage(d, 30);
+    let code = f.number(6);
+    if (f.bad or code < 0 or code > 127) { return krbBadEncoding(); }
+    if (code == KRB_GENERIC_ERROR and f.has(11)) {
+        return KrbFault(code = code, text = "KDC returned error string: " + f.text(11));
+    }
+    if (code == KDC_S_PRINCIPAL_UNKNOWN and f.has(11)) {
+        let realm = f.text(9);
+        let server = f.principal(realm, 10);
+        if (not f.bad) {
+            return KrbFault(code = code, text = "Server " + server.text() + " not found in Kerberos database");
+        }
+    }
+    return KrbFault(code = code, text = krbErrorText(code));
+}
+
+func isTgs(p: KrbPrincipal): bool { return p.parts.length() == 2 and p.parts[0] == "krbtgt"; }
+
+## A ticket for `server` from the realm that `tgt` is for (krb5_get_cred_via_tkt).
+pub safe func krbTicketVia(io0: LibpqSockets, config: KrbConfig, tgt0: KrbCred, server: KrbPrincipal, options: int,
+        etypes: list[int], edits problem: list[KrbFault]): Option[KrbCred] {
+    let io = io0;
+    let tgt = tgt0;
+    let session = tgt.key;
+    if (not session.valid()) {
+        problem.push(krbFault("Program lacks support for encryption type"));
+        return None;
+    }
+    let r = io.randomBytes(4);
+    let nonce = ((r[0] & 127) << 24) | (r[1] << 16) | (r[2] << 8) | r[3];
+    var types: list[int] = [];
+    for (e in etypes) { for (x in derNumber(e)) { types.push(x); } }
+    let body = derMake(DER_SEQUENCE, joined([ctxTag(0, derFlags(options)), ctxTag(2, derGeneral(server.realm)),
+        ctxTag(3, derName(server)), ctxTag(5, derTime(tgt.endTime)), ctxTag(7, derNumber(nonce)),
+        ctxTag(8, derMake(DER_SEQUENCE, types))]));
+    let subkey = KrbKey(session.etype, io.randomBytes(krbKeyLength(session.etype)));
+    let sum = session.checksum(KU_TGS_REQ_CHECKSUM, body);
+    let now = io.nowUs();
+    let auth = derAuthenticator(tgt.client, krbChecksumType(session.etype), sum, now / 1000000, now % 1000000, subkey, 0,
+        []);
+    let cipher = session.encrypt(KU_TGS_REQ_AUTH, io.randomBytes(16), auth);
+    let apReq = derApReq(0, tgt.ticket, session.etype, cipher);
+    let pa = derMake(DER_SEQUENCE, ctxTag(1, derNumber(PA_TGS_REQ)) + ctxTag(2, derMake(DER_OCTET_STRING, apReq)));
+    let message = appTag(12, derMake(DER_SEQUENCE, joined([ctxTag(1, derNumber(5)), ctxTag(2, derNumber(12)),
+        ctxTag(3, derMake(DER_SEQUENCE, pa)), ctxTag(4, body)])));
+    let reply = askKdc(io, config, server.realm, message, edits: problem);
+    if (reply.length() == 0) { return None; }
+    if (krbMessageIs(reply, 30)) {
+        problem.push(replyFault(reply));
+        return None;
+    }
+    if (not krbMessageIs(reply, 13)) {
+        problem.push(krbProtocolFault(40));
+        return None;
+    }
+    let f = krbMessage(reply, 13);
+    let crealm = f.text(3);
+    let client = f.principal(crealm, 4);
+    let ticket = krbTicketIn(f, 5);
+    let enc = f.encrypted(6);
+    if (f.bad or ticket == None) {
+        problem.push(krbBadEncoding());
+        return None;
+    }
+    var plain: list[int] = [];
+    var opened = false;
+    if (enc.etype == subkey.etype) {
+        plain = subkey.decrypt(KU_TGS_REP_SUBKEY, enc.cipher);
+        opened = subkey.good;
+        if (not opened) {
+            plain = session.decrypt(KU_TGS_REP_SESSION, enc.cipher);
+            opened = session.good;
+        }
+    }
+    if (not opened) {
+        problem.push(krbProtocolFault(31));
+        return None;
+    }
+    let part = if (krbMessageIs(plain, 25)) { krbMessage(plain, 25) } else { krbMessage(plain, 26) };
+    let key = part.key(0);
+    let gotNonce = part.number(2);
+    let flags = part.flags(4);
+    let authTime = part.time(5);
+    let end = part.time(7);
+    let srealm = part.text(9);
+    let got = part.principal(srealm, 10);
+    if (part.bad) {
+        problem.push(krbBadEncoding());
+        return None;
+    }
+    match (ticket) {
+        Some(t) => {
+            let named = t.server;
+            let asked = named.same(server) or (options & KDC_OPT_CANONICALIZE) != 0 or (isTgs(server) and isTgs(named));
+            if (gotNonce != nonce or not client.same(tgt.client) or not named.same(got) or not asked) {
+                problem.push(krbFault("KDC reply did not match expectations"));
+                return None;
+            }
+            let c = KrbCred(client, got, key, t.der);
+            c.flags = flags;
+            c.authTime = authTime;
+            c.startTime = part.optTime(6);
+            if (c.startTime == 0) { c.startTime = authTime; }
+            c.endTime = end;
+            c.renewTill = part.optTime(8);
+            return Some(c);
+        }
+        None => { return None; }
+    }
+}
+
+# ---------------------------------------------------------------- names of services
+
+## krb5_sname_to_principal: the name of `service` on `host`. Its realm is empty when the settings don't tell it.
+pub safe func krbServiceName(io0: LibpqSockets, config: KrbConfig, service: string, host0: string): KrbPrincipal {
+    let io = io0;
+    var host = host0;
+    if (config.flag("dns_canonicalize_hostname", true) and config.flag("rdns", true)) {
+        let found = io.lookup(host, 0, false);
+        if (found.addrs.length() > 0) {
+            let a: SockAddr = found.addrs[0];
+            let name = io.nameOf(a.ip);
+            if (name.error == "" and name.name != "") { host = name.name; }
+        }
+    }
+    host = host.toLowerCase();
+    if (host.endsWith(".")) { host = host.substring(0, host.length() - 1); }
+    let p = KrbPrincipal(realmOfHost(config, host), [service, host]);
+    p.kind = KRB_NT_SRV_HST;
+    return p;
+}
+
+## The realm that [domain_realm] gives a host: by its name, then by the domains it is in.
+func realmOfHost(config: KrbConfig, host: string): string {
+    var name = host;
+    while (name != "") {
+        let r = config.value("domain_realm\n" + name);
+        if (r != "") { return r; }
+        if (name.startsWith(".")) {
+            name = name.substring(1, name.length());
+        } else {
+            let dot = name.indexOf(".");
+            if (dot < 0) { return ""; }
+            name = name.substring(dot, name.length());
+        }
+    }
+    return "";
+}
+
+## krb5_get_fallback_host_realm: the host's domain in capitals.
+func fallbackRealm(host: string, own: string): string {
+    let dot = host.indexOf(".");
+    if (dot < 0) { return own; }
+    return host.substring(dot + 1, host.length()).toUpperCase();
+}
+
+func withRealm(p: KrbPrincipal, realm: string): KrbPrincipal {
+    let q = KrbPrincipal(realm, p.parts);
+    safe { q.kind = p.kind; }
+    return q;
+}
+
+func sameName(a: KrbPrincipal, b: KrbPrincipal): bool {
+    let c = withRealm(a, b.realm);
+    return c.same(b);
+}
+
+# ---------------------------------------------------------------- the ticket for a service
+
+## The work of krb5_get_credentials.
+class KrbTicketSearch {
+    let io: LibpqSockets;
+    let config: KrbConfig;
+    let cache: KrbCache;
+    pub var problem: list[KrbFault] = [];
+
+    pub func constructor(io: LibpqSockets, config: KrbConfig, cache: KrbCache) {
+        self.io = io;
+        self.config = config;
+        self.cache = cache;
+    }
+
+    safe modifier func via(tgt: KrbCred, server: KrbPrincipal, options: int): Option[KrbCred] {
+        self.problem = [];
+        var p: list[KrbFault] = [];
+        let all = options | (tgt.flags & TICKET_OPTIONS);
+        let c = krbTicketVia(self.io, self.config, tgt, server, all, krbEnctypes(), edits: p);
+        self.problem = p;
+        return c;
+    }
+
+    ## The ticket-granting ticket of `realm`, reached from the client's own.
+    safe modifier func tgtFor(realm: string): Option[KrbCred] {
+        let io = self.io;
+        let now = io.nowUs() / 1000000;
+        let cache = self.cache;
+        let direct = cache.find(krbTgtName(realm, realm), now);
+        match (direct) {
+            Some(c) => { if (c.endTime > now) { return Some(c); } }
+            None => {}
+        }
+        let local_ = cache.localTgt(now);
+        match (local_) {
+            Some(c) => {
+                if (c.endTime < now) {
+                    self.problem = [krbProtocolFault(32)];
+                    return None;
+                }
+                let who = c.server;
+                if (who.parts[1] == realm) { return Some(c); }
+                return self.walk(c, realm);
+            }
+            None => {}
+        }
+        self.problem = [krbFault("Matching credential not found (filename: " + cacheFile(cache.name) + ")")];
+        return None;
+    }
+
+    ## From realm to realm: each says which one is nearer.
+    safe modifier func walk(first: KrbCred, realm: string): Option[KrbCred] {
+        var tgt = first;
+        var seen: list[string] = [];
+        for (hop in 0..MAX_REFERRALS) {
+            let at = tgt.server;
+            let next = self.via(tgt, krbTgtName(realm, at.parts[1]), 0);
+            match (next) {
+                Some(c) => {
+                    let s = c.server;
+                    if (not isTgs(s) or seen.contains(s.parts[1])) {
+                        self.problem = [krbFault("Cannot contact any KDC for requested realm")];
+                        return None;
+                    }
+                    if (s.parts[1] == realm) { return Some(c); }
+                    seen.push(s.parts[1]);
+                    tgt = c;
+                }
+                None => { return None; }
+            }
+        }
+        self.problem = [krbFault("Cannot contact any KDC for requested realm")];
+        return None;
+    }
+
+    safe modifier func fromRealm(server: KrbPrincipal, realm: string): Option[KrbCred] {
+        let t = self.tgtFor(realm);
+        match (t) {
+            Some(c) => { return self.via(c, withRealm(server, realm), 0); }
+            None => { return None; }
+        }
+    }
+
+    pub safe modifier func search(server: KrbPrincipal): Option[KrbCred] {
+        let io = self.io;
+        let now = io.nowUs() / 1000000;
+        let cache = self.cache;
+        let me = cache.client;
+        let own = if (cache.startRealm == "") { me.realm } else { cache.startRealm };
+        let isReferral = server.realm == "";
+        # what the cache has; a ticket got by referral is there under the name that was asked for
+        let cached = cache.find(server, now);
+        match (cached) {
+            Some(c) => { if (c.endTime > now) { return Some(c); } }
+            None => {}
+        }
+        var realm = if (isReferral) { own } else { server.realm };
+        let begin = self.tgtFor(realm);
+        var tgt: list[KrbCred] = [];
+        match (begin) {
+            Some(c) => { tgt.push(c); }
+            None => { return None; }
+        }
+        var seen = [realm];
+        for (hop in 0..MAX_REFERRALS) {
+            let got = self.via(tgt[0], withRealm(server, realm), KDC_OPT_CANONICALIZE);
+            match (got) {
+                Some(c) => {
+                    let s = c.server;
+                    if (sameName(server, s)) { return Some(c); }
+                    if (not isTgs(s) or s.parts[1] == realm) { return self.fromRealm(server, realm); }
+                    if (seen.contains(s.parts[1])) {
+                        self.problem = [krbFault("Cannot contact any KDC for requested realm")];
+                        return None;
+                    }
+                    realm = s.parts[1];
+                    seen.push(realm);
+                    tgt = [c];
+                }
+                None => {
+                    if (hop > 0) { return None; }
+                    if (not isReferral) { return self.fromRealm(server, realm); }
+                    if (server.parts.length() < 2) { return None; }
+                    return self.fromRealm(server, fallbackRealm(server.parts[1], own));
+                }
+            }
+        }
+        self.problem = [krbFault("Cannot contact any KDC for requested realm")];
+        return None;
+    }
+}
+
+func cacheFile(name: string): string {
+    if (name.startsWith("FILE:")) { return name.substring(5, name.length()); }
+    return name;
+}
+
+## The ticket for `server` (krb5_get_credentials).
+pub safe func krbGetCredentials(io: LibpqSockets, config: KrbConfig, cache: KrbCache, server: KrbPrincipal,
+        edits problem: list[KrbFault]): Option[KrbCred] {
+    let s = KrbTicketSearch(io, config, cache);
+    let c = s.search(server);
+    if (c == None) { for (p in s.problem) { let one = p; problem.push(one); } }
+    return c;
+}
+
+## krb5_fwd_tgt_creds: a ticket-granting ticket for the server of `service` to use. None when it cannot be had.
+pub safe func krbForwardedTgt(io0: LibpqSockets, config: KrbConfig, cache: KrbCache, service: KrbCred): Option[KrbCred] {
+    let io = io0;
+    let own = cache.localTgt(io.nowUs() / 1000000);
+    match (own) {
+        Some(tgt) => {
+            if ((tgt.flags & TKT_FORWARDABLE) == 0) { return None; }
+            let k = service.key;
+            let options = (tgt.flags & TICKET_OPTIONS) | TKT_FORWARDED | TKT_FORWARDABLE;
+            var ignored: list[KrbFault] = [];
+            # the service must be able to use the session key: it has the type of the ticket's own
+            return krbTicketVia(io, config, tgt, tgt.server, options, [k.etype], edits: ignored);
+        }
+        None => { return None; }
+    }
+}
