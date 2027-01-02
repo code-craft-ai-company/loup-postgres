@@ -118,40 +118,24 @@ describe on-disk pages; `--include-physical` shows them. Bugs this comparison fo
 - `pronargdefaults` is filled from `proargdefaults`.
 - An index's initial reltuples is 0, not -1.
 
-### Gaps: what initdb adds after bootstrap (not in the store yet)
+### What initdb adds after bootstrap
 
-In the full cluster (catref), versus bootstrap-only (catboot):
+The server runs initdb's own SQL files (`system_constraints.sql` as rows, `system_functions.sql`, `system_views.sql`,
+`information_schema.sql`, `snowball_create.sql`, `CREATE EXTENSION plpgsql`) and does `setup_privileges`,
+`setup_description`, `setup_collation`, `vacuum_db`, `make_template0` and `make_postgres` itself (`bin/initdb/`).
+`tools/catalog/initdb_rows.sql` prints 18,800 rows of 25 catalogs by name; against a fresh PostgreSQL 19.0 cluster only
+the names of the toast tables of information_schema differ, and those follow the number of collations (ICU) before them.
 
-| Catalog | Change | initdb step |
-|---|---|---|
-| pg_class / pg_type / pg_attribute | +163 / +320 / +1671 (151 views, information_schema tables and their toast tables, rowtypes) | `system_views.sql`, `information_schema.sql` |
-| pg_rewrite | +153 view rules | same |
-| pg_depend | +1770 | same, plus `system_functions.sql` |
-| pg_constraint, pg_index | +194 NOT NULL / PK / unique constraints; 62 indexes become `indisprimary`; +4 toast indexes | `system_constraints.sql` |
-| pg_proc | +16 functions; 45 get `prosqlbody` (SQL-standard bodies, `prosrc` emptied); 2 `procost` | `system_functions.sql` |
-| pg_description / pg_shdescription | +854 / +2 | `setup_description` |
-| pg_collation | +37 (`ucs_basic`, `pg_c_utf8`, `pg_unicode_fast`, `unicode`, plus the OS locales from `pg_import_system_collations`, which depend on the machine) | `setup_collation` |
-| relacl / attacl / nspacl / datacl, pg_init_privs | 64 / 22 / 2 / 1 changed, +241 | `setup_privileges` |
-| pg_namespace | +1 (information_schema) | `setup_schema` |
-| pg_language, pg_extension, pg_proc | plpgsql | `load_plpgsql` |
-| pg_ts_config / pg_ts_dict / pg_ts_config_map / pg_ts_template | +31 / +31 / +589 / +1 | `snowball_create.sql` |
-| pg_statistic, reltuples, relfrozenxid, datfrozenxid | +417, 121, 99, 1 | `vacuum_db` (ANALYZE, VACUUM FREEZE) |
-| pg_database | +2 (template0, postgres) | `make_template0`, `make_postgres` |
-
-These need the SQL executor (CREATE VIEW, CREATE FUNCTION, GRANT, ANALYZE). Until it exists, the store matches
-the bootstrap-only state.
+`setup_privileges` runs on the finished catalog here and before `setup_schema` upstream, so `setupPrivileges` leaves
+information_schema out: its relations have an ACL only where its file has a GRANT, and no `pg_init_privs` rows.
 
 ### Other limits
 
 - Arrays are one-dimensional only, which is all the BKI uses. float4[] and other non-int, non-text arrays are kept as
   element text. `proargdefaults` handles only the default types listed above.
-- `FuncnameGetCandidates` does no variadic expansion, no default-argument candidates, no named arguments and no
-  FGC_* flags, and has no temp-namespace special cases. The caller passes the search path as namespace OIDs.
-- regproc and the other reg* columns are stored and dumped as OIDs. Turning them into names on output is a
-  regproc-output job.
-- Tuple order is heap insertion order, as bootstrap leaves it. Later UPDATEs reorder heaps upstream, and
-  nothing here models that yet.
-- The physical pg_class columns (relpages, relallvisible, relallfrozen) are left at 0.
+- `FuncnameGetCandidates` is the plain lookup; `FuncnameGetCandidatesFull` (same file, `catalog/namespaces.loup`) does
+  variadic, default-argument and named-argument candidates.
+- Tuple order is insertion order; an UPDATE moves a row to the end, as upstream's new row version does.
 
 ## Performance
 
