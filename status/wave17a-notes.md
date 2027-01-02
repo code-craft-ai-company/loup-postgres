@@ -10,3 +10,10 @@
 - A prepared statement that is analysed again reports its notices without the text of its query.
 - Names again: a method or function called `octets`, `unwrap`, `of` or `on` kept nearly every list of Datum from being released
   (tools/lint/finalizers.py knows them now; tools/leakcheck/unfreed_types.sh found it).
+
+- E17.9: by-reference columns are decoded when an expression reads them, short numerics are calculated as integers, a
+  quicksort of texts compares bytes after the common beginning, rule trees are kept (specs/performance.md). Workload:
+  tools/scale/tpch_*.
+- CREATE VIEW on no table kept its pg_rewrite row for good: a list literal with calls in it, given straight to a call.
+- Standard check of each build merged here: the whole parallel_schedule (243 of 243), src/test/modules, the isolation
+  suite (139 of 139), contrib, the PL suites, and the Kerberos, SSL and LDAP suites with upstream's clients and ours.

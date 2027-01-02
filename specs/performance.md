@@ -62,6 +62,15 @@ live for one row. A `bytes` value takes 8 bytes of memory per byte.
   `tools/leakcheck/alloc_by_function.py`: an object with ten empty list fields is eleven allocations, so an object of
   that kind made for each node or token is worth keeping and clearing (`CopyWalker.reset`), and lists that only some
   users of a class need belong into an object of their own (`GramTree`).
+- A numeric, text or other by-reference column of a scanned row is only located at first; its value is made by the first
+  step that reads it (`slot_fetchsome`, `slot_fetchref`, `heap_deform_later`). Only the expression interpreter does this:
+  everybody else calls `slot_getsomeattrs`, which completes the row. The filters of TPC-H's q6 went from 30 to 10 times
+  upstream's time.
+- Numerics of up to four digits (base 10000) are compared, added, subtracted, multiplied and summed as one integer, read
+  where they stand (`packedMath`, `countFew`). Natively a `Numeric` handed to a function is copied, which takes longer
+  than the arithmetic.
+- A quicksort of texts first compares seven bytes of each, taken after what all of them have in common (`leadWords`).
+- The trees of rules, defaults and constraints are kept by their text (`stringToNode`).
 - The statistics of a column are decoded once for each version of its pg_statistic row (`lookupAttStats`), and the
   values of a slot once for that (`slotValues`); before, the cache of parsed values was never emptied.
 
@@ -173,3 +182,6 @@ raw handle instead, as `heaptuple.loup` does (`TEXT_HANDLE`).
 Compare the same statements on this server and on the reference cluster, one after the other on an idle machine. Rows
 that EXPLAIN ANALYZE shows as "Storage: Disk" on one side only are a difference of behaviour, not of speed: that is how
 the missing tuplestore_trim of merge joins was found.
+
+`tools/scale/tpch_tables.sql` and `tpch_queries.sql` are a small workload like TPC-H's (60000 order lines);
+`tools/scale/tpch_compare.py` compares two runs. `tools/scale/scale.py` is for how times grow with size.
