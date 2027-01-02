@@ -1,0 +1,186 @@
+@mode(host.dual)
+
+# GSSAPI on the server's side of a connection: a client's ticket is its identity, and the connection may be encrypted
+# with it. Upstream: src/backend/libpq/be-secure-gssapi.c, be-gssapi-common.c and the state of libpq-be.h (pg_gssinfo).
+
+from backend.utils.errcodes import (ERRCODE_CONNECTION_FAILURE, ERRCODE_INTERNAL_ERROR);
+from backend.utils.error.elog import (ErrorData);
+from backend.utils.misc.guc import (GucSession);
+from interfaces.libpq.libpq_int import (LibpqSockets);
+from port.krb5.gssapi import (GssContext);
+from port.krb5.krb5_files import (krbCacheBytes, krbConfig);
+from port.session_env import (setSessionEnv, setSessionTickets);
+
+## The size of a packet while the context is being made, and of one with data.
+const PQ_GSS_AUTH_BUFFER_SIZE: int = 65536;
+const PQ_GSS_MAX_PACKET_SIZE: int = 16384;
+
+func gssReport(message: string, detail: string, file: string, line: int, routine: string): ErrorData {
+    return ErrorData(severity = "LOG", sqlstate = ERRCODE_INTERNAL_ERROR, message = message, detail = detail,
+        file = file, line = line, routine = routine);
+}
+
+func beNumber(d: list[int], at: int): int {
+    return (d[at] << 24) | (d[at + 1] << 16) | (d[at + 2] << 8) | d[at + 3];
+}
+
+pub class ServerGss {
+    let pid: int;
+    let settings: GucSession;
+    let sockets: LibpqSockets;
+    var context: GssContext;
+    ## The client has shown a ticket for the method "gss"; the connection is encrypted; it has delegated credentials.
+    pub var auth: bool = false;
+    pub var enc: bool = false;
+    pub var delegated: bool = false;
+    ## The client's principal, once the method "gss" has looked at it.
+    pub var princ: string = "";
+    ## Messages for the server log.
+    pub var reports: list[ErrorData] = [];
+    var packetMax: int = 0;
+    ## Encrypted bytes that came and are not a whole packet yet, and decrypted ones.
+    var input: list[int] = [];
+    var plain: list[int] = [];
+    pub var broken: bool = false;
+
+    pub func constructor(pid: int, settings: GucSession, sockets: LibpqSockets) {
+        self.pid = pid;
+        self.settings = settings;
+        self.sockets = sockets;
+        self.context = GssContext(sockets, false);
+    }
+
+    ## pg_GSS_error.
+    modifier func error(what: string, major: string, minor: string, line: int): void {
+        self.reports.push(gssReport(what, major + ": " + minor, "be-gssapi-common.c", line, "pg_GSS_error"));
+    }
+
+    ## gss_accept_sec_context with the client's token; `takeOutput` has the answer, also after an error. False when it
+    ## failed, which `what` tells the server log.
+    pub safe modifier func accept(token: list[int], what: string): bool {
+        let c = self.context;
+        let io = self.sockets;
+        let keytab = self.settings.stringValue("krb_server_keyfile");
+        let ok = c.accept(krbConfig(io), keytab, token, self.settings.boolValue("gss_accept_delegation"));
+        if (not ok) {
+            self.error(what, c.major, c.minor, 91);
+            return false;
+        }
+        for (t in c.delegated) {
+            # pg_store_delegated_credential: the session's own cache, which libpq finds
+            setSessionTickets(self.pid, krbCacheBytes(t));
+            setSessionEnv(self.pid, "KRB5CCNAME", "MEMORY:");
+            self.delegated = true;
+        }
+        return true;
+    }
+
+    pub safe modifier func takeOutput(): list[int] {
+        let c = self.context;
+        let out = c.output;
+        c.output = [];
+        return out;
+    }
+
+    ## gss_display_name of the client.
+    pub func clientName(): string {
+        let c = self.context;
+        return c.peer;
+    }
+
+    # ---------------------------------------------------------------- secure_open_gssapi
+
+    ## Whether a packet of that length may come while the context is being made.
+    pub modifier func takesHandshake(size: int): bool {
+        if (size <= PQ_GSS_AUTH_BUFFER_SIZE - 4) { return true; }
+        self.reports.push(gssReport("oversize GSSAPI packet sent by the client (" + size.to_string() + " > " +
+            (PQ_GSS_AUTH_BUFFER_SIZE - 4).to_string() + ")", "", "be-secure-gssapi.c", 589, "secure_open_gssapi"));
+        return false;
+    }
+
+    ## The answer to the client's first packet, with its length; empty when the context was refused.
+    pub safe modifier func handshake(token: list[int]): list[int] {
+        if (not self.accept(token, "could not accept GSSAPI security context")) { return []; }
+        let c = self.context;
+        self.packetMax = c.sizeLimit(PQ_GSS_MAX_PACKET_SIZE - 4);
+        self.enc = true;
+        let out = self.takeOutput();
+        let n = out.length();
+        return [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255] + out;
+    }
+
+    # ---------------------------------------------------------------- be_gssapi_read, be_gssapi_write
+
+    modifier func breakOff(e: ErrorData): void {
+        self.broken = true;
+        self.input = [];
+        self.reports.push(e);
+        self.reports.push(ErrorData(severity = "LOG", sqlstate = ERRCODE_CONNECTION_FAILURE,
+            message = "could not receive data from client: Connection reset by peer", file = "pqcomm.c", line = 940,
+            routine = "pq_recvbuf"));
+    }
+
+    ## Bytes from the client.
+    pub safe modifier func feed(data: list[int]): void {
+        if (self.input.length() == 0) { self.input = data; } else { for (x in data) { self.input.push(x); } }
+        let all = self.input;
+        let c = self.context;
+        var at = 0;
+        while (not self.broken and all.length() - at >= 4) {
+            let n = beNumber(all, at);
+            if (n > PQ_GSS_MAX_PACKET_SIZE - 4) {
+                self.breakOff(gssReport("oversize GSSAPI packet sent by the client (" + n.to_string() + " > " +
+                    (PQ_GSS_MAX_PACKET_SIZE - 4).to_string() + ")", "", "be-secure-gssapi.c", 360, "be_gssapi_read"));
+                return;
+            }
+            if (all.length() - at - 4 < n) { break; }
+            let got = c.unwrap(all.slice(at + 4, at + 4 + n));
+            at = at + 4 + n;
+            if (c.major != "") {
+                self.breakOff(gssReport("GSSAPI unwrap error", c.major + ": " + c.minor, "be-gssapi-common.c", 91,
+                    "pg_GSS_error"));
+                return;
+            }
+            if (not c.confidential) {
+                self.breakOff(gssReport("incoming GSSAPI message did not use confidentiality", "",
+                    "be-secure-gssapi.c", 405, "be_gssapi_read"));
+                return;
+            }
+            if (self.plain.length() == 0) { self.plain = got; } else { for (x in got) { self.plain.push(x); } }
+        }
+        if (at > 0) { self.input = all.slice(at, all.length()); }
+    }
+
+    pub modifier func takePlain(): list[int] {
+        let out = self.plain;
+        self.plain = [];
+        return out;
+    }
+
+    ## The packets with `data`.
+    pub safe modifier func packets(data: list[int]): list[int] {
+        let c = self.context;
+        var out: list[int] = [];
+        var at = 0;
+        let total = data.length();
+        while (at < total) {
+            var n = total - at;
+            if (n > self.packetMax) { n = self.packetMax; }
+            let w = c.wrap(data, at, n);
+            let size = w.length();
+            out.push((size >> 24) & 255);
+            out.push((size >> 16) & 255);
+            out.push((size >> 8) & 255);
+            out.push(size & 255);
+            for (x in w) { out.push(x); }
+            at = at + n;
+        }
+        return out;
+    }
+
+    pub modifier func takeReports(): list[ErrorData] {
+        let out = self.reports;
+        self.reports = [];
+        return out;
+    }
+}
