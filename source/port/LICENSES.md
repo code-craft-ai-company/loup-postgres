@@ -22,6 +22,8 @@ below apply to those files.
 | `libm_fp.loup` (`fma` slow path, `scalbn`) | musl 1.2.5 `src/math/fma.c`, `src/math/scalbn.c` | MIT |
 | `xml/*.loup` | libxml2 2.9.14 `parser.c`, `SAX2.c`, `tree.c`, `valid.c`, `entities.c`, `xmlsave.c`, `HTMLtree.c`, `xpath.c`, `uri.c`, `chvalid.c` | MIT (text in `xml/LICENSE.md`) |
 | `xml/xslt*.loup` | libxslt 1.1.39 `attributes.c`, `attrvt.c`, `functions.c`, `imports.c`, `keys.c`, `namespaces.c`, `numbers.c`, `pattern.c`, `preproc.c`, `templates.c`, `transform.c`, `variables.c`, `xslt.c`, `xsltutils.c` | MIT (text in `xml/LICENSE.md`) |
+| `krb5/*.loup` | MIT Kerberos 1.20.1 `src/lib/{crypto,krb5,gssapi}` | MIT and others (texts in `krb5/LICENSE.md`) |
+| `icu/*.loup`, `tcl/*.loup`, `python/` | ICU, Tcl, CPython | texts in each directory's `LICENSE.md` |
 
 Sources:
 - CORE-MATH: https://core-math.gitlabpages.inria.fr/, git commit e2e6db2d8dcb.
