@@ -192,3 +192,17 @@ the missing tuplestore_trim of merge joins was found.
 evaluation (`executor/execArrayOps.loup`), as upstream's ExecEvalHashedScalarArrayOp does: integers, dates, timestamps and
 texts; other types still compare one by one. Shorter lists, and `=` and `<>` of texts and character(n), compare in place
 without a call, when the collation is deterministic. `tools/fuzz/in_lists.sql` compares the results with upstream's.
+
+## Rows copied as they are
+`CREATE TABLE AS SELECT *` and REFRESH MATERIALIZED VIEW take a tuple's bytes when its columns are those of the new table
+(`access/heap/row_copy.loup`); 60,000 rows of a 16-column table: 340 ms before, 53 ms now, upstream 50 to 60 ms. It applies
+to a slot that still holds the access method's tuple (`TupleTableSlot.kept`). Numerics go into tuples without an image of
+their bytes (`numericHeader` in heaptuple.loup).
+
+Two ways in which this work made the server stop freeing values, both found by `tools/leakcheck/unfreed_types.sh` on the
+build log: a Datum's text handed to `memcmpBytes` (it may call machine code through a function value), and two list elements
+passed straight to a function that changes nothing (status/loup-asks/native-two-list-elements-to-pure-call.md).
+
+Build of 7b6ee64 (2027-01-02), milliseconds here / upstream: q1 372/31, q3 30/5.6, q4 34/5, q6 29/3.1, q12 77/8.2,
+q18 218/25, LIKE 40/4.2, sort 65/15, window 64/15, bulk insert with update and delete 203/84; pgbench select-only
+0.46/0.05, tpcb-like 2.6/0.47, prepared 0.13/0.04 and 0.9/0.38.
