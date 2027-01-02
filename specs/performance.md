@@ -206,3 +206,8 @@ passed straight to a function that changes nothing (status/loup-asks/native-two-
 Build of 7b6ee64 (2027-01-02), milliseconds here / upstream: q1 372/31, q3 30/5.6, q4 34/5, q6 29/3.1, q12 77/8.2,
 q18 218/25, LIKE 40/4.2, sort 65/15, window 64/15, bulk insert with update and delete 203/84; pgbench select-only
 0.46/0.05, tpcb-like 2.6/0.47, prepared 0.13/0.04 and 0.9/0.38.
+
+Build of df5e3a0 with the compilers of loup's branch `claude/upbeat-fermat-kkbd4s` (one index test for an inline list
+access, inlining that counts warm blocks): q1 300, q3 27, q4 24, q6 21, q12 57, q18 191, LIKE 30, sort 59, window 48, bulk
+insert with update and delete 184; select-only 0.41, tpcb-like 2.5, prepared 0.12 and 0.89. The binary is 5% smaller and all
+243 regression tests pass. The toolchain of CLAUDE.md does not have these changes yet.
