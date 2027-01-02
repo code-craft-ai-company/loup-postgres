@@ -185,3 +185,10 @@ the missing tuplestore_trim of merge joins was found.
 
 `tools/scale/tpch_tables.sql` and `tpch_queries.sql` are a small workload like TPC-H's (60000 order lines);
 `tools/scale/tpch_compare.py` compares two runs. `tools/scale/scale.py` is for how times grow with size.
+
+## IN lists and comparisons of texts
+
+`= ANY` and `<> ALL` of a constant array of nine or more elements look the value up in a table made at the first
+evaluation (`executor/execArrayOps.loup`), as upstream's ExecEvalHashedScalarArrayOp does: integers, dates, timestamps and
+texts; other types still compare one by one. Shorter lists, and `=` and `<>` of texts and character(n), compare in place
+without a call, when the collation is deterministic. `tools/fuzz/in_lists.sql` compares the results with upstream's.
