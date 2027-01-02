@@ -14,7 +14,7 @@ select 'pg_shdescr', classoid::regclass, pg_describe_object(classoid,objoid,0), 
 select 'pg_ext', extname, extnamespace::regnamespace, extrelocatable, extversion from pg_extension order by 2;
 select 'pg_lang', lanname, lanispl, lanpltrusted, lanplcallfoid::regproc, lanacl from pg_language order by 2;
 select 'pg_ts', c.cfgname, m.maptokentype, m.mapseqno, m.mapdict::regdictionary from pg_ts_config_map m join pg_ts_config c on c.oid=mapcfg order by 2,3,4;
-select 'pg_dict', dictname, dicttemplate::regclass, dictinitoption from pg_ts_dict order by 2;
+select 'pg_dict', dictname, tmplname, dictinitoption from pg_ts_dict d join pg_ts_template t on t.oid = dicttemplate order by 2;
 select 'pg_am', amname, amhandler, amtype from pg_am order by 2;
 select 'pg_opclass', opcname, opcmethod, opcfamily, opcintype::regtype, opcdefault, opckeytype from pg_opclass order by 2,3,5;
 select 'pg_amop', amopfamily, amoplefttype, amoprighttype, amopstrategy, amoppurpose, amopopr from pg_amop order by 2,3,4,5;
