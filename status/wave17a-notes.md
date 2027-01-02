@@ -8,5 +8,5 @@
 - The roadmap's gap "statements in functions get a generic plan at once" (wave15c-notes.md) is closed: five custom plans
   first, as upstream.
 - A prepared statement that is analysed again reports its notices without the text of its query.
-- Names again: a method or function called `unwrap`, `of` or `on` kept nearly every list of Datum from being released
+- Names again: a method or function called `octets`, `unwrap`, `of` or `on` kept nearly every list of Datum from being released
   (tools/lint/finalizers.py knows them now; tools/leakcheck/unfreed_types.sh found it).

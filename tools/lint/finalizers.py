@@ -10,7 +10,7 @@ value, so an arithmetic `-` may run any function that is used as a value, and th
 with it. A field `minus` in format()'s parser kept 18 lists of reference lanes from releasing what a store replaces.
 A method or a top-level function of such a name is called outright by the same summary: the `repr` of the Python
 runtime, which can run any Python code, did the same to six lists of `Datum`; its `toInt` did it again (finalize ->
-toString -> encodeComponent -> toInt), and so did an `unwrap`, `of` or `on` of the Kerberos code. `LOUP_MAYWRITE_PATH="M:finalize,V"` makes loup-llvm print such a way.
+toString -> encodeComponent -> toInt), and so did the `octets`, `unwrap`, `of` and `on` of the Kerberos code. `LOUP_MAYWRITE_PATH="M:finalize,V"` makes loup-llvm print such a way.
 
 Prints both; exit status 1 when there are any.
 """
@@ -23,7 +23,7 @@ LIBRARY_CALLS = ("minus|plus|multipliedBy|dividedBy|durationSince|negated|compar
                  "totalNanoseconds|toMillis|to_string|toString|render|repr|toInt|to_int|toFloat|to_float|"
                  "encodeComponent|decodeComponent")
 # a field of these names does no harm
-ONLY_CALLED = "|unwrap|of|on"
+ONLY_CALLED = "|unwrap|of|on|octets"
 FIELD = re.compile(r"^(?:    )?(?:pub )?(?:var|let|const) (?:%s)\s*[:=]" % LIBRARY_CALLS)
 TYPE = re.compile(r"^(?:pub |sealed |abstract )*(?:class|struct) ")
 CALLED = re.compile(r"^(?:    )?(?:(?:pub|safe|override|modifier|async) )*func (?:%s)\(" % (LIBRARY_CALLS + ONLY_CALLED))
