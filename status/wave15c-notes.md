@@ -62,8 +62,8 @@ Roadmap E17.3. The suites run against a native Loup server (`initdb`, `postgres`
 ## Encodings
 - Databases in every server encoding (specs/encodings.md); 13 of them compared with a reference that has ICU.
 
-## Known gap: plans of statements in functions
-- Statements in SQL and PL/pgSQL functions get a generic plan at once. Upstream plans the first five calls for their
+## Plans of statements in functions (closed since: five custom plans first, as upstream)
+- At this time: statements in SQL and PL/pgSQL functions get a generic plan at once. Upstream plans the first five calls for their
   arguments and then compares costs (GetCachedPlan). It shows in pg_stat_statements' `plans` and in auto_explain. Do it
   when a Loup release frees the memory of a plan: until then each custom plan would leak.
 

@@ -1,4 +1,8 @@
-# Current work — 2027-01-01
+# Current work — 2027-01-02
+
+## Wave 17a (2027-01-02, cloud session, same branch)
+- status/wave17a-notes.md: idle connections (E01.3), Kerberos (E01.13). Open: E17.7, E17.8 (fuzzing, robustness), E17.9
+  (speed).
 
 ## Wave 16a (2027-01-01, cloud session, same branch)
 - status/wave16a-notes.md: PL/Tcl (E16.1, E16.4).

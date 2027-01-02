@@ -89,6 +89,21 @@ function runs can write the variable, a field on the path or the global it start
 - the value is a struct (about 60 ns), the variable is a `var`, or the path goes through a call (`f().items`);
 - the list is returned: `func table(): list[int] { return TABLE; }` copies for every caller.
 
+## Idle connections
+
+`tests/native/idle_connections.py PORT PID N...` (2027-01-02, 4 cores):
+
+| Server | Idle sessions | Memory of each | Connecting | `select 1` beside them |
+| --- | --- | --- | --- | --- |
+| ours | 0 | | | 137 us |
+| ours | 1,000 | 43 kB | 1.3 ms | 130 us |
+| ours | 10,000 | 40 kB | 1.7 ms | 142 us |
+| upstream | 50 | 1,394 kB | 1.9 ms | 44 us |
+
+A session's memory is used again by the next one. What made sessions cost more: buffers made before they were needed,
+the coroutine frame of `session` (16 kB; what only the start needs is in functions of its own), and lists of all
+sessions that were walked for each one that came or went.
+
 ## Growth with size
 
 `tools/scale/scale.py run HOST PORT OUT` times about 75 statements at n and 4n on a server, `compare REFERENCE OURS`
