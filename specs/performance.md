@@ -211,3 +211,5 @@ Build of df5e3a0 with the compilers of loup's branch `claude/upbeat-fermat-kkbd4
 access, inlining that counts warm blocks): q1 300, q3 27, q4 24, q6 21, q12 57, q18 191, LIKE 30, sort 59, window 48, bulk
 insert with update and delete 184; select-only 0.41, tpcb-like 2.5, prepared 0.12 and 0.89. The binary is 5% smaller and all
 243 regression tests pass. The toolchain of CLAUDE.md does not have these changes yet.
+With that branch's larger cache of registry leaves as well (build of 3ffd236): q1 275, q12 56, q18 181, sort 55; an update
+of all 60,000 rows 702 ms (810 before; upstream about 200), select-only 0.39, tpcb-like 2.4, prepared 0.12 and 0.88.
