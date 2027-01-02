@@ -17,3 +17,10 @@
 - CREATE VIEW on no table kept its pg_rewrite row for good: a list literal with calls in it, given straight to a call.
 - Standard check of each build merged here: the whole parallel_schedule (243 of 243), src/test/modules, the isolation
   suite (139 of 139), contrib, the PL suites, and the Kerberos, SSL and LDAP suites with upstream's clients and ours.
+
+## Sizes of values and rows (2027-01-02)
+- pg_column_size of a whole row is that of the stored tuple (`flattenedRowSize`, CompositeType.storedSize): compressed
+  values, dropped columns and missing values count as upstream counts them. Of a column of a row that was copied (sort,
+  tuplestore, hash table, an aggregate's first row), short values have 1-byte headers (TupleTableSlot.kept).
+- Left: a compressed value in such a copied row counts uncompressed, and pg_column_compression says NULL for it; a
+  value that passes through a projection (a subquery with LIMIT, UNION ALL) counts with a 4-byte header.
